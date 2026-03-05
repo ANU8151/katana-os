@@ -1,0 +1,91 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/ironkata-common",
+    "crates/ironkata-proto",
+    "crates/ironkata-crypto",
+    "crates/ironkata-api",
+    "crates/ironkata-tenant",
+    "crates/ironkata-runtime",
+    "crates/ironkata-scheduler",
+    "crates/ironkata-storage",
+    "crates/ironkata-gateway",
+    "crates/ironkata-init",
+    "crates/ironkata-secrets",
+    "crates/ikata",
+]
+
+[workspace.dependencies]
+# Async runtime
+tokio = { version = "1.43", features = ["full"] }
+
+# gRPC / protobuf
+tonic = { version = "0.12", features = ["tls"] }
+prost = "0.13"
+tonic-build = "0.12"
+
+# Serialization
+serde = { version = "1.0", features = ["derive"] }
+serde_yaml = "0.9"
+
+# Error handling
+anyhow = "1.0"
+thiserror = "2.0"
+
+# Observability
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+
+# Linux syscalls
+nix = { version = "0.29", features = ["fs", "hostname", "mount", "process", "sched", "signal", "net"] }
+
+# TUI
+ratatui = "0.29"
+crossterm = "0.28"
+
+# CLI
+clap = { version = "4.5", features = ["derive"] }
+
+# eBPF
+aya = "0.13"
+
+# System info
+sysinfo = "0.33"
+
+# Time / IDs
+chrono = { version = "0.4", features = ["serde"] }
+uuid = { version = "1.11", features = ["v4", "serde"] }
+
+# Networking
+ipnet = { version = "2.10", features = ["serde"] }
+rtnetlink = "0.14"
+netlink-packet-route = "0.21"
+
+# Crypto / TLS / RNG
+rustls = "0.23"
+rcgen = "0.13"
+zeroize = { version = "1.8", features = ["derive"] }
+rand = "0.8"
+
+# Serialization (JSON)
+serde_json = "1.0"
+
+# Workspace crates
+ironkata-common = { path = "crates/ironkata-common" }
+ironkata-proto = { path = "crates/ironkata-proto" }
+ironkata-crypto = { path = "crates/ironkata-crypto" }
+ironkata-tenant = { path = "crates/ironkata-tenant" }
+ironkata-runtime = { path = "crates/ironkata-runtime" }
+ironkata-scheduler = { path = "crates/ironkata-scheduler" }
+ironkata-storage = { path = "crates/ironkata-storage" }
+ironkata-gateway = { path = "crates/ironkata-gateway" }
+ironkata-secrets = { path = "crates/ironkata-secrets" }
+
+# Ed25519 signatures
+ed25519-dalek = { version = "2.1", features = ["rand_core"] }
+
+# Hidden password input
+rpassword = "5.0"
+
+# Byte parsing
+nom = "7.1"

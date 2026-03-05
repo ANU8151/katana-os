@@ -1,0 +1,101 @@
+syntax = "proto3";
+
+package ironkata.machine.v1;
+
+service MachineService {
+    rpc GetVersion (VersionRequest) returns (VersionResponse);
+    rpc GetConfig (GetConfigRequest) returns (GetConfigResponse);
+    rpc ApplyConfig (ApplyConfigRequest) returns (ApplyConfigResponse);
+    rpc Reboot (RebootRequest) returns (RebootResponse);
+    rpc Shutdown (ShutdownRequest) returns (ShutdownResponse);
+    rpc Logs (LogsRequest) returns (stream LogEvent);
+    rpc Stats (StatsRequest) returns (stream StatsEvent);
+}
+
+// ── Version ──────────────────────────────────────────────────────────────────
+
+message VersionRequest {}
+
+message VersionResponse {
+    string version = 1;
+    string build_hash = 2;
+    string kernel_version = 3;
+    string arch = 4;
+}
+
+// ── Config ───────────────────────────────────────────────────────────────────
+
+message GetConfigRequest {}
+
+message GetConfigResponse {
+    string hostname = 1;
+    string config_yaml = 2;
+}
+
+enum ApplyMode {
+    REBOOT = 0;
+    NO_REBOOT = 1;
+    STAGED = 2;
+}
+
+message ApplyConfigRequest {
+    string config_yaml = 1;
+    ApplyMode mode = 2;
+}
+
+message ApplyConfigResponse {
+    bool accepted = 1;
+    string message = 2;
+}
+
+// ── Reboot / Shutdown ────────────────────────────────────────────────────────
+
+message RebootRequest {
+    string reason = 1;
+}
+
+message RebootResponse {}
+
+message ShutdownRequest {
+    string reason = 1;
+}
+
+message ShutdownResponse {}
+
+// ── Logs ─────────────────────────────────────────────────────────────────────
+
+message LogsRequest {
+    string service = 1;
+    int32 tail = 2;
+    bool follow = 3;
+}
+
+enum LogLevel {
+    LOG_LEVEL_UNSPECIFIED = 0;
+    LOG_LEVEL_DEBUG = 1;
+    LOG_LEVEL_INFO = 2;
+    LOG_LEVEL_WARN = 3;
+    LOG_LEVEL_ERROR = 4;
+}
+
+message LogEvent {
+    string service = 1;
+    LogLevel level = 2;
+    string message = 3;
+    uint64 timestamp_ns = 4;
+}
+
+// ── Stats ────────────────────────────────────────────────────────────────────
+
+message StatsRequest {
+    uint32 interval_ms = 1;
+}
+
+message StatsEvent {
+    float cpu_usage_pct = 1;
+    double ram_used_gib = 2;
+    double ram_total_gib = 3;
+    uint64 uptime_secs = 4;
+    uint32 process_count = 5;
+    uint64 timestamp_ns = 6;
+}

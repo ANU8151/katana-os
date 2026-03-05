@@ -1,0 +1,191 @@
+use std::pin::Pin;
+use std::time::Duration;
+
+use tokio_stream::Stream;
+use tonic::{Request, Response, Status};
+use tracing::info;
+
+use ironkata_proto::machine::machine_service_server::MachineService;
+use ironkata_proto::machine::*;
+
+type LogsStream = Pin<Box<dyn Stream<Item = Result<LogEvent, Status>> + Send>>;
+type StatsStream = Pin<Box<dyn Stream<Item = Result<StatsEvent, Status>> + Send>>;
+
+pub struct MachineServiceImpl;
+
+#[tonic::async_trait]
+impl MachineService for MachineServiceImpl {
+    async fn get_version(
+        &self,
+        _req: Request<VersionRequest>,
+    ) -> Result<Response<VersionResponse>, Status> {
+        Ok(Response::new(VersionResponse {
+            version: env!("CARGO_PKG_VERSION").into(),
+            build_hash: option_env!("GIT_HASH").unwrap_or("dev").into(),
+            kernel_version: read_kernel_version(),
+            arch: std::env::consts::ARCH.into(),
+        }))
+    }
+
+    async fn get_config(
+        &self,
+        _req: Request<GetConfigRequest>,
+    ) -> Result<Response<GetConfigResponse>, Status> {
+        let hostname = hostname_or_unknown();
+        let config_yaml = tokio::fs::read_to_string("/etc/ironkata/config.yaml")
+            .await
+            .unwrap_or_default();
+
+        Ok(Response::new(GetConfigResponse {
+            hostname,
+            config_yaml,
+        }))
+    }
+
+    async fn apply_config(
+        &self,
+        _req: Request<ApplyConfigRequest>,
+    ) -> Result<Response<ApplyConfigResponse>, Status> {
+        Err(Status::unimplemented("apply_config coming in part 10"))
+    }
+
+    async fn reboot(
+        &self,
+        req: Request<RebootRequest>,
+    ) -> Result<Response<RebootResponse>, Status> {
+        let reason = &req.get_ref().reason;
+        info!(reason, "reboot requested via API");
+        Err(Status::unimplemented(
+            "reboot coming in part 10 (requires init coordination)",
+        ))
+    }
+
+    async fn shutdown(
+        &self,
+        req: Request<ShutdownRequest>,
+    ) -> Result<Response<ShutdownResponse>, Status> {
+        let reason = &req.get_ref().reason;
+        info!(reason, "shutdown requested via API");
+        Err(Status::unimplemented(
+            "shutdown coming in part 10 (requires init coordination)",
+        ))
+    }
+
+    type LogsStream = LogsStream;
+
+    async fn logs(
+        &self,
+        req: Request<LogsRequest>,
+    ) -> Result<Response<Self::LogsStream>, Status> {
+        let params = req.into_inner();
+        info!(
+            service = %params.service,
+            tail = params.tail,
+            follow = params.follow,
+            "logs stream requested"
+        );
+
+        Err(Status::unimplemented("logs streaming coming in part 10"))
+    }
+
+    type StatsStream = StatsStream;
+
+    async fn stats(
+        &self,
+        req: Request<StatsRequest>,
+    ) -> Result<Response<Self::StatsStream>, Status> {
+        let interval_ms = req.into_inner().interval_ms.max(500);
+
+        let stream = async_stream::stream! {
+            let mut interval = tokio::time::interval(Duration::from_millis(interval_ms as u64));
+            loop {
+                interval.tick().await;
+
+                let uptime = read_uptime_secs().await;
+                let (total_gib, used_gib) = read_memory_gib().await;
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_nanos() as u64;
+
+                yield Ok(StatsEvent {
+                    cpu_usage_pct: 0.0, // real CPU delta in part 10
+                    ram_used_gib: used_gib,
+                    ram_total_gib: total_gib,
+                    uptime_secs: uptime,
+                    process_count: count_processes().await,
+                    timestamp_ns: now,
+                });
+            }
+        };
+
+        Ok(Response::new(Box::pin(stream) as Self::StatsStream))
+    }
+}
+
+// ── Helpers ──────────────────────────────────────────────────────────────────
+
+fn read_kernel_version() -> String {
+    std::fs::read_to_string("/proc/version")
+        .ok()
+        .and_then(|s| s.split_whitespace().nth(2).map(String::from))
+        .unwrap_or_default()
+}
+
+fn hostname_or_unknown() -> String {
+    std::fs::read_to_string("/proc/sys/kernel/hostname")
+        .map(|s| s.trim().to_string())
+        .unwrap_or_else(|_| "unknown".into())
+}
+
+async fn read_uptime_secs() -> u64 {
+    tokio::fs::read_to_string("/proc/uptime")
+        .await
+        .ok()
+        .and_then(|s| s.split_whitespace().next().and_then(|v| v.parse::<f64>().ok()))
+        .map(|f| f as u64)
+        .unwrap_or(0)
+}
+
+async fn read_memory_gib() -> (f64, f64) {
+    let content = tokio::fs::read_to_string("/proc/meminfo")
+        .await
+        .unwrap_or_default();
+    let mut total_kb: u64 = 0;
+    let mut available_kb: u64 = 0;
+
+    for line in content.lines() {
+        if let Some(rest) = line.strip_prefix("MemTotal:") {
+            total_kb = parse_kb(rest);
+        } else if let Some(rest) = line.strip_prefix("MemAvailable:") {
+            available_kb = parse_kb(rest);
+        }
+    }
+
+    let total = total_kb as f64 / (1024.0 * 1024.0);
+    let used = (total_kb.saturating_sub(available_kb)) as f64 / (1024.0 * 1024.0);
+    (total, used)
+}
+
+fn parse_kb(s: &str) -> u64 {
+    s.trim().trim_end_matches("kB").trim().parse().unwrap_or(0)
+}
+
+async fn count_processes() -> u32 {
+    let mut count: u32 = 0;
+    let mut entries = match tokio::fs::read_dir("/proc").await {
+        Ok(e) => e,
+        Err(_) => return 0,
+    };
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        if entry
+            .file_name()
+            .to_string_lossy()
+            .chars()
+            .all(|c| c.is_ascii_digit())
+        {
+            count += 1;
+        }
+    }
+    count
+}

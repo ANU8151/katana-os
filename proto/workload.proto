@@ -1,0 +1,115 @@
+syntax = "proto3";
+
+package ironkata.workload.v1;
+
+service WorkloadService {
+    rpc CreateWorkload (CreateWorkloadRequest) returns (CreateWorkloadResponse);
+    rpc ListWorkloads (ListWorkloadsRequest) returns (ListWorkloadsResponse);
+    rpc DeleteWorkload (DeleteWorkloadRequest) returns (DeleteWorkloadResponse);
+    rpc GetWorkloadStats (WorkloadStatsRequest) returns (stream WorkloadStatsEvent);
+    rpc ExecInWorkload (ExecRequest) returns (stream ExecEvent);
+}
+
+// ── Workload lifecycle ───────────────────────────────────────────────────────
+
+enum WorkloadTier {
+    GUARANTEED = 0;
+    BURSTABLE = 1;
+    BEST_EFFORT = 2;
+}
+
+message KataResources {
+    uint32 vcpus = 1;
+    uint64 memory_mb_min = 2;
+    uint64 memory_mb_max = 3;
+    bool hugepages = 4;
+    bool balloon = 5;
+}
+
+message StorageMount {
+    string volume_id = 1;
+    string mount_path = 2;
+    bool read_only = 3;
+}
+
+message CreateWorkloadRequest {
+    string name = 1;
+    string tenant = 2;
+    string image = 3;
+    repeated string command = 4;
+    map<string, string> env = 5;
+    WorkloadTier tier = 6;
+    KataResources resources = 7;
+    repeated StorageMount storage_mounts = 8;
+}
+
+message CreateWorkloadResponse {
+    string workload_id = 1;
+}
+
+message ListWorkloadsRequest {
+    string tenant = 1;
+}
+
+enum WorkloadState {
+    WORKLOAD_STATE_UNSPECIFIED = 0;
+    WORKLOAD_STATE_CREATING = 1;
+    WORKLOAD_STATE_RUNNING = 2;
+    WORKLOAD_STATE_STOPPED = 3;
+    WORKLOAD_STATE_FAILED = 4;
+}
+
+message WorkloadInfo {
+    string workload_id = 1;
+    string name = 2;
+    string tenant = 3;
+    string image = 4;
+    WorkloadState state = 5;
+    KataResources resources = 6;
+    uint64 created_at_ns = 7;
+}
+
+message ListWorkloadsResponse {
+    repeated WorkloadInfo workloads = 1;
+}
+
+message DeleteWorkloadRequest {
+    string workload_id = 1;
+    bool force = 2;
+}
+
+message DeleteWorkloadResponse {}
+
+// ── Stats ────────────────────────────────────────────────────────────────────
+
+message WorkloadStatsRequest {
+    string workload_id = 1;
+    uint32 interval_ms = 2;
+}
+
+message WorkloadStatsEvent {
+    string workload_id = 1;
+    float cpu_usage_pct = 2;
+    uint64 memory_used_mb = 3;
+    uint64 memory_limit_mb = 4;
+    uint64 disk_read_bytes = 5;
+    uint64 disk_write_bytes = 6;
+    uint64 net_rx_bytes = 7;
+    uint64 net_tx_bytes = 8;
+    uint64 timestamp_ns = 9;
+}
+
+// ── Exec ─────────────────────────────────────────────────────────────────────
+
+message ExecRequest {
+    string workload_id = 1;
+    repeated string command = 2;
+    bool tty = 3;
+}
+
+message ExecEvent {
+    bytes stdout = 1;
+    bytes stderr = 2;
+    int32 exit_code = 3;
+    bool exited = 4;
+}

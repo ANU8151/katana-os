@@ -1,0 +1,85 @@
+syntax = "proto3";
+
+package ironkata.resource.v1;
+
+service ResourceService {
+    rpc GetNodeResources (NodeResourcesRequest) returns (NodeResourcesResponse);
+    rpc GetTenantQuota (TenantQuotaRequest) returns (TenantQuotaResponse);
+    rpc SetTenantQuota (SetTenantQuotaRequest) returns (SetTenantQuotaResponse);
+    rpc GetWorkloadUsage (WorkloadUsageRequest) returns (WorkloadUsageResponse);
+    rpc ListResourcePressure (ResourcePressureRequest) returns (ResourcePressureResponse);
+}
+
+// ── Node resources ───────────────────────────────────────────────────────────
+
+message NodeResourcesRequest {}
+
+message NodeResourcesResponse {
+    uint32 total_cpu = 1;
+    float used_cpu = 2;
+    double total_ram_gib = 3;
+    double used_ram_gib = 4;
+    float system_reserved_cpu = 5;
+    double system_reserved_ram_gib = 6;
+    uint32 tenant_count = 7;
+}
+
+// ── Tenant quota ─────────────────────────────────────────────────────────────
+
+message TenantQuotaRequest {
+    string tenant_id = 1;
+}
+
+message TenantQuotaResponse {
+    string tenant_id = 1;
+    uint32 max_vcpus = 2;
+    uint64 max_memory_mb = 3;
+    uint64 max_storage_gib = 4;
+    float used_vcpus = 5;
+    uint64 used_memory_mb = 6;
+    uint64 used_storage_gib = 7;
+}
+
+message SetTenantQuotaRequest {
+    string tenant_id = 1;
+    uint32 max_vcpus = 2;
+    uint64 max_memory_mb = 3;
+    uint64 max_storage_gib = 4;
+}
+
+message SetTenantQuotaResponse {}
+
+// ── Workload usage ───────────────────────────────────────────────────────────
+
+message WorkloadUsageRequest {
+    string workload_id = 1;
+}
+
+message WorkloadUsageResponse {
+    string workload_id = 1;
+    float cpu_usage = 2;
+    uint64 memory_used_mb = 3;
+    uint64 memory_limit_mb = 4;
+    uint64 storage_used_gib = 5;
+}
+
+// ── Resource pressure ────────────────────────────────────────────────────────
+
+message ResourcePressureRequest {}
+
+enum PressureLevel {
+    PRESSURE_NONE = 0;
+    PRESSURE_LOW = 1;
+    PRESSURE_MEDIUM = 2;
+    PRESSURE_HIGH = 3;
+    PRESSURE_CRITICAL = 4;
+}
+
+message ResourcePressureResponse {
+    PressureLevel cpu_pressure = 1;
+    PressureLevel memory_pressure = 2;
+    PressureLevel io_pressure = 3;
+    float cpu_some_avg10 = 4;
+    float memory_some_avg10 = 5;
+    float io_some_avg10 = 6;
+}

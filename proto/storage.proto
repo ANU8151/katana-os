@@ -1,0 +1,204 @@
+syntax = "proto3";
+
+package ironkata.storage.v1;
+
+service StorageService {
+    rpc CreateVolume (CreateVolumeRequest) returns (CreateVolumeResponse);
+    rpc DeleteVolume (DeleteVolumeRequest) returns (DeleteVolumeResponse);
+    rpc AttachVolume (AttachVolumeRequest) returns (AttachVolumeResponse);
+    rpc DetachVolume (DetachVolumeRequest) returns (DetachVolumeResponse);
+    rpc ListVolumes (ListVolumesRequest) returns (ListVolumesResponse);
+    rpc CreateSnapshot (CreateSnapshotRequest) returns (CreateSnapshotResponse);
+    rpc RestoreSnapshot (RestoreSnapshotRequest) returns (RestoreSnapshotResponse);
+    rpc GetVolumeStats (VolumeStatsRequest) returns (VolumeStatsResponse);
+    rpc AttachNas (AttachNasRequest) returns (AttachNasResponse);
+    rpc DetachNas (DetachNasRequest) returns (DetachNasResponse);
+    rpc ListNas (ListNasRequest) returns (ListNasResponse);
+    rpc StoreSecret (StoreSecretRequest) returns (StoreSecretResponse);
+    rpc ListSecrets (ListSecretsRequest) returns (ListSecretsResponse);
+    rpc DeleteSecret (DeleteSecretRequest) returns (DeleteSecretResponse);
+}
+
+// ── Volume types ─────────────────────────────────────────────────────────────
+
+enum VolumeType {
+    BLOCK = 0;
+    FILE = 1;
+}
+
+enum NasType {
+    NFS = 0;
+    SMB = 1;
+    ISCSI = 2;
+}
+
+// ── Create / Delete ──────────────────────────────────────────────────────────
+
+message CreateVolumeRequest {
+    string tenant_id = 1;
+    string name = 2;
+    uint64 size_gib = 3;
+    VolumeType type = 4;
+    bool encrypted = 5;
+}
+
+message CreateVolumeResponse {
+    string volume_id = 1;
+}
+
+message DeleteVolumeRequest {
+    string volume_id = 1;
+    bool force = 2;
+}
+
+message DeleteVolumeResponse {}
+
+// ── Attach / Detach ──────────────────────────────────────────────────────────
+
+message AttachVolumeRequest {
+    string volume_id = 1;
+    string workload_id = 2;
+    string mount_path = 3;
+    bool read_only = 4;
+}
+
+message AttachVolumeResponse {}
+
+message DetachVolumeRequest {
+    string volume_id = 1;
+    string workload_id = 2;
+}
+
+message DetachVolumeResponse {}
+
+// ── List ─────────────────────────────────────────────────────────────────────
+
+message ListVolumesRequest {
+    string tenant_id = 1;
+}
+
+message VolumeInfo {
+    string volume_id = 1;
+    string tenant_id = 2;
+    string name = 3;
+    VolumeType type = 4;
+    uint64 size_gib = 5;
+    uint64 used_gib = 6;
+    bool encrypted = 7;
+    repeated string attached_to = 8;
+}
+
+message ListVolumesResponse {
+    repeated VolumeInfo volumes = 1;
+}
+
+// ── Snapshots ────────────────────────────────────────────────────────────────
+
+message CreateSnapshotRequest {
+    string volume_id = 1;
+    string name = 2;
+}
+
+message CreateSnapshotResponse {
+    string snapshot_id = 1;
+}
+
+message RestoreSnapshotRequest {
+    string snapshot_id = 1;
+    string new_volume_name = 2;
+}
+
+message RestoreSnapshotResponse {
+    string volume_id = 1;
+}
+
+// ── Stats ────────────────────────────────────────────────────────────────────
+
+message VolumeStatsRequest {
+    string volume_id = 1;
+}
+
+message VolumeStatsResponse {
+    string volume_id = 1;
+    string name = 2;
+    VolumeType type = 3;
+    uint64 size_gib = 4;
+    uint64 used_gib = 5;
+    bool encrypted = 6;
+    repeated string attached_to = 7;
+}
+
+// ── NAS ──────────────────────────────────────────────────────────────────────
+
+message AttachNasRequest {
+    string tenant_id = 1;
+    NasType type = 2;
+    string server = 3;
+    string share = 4;
+    string mount_path = 5;
+    map<string, string> options = 6;
+    string name = 7;
+}
+
+message AttachNasResponse {
+    string nas_id = 1;
+    string result_path = 2;
+}
+
+message DetachNasRequest {
+    string nas_id = 1;
+    string tenant_id = 2;
+    string name = 3;
+}
+
+message DetachNasResponse {}
+
+message ListNasRequest {
+    string tenant_id = 1;
+}
+
+message NasInfo {
+    string nas_id = 1;
+    string name = 2;
+    string tenant_id = 3;
+    NasType type = 4;
+    string server = 5;
+    string share = 6;
+    string state = 7;
+    string mount_point = 8;
+}
+
+message ListNasResponse {
+    repeated NasInfo mounts = 1;
+}
+
+// ── Secrets ──────────────────────────────────────────────────────────────────
+
+message StoreSecretRequest {
+    string tenant_id = 1;
+    string secret_name = 2;
+    string username = 3;
+    string password = 4;
+}
+
+message StoreSecretResponse {}
+
+message ListSecretsRequest {
+    string tenant_id = 1;
+}
+
+message SecretInfo {
+    string name = 1;
+    string tenant_id = 2;
+}
+
+message ListSecretsResponse {
+    repeated SecretInfo secrets = 1;
+}
+
+message DeleteSecretRequest {
+    string tenant_id = 1;
+    string secret_name = 2;
+}
+
+message DeleteSecretResponse {}

@@ -1,0 +1,19 @@
+#![allow(unsafe_code)] // eBPF map access via aya requires unsafe
+
+pub mod config;
+pub mod error;
+pub mod loader;
+pub mod maps;
+pub mod proxy;
+pub mod router;
+pub mod rules;
+pub mod tc;
+pub mod tls;
+pub mod xdp;
+
+pub use config::GatewayConfig;
+pub use error::GatewayError;
+pub use loader::EbpfLoader;
+pub use maps::GatewayMaps;
+pub use router::TenantRouter;
+pub use rules::RuleEngine;

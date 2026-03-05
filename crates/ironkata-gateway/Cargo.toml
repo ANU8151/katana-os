@@ -1,0 +1,40 @@
+[package]
+name = "ironkata-gateway"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "ironkata_gateway"
+
+[[bin]]
+name = "ironkata-gateway"
+path = "src/main.rs"
+
+[dependencies]
+# Workspace
+ironkata-common = { workspace = true }
+aya = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+anyhow = { workspace = true }
+thiserror = { workspace = true }
+serde = { workspace = true }
+serde_yaml = { workspace = true }
+serde_json = { workspace = true }
+uuid = { workspace = true }
+ipnet = { workspace = true }
+rustls = { workspace = true }
+
+# TLS
+tokio-rustls = "0.26"
+rustls-pemfile = "2"
+
+# HTTP / proxy
+hyper = { version = "1", features = ["http1", "http2", "server", "client"] }
+hyper-util = { version = "0.1", features = ["tokio", "server-auto", "http1", "http2"] }
+http-body-util = "0.1"
+bytes = "1"
+
+# Cert parsing
+x509-parser = "0.16"

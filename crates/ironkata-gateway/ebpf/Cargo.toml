@@ -1,0 +1,20 @@
+[package]
+name = "ironkata-gateway-ebpf"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "ironkata-gateway-ebpf"
+path = "src/xdp_main.rs"
+
+[dependencies]
+aya-ebpf = "0.1"
+aya-log-ebpf = "0.1"
+
+[profile.release]
+lto = true
+opt-level = 3
+panic = "abort"
+
+[workspace]
+# Prevent this crate from being part of the parent workspace.

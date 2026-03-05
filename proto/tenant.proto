@@ -1,0 +1,77 @@
+syntax = "proto3";
+
+package ironkata.tenant.v1;
+
+service TenantService {
+    rpc CreateTenant (CreateTenantRequest) returns (CreateTenantResponse);
+    rpc DeleteTenant (DeleteTenantRequest) returns (DeleteTenantResponse);
+    rpc ListTenants (ListTenantsRequest) returns (ListTenantsResponse);
+    rpc GetTenantStatus (GetTenantStatusRequest) returns (GetTenantStatusResponse);
+    rpc RotateTenantKey (RotateTenantKeyRequest) returns (RotateTenantKeyResponse);
+}
+
+// ── Create / Delete ──────────────────────────────────────────────────────────
+
+message CreateTenantRequest {
+    string name = 1;
+    string network_cidr = 2;
+    uint32 max_vcpus = 3;
+    uint64 max_memory_mb = 4;
+    uint64 max_storage_gib = 5;
+}
+
+message CreateTenantResponse {
+    string tenant_id = 1;
+}
+
+message DeleteTenantRequest {
+    string tenant_id = 1;
+    bool force = 2;
+}
+
+message DeleteTenantResponse {}
+
+// ── List ─────────────────────────────────────────────────────────────────────
+
+message ListTenantsRequest {}
+
+message ListTenantsResponse {
+    repeated TenantStatus tenants = 1;
+}
+
+// ── Status ───────────────────────────────────────────────────────────────────
+
+message GetTenantStatusRequest {
+    string tenant_id = 1;
+}
+
+message GetTenantStatusResponse {
+    TenantStatus status = 1;
+}
+
+enum TenantHealth {
+    HEALTHY = 0;
+    DEGRADED = 1;
+    FAILED = 2;
+}
+
+message TenantStatus {
+    string tenant_id = 1;
+    string name = 2;
+    string network_cidr = 3;
+    uint32 vm_count = 4;
+    float cpu_used = 5;
+    double ram_used_gib = 6;
+    double storage_used_gib = 7;
+    TenantHealth health = 8;
+}
+
+// ── Key rotation ─────────────────────────────────────────────────────────────
+
+message RotateTenantKeyRequest {
+    string tenant_id = 1;
+}
+
+message RotateTenantKeyResponse {
+    string new_ca_fingerprint = 1;
+}

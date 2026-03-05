@@ -1,0 +1,28 @@
+[package]
+name = "ironkata-api"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+ironkata-common = { workspace = true }
+ironkata-proto = { workspace = true }
+tokio = { workspace = true }
+tonic = { workspace = true }
+prost = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+anyhow = { workspace = true }
+thiserror = { workspace = true }
+serde = { workspace = true }
+serde_yaml = { workspace = true }
+ironkata-tenant = { workspace = true }
+ironkata-scheduler = { workspace = true }
+ironkata-storage = { workspace = true }
+ironkata-gateway = { workspace = true }
+ironkata-secrets = { workspace = true }
+chrono = { workspace = true }
+hex = "0.4"
+zeroize = { workspace = true }
+uuid = { workspace = true }
+tokio-stream = "0.1"
+async-stream = "0.3"

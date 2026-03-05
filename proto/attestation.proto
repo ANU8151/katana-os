@@ -1,0 +1,120 @@
+syntax = "proto3";
+package ironkata.attestation.v1;
+
+service AttestationService {
+  // Verify a TPM2 quote and issue a short-lived attestation token.
+  rpc Attest(AttestRequest) returns (AttestResponse);
+
+  // Immediately revoke an attestation token.
+  rpc RevokeToken(RevokeTokenRequest) returns (RevokeTokenResponse);
+
+  // Get current attestation status for a workload.
+  rpc GetAttestationStatus(AttestationStatusRequest) returns (AttestationStatusResponse);
+
+  // Set attestation policy for a workload.
+  rpc SetPolicy(SetPolicyRequest) returns (SetPolicyResponse);
+
+  // Get attestation policy for a workload.
+  rpc GetPolicy(GetPolicyRequest) returns (GetPolicyResponse);
+
+  // List attestation policies for a tenant.
+  rpc ListPolicies(ListPoliciesRequest) returns (ListPoliciesResponse);
+
+  // Delete attestation policy for a workload.
+  rpc DeletePolicy(DeletePolicyRequest) returns (DeletePolicyResponse);
+}
+
+// ── Attest ──────────────────────────────────────────────────────────────────
+
+message AttestRequest {
+  string workload_id = 1;
+  string tenant = 2;
+  string vm_id = 3;
+  map<uint32, bytes> pcr_values = 4;
+  bytes quote_blob = 5;
+  bytes signature = 6;
+  string ak_cert_pem = 7;
+}
+
+message AttestResponse {
+  string token_id = 1;
+  int64 expires_at = 2;
+  string tenant = 3;
+  string workload = 4;
+}
+
+// ── RevokeToken ─────────────────────────────────────────────────────────────
+
+message RevokeTokenRequest {
+  string token_id = 1;
+}
+
+message RevokeTokenResponse {
+  bool success = 1;
+}
+
+// ── AttestationStatus ───────────────────────────────────────────────────────
+
+message AttestationStatusRequest {
+  string tenant = 1;
+  string workload = 2;
+}
+
+message AttestationStatusResponse {
+  string workload = 1;
+  string tenant = 2;
+  int64 last_attested_at = 3;
+  bool token_valid = 4;
+  int64 token_expires_at = 5;
+  string pcr_fingerprint = 6;
+}
+
+// ── Policy ──────────────────────────────────────────────────────────────────
+
+message PcrPolicyProto {
+  uint32 pcr_index = 1;
+  bytes expected_value = 2;
+  string description = 3;
+}
+
+message SetPolicyRequest {
+  string tenant = 1;
+  string workload = 2;
+  repeated PcrPolicyProto required_pcrs = 3;
+  repeated string allowed_secrets = 4;
+}
+
+message SetPolicyResponse {
+  bool success = 1;
+}
+
+message GetPolicyRequest {
+  string tenant = 1;
+  string workload = 2;
+}
+
+message GetPolicyResponse {
+  string tenant = 1;
+  string workload = 2;
+  repeated PcrPolicyProto required_pcrs = 3;
+  repeated string allowed_secrets = 4;
+  int64 created_at = 5;
+  int64 updated_at = 6;
+}
+
+message ListPoliciesRequest {
+  string tenant = 1;
+}
+
+message ListPoliciesResponse {
+  repeated GetPolicyResponse policies = 1;
+}
+
+message DeletePolicyRequest {
+  string tenant = 1;
+  string workload = 2;
+}
+
+message DeletePolicyResponse {
+  bool success = 1;
+}

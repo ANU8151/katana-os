@@ -1,0 +1,83 @@
+syntax = "proto3";
+
+package ironkata.network.v1;
+
+service NetworkService {
+    rpc ListInterfaces (ListInterfacesRequest) returns (ListInterfacesResponse);
+    rpc SetDns (SetDnsRequest) returns (SetDnsResponse);
+    rpc GetWireguardStatus (WireguardStatusRequest) returns (WireguardStatusResponse);
+    rpc AddWireguardPeer (AddWireguardPeerRequest) returns (AddWireguardPeerResponse);
+    rpc RemoveWireguardPeer (RemoveWireguardPeerRequest) returns (RemoveWireguardPeerResponse);
+}
+
+// ── Interfaces ───────────────────────────────────────────────────────────────
+
+message ListInterfacesRequest {}
+
+message ListInterfacesResponse {
+    repeated NetworkInterface interfaces = 1;
+}
+
+enum InterfaceState {
+    INTERFACE_STATE_UNSPECIFIED = 0;
+    INTERFACE_STATE_UP = 1;
+    INTERFACE_STATE_DOWN = 2;
+    INTERFACE_STATE_UNKNOWN = 3;
+}
+
+message NetworkInterface {
+    string name = 1;
+    string mac = 2;
+    uint32 mtu = 3;
+    uint32 flags = 4;
+    repeated string addresses = 5;
+    InterfaceState state = 6;
+}
+
+// ── DNS ──────────────────────────────────────────────────────────────────────
+
+message SetDnsRequest {
+    repeated string nameservers = 1;
+    repeated string search_domains = 2;
+}
+
+message SetDnsResponse {}
+
+// ── Wireguard ────────────────────────────────────────────────────────────────
+
+message WireguardStatusRequest {
+    string interface = 1;
+}
+
+message WireguardStatusResponse {
+    string interface = 1;
+    string public_key = 2;
+    uint32 listen_port = 3;
+    repeated WireguardPeer peers = 4;
+}
+
+message WireguardPeer {
+    string public_key = 1;
+    string endpoint = 2;
+    repeated string allowed_ips = 3;
+    uint64 last_handshake_ns = 4;
+    uint64 rx_bytes = 5;
+    uint64 tx_bytes = 6;
+}
+
+message AddWireguardPeerRequest {
+    string interface = 1;
+    string public_key = 2;
+    string endpoint = 3;
+    repeated string allowed_ips = 4;
+    string preshared_key = 5;
+}
+
+message AddWireguardPeerResponse {}
+
+message RemoveWireguardPeerRequest {
+    string interface = 1;
+    string public_key = 2;
+}
+
+message RemoveWireguardPeerResponse {}

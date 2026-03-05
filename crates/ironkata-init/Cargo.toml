@@ -1,0 +1,17 @@
+[package]
+name = "ironkata-init"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+ironkata-common = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+anyhow = { workspace = true }
+thiserror = { workspace = true }
+nix = { workspace = true }
+chrono = { workspace = true }
+ratatui = { workspace = true }
+crossterm = { workspace = true }
+sysinfo = { workspace = true }

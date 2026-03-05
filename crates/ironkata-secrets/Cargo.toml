@@ -1,0 +1,19 @@
+[package]
+name = "ironkata-secrets"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+tokio = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+chrono = { workspace = true }
+uuid = { workspace = true }
+zeroize = { workspace = true }
+rand = { workspace = true }
+ed25519-dalek = { workspace = true }
+sha2 = "0.10"
+hex = "0.4"
+serde_yaml = { workspace = true }
