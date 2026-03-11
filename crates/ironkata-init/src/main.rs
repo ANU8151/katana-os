@@ -3,6 +3,7 @@
 mod dashboard;
 mod kmsg;
 mod mounts;
+mod pki;
 mod reaper;
 mod services;
 mod shutdown;
@@ -41,42 +42,126 @@ async fn main() -> anyhow::Result<()> {
         return Err(e.into());
     }
 
-    // ── 4. Install zombie reaper ─────────────────────────────────────────────
+    // ── 4. Mount STATE partition (/var/lib/ironkata) ─────────────────────────
+    if mounts::mount_state() {
+        info!("persistent STATE partition active");
+    } else {
+        warn!("running with ephemeral storage — data will not survive reboot");
+    }
+
+    // ── 5. Create /dev/log syslog socket ────────────────────────────────────
+    // containerd-shim-kata-v2 (Go binary) requires a Unix syslog socket or it
+    // refuses to start.  We create a minimal UDP+stream listener that discards
+    // all messages — no syslogd daemon required.
+    {
+        let dev_log = std::path::Path::new("/dev/log");
+        let _ = std::fs::remove_file(dev_log); // remove stale socket if any
+        match tokio::net::UnixDatagram::bind(dev_log) {
+            Ok(sock) => {
+                info!("syslog socket created at /dev/log");
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    loop {
+                        if sock.recv(&mut buf).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+            Err(e) => warn!(error = %e, "failed to create /dev/log syslog socket"),
+        }
+    }
+
+    // ── 5b. Bootstrap PKI (first boot only) ─────────────────────────────────
+    // Skip PKI bootstrap when `ironkata.dev=1` is present in the kernel cmdline.
+    // This allows the API to start in plaintext dev mode for testing.
+    let dev_mode = std::fs::read_to_string("/proc/cmdline")
+        .map(|c| c.split_whitespace().any(|t| t == "ironkata.dev=1"))
+        .unwrap_or(false);
+
+    if dev_mode {
+        warn!("ironkata.dev=1 — skipping PKI bootstrap, services will run WITHOUT mTLS");
+    } else {
+        match pki::bootstrap() {
+            Ok(true) => info!("PKI bootstrapped — mTLS enabled for all services"),
+            Ok(false) => info!("PKI already present — mTLS active"),
+            Err(e) => warn!(error = %e, "PKI bootstrap failed — services will run in dev mode"),
+        }
+    }
+
+    // ── 6. Install zombie reaper ─────────────────────────────────────────────
     let reaper_rx = reaper::install().map_err(|e| {
         error!(error = %e, "reaper install failed");
         anyhow::anyhow!("reaper: {e}")
     })?;
 
-    // ── 5. Create service manager and launch all services ────────────────────
+    // ── 7. Create service manager and launch all services ────────────────────
     let mut manager = services::ServiceManager::new(reaper_rx);
     let events_rx = manager.subscribe();
     let service_snapshot = manager.snapshot();
 
-    // ── 6. Start system info collector ───────────────────────────────────────
+    // ── 8. Start system info collector ───────────────────────────────────────
     let sys_info = dashboard::system_info::SystemInfo::new();
 
-    // ── 7. Race supervision loop, dashboard, and shutdown signal ─────────────
-    tokio::select! {
-        result = manager.run() => {
-            if let Err(e) = result {
-                error!(error = %e, "service manager exited with error");
+    // ── 9. Race supervision loop, dashboard, and shutdown signal ─────────────
+    //
+    // Show TUI on any terminal EXCEPT serial consoles (ttyS*, ttyUSB*, ttyAMA*).
+    // Serial consoles are used with -nographic QEMU or physical serial lines where
+    // crossterm raw mode would corrupt the output stream.
+    // Real hardware (VGA), QEMU -display gtk, and dev terminals all get the TUI.
+    let is_interactive_tty = {
+        let is_tty = unsafe { libc::isatty(libc::STDOUT_FILENO) } == 1;
+        if is_tty {
+            let dev_path = std::fs::read_link("/proc/self/fd/1")
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned();
+            let is_serial = dev_path.contains("ttyS")
+                || dev_path.contains("ttyUSB")
+                || dev_path.contains("ttyAMA");
+            !is_serial
+        } else {
+            false
+        }
+    };
+
+    if is_interactive_tty {
+        tokio::select! {
+            result = manager.run() => {
+                if let Err(e) = result {
+                    error!(error = %e, "service manager exited with error");
+                }
+            }
+            result = dashboard::run(events_rx, sys_info, service_snapshot) => {
+                match result {
+                    Ok(true) => info!("dashboard: user requested shutdown"),
+                    Ok(false) => info!("dashboard: event channel closed"),
+                    Err(e) => error!(error = %e, "dashboard exited with error"),
+                }
+            }
+            result = shutdown::wait_for_signal() => {
+                if let Err(e) = result {
+                    error!(error = %e, "shutdown signal handler failed");
+                }
             }
         }
-        result = dashboard::run(events_rx, sys_info, service_snapshot) => {
-            match result {
-                Ok(true) => info!("dashboard: user requested shutdown"),
-                Ok(false) => info!("dashboard: event channel closed"),
-                Err(e) => error!(error = %e, "dashboard exited with error"),
+    } else {
+        info!("no interactive TTY detected — running headless (TUI disabled)");
+        tokio::select! {
+            result = manager.run() => {
+                if let Err(e) = result {
+                    error!(error = %e, "service manager exited with error");
+                }
             }
-        }
-        result = shutdown::wait_for_signal() => {
-            if let Err(e) = result {
-                error!(error = %e, "shutdown signal handler failed");
+            result = shutdown::wait_for_signal() => {
+                if let Err(e) = result {
+                    error!(error = %e, "shutdown signal handler failed");
+                }
             }
         }
     }
 
-    // ── 8. Graceful shutdown sequence ────────────────────────────────────────
+    // ── 10. Graceful shutdown sequence ───────────────────────────────────────
     info!("initiating graceful shutdown");
     manager.stop_all();
     manager.sigterm_all();
@@ -102,8 +187,9 @@ async fn main() -> anyhow::Result<()> {
         }
     }
 
-    // ── 9. Unmount & sync ────────────────────────────────────────────────────
+    // ── 11. Unmount & sync ───────────────────────────────────────────────────
     info!("unmounting filesystems");
+    mounts::teardown_state();
     mounts::teardown();
 
     info!("syncing disks");

@@ -6,10 +6,13 @@ SHELL := /bin/sh
 # ── Configuration ────────────────────────────────────────────────────────────
 
 ARCH           ?= x86_64
-KERNEL_VERSION ?= 6.6.30
+KERNEL_VERSION ?= 7.0
 RUST_TARGET    ?= x86_64-unknown-linux-musl
 OUTPUT_DIR     ?= dist
 BUILD_DIR      ?= _build
+
+# Derive major version number for kernel.org URL path (v6.x, v7.x, …).
+KERNEL_MAJOR    = $(firstword $(subst ., ,$(KERNEL_VERSION)))
 
 # Source epoch for reproducible builds (seconds since Unix epoch).
 # Override with: make all SOURCE_DATE_EPOCH=1700000000
@@ -17,8 +20,13 @@ SOURCE_DATE_EPOCH ?= $(shell git log -1 --format=%ct 2>/dev/null || date +%s)
 export SOURCE_DATE_EPOCH
 
 WORKSPACE_ROOT := $(shell cd .. && pwd)
+# When invoked via sudo, HOME points to /root — use the invoking user's home.
+REAL_HOME      := $(shell getent passwd $${SUDO_USER:-$$USER} | cut -d: -f6)
+CARGO          ?= $(REAL_HOME)/.cargo/bin/cargo
+export RUSTUP_HOME ?= $(REAL_HOME)/.rustup
+export CARGO_HOME  ?= $(REAL_HOME)/.cargo
 KERNEL_TARBALL  = linux-$(KERNEL_VERSION).tar.xz
-KERNEL_URL      = https://cdn.kernel.org/pub/linux/kernel/v6.x/$(KERNEL_TARBALL)
+KERNEL_URL      = https://cdn.kernel.org/pub/linux/kernel/v$(KERNEL_MAJOR).x/$(KERNEL_TARBALL)
 KERNEL_DIR      = $(BUILD_DIR)/linux-$(KERNEL_VERSION)
 ROOTFS_DIR      = $(BUILD_DIR)/rootfs
 SQUASHFS        = $(BUILD_DIR)/rootfs.squashfs
@@ -33,29 +41,31 @@ CARGO_RELEASE = $(WORKSPACE_ROOT)/target/$(RUST_TARGET)/release
 
 # ── Phony targets ────────────────────────────────────────────────────────────
 
-.PHONY: all kernel rootfs image ikata clean sign check
+.PHONY: all kernel rootfs image iso ikata clean sign check
 
 all: kernel rootfs image
 	@echo "==> IronKata build complete. Image: $(IMAGE)"
 
+ISO = $(OUTPUT_DIR)/ironkata.iso
+
 # ── Check (lint + test) ──────────────────────────────────────────────────────
 
 check:
-	cd $(WORKSPACE_ROOT) && cargo fmt --check
-	cd $(WORKSPACE_ROOT) && cargo clippy --workspace -- -D warnings
-	cd $(WORKSPACE_ROOT) && cargo test --workspace
-	cd $(WORKSPACE_ROOT) && cargo audit --deny warnings
+	cd $(WORKSPACE_ROOT) && $(CARGO) fmt --check
+	cd $(WORKSPACE_ROOT) && $(CARGO) clippy --workspace -- -D warnings
+	cd $(WORKSPACE_ROOT) && $(CARGO) test --workspace
+	cd $(WORKSPACE_ROOT) && $(CARGO) audit --deny warnings
 
 # ── Rust binaries ────────────────────────────────────────────────────────────
 
 $(CARGO_RELEASE)/%: FORCE
-	cd $(WORKSPACE_ROOT) && cargo build --release --target $(RUST_TARGET) --workspace
+	cd $(WORKSPACE_ROOT) && $(CARGO) build --release --target $(RUST_TARGET) --workspace
 
 FORCE:
 
 .PHONY: rust-binaries
 rust-binaries:
-	cd $(WORKSPACE_ROOT) && cargo build --release --target $(RUST_TARGET) --workspace
+	cd $(WORKSPACE_ROOT) && $(CARGO) build --release --target $(RUST_TARGET) --workspace
 
 ikata: rust-binaries
 	@mkdir -p $(OUTPUT_DIR)
@@ -91,8 +101,8 @@ $(BUILD_DIR):
 rootfs: $(SQUASHFS)
 	@echo "==> Rootfs built: $(SQUASHFS)"
 
-$(SQUASHFS): rust-binaries kata-guest-artifacts
-	./rootfs.sh $(WORKSPACE_ROOT) $(RUST_TARGET) $(BUILD_DIR) $(SQUASHFS)
+$(SQUASHFS): rust-binaries
+	./rootfs.sh $(WORKSPACE_ROOT) $(RUST_TARGET) $(BUILD_DIR) $(SQUASHFS) $(KERNEL_VERSION)
 
 # ── Kata guest kernel + initrd ───────────────────────────────────────────────
 
@@ -111,6 +121,39 @@ $(IMAGE): $(SQUASHFS) $(BUILD_DIR)/vmlinuz | $(OUTPUT_DIR)
 $(OUTPUT_DIR):
 	mkdir -p $(OUTPUT_DIR)
 
+# ── STATE disk (persistent data partition for QEMU testing) ──────────────────
+#
+# Creates a 512 MiB raw ext4 image labeled IRONKATA_STATE.
+# Pass to QEMU with: -drive file=dist/state.img,if=virtio,format=raw
+# ironkata-init detects it as /dev/vdb and mounts it at /var/lib/ironkata.
+
+STATE_DISK ?= $(OUTPUT_DIR)/state.img
+STATE_SIZE_MB ?= 512
+
+.PHONY: state-disk
+state-disk:
+	@mkdir -p $(OUTPUT_DIR)
+	@if [ -f "$(STATE_DISK)" ]; then \
+		echo "==> STATE disk already exists: $(STATE_DISK)"; \
+	else \
+		echo "==> Creating STATE disk: $(STATE_DISK) ($(STATE_SIZE_MB) MiB)"; \
+		dd if=/dev/zero of="$(STATE_DISK)" bs=1M count=$(STATE_SIZE_MB) status=progress; \
+		mkfs.ext4 -L IRONKATA_STATE -F "$(STATE_DISK)"; \
+		echo "==> STATE disk ready: $(STATE_DISK)"; \
+	fi
+
+.PHONY: clean-state
+clean-state:
+	rm -f $(STATE_DISK)
+	@echo "==> STATE disk removed."
+
+# ── ISO (test image — hybrid BIOS+EFI) ───────────────────────────────────────
+
+iso: rust-binaries
+	chmod +x iso.sh
+	./iso.sh $(WORKSPACE_ROOT) $(RUST_TARGET) $(BUILD_DIR) $(OUTPUT_DIR) $(if $(wildcard $(BUILD_DIR)/vmlinuz),$(BUILD_DIR)/vmlinuz,)
+	@echo "==> ISO: $(ISO)"
+
 # ── Sign ─────────────────────────────────────────────────────────────────────
 
 sign: $(IMAGE)
@@ -120,5 +163,5 @@ sign: $(IMAGE)
 
 clean:
 	rm -rf $(BUILD_DIR) $(OUTPUT_DIR)
-	cd $(WORKSPACE_ROOT) && cargo clean
+	cd $(WORKSPACE_ROOT) && $(CARGO) clean
 	@echo "==> Clean complete."

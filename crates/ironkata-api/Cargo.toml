@@ -19,6 +19,7 @@ ironkata-tenant = { workspace = true }
 ironkata-scheduler = { workspace = true }
 ironkata-storage = { workspace = true }
 ironkata-gateway = { workspace = true }
+ironkata-runtime = { workspace = true }
 ironkata-secrets = { workspace = true }
 chrono = { workspace = true }
 hex = "0.4"
@@ -26,3 +27,4 @@ zeroize = { workspace = true }
 uuid = { workspace = true }
 tokio-stream = "0.1"
 async-stream = "0.3"
+rustls = { workspace = true }

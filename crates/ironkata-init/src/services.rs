@@ -1,6 +1,8 @@
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
+use nix::sys::wait::{waitpid, WaitPidFlag, WaitStatus};
+use nix::unistd::Pid;
 use tokio::process::{Child, Command};
 use tokio::sync::broadcast;
 use tracing::{error, info, warn};
@@ -62,27 +64,24 @@ pub struct ServiceEvent {
 
 /// The ordered list of services that PID 1 supervises.
 pub const SERVICE_TABLE: &[ServiceEntry] = &[
+    // containerd: OCI runtime for Kata/Dragonball microVMs.
     ServiceEntry {
         name: "containerd",
         bin_path: "/usr/local/bin/containerd",
         args: &[],
         restart_policy: RestartPolicy::Always,
     },
+    // ironkata-api: gRPC control plane (embeds scheduler, storage, tenant managers).
     ServiceEntry {
         name: "ironkata-api",
         bin_path: "/usr/local/bin/ironkata-api",
         args: &[],
         restart_policy: RestartPolicy::Always,
     },
+    // ironkata-gateway: eBPF/XDP network gateway and L7 proxy.
     ServiceEntry {
         name: "ironkata-gateway",
         bin_path: "/usr/local/bin/ironkata-gateway",
-        args: &[],
-        restart_policy: RestartPolicy::Always,
-    },
-    ServiceEntry {
-        name: "ironkata-scheduler",
-        bin_path: "/usr/local/bin/ironkata-scheduler",
         args: &[],
         restart_policy: RestartPolicy::Always,
     },
@@ -236,8 +235,8 @@ impl ServiceManager {
         let result = Command::new(bin)
             .args(svc.entry.args)
             .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
+            .stdout(std::process::Stdio::inherit())
+            .stderr(std::process::Stdio::inherit())
             .spawn();
 
         match result {
@@ -280,11 +279,27 @@ impl ServiceManager {
             // Drain reaper pipe notifications (non-blocking).
             self.reaper_rx.try_recv();
 
-            // Check every child.
+            // Check every tracked child via tokio's try_wait (calls waitpid(specific_pid)).
             self.check_children();
+
+            // Reap orphaned zombies reparented to PID 1 (processes not tracked by us).
+            // Must run AFTER check_children() to minimize the race window.
+            self.reap_orphans();
 
             // Handle pending restarts.
             self.handle_restarts().await;
+        }
+    }
+
+    /// Reap zombie children that were reparented to PID 1 but are not tracked services.
+    fn reap_orphans(&self) {
+        loop {
+            match waitpid(Pid::from_raw(-1), Some(WaitPidFlag::WNOHANG)) {
+                Ok(WaitStatus::StillAlive) | Err(_) => break,
+                Ok(status) => {
+                    warn!(status = ?status, "reaped orphaned process");
+                }
+            }
         }
     }
 

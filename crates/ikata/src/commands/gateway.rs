@@ -194,8 +194,12 @@ async fn handle_rules(
                         action,
                         src_cidr: doc["src_cidr"].as_str().unwrap_or("").to_string(),
                         dst_cidr: doc["dst_cidr"].as_str().unwrap_or("").to_string(),
-                        proto: doc["proto"].as_str().unwrap_or("").to_string(),
-                        port_range: doc["port_range"].as_str().unwrap_or("").to_string(),
+                        proto: doc["proto"].as_str().map(|s| s.to_string())
+                            .or_else(|| doc["proto"].as_u64().map(|n| n.to_string()))
+                            .unwrap_or_default(),
+                        port_range: doc["port_range"].as_str().map(|s| s.to_string())
+                            .or_else(|| doc["port_range"].as_u64().map(|n| format!("{n}-{n}")))
+                            .unwrap_or_default(),
                         priority: doc["priority"].as_u64().unwrap_or(100) as u32,
                     }),
                 })

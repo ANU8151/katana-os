@@ -325,7 +325,7 @@ fn get_ifindex(iface: &str) -> TenantResult<i32> {
 
     // SAFETY: SIOCGIFINDEX ioctl reads the interface index. The ifreq struct is
     // properly initialized and the socket fd is valid.
-    let ret = unsafe { libc::ioctl(sock, libc::SIOCGIFINDEX as libc::c_ulong, &mut req) };
+    let ret = unsafe { libc::ioctl(sock, libc::SIOCGIFINDEX as libc::Ioctl, &mut req) };
     // SAFETY: Close the temporary socket.
     unsafe { libc::close(sock) };
 

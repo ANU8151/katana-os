@@ -2,8 +2,7 @@ use std::os::unix::io::{AsRawFd, OwnedFd};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 
 use nix::sys::signal::{sigaction, SaFlags, SigAction, SigHandler, SigSet, Signal};
-use nix::sys::wait::{waitpid, WaitPidFlag, WaitStatus};
-use nix::unistd::{pipe, Pid};
+use nix::unistd::pipe;
 
 use thiserror::Error;
 
@@ -22,17 +21,11 @@ static INSTALLED: AtomicBool = AtomicBool::new(false);
 
 /// Signal handler for SIGCHLD.
 ///
-/// Reaps all zombie children, then writes a single byte to the notification pipe
-/// so the async runtime knows a child exited.
+/// Writes a single byte to the notification pipe so the supervision loop
+/// knows a child exited. We do NOT call waitpid(-1) here — that would race
+/// with tokio's Child::try_wait() which calls waitpid(specific_pid).
+/// Orphan reaping is handled in the supervision loop after check_children().
 extern "C" fn sigchld_handler(_sig: nix::libc::c_int) {
-    // Reap all zombies in a loop.
-    loop {
-        match waitpid(Pid::from_raw(-1), Some(WaitPidFlag::WNOHANG)) {
-            Ok(WaitStatus::StillAlive) | Err(_) => break,
-            Ok(_) => {}
-        }
-    }
-
     // Notify the async side that at least one child exited.
     // SAFETY: libc::write to a pipe is async-signal-safe per POSIX.
     let fd = PIPE_WR_FD.load(Ordering::Relaxed);

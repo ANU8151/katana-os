@@ -5,6 +5,9 @@ pub enum IronKataRuntimeError {
     #[error("containerd connection failed: {0}")]
     ContainerdConnect(String),
 
+    #[error("containerd API error: {0}")]
+    ContainerdApi(String),
+
     #[error("VM {vm_id} failed to start: {reason}")]
     VmStart { vm_id: String, reason: String },
 
@@ -40,6 +43,9 @@ pub enum IronKataRuntimeError {
 
     #[error("config error: {0}")]
     Config(String),
+
+    #[error("block device setup failed: {0}")]
+    BlockDeviceSetup(String),
 }
 
 pub type Result<T> = std::result::Result<T, IronKataRuntimeError>;

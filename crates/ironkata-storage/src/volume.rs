@@ -128,6 +128,23 @@ impl VolumeStore {
         self.save()
     }
 
+    /// Resolve a volume_id that may be a UUID or a name (within any tenant).
+    /// Returns the canonical UUID string.
+    pub fn resolve_volume_id(&self, id_or_name: &str) -> Result<String> {
+        // Fast path: exact UUID match.
+        if self.volumes.contains_key(id_or_name) {
+            return Ok(id_or_name.to_string());
+        }
+        // Fallback: match by name.
+        self.volumes
+            .values()
+            .find(|v| v.name == id_or_name)
+            .map(|v| v.id.clone())
+            .ok_or_else(|| StorageError::VolumeNotFound {
+                volume_id: id_or_name.to_string(),
+            })
+    }
+
     /// Get a volume by ID.
     pub fn get_volume(&self, volume_id: &str) -> Result<&VolumeRecord> {
         self.volumes

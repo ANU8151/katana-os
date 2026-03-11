@@ -17,12 +17,6 @@ pub struct DragonballConfig {
     #[serde(default = "default_kernel_params")]
     pub kernel_params: String,
 
-    #[serde(default = "default_virtiofsd_path")]
-    pub virtiofsd_path: PathBuf,
-
-    #[serde(default = "default_shim_path")]
-    pub shim_path: PathBuf,
-
     #[serde(default = "default_vcpus")]
     pub default_vcpus: u32,
 
@@ -40,19 +34,13 @@ pub struct DragonballConfig {
 }
 
 fn default_kernel_path() -> PathBuf {
-    PathBuf::from("/var/lib/ironkata/kernel/vmlinux.bin")
+    PathBuf::from("/usr/lib/ironkata/kernel/vmlinux.bin")
 }
 fn default_initrd_path() -> PathBuf {
-    PathBuf::from("/var/lib/ironkata/kernel/initrd.img")
+    PathBuf::from("/usr/lib/ironkata/kernel/initrd.img")
 }
 fn default_kernel_params() -> String {
-    "console=hvc0 quiet rootfstype=virtiofs".into()
-}
-fn default_virtiofsd_path() -> PathBuf {
-    PathBuf::from("/usr/local/bin/virtiofsd")
-}
-fn default_shim_path() -> PathBuf {
-    PathBuf::from("/usr/local/bin/containerd-shim-kata-v2")
+    "console=ttyS1 agent.log_vport=1025".into()
 }
 fn default_vcpus() -> u32 {
     1
@@ -76,8 +64,6 @@ impl Default for DragonballConfig {
             kernel_path: default_kernel_path(),
             initrd_path: default_initrd_path(),
             kernel_params: default_kernel_params(),
-            virtiofsd_path: default_virtiofsd_path(),
-            shim_path: default_shim_path(),
             default_vcpus: default_vcpus(),
             default_memory_mb: default_memory_mb(),
             vsock_cid_base: default_vsock_cid_base(),

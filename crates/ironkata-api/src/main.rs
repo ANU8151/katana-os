@@ -19,6 +19,12 @@ use ironkata_proto::workload::workload_service_server::WorkloadServiceServer;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    // Install ring as the default TLS crypto provider. Both aws-lc-rs and ring
+    // are compiled in (rustls default features), so we must explicitly pick one.
+    rustls::crypto::ring::default_provider()
+        .install_default()
+        .ok();
+
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -42,8 +48,15 @@ async fn main() -> anyhow::Result<()> {
     let dev_mode = tls.is_none();
     let auth_interceptor = interceptor::make_auth_interceptor(cfg.allowed_client_cns.clone(), dev_mode);
 
+    // ── Resolve data root (dev override via IRONKATA_DATA_DIR) ───────────
+    let data_root = std::env::var("IRONKATA_DATA_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| std::path::PathBuf::from("/var/lib/ironkata"));
+
     // ── Initialize tenant manager ─────────────────────────────────────────
-    let tenant_config = ironkata_tenant::config::TenantEngineConfig::default();
+    let mut tenant_config = ironkata_tenant::config::TenantEngineConfig::default();
+    tenant_config.state_dir = data_root.join("tenants");
+    tenant_config.pki_dir = data_root.join("pki/tenants");
     let tenant_manager = std::sync::Arc::new(
         ironkata_tenant::TenantManager::new(tenant_config)
             .await
@@ -51,7 +64,10 @@ async fn main() -> anyhow::Result<()> {
     );
 
     // ── Initialize resource scheduler ──────────────────────────────────────
-    let scheduler_config = ironkata_scheduler::config::SchedulerConfig::default();
+    let mut scheduler_config = ironkata_scheduler::config::SchedulerConfig::default();
+    if let Ok(cgroup_base) = std::env::var("IRONKATA_CGROUP_DIR") {
+        scheduler_config.cgroup_root = std::path::PathBuf::from(cgroup_base);
+    }
     let resource_scheduler = std::sync::Arc::new(
         ironkata_scheduler::ResourceScheduler::new(scheduler_config)
             .await
@@ -59,12 +75,23 @@ async fn main() -> anyhow::Result<()> {
     );
 
     // ── Initialize storage manager ──────────────────────────────────────
-    let storage_config = ironkata_storage::StorageConfig::default();
+    let mut storage_config = ironkata_storage::StorageConfig::default();
+    storage_config.tenant_data_dir = data_root.join("volumes");
+    storage_config.virtiofsd_socket_dir = data_root.join("virtiofsd");
+    storage_config.state_file = data_root.join("storage-state.json");
     let storage_manager = std::sync::Arc::new(
         ironkata_storage::StorageManager::new(storage_config)
             .await
             .map_err(|e| anyhow::anyhow!("storage manager: {e}"))?,
     );
+
+    // ── Initialize runtime manager ──────────────────────────────────────
+    let runtime_manager = std::sync::Arc::new(
+        ironkata_runtime::runtime::RuntimeManager::new(ironkata_runtime::config::DragonballConfig::default())
+            .await
+            .map_err(|e| anyhow::anyhow!("runtime manager: {e}"))?,
+    );
+    runtime_manager.register_arc();
 
     // ── Initialize gateway rule engine ─────────────────────────────────
     let gateway_rule_engine = std::sync::Arc::new(
@@ -72,7 +99,10 @@ async fn main() -> anyhow::Result<()> {
     );
 
     // ── Initialize secrets / attestation ─────────────────────────────────
-    let secrets_config = ironkata_secrets::config::SecretsConfig::default();
+    let mut secrets_config = ironkata_secrets::config::SecretsConfig::default();
+    secrets_config.token_signing_key_path = data_root.join("secrets/token.key");
+    secrets_config.secret_store_dir = data_root.join("secrets");
+    secrets_config.known_good_pcrs_dir = data_root.join("attestation");
 
     let policy_store = std::sync::Arc::new(
         ironkata_secrets::policy::PolicyStore::new(secrets_config.known_good_pcrs_dir.clone())
@@ -113,7 +143,7 @@ async fn main() -> anyhow::Result<()> {
     let network_svc =
         NetworkServiceServer::with_interceptor(services::network::NetworkServiceImpl, auth_interceptor.clone());
     let workload_svc =
-        WorkloadServiceServer::with_interceptor(services::workload::WorkloadServiceImpl, auth_interceptor.clone());
+        WorkloadServiceServer::with_interceptor(services::workload::WorkloadServiceImpl::new(runtime_manager, tenant_manager.clone(), storage_manager.clone(), policy_store.clone(), dev_mode), auth_interceptor.clone());
     let tenant_svc =
         TenantServiceServer::with_interceptor(services::tenant::TenantServiceImpl::new(tenant_manager), auth_interceptor.clone());
     let resource_svc =

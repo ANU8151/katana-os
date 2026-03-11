@@ -64,9 +64,9 @@ impl Default for GatewayConfig {
         Self {
             uplink_interface: "eth0".to_string(),
             proxy_listen_addr: "[::]:443".parse().expect("valid addr"),
-            tls_cert_path: PathBuf::from("/etc/ironkata/pki/gateway.crt"),
-            tls_key_path: PathBuf::from("/etc/ironkata/pki/gateway.key"),
-            ca_cert_path: PathBuf::from("/etc/ironkata/pki/ca.crt"),
+            tls_cert_path: PathBuf::from("/var/lib/ironkata/pki/gateway.crt"),
+            tls_key_path: PathBuf::from("/var/lib/ironkata/pki/gateway.key"),
+            ca_cert_path: PathBuf::from("/var/lib/ironkata/pki/ca.crt"),
             bpf_map_dir: PathBuf::from("/sys/fs/bpf/ironkata"),
             xdp_mode: XdpMode::SkbMode,
             default_rate_limit_pps: 10_000,

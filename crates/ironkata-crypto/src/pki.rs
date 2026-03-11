@@ -1,5 +1,75 @@
-use rcgen::{CertificateParams, KeyPair};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+use rcgen::{
+    BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, KeyPair,
+    KeyUsagePurpose, SanType,
+};
+use time::Duration;
 use tracing::info;
+
+/// PEM-encoded certificate and key material produced by [`generate_node_pki`].
+pub struct NodePki {
+    pub ca_cert_pem: String,
+    pub ca_key_pem: String,
+    pub server_cert_pem: String,
+    pub server_key_pem: String,
+    pub gateway_cert_pem: String,
+    pub gateway_key_pem: String,
+}
+
+/// Generate the full node PKI: a self-signed CA, an API server cert, and a
+/// gateway cert — all ECDSA P-256.
+///
+/// `hostname` is included as a SAN in the server cert so that clients can
+/// connect by node name as well as `localhost`.
+pub fn generate_node_pki(hostname: &str) -> anyhow::Result<NodePki> {
+    let now = time::OffsetDateTime::now_utc();
+
+    // ── CA (10 years) ─────────────────────────────────────────────────────────
+    let mut ca_params = CertificateParams::default();
+    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    ca_params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+    ca_params.distinguished_name.push(DnType::CommonName, "IronKata Node CA");
+    ca_params.distinguished_name.push(DnType::OrganizationName, "IronKata");
+    ca_params.not_before = now;
+    ca_params.not_after = now + Duration::days(3650);
+
+    let ca_key = KeyPair::generate()?;
+    let ca_cert = ca_params.self_signed(&ca_key)?;
+
+    info!(target: "pki", "CA generated (10-year validity)");
+
+    // ── API server cert (1 year) ──────────────────────────────────────────────
+    let (server_cert_pem, server_key_pem) = signed_server_cert(
+        "ironkata-api",
+        &[hostname, "localhost"],
+        &[IpAddr::V4(Ipv4Addr::LOCALHOST), IpAddr::V6(Ipv6Addr::LOCALHOST)],
+        now,
+        &ca_cert,
+        &ca_key,
+    )?;
+    info!(target: "pki", cn = "ironkata-api", "server cert generated");
+
+    // ── Gateway cert (1 year) ─────────────────────────────────────────────────
+    let (gateway_cert_pem, gateway_key_pem) = signed_server_cert(
+        "ironkata-gateway",
+        &["localhost"],
+        &[IpAddr::V4(Ipv4Addr::LOCALHOST), IpAddr::V6(Ipv6Addr::LOCALHOST)],
+        now,
+        &ca_cert,
+        &ca_key,
+    )?;
+    info!(target: "pki", cn = "ironkata-gateway", "gateway cert generated");
+
+    Ok(NodePki {
+        ca_cert_pem: ca_cert.pem(),
+        ca_key_pem: ca_key.serialize_pem(),
+        server_cert_pem,
+        server_key_pem,
+        gateway_cert_pem,
+        gateway_key_pem,
+    })
+}
 
 /// Per-tenant certificate authority for issuing mTLS certificates.
 pub struct CertificateAuthority {
@@ -11,10 +81,10 @@ impl CertificateAuthority {
     /// Create a new self-signed root CA for a tenant.
     pub fn new_root(tenant_id: &str) -> anyhow::Result<Self> {
         let mut params = CertificateParams::default();
-        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
         params
             .distinguished_name
-            .push(rcgen::DnType::CommonName, format!("IronKata CA - {tenant_id}"));
+            .push(DnType::CommonName, format!("IronKata CA - {tenant_id}"));
 
         let key_pair = KeyPair::generate()?;
 
@@ -32,4 +102,38 @@ impl CertificateAuthority {
     pub fn params(&self) -> &CertificateParams {
         &self.params
     }
+}
+
+// ── Internal helpers ──────────────────────────────────────────────────────────
+
+/// Generate a server cert signed by `ca_cert`/`ca_key`.
+///
+/// Returns `(cert_pem, key_pem)`.
+fn signed_server_cert(
+    cn: &str,
+    dns_names: &[&str],
+    ip_addrs: &[IpAddr],
+    now: time::OffsetDateTime,
+    ca_cert: &rcgen::Certificate,
+    ca_key: &KeyPair,
+) -> anyhow::Result<(String, String)> {
+    let mut params = CertificateParams::default();
+    params.distinguished_name.push(DnType::CommonName, cn);
+    params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+    params.not_before = now;
+    params.not_after = now + Duration::days(365);
+
+    for name in dns_names {
+        if let Ok(ia5) = rcgen::Ia5String::try_from(*name) {
+            params.subject_alt_names.push(SanType::DnsName(ia5));
+        }
+    }
+    for ip in ip_addrs {
+        params.subject_alt_names.push(SanType::IpAddress(*ip));
+    }
+
+    let key = KeyPair::generate()?;
+    let cert = params.signed_by(&key, ca_cert, ca_key)?;
+
+    Ok((cert.pem(), key.serialize_pem()))
 }

@@ -6,7 +6,7 @@ use uuid::Uuid;
 
 use ironkata_proto::storage::storage_service_server::StorageService;
 use ironkata_proto::storage::*;
-use ironkata_storage::StorageManager;
+use ironkata_storage::{volume_used_gib, StorageManager};
 use ironkata_storage::nas::record::{
     IscsiConfig, NasConfig, NasRecord, NasState, NasType, NfsConfig, SmbConfig,
 };
@@ -97,18 +97,21 @@ impl StorageService for StorageServiceImpl {
 
         let volume_infos: Vec<VolumeInfo> = volumes
             .into_iter()
-            .map(|v| VolumeInfo {
-                volume_id: v.id,
-                tenant_id: v.tenant_id,
-                name: v.name,
-                r#type: match v.volume_type {
-                    InternalVolumeType::Block => 0,
-                    InternalVolumeType::File => 1,
-                },
-                size_gib: v.size_gib,
-                used_gib: 0,
-                encrypted: v.encrypted,
-                attached_to: v.attached_to,
+            .map(|v| {
+                let used = volume_used_gib(&v);
+                VolumeInfo {
+                    volume_id: v.id,
+                    tenant_id: v.tenant_id,
+                    name: v.name,
+                    r#type: match v.volume_type {
+                        InternalVolumeType::Block => 0,
+                        InternalVolumeType::File => 1,
+                    },
+                    size_gib: v.size_gib,
+                    used_gib: used,
+                    encrypted: v.encrypted,
+                    attached_to: v.attached_to,
+                }
             })
             .collect();
 
@@ -159,6 +162,8 @@ impl StorageService for StorageServiceImpl {
             .await
             .map_err(|e| Status::internal(e.to_string()))?;
 
+        let used = volume_used_gib(&vol);
+
         Ok(Response::new(VolumeStatsResponse {
             volume_id: vol.id,
             name: vol.name,
@@ -167,7 +172,7 @@ impl StorageService for StorageServiceImpl {
                 InternalVolumeType::File => 1,
             },
             size_gib: vol.size_gib,
-            used_gib: 0,
+            used_gib: used,
             encrypted: vol.encrypted,
             attached_to: vol.attached_to,
         }))

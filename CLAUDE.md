@@ -42,7 +42,7 @@ make -C build all
 
 ## Architecture
 
-IronKata is a Talos Linux-inspired immutable OS. Everything is API-driven — no SSH, no shell. The system runs workloads in Kata/Dragonball microVMs with per-tenant network isolation, dm-crypt encrypted storage, and eBPF-based networking.
+IronKata is a Talos Linux-inspired immutable OS. Everything is API-driven — no SSH, no shell. The system runs workloads in Kata/Dragonball microVMs (via runtime-rs, the Rust-based Kata shim) with per-tenant network isolation, dm-crypt encrypted storage, and eBPF-based networking.
 
 ### Data Flow
 
@@ -71,9 +71,11 @@ ironkata-init (standalone PID 1, no gRPC dependency)
 
 ### Key Crates
 
-- **ironkata-api** — gRPC server with 9 services. `main.rs` initializes all managers, builds TLS config, registers services with an auth interceptor, and runs `serve_with_shutdown`. Dev mode: if TLS certs don't exist, runs without mTLS and the interceptor auto-injects a `dev-client` identity.
+- **ironkata-api** — gRPC server with 9 services. `main.rs` initializes all managers, builds TLS config, registers services with an auth interceptor, and runs `serve_with_shutdown`. Dev mode: if TLS certs don't exist, runs without mTLS and the interceptor auto-injects a `dev-client` identity. `WorkloadServiceImpl` holds `policy_store` + `dev_mode` fields: `create_workload` returns `FailedPrecondition` if the tenant has no attestation policies (bypassed in dev mode). `exec_in_workload` streams stdout from kata-agent over vsock using `async_stream`.
 
 - **ironkata-proto** — Generated code only. Each proto gets its own module (`machine`, `network`, `workload`, `gateway`, `tenant`, `resource`, `storage`, `attestation`, `secret`). Client and server stubs are both generated.
+
+- **ironkata-runtime** — MicroVM lifecycle manager. `runtime.rs` orchestrates create/start/stop/supervise via containerd. `containerd.rs` is the gRPC client to containerd (OCI spec builder with Dragonball annotations, chain ID computation, task lifecycle). `agent.rs` speaks directly to kata-agent over AF_VSOCK (port 1024, ttrpc). Runtime flow: `containerd → containerd-shim-kata-v2 (runtime-rs, Rust, static-pie) → Dragonball VMM → Linux 6.12 guest + kata-agent`. Guest kernel: Dragonball-experimental 6.12.47; shared FS: `inline-virtio-fs` (embedded in shim, no separate virtiofsd). Runtime config: `/etc/ironkata/runtime.yaml`; Kata config: `/etc/kata-containers/configuration.toml`. Runtime class: `io.containerd.kata.v2`. Key features: block device hot-plug (dm-crypt volumes passed as bind mounts + cgroup allowlist entries in OCI spec), VM auto-restart on crash (`supervise()` detects `Failed` state and calls `restart_workload()`; requires `register_arc()` call after `Arc::new()`), exec streaming (`get_vsock_cid()` + `AgentClient::exec()` + `ExecStream::read_chunk()` over vsock).
 
 - **ironkata-secrets** — Attestation + secret management. `AttestationVerifier` validates TPM2 quotes and issues Ed25519-signed tokens (15min TTL). `SecretManager` gates secret access on valid tokens. Secrets are TPM2-sealed at rest (file-based fallback when TPM unavailable).
 
@@ -119,3 +121,26 @@ sudo mount -o remount,rw /sys/fs/cgroup
 sudo mkdir -p /sys/fs/cgroup/ironkata /var/lib/ironkata /run/ironkata
 sudo chown -R $(whoami) /sys/fs/cgroup/ironkata /var/lib/ironkata /run/ironkata
 ```
+
+### QEMU Testing (ISO)
+
+```bash
+# Build ISO
+make -C build iso
+
+# Reset state disk and boot (2G RAM — runtime-rs reserves 256 MiB per VM)
+dd if=/dev/zero of=build/dist/state.img bs=1M count=512 status=none && \
+    mkfs.ext4 -L IRONKATA_STATE -F build/dist/state.img -q
+
+qemu-system-x86_64 -m 2G -smp 2 -enable-kvm -cpu host \
+  -cdrom build/dist/ironkata.iso \
+  -drive file=build/dist/state.img,if=virtio,format=raw \
+  -netdev user,id=net0,hostfwd=tcp::15054-:50051 \
+  -device virtio-net-pci,netdev=net0 \
+  -nographic -no-reboot
+
+# Test API (after ~30s boot, DEV MODE is default GRUB entry)
+./target/x86_64-unknown-linux-musl/release/ikata --node http://localhost:15054 machine version
+```
+
+**Runtime architecture:** `containerd → containerd-shim-kata-v2 (runtime-rs) → Dragonball VMM → Linux 6.12 guest`. Guest kernel and initrd are pre-built artifacts extracted from `build/_build/external/kata-static.tar.zst`. Kernel/initrd live at `/usr/lib/ironkata/kernel/` (not `/var/lib/` — STATE mount would hide them).

@@ -180,6 +180,8 @@ impl StorageManager {
     /// Delete a volume.
     pub async fn delete_volume(&self, volume_id: &str, force: bool) -> Result<()> {
         let mut store = self.store.write().await;
+        let volume_id = store.resolve_volume_id(volume_id)?;
+        let volume_id = volume_id.as_str();
 
         {
             let vol = store.get_volume(volume_id)?;
@@ -238,6 +240,8 @@ impl StorageManager {
         read_only: bool,
     ) -> Result<()> {
         let mut store = self.store.write().await;
+        let volume_id = store.resolve_volume_id(volume_id)?;
+        let volume_id = volume_id.as_str();
 
         {
             let vol = store.get_volume(volume_id)?;
@@ -351,7 +355,8 @@ impl StorageManager {
     /// Get stats for a single volume.
     pub async fn get_volume_stats(&self, volume_id: &str) -> Result<VolumeRecord> {
         let store = self.store.read().await;
-        store.get_volume(volume_id).cloned()
+        let volume_id = store.resolve_volume_id(volume_id)?;
+        store.get_volume(&volume_id).cloned()
     }
 
     // ── Snapshots ────────────────────────────────────────────────────────
@@ -362,6 +367,12 @@ impl StorageManager {
         volume_id: &str,
         name: &str,
     ) -> Result<String> {
+        let volume_id = {
+            let store = self.store.read().await;
+            store.resolve_volume_id(volume_id)?
+        };
+        let volume_id = volume_id.as_str();
+
         let (dm_name, cow_path, cow_size) = {
             let store = self.store.read().await;
             let vol = store.get_volume(volume_id)?;
@@ -516,4 +527,20 @@ impl StorageManager {
 
         max_handle + 1
     }
+}
+
+/// Return the used GiB for a volume by querying the mounted filesystem via statvfs.
+///
+/// Returns 0 when the volume is not mounted or the stat call fails.
+pub fn volume_used_gib(record: &crate::volume::VolumeRecord) -> u64 {
+    let Some(ref mount_path) = record.mount_path else {
+        return 0;
+    };
+    nix::sys::statvfs::statvfs(mount_path.as_os_str())
+        .map(|stat| {
+            let used_blocks = stat.blocks().saturating_sub(stat.blocks_free());
+            let bytes = used_blocks.saturating_mul(stat.block_size());
+            bytes / (1024 * 1024 * 1024)
+        })
+        .unwrap_or(0)
 }

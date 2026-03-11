@@ -13,4 +13,4 @@ pub mod volume;
 pub use config::StorageConfig;
 pub use error::StorageError;
 pub use nas::NasManager;
-pub use storage::StorageManager;
+pub use storage::{volume_used_gib, StorageManager};

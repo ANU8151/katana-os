@@ -1,0 +1,412 @@
+#!/bin/sh
+# IronKata OS — Hybrid ISO image (BIOS + EFI) for testing
+#
+# Usage:
+#   ./iso.sh <workspace_root> <rust_target> <build_dir> <output_dir> [kernel_path]
+#
+# Outputs:
+#   <output_dir>/ironkata.iso    — hybrid ISO (dd to USB or boot in QEMU/VirtualBox)
+#
+# Requirements:
+#   - xorriso   (apt install xorriso)
+#   - mtools    (apt install mtools)
+#   - grub-pc-bin, grub-efi-amd64-bin
+#   - busybox-static (for initrd network setup)
+#
+set -euo pipefail
+
+WORKSPACE_ROOT="${1:?Usage: iso.sh <workspace_root> <rust_target> <build_dir> <output_dir> [kernel]}"
+RUST_TARGET="${2:?}"
+BUILD_DIR="${3:?}"
+OUTPUT_DIR="${4:?}"
+KERNEL="${5:-}"
+
+# Resolve relative paths to absolute so subshell cd doesn't break them.
+mkdir -p "${BUILD_DIR}" "${OUTPUT_DIR}"
+BUILD_DIR="$(cd "${BUILD_DIR}" && pwd)"
+OUTPUT_DIR="$(cd "${OUTPUT_DIR}" && pwd)"
+
+CARGO_RELEASE="${WORKSPACE_ROOT}/target/${RUST_TARGET}/release"
+ISO_ROOT="${BUILD_DIR}/iso-root"
+ISO_INITRD_DIR="${BUILD_DIR}/iso-initrd"
+ISO_OUT="${OUTPUT_DIR}/ironkata.iso"
+
+echo "==> Building IronKata ISO..."
+
+mkdir -p "${ISO_ROOT}" "${ISO_INITRD_DIR}"
+
+# ── Step A: Locate kernel ─────────────────────────────────────────────────────
+
+if [ -z "${KERNEL}" ]; then
+    if [ -f "${BUILD_DIR}/vmlinuz" ]; then
+        KERNEL="${BUILD_DIR}/vmlinuz"
+    elif [ -f "/tmp/ironkata-vmlinuz" ]; then
+        KERNEL="/tmp/ironkata-vmlinuz"
+    else
+        # Fall back to the running host kernel (for dev/test only).
+        HOST_KERNEL="/boot/vmlinuz-$(uname -r)"
+        if [ -f "${HOST_KERNEL}" ]; then
+            echo "WARN: Using host kernel ${HOST_KERNEL} for testing" >&2
+            KERNEL="${HOST_KERNEL}"
+        else
+            echo "ERROR: No kernel found. Build with 'make kernel' first." >&2
+            exit 1
+        fi
+    fi
+fi
+echo "==> Kernel: ${KERNEL}"
+
+# ── Step B: Verify IronKata binaries ─────────────────────────────────────────
+
+REQUIRED_BINS="ironkata-init ironkata-api ironkata-gateway"
+for bin in ${REQUIRED_BINS}; do
+    if [ ! -f "${CARGO_RELEASE}/${bin}" ]; then
+        echo "ERROR: Missing binary: ${CARGO_RELEASE}/${bin}" >&2
+        echo "Run: cargo build --release --target ${RUST_TARGET} --workspace" >&2
+        exit 1
+    fi
+done
+
+# ── Step C: Build initrd ──────────────────────────────────────────────────────
+#
+# The ISO initrd IS the complete IronKata filesystem (no separate squashfs
+# mount needed for testing). Structure mirrors the production rootfs but is
+# packed as cpio.gz so the kernel loads it as ramfs.
+
+echo "==> Building initrd..."
+
+rm -rf "${ISO_INITRD_DIR}"
+mkdir -p \
+    "${ISO_INITRD_DIR}/bin" \
+    "${ISO_INITRD_DIR}/usr/local/bin" \
+    "${ISO_INITRD_DIR}/etc/ironkata" \
+    "${ISO_INITRD_DIR}/var/lib/ironkata/tenants" \
+    "${ISO_INITRD_DIR}/var/lib/ironkata/pki" \
+    "${ISO_INITRD_DIR}/var/lib/ironkata/kata-rootfs" \
+    "${ISO_INITRD_DIR}/proc" \
+    "${ISO_INITRD_DIR}/sys" \
+    "${ISO_INITRD_DIR}/dev" \
+    "${ISO_INITRD_DIR}/run" \
+    "${ISO_INITRD_DIR}/tmp"
+chmod 1777 "${ISO_INITRD_DIR}/tmp"
+
+# IronKata binaries (the three service daemons that PID 1 supervises).
+for bin in ironkata-init ironkata-api ironkata-gateway; do
+    cp "${CARGO_RELEASE}/${bin}" "${ISO_INITRD_DIR}/usr/local/bin/${bin}"
+done
+# Optional extras (present when built).
+for bin in ikata; do
+    if [ -f "${CARGO_RELEASE}/${bin}" ]; then
+        cp "${CARGO_RELEASE}/${bin}" "${ISO_INITRD_DIR}/usr/local/bin/${bin}"
+    fi
+done
+
+# External binaries from build cache (best-effort).
+for ext_bin in containerd virtiofsd; do
+    if [ -f "${BUILD_DIR}/external/${ext_bin}" ]; then
+        cp "${BUILD_DIR}/external/${ext_bin}" "${ISO_INITRD_DIR}/usr/local/bin/${ext_bin}"
+        echo "  bundled: ${ext_bin}"
+    else
+        echo "  WARN: ${ext_bin} not found in ${BUILD_DIR}/external/ — workload runtime will be unavailable"
+    fi
+done
+
+# runtime-rs shim — extract from kata-static.tar.zst (static-pie, no glibc needed).
+KATA_TAR="${BUILD_DIR}/external/kata-static.tar.zst"
+if [ -f "${KATA_TAR}" ]; then
+    zstdcat "${KATA_TAR}" | tar -xO \
+        ./opt/kata/runtime-rs/bin/containerd-shim-kata-v2 \
+        > "${ISO_INITRD_DIR}/usr/local/bin/containerd-shim-kata-v2" 2>/dev/null
+    chmod 0755 "${ISO_INITRD_DIR}/usr/local/bin/containerd-shim-kata-v2"
+    echo "  bundled: containerd-shim-kata-v2 (runtime-rs, static-pie)"
+elif [ -f "${BUILD_DIR}/external/containerd-shim-kata-v2" ]; then
+    cp "${BUILD_DIR}/external/containerd-shim-kata-v2" "${ISO_INITRD_DIR}/usr/local/bin/containerd-shim-kata-v2"
+    echo "  bundled: containerd-shim-kata-v2 (fallback from external/)"
+else
+    echo "  WARN: containerd-shim-kata-v2 not found — workload runtime will be unavailable"
+fi
+
+# Extract ctr from containerd tarball (needed for image pulls).
+if [ -f "${BUILD_DIR}/external/containerd.tar.gz" ]; then
+    tar -xzf "${BUILD_DIR}/external/containerd.tar.gz" -C "${ISO_INITRD_DIR}/usr/local/bin/" \
+        --strip-components=1 bin/ctr 2>/dev/null && echo "  bundled: ctr" \
+        || echo "  WARN: ctr not found in containerd.tar.gz"
+fi
+
+# Kata guest kernel + initrd (needed by containerd-shim-kata-v2 / Dragonball VMM).
+# NOTE: stored under /usr/lib/ NOT /var/lib/ — the STATE partition is mounted at
+# /var/lib/ironkata and would hide files placed there before the mount.
+mkdir -p "${ISO_INITRD_DIR}/usr/lib/ironkata/kernel" \
+         "${ISO_INITRD_DIR}/etc/kata-containers"
+if [ -f "${BUILD_DIR}/external/kata-vmlinux.bin" ]; then
+    cp "${BUILD_DIR}/external/kata-vmlinux.bin" "${ISO_INITRD_DIR}/usr/lib/ironkata/kernel/vmlinux.bin"
+    echo "  bundled: kata guest kernel ($(du -sh "${BUILD_DIR}/external/kata-vmlinux.bin" | awk '{print $1}'))"
+fi
+if [ -f "${BUILD_DIR}/external/kata-initrd.img" ]; then
+    cp "${BUILD_DIR}/external/kata-initrd.img" "${ISO_INITRD_DIR}/usr/lib/ironkata/kernel/initrd.img"
+    echo "  bundled: kata guest initrd ($(du -sh "${BUILD_DIR}/external/kata-initrd.img" | awk '{print $1}'))"
+fi
+
+# Kata runtime-rs configuration for Dragonball hypervisor.
+cat > "${ISO_INITRD_DIR}/etc/kata-containers/configuration.toml" << 'KATAEOF'
+[hypervisor.dragonball]
+kernel = "/usr/lib/ironkata/kernel/vmlinux.bin"
+initrd = "/usr/lib/ironkata/kernel/initrd.img"
+kernel_params = "console=ttyS1 agent.log_vport=1025"
+default_vcpus = 1
+default_memory = 256
+shared_fs = "inline-virtio-fs"
+internetworking_model = "tcfilter"
+enable_annotations = ["kernel_params", "default_vcpus", "default_memory", "kernel", "initrd"]
+
+[agent.kata]
+
+[runtime]
+internetworking_model = "tcfilter"
+sandbox_cgroup_only = true
+hypervisor_name = "dragonball"
+agent_name = "kata"
+use_passfd_io = true
+passfd_listener_port = 1027
+KATAEOF
+
+# containerd runtime configuration — registers kata-v2 runtime.
+mkdir -p "${ISO_INITRD_DIR}/etc/containerd"
+cat > "${ISO_INITRD_DIR}/etc/containerd/config.toml" << 'CTDEOF'
+version = 2
+
+[grpc]
+  address = "/run/containerd/containerd.sock"
+
+[plugins."io.containerd.grpc.v1.cri".containerd]
+  snapshotter = "overlayfs"
+
+[plugins."io.containerd.grpc.v1.cri".containerd.runtimes.kata]
+  runtime_type = "io.containerd.kata.v2"
+
+[plugins."io.containerd.grpc.v1.cri".containerd.runtimes.kata.options]
+  ConfigPath = "/etc/kata-containers/configuration.toml"
+CTDEOF
+
+# busybox for network setup and shell (static binary, no extra deps).
+BUSYBOX=""
+for candidate in /usr/bin/busybox /bin/busybox; do
+    if [ -f "${candidate}" ] && file "${candidate}" | grep -q "statically linked"; then
+        BUSYBOX="${candidate}"
+        break
+    fi
+done
+if [ -z "${BUSYBOX}" ]; then
+    echo "WARN: busybox-static not found — network setup in initrd will be skipped" >&2
+else
+    cp "${BUSYBOX}" "${ISO_INITRD_DIR}/bin/busybox"
+    ln -sf busybox "${ISO_INITRD_DIR}/bin/sh"
+    ln -sf busybox "${ISO_INITRD_DIR}/bin/ip"
+fi
+
+# TLS CA certificates (for ctr image pulls from Docker Hub / OCI registries).
+mkdir -p "${ISO_INITRD_DIR}/etc/ssl/certs"
+for ca_bundle in /etc/ssl/certs/ca-certificates.crt /etc/pki/tls/certs/ca-bundle.crt; do
+    if [ -f "${ca_bundle}" ]; then
+        cp "${ca_bundle}" "${ISO_INITRD_DIR}/etc/ssl/certs/ca-certificates.crt"
+        echo "  bundled: CA certificates from ${ca_bundle}"
+        break
+    fi
+done
+
+# DNS configuration (QEMU SLIRP default: 10.0.2.3, fallback to Google DNS).
+cat > "${ISO_INITRD_DIR}/etc/resolv.conf" << 'DNSEOF'
+nameserver 10.0.2.3
+nameserver 8.8.8.8
+nameserver 8.8.4.4
+DNSEOF
+
+# Basic /etc/hosts.
+cat > "${ISO_INITRD_DIR}/etc/hosts" << 'HOSTSEOF'
+127.0.0.1 localhost
+::1       localhost
+HOSTSEOF
+
+# Default API config.
+cat > "${ISO_INITRD_DIR}/etc/ironkata/api.yaml" << 'APIEOF'
+bind_addr: "[::]:50051"
+tls_cert_path: /var/lib/ironkata/pki/server.crt
+tls_key_path: /var/lib/ironkata/pki/server.key
+ca_cert_path: /var/lib/ironkata/pki/ca.crt
+allowed_client_cns: []
+max_concurrent_streams: 256
+APIEOF
+
+# Default gateway config.
+cat > "${ISO_INITRD_DIR}/etc/ironkata/gateway.yaml" << 'GWEOF'
+uplink_interface: eth0
+proxy_listen_addr: "[::]:443"
+tls_cert_path: /var/lib/ironkata/pki/gateway.crt
+tls_key_path: /var/lib/ironkata/pki/gateway.key
+ca_cert_path: /var/lib/ironkata/pki/ca.crt
+bpf_map_dir: /sys/fs/bpf/ironkata
+xdp_mode: SkbMode
+default_rate_limit_pps: 10000
+conn_track_timeout_secs: 300
+max_concurrent_connections: 1000
+proxy_timeout_secs: 30
+GWEOF
+
+# IronKata runtime config (runtime-rs paths).
+cat > "${ISO_INITRD_DIR}/etc/ironkata/runtime.yaml" << 'RTEOF'
+kernel_path: /usr/lib/ironkata/kernel/vmlinux.bin
+initrd_path: /usr/lib/ironkata/kernel/initrd.img
+virtiofsd_path: /usr/local/bin/virtiofsd
+shim_path: /usr/local/bin/containerd-shim-kata-v2
+default_vcpus: 1
+default_memory_mb: 256
+vsock_cid_base: 100
+boot_timeout_ms: 5000
+agent_sock_timeout_ms: 10000
+RTEOF
+
+# Kernel modules needed at runtime (vxlan for tenant networking).
+# Bundle from the build host's running kernel — must match the ISO boot kernel.
+HOST_KVER="$(uname -r)"
+KMOD_DIR="${ISO_INITRD_DIR}/lib/modules/${HOST_KVER}"
+mkdir -p "${KMOD_DIR}"
+KMODS="udp_tunnel ip6_udp_tunnel vxlan"
+for mod in ${KMODS}; do
+    mod_path="$(modprobe --show-depends "${mod}" 2>/dev/null | grep "^insmod" | awk '{print $2}' | tail -1)"
+    if [ -n "${mod_path}" ] && [ -f "${mod_path}" ]; then
+        mod_rel="${mod_path#/lib/modules/${HOST_KVER}/}"
+        mkdir -p "${KMOD_DIR}/$(dirname "${mod_rel}")"
+        cp "${mod_path}" "${KMOD_DIR}/${mod_rel}"
+        echo "  bundled module: ${mod}"
+    else
+        echo "  WARN: kernel module not found: ${mod}"
+    fi
+done
+
+# /init: load modules, configure network, then exec ironkata-init.
+if [ -n "${BUSYBOX}" ]; then
+    ln -sf busybox "${ISO_INITRD_DIR}/bin/insmod"
+    cat > "${ISO_INITRD_DIR}/init" << INITEOF
+#!/bin/sh
+# Load kernel modules.
+KVER=\$(uname -r)
+for mod in fuse udp_tunnel ip6_udp_tunnel vxlan; do
+    find /lib/modules/\${KVER} -name "\${mod}.ko*" | while read p; do
+        insmod "\$p" 2>/dev/null || true
+    done
+done
+# Bring up loopback (required for any service binding to 127.0.0.1).
+/bin/ip link set lo up 2>/dev/null || true
+# Configure the first ethernet interface for QEMU NAT.
+/bin/ip link set eth0 up 2>/dev/null || true
+/bin/ip addr add 10.0.2.15/24 dev eth0 2>/dev/null || true
+/bin/ip route add default via 10.0.2.2 2>/dev/null || true
+exec /usr/local/bin/ironkata-init
+INITEOF
+    chmod +x "${ISO_INITRD_DIR}/init"
+else
+    ln -sf /usr/local/bin/ironkata-init "${ISO_INITRD_DIR}/init"
+fi
+
+# Bundle glibc dynamic linker + libc for dynamically-linked external binaries
+# (containerd is a glibc PIE executable; containerd-shim-kata-v2 is now runtime-rs static-pie).
+GLIBC_INTERP="/lib64/ld-linux-x86-64.so.2"
+GLIBC_LIBC="/lib/x86_64-linux-gnu/libc.so.6"
+if [ -f "${GLIBC_INTERP}" ] && [ -f "${GLIBC_LIBC}" ]; then
+    mkdir -p "${ISO_INITRD_DIR}/lib64" \
+             "${ISO_INITRD_DIR}/lib/x86_64-linux-gnu"
+    cp "${GLIBC_INTERP}" "${ISO_INITRD_DIR}/lib64/"
+    cp "${GLIBC_LIBC}"   "${ISO_INITRD_DIR}/lib/x86_64-linux-gnu/"
+    echo "  bundled: glibc dynamic linker + libc (for containerd/shim)"
+else
+    echo "  WARN: glibc not found — containerd/shim will fail to exec" >&2
+fi
+
+# Strip all ELF binaries to reduce initrd size.
+echo "==> Stripping initrd binaries..."
+for f in "${ISO_INITRD_DIR}/usr/local/bin"/*; do
+    if [ -s "${f}" ] && file "${f}" | grep -q "ELF"; then
+        llvm-strip --strip-all "${f}" 2>/dev/null \
+            || strip "${f}" 2>/dev/null \
+            || true
+    fi
+done
+
+# Pack initrd as cpio.gz.
+INITRD="${BUILD_DIR}/ironkata.initrd"
+echo "==> Packing initrd..."
+( cd "${ISO_INITRD_DIR}" && find . | cpio -o -H newc --quiet | gzip -9 > "${INITRD}" )
+echo "==> Initrd size: $(du -sh "${INITRD}" | awk '{print $1}')"
+
+# ── Step D: Assemble ISO root ────────────────────────────────────────────────
+
+mkdir -p "${ISO_ROOT}/boot/grub"
+
+cp "${KERNEL}" "${ISO_ROOT}/boot/vmlinuz"
+cp "${INITRD}"  "${ISO_ROOT}/boot/ironkata.initrd"
+
+# GRUB config.
+GIT_SHA="$(cd "${WORKSPACE_ROOT}" && git rev-parse --short HEAD 2>/dev/null || echo "dev")"
+VERSION="$(grep '^version' "${WORKSPACE_ROOT}/Cargo.toml" | head -1 | sed 's/.*"\(.*\)".*/\1/' 2>/dev/null || echo "0.1.0")"
+
+cat > "${ISO_ROOT}/boot/grub/grub.cfg" << GRUBCFG
+# IronKata ${VERSION} (${GIT_SHA}) — GRUB boot menu
+serial --speed=115200 --unit=0 --word=8 --parity=no --stop=1
+terminal_input  serial console
+terminal_output serial console
+
+set default=2
+set timeout=0
+
+menuentry "IronKata ${VERSION} (${GIT_SHA})" {
+    linux  /boot/vmlinuz console=tty0 console=ttyS0,115200 init=/init panic=10 loglevel=7 IRONKATA_CGROUP_DIR=/sys/fs/cgroup/ironkata ironkata.state=/dev/vda
+    initrd /boot/ironkata.initrd
+}
+
+menuentry "IronKata — debug console (verbose)" {
+    linux  /boot/vmlinuz console=tty0 console=ttyS0,115200 init=/init panic=60 IRONKATA_CGROUP_DIR=/sys/fs/cgroup/ironkata ironkata.state=/dev/vda
+    initrd /boot/ironkata.initrd
+}
+
+menuentry "IronKata — DEV MODE (no mTLS, plain gRPC)" {
+    linux  /boot/vmlinuz console=tty0 console=ttyS0,115200 init=/init panic=60 loglevel=7 IRONKATA_CGROUP_DIR=/sys/fs/cgroup/ironkata ironkata.state=/dev/vda ironkata.dev=1
+    initrd /boot/ironkata.initrd
+}
+GRUBCFG
+
+# ── Step E: Build ISO with grub-mkrescue ─────────────────────────────────────
+
+echo "==> Calling grub-mkrescue..."
+grub-mkrescue \
+    --output="${ISO_OUT}" \
+    --compress=xz \
+    "${ISO_ROOT}" \
+    2>&1
+
+ISO_SIZE="$(du -sh "${ISO_OUT}" | awk '{print $1}')"
+ISO_SHA256="$(sha256sum "${ISO_OUT}" | awk '{print $1}')"
+echo "${ISO_SHA256}" > "${ISO_OUT}.sha256"
+
+echo ""
+echo "==> ISO complete: ${ISO_OUT}"
+echo "    Size   : ${ISO_SIZE}"
+echo "    SHA256 : ${ISO_SHA256}"
+echo ""
+echo "==> Test with QEMU (ephemeral — data lost on reboot):"
+echo "    qemu-system-x86_64 -m 1G -smp 2 -cdrom ${ISO_OUT} \\"
+echo "      -netdev 'user,id=net0,hostfwd=tcp::15054-:50051' \\"
+echo "      -device virtio-net-pci,netdev=net0 \\"
+echo "      -nographic -no-reboot"
+echo ""
+echo "==> Test with QEMU + persistent STATE disk:"
+echo "    # First time: create the STATE disk"
+echo "    make -C build state-disk"
+echo "    # Then boot with both disks"
+echo "    qemu-system-x86_64 -m 1G -smp 2 -cdrom ${ISO_OUT} \\"
+echo "      -drive file=dist/state.img,if=virtio,format=raw \\"
+echo "      -netdev 'user,id=net0,hostfwd=tcp::15054-:50051' \\"
+echo "      -device virtio-net-pci,netdev=net0 \\"
+echo "      -nographic -no-reboot"
+echo ""
+echo "==> Write to USB:"
+echo "    sudo dd if=${ISO_OUT} of=/dev/sdX bs=4M status=progress && sync"

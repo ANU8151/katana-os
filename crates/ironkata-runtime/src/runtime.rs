@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use tokio::sync::{broadcast, Mutex, RwLock};
@@ -57,6 +57,8 @@ pub struct RuntimeManager {
     config: DragonballConfig,
     event_tx: broadcast::Sender<VmEvent>,
     cid_counter: AtomicU32,
+    containerd: Arc<crate::containerd::ContainerdClient>,
+    self_weak: std::sync::RwLock<Option<Weak<RuntimeManager>>>,
 }
 
 impl RuntimeManager {
@@ -65,12 +67,27 @@ impl RuntimeManager {
         let (event_tx, _) = broadcast::channel(256);
         let cid_base = cfg.vsock_cid_base;
 
+        let containerd = Arc::new(
+            crate::containerd::ContainerdClient::connect(
+                crate::containerd::CONTAINERD_SOCK,
+                crate::containerd::NAMESPACE,
+            )
+            .await?,
+        );
+
         Ok(Self {
             vms: Arc::new(RwLock::new(HashMap::new())),
             config: cfg,
             event_tx,
             cid_counter: AtomicU32::new(cid_base),
+            containerd,
+            self_weak: std::sync::RwLock::new(None),
         })
+    }
+
+    /// Register the Arc<Self> so supervise tasks can upgrade back.
+    pub fn register_arc(self: &Arc<Self>) {
+        *self.self_weak.write().unwrap() = Some(Arc::downgrade(self));
     }
 
     /// Create and start a new workload backed by a Dragonball microVM.
@@ -80,7 +97,7 @@ impl RuntimeManager {
         &self,
         req: CreateWorkloadRequest,
         tenant_netns: &Path,
-        rootfs_path: &Path,
+        _rootfs_path: &Path,
         block_devices: Vec<BlockDevice>,
     ) -> Result<String> {
         let vm_id = Uuid::new_v4().to_string();
@@ -138,12 +155,10 @@ impl RuntimeManager {
             image: req.image.clone(),
             command: req.command.clone(),
             env,
-            virtiofsd_handle: None,
-            shim_handle: None,
-            rootfs_path: rootfs_path.to_path_buf(),
-            block_devices,
+            containerd_task_id: None,
             netns_path: tenant_netns.to_path_buf(),
             cgroup_path,
+            block_devices,
             cgroup_guard: None,
         };
 
@@ -155,34 +170,126 @@ impl RuntimeManager {
             vms.insert(vm_id.clone(), Arc::clone(&vm));
         }
 
-        // Start the VM.
+        // Build OCI spec.
+        let oci_spec = {
+            let locked = vm.lock().await;
+            crate::containerd::build_oci_spec(&locked, &self.config)?
+        };
+        let oci_bytes = serde_json::to_vec(&oci_spec)
+            .map_err(|e| IronKataRuntimeError::Serialization(e.to_string()))?;
+
+        // Setup cgroup hierarchy.
         {
-            let mut locked = vm.lock().await;
-            if let Err(e) = locked.start(&self.config).await {
-                // Remove from map on failure.
+            let locked = vm.lock().await;
+            match locked.setup_cgroup() {
+                Ok(guard) => {
+                    drop(locked);
+                    let mut locked = vm.lock().await;
+                    locked.cgroup_guard = Some(guard);
+                }
+                Err(e) => {
+                    let mut vms = self.vms.write().await;
+                    vms.remove(&vm_id);
+                    let _ = self.event_tx.send(VmEvent::Failed {
+                        vm_id: vm_id.clone(),
+                        tenant: req.tenant.clone(),
+                        reason: e.to_string(),
+                    });
+                    return Err(e);
+                }
+            }
+        }
+
+        // Mark as Starting.
+        {
+            let locked = vm.lock().await;
+            let mut s = locked.state.write().await;
+            *s = VmState::Starting;
+        }
+
+        // 1. Ensure image is available in containerd.
+        if let Err(e) = self.containerd.ensure_image(&req.image).await {
+            let mut vms = self.vms.write().await;
+            vms.remove(&vm_id);
+            let _ = self.event_tx.send(VmEvent::Failed {
+                vm_id: vm_id.clone(),
+                tenant: req.tenant.clone(),
+                reason: e.to_string(),
+            });
+            return Err(e);
+        }
+
+        // 2. Prepare snapshot.
+        let mounts = match self.containerd.prepare_snapshot(&vm_id, &req.image).await {
+            Ok(m) => m,
+            Err(e) => {
                 let mut vms = self.vms.write().await;
                 vms.remove(&vm_id);
-
                 let _ = self.event_tx.send(VmEvent::Failed {
                     vm_id: vm_id.clone(),
                     tenant: req.tenant.clone(),
                     reason: e.to_string(),
                 });
-
                 return Err(e);
-            }
-        }
-
-        // Emit Started event.
-        let pid = {
-            let locked = vm.lock().await;
-            let state = locked.state.read().await;
-            match &*state {
-                VmState::Running { pid, .. } => *pid,
-                _ => 0,
             }
         };
 
+        // 3. Create container record.
+        if let Err(e) = self
+            .containerd
+            .create_container(&vm_id, &req.image, &vm_id, oci_bytes)
+            .await
+        {
+            let _ = self.containerd.remove_snapshot(&vm_id).await;
+            let mut vms = self.vms.write().await;
+            vms.remove(&vm_id);
+            let _ = self.event_tx.send(VmEvent::Failed {
+                vm_id: vm_id.clone(),
+                tenant: req.tenant.clone(),
+                reason: e.to_string(),
+            });
+            return Err(e);
+        }
+
+        // 4. Create + start task.
+        let pid = match async {
+            let pid = self.containerd.create_task(&vm_id, mounts).await?;
+            self.containerd.start_task(&vm_id).await?;
+            Ok::<u32, IronKataRuntimeError>(pid)
+        }
+        .await
+        {
+            Ok(pid) => pid,
+            Err(e) => {
+                let _ = self.containerd.delete_task(&vm_id).await;
+                let _ = self.containerd.delete_container(&vm_id).await;
+                let _ = self.containerd.remove_snapshot(&vm_id).await;
+                let mut vms = self.vms.write().await;
+                vms.remove(&vm_id);
+                let _ = self.event_tx.send(VmEvent::Failed {
+                    vm_id: vm_id.clone(),
+                    tenant: req.tenant.clone(),
+                    reason: e.to_string(),
+                });
+                return Err(e);
+            }
+        };
+
+        // 5. Mark Running, disarm cgroup guard.
+        {
+            let mut locked = vm.lock().await;
+            locked.containerd_task_id = Some(vm_id.clone());
+            if let Some(ref mut guard) = locked.cgroup_guard {
+                guard.disarm();
+            }
+            let mut s = locked.state.write().await;
+            *s = VmState::Running {
+                pid,
+                started_at: Instant::now(),
+            };
+        }
+
+        // Emit Started event.
         let _ = self.event_tx.send(VmEvent::Started {
             vm_id: vm_id.clone(),
             tenant: req.tenant.clone(),
@@ -193,7 +300,9 @@ impl RuntimeManager {
         // Spawn supervision task.
         let vm_clone = Arc::clone(&vm);
         let tx_clone = self.event_tx.clone();
-        tokio::spawn(Self::supervise(vm_clone, tx_clone));
+        let ctd_clone = Arc::clone(&self.containerd);
+        let weak_self = self.self_weak.read().unwrap().clone().unwrap_or(Weak::new());
+        tokio::spawn(Self::supervise(vm_clone, tx_clone, ctd_clone, weak_self));
 
         info!(vm_id = %vm_id, tenant = %req.tenant, workload = %req.name, "workload created");
 
@@ -217,10 +326,21 @@ impl RuntimeManager {
             locked.tenant.clone()
         };
 
-        // Stop the VM.
+        let vm_id_str = vm_id.to_string();
+
+        // Stop via containerd API.
+        let _ = self.containerd.kill_task(&vm_id_str).await;
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let _ = self.containerd.delete_task(&vm_id_str).await;
+        let _ = self.containerd.delete_container(&vm_id_str).await;
+        let _ = self.containerd.remove_snapshot(&vm_id_str).await;
+
+        // Cleanup cgroup and transition to Stopped.
         {
             let mut locked = vm.lock().await;
-            locked.stop().await?;
+            locked.cleanup_cgroup();
+            let mut s = locked.state.write().await;
+            *s = VmState::Stopped;
         }
 
         // Remove from map.
@@ -236,6 +356,83 @@ impl RuntimeManager {
         });
 
         info!(vm_id, "workload deleted");
+        Ok(())
+    }
+
+    /// Restart a crashed workload — re-creates the containerd task.
+    pub async fn restart_workload(&self, vm_id: &str) -> Result<()> {
+        let vm = {
+            let vms = self.vms.read().await;
+            vms.get(vm_id).cloned().ok_or_else(|| IronKataRuntimeError::VmStart {
+                vm_id: vm_id.to_string(),
+                reason: "not found for restart".to_string(),
+            })?
+        };
+
+        // Snapshot the fields needed to recreate the VM.
+        let (image, tenant, workload_name) = {
+            let locked = vm.lock().await;
+            (locked.image.clone(), locked.tenant.clone(), locked.workload_name.clone())
+        };
+
+        // Transition to Creating.
+        {
+            let locked = vm.lock().await;
+            let mut s = locked.state.write().await;
+            *s = VmState::Creating;
+        }
+
+        // Best-effort cleanup of stale containerd resources.
+        let _ = self.containerd.kill_task(vm_id).await;
+        let _ = self.containerd.delete_task(vm_id).await;
+        let _ = self.containerd.delete_container(vm_id).await;
+        let _ = self.containerd.remove_snapshot(vm_id).await;
+
+        // Build OCI spec with current VM fields.
+        let oci_spec = {
+            let locked = vm.lock().await;
+            crate::containerd::build_oci_spec(&locked, &self.config)?
+        };
+        let oci_bytes = serde_json::to_vec(&oci_spec)
+            .map_err(|e| IronKataRuntimeError::Serialization(e.to_string()))?;
+
+        // Ensure image.
+        self.containerd.ensure_image(&image).await?;
+
+        // Prepare snapshot.
+        let mounts = self.containerd.prepare_snapshot(vm_id, &image).await?;
+
+        // Create container.
+        self.containerd
+            .create_container(vm_id, &image, vm_id, oci_bytes)
+            .await?;
+
+        // Create + start task.
+        let pid = {
+            let pid = self.containerd.create_task(vm_id, mounts).await?;
+            self.containerd.start_task(vm_id).await?;
+            pid
+        };
+
+        // Mark Running.
+        {
+            let mut locked = vm.lock().await;
+            locked.containerd_task_id = Some(vm_id.to_string());
+            let mut s = locked.state.write().await;
+            *s = VmState::Running {
+                pid,
+                started_at: Instant::now(),
+            };
+        }
+
+        let _ = self.event_tx.send(VmEvent::Started {
+            vm_id: vm_id.to_string(),
+            tenant,
+            workload: workload_name,
+            pid,
+        });
+
+        info!(vm_id, "workload restarted");
         Ok(())
     }
 
@@ -278,11 +475,25 @@ impl RuntimeManager {
         self.event_tx.subscribe()
     }
 
+    /// Get the vsock CID for a running VM, if it exists.
+    pub async fn get_vsock_cid(&self, vm_id: &str) -> Option<u32> {
+        let vms = self.vms.read().await;
+        let vm = vms.get(vm_id)?;
+        let locked = vm.lock().await;
+        Some(locked.vsock_cid)
+    }
+
     /// Background supervision task for a single VM.
     ///
-    /// Checks VM health every 5 seconds. If the shim exits unexpectedly or the
-    /// state transitions to Failed, attempts up to 3 restarts with 5s backoff.
-    async fn supervise(vm: Arc<Mutex<MicroVm>>, tx: broadcast::Sender<VmEvent>) {
+    /// Checks VM health every 5 seconds using containerd task status API.
+    /// If the task stops unexpectedly, transitions state to Failed and
+    /// emits up to MAX_RESTARTS Failed events before giving up.
+    async fn supervise(
+        vm: Arc<Mutex<MicroVm>>,
+        tx: broadcast::Sender<VmEvent>,
+        containerd: Arc<crate::containerd::ContainerdClient>,
+        runtime: Weak<RuntimeManager>,
+    ) {
         let (vm_id, tenant, _workload) = {
             let locked = vm.lock().await;
             (
@@ -341,33 +552,39 @@ impl RuntimeManager {
                     // Wait backoff before restart.
                     tokio::time::sleep(Duration::from_secs(5)).await;
 
-                    // Note: restart requires config, which the supervision task
-                    // doesn't hold. In production, this would re-invoke start()
-                    // through the RuntimeManager. For now, just log the intent.
-                    warn!(
-                        vm_id = %vm_id,
-                        "restart not yet implemented in supervision — requires RuntimeManager ref"
-                    );
+                    if let Some(rt) = runtime.upgrade() {
+                        let id = vm_id.clone();
+                        tokio::spawn(async move {
+                            if let Err(e) = rt.restart_workload(&id).await {
+                                tracing::error!(vm_id = %id, error = %e, "VM restart failed");
+                            }
+                        });
+                    }
                 }
                 VmState::Running { .. } => {
-                    // Check if shim process is still alive.
-                    let mut locked = vm.lock().await;
-                    let shim_exited = if let Some(ref mut child) = locked.shim_handle {
-                        match child.try_wait() {
-                            Ok(Some(_status)) => true,
-                            Ok(None) => false,
-                            Err(_) => true,
-                        }
-                    } else {
-                        // No shim handle — shouldn't happen in Running state.
-                        true
+                    // Check containerd task status.
+                    let task_id = {
+                        let locked = vm.lock().await;
+                        locked.containerd_task_id.clone()
                     };
 
-                    if shim_exited {
-                        warn!(vm_id = %vm_id, "shim exited unexpectedly");
-                        let mut s = locked.state.write().await;
-                        *s = VmState::Failed("shim exited unexpectedly".to_string());
-                        // Loop will pick up Failed state on next iteration.
+                    if let Some(ref cid) = task_id {
+                        match containerd.task_status(cid).await {
+                            Ok(crate::containerd::TaskStatus::Stopped) => {
+                                warn!(vm_id = %vm_id, "containerd task stopped unexpectedly");
+                                let locked = vm.lock().await;
+                                let mut s = locked.state.write().await;
+                                *s = VmState::Failed("task stopped unexpectedly".to_string());
+                                // Loop will pick up Failed state on next iteration.
+                            }
+                            Err(e) => {
+                                warn!(vm_id = %vm_id, error = %e, "task status check failed");
+                            }
+                            _ => {} // Running/Created/Unknown — ok
+                        }
+                    } else {
+                        // No task ID — shouldn't happen in Running state.
+                        warn!(vm_id = %vm_id, "no containerd_task_id in Running state");
                     }
                 }
                 _ => {

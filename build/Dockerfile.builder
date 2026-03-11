@@ -4,7 +4,7 @@
 
 # ── Stage 1: Build environment ───────────────────────────────────────────────
 
-FROM rust:1.78-alpine AS rust-builder
+FROM rust:1.85-alpine AS rust-builder
 
 # Reproducible timestamps.
 ARG SOURCE_DATE_EPOCH=0

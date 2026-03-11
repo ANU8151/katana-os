@@ -136,11 +136,18 @@ impl TenantManager {
         Ok(id_str)
     }
 
+    /// Resolve a tenant ID string that may be either a UUID or a name.
+    async fn resolve_id(&self, id_or_name: &str) -> TenantResult<Uuid> {
+        if let Ok(id) = Uuid::parse_str(id_or_name) {
+            return Ok(id);
+        }
+        let store = self.store.read().await;
+        store.get_by_name(id_or_name).map(|r| r.id)
+    }
+
     /// Delete a tenant: teardown resources in reverse order, best-effort cleanup.
     pub async fn delete(&self, tenant_id: &str, force: bool) -> TenantResult<()> {
-        let id = Uuid::parse_str(tenant_id).map_err(|_| TenantError::NotFound {
-            id: tenant_id.to_string(),
-        })?;
+        let id = self.resolve_id(tenant_id).await?;
 
         let mut store = self.store.write().await;
         let record = store.remove(id)?;
@@ -184,19 +191,14 @@ impl TenantManager {
 
     /// Get a single tenant's status.
     pub async fn get_status(&self, tenant_id: &str) -> TenantResult<TenantRecord> {
-        let id = Uuid::parse_str(tenant_id).map_err(|_| TenantError::NotFound {
-            id: tenant_id.to_string(),
-        })?;
-
+        let id = self.resolve_id(tenant_id).await?;
         let store = self.store.read().await;
         store.get(id).cloned()
     }
 
     /// Rotate the tenant's mTLS CA.
     pub async fn rotate_key(&self, tenant_id: &str) -> TenantResult<String> {
-        let id = Uuid::parse_str(tenant_id).map_err(|_| TenantError::NotFound {
-            id: tenant_id.to_string(),
-        })?;
+        let id = self.resolve_id(tenant_id).await?;
 
         let new_ca = TenantCa::rotate(tenant_id, &self.config.pki_dir)?;
         let fingerprint = new_ca.fingerprint().to_string();

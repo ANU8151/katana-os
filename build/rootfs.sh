@@ -7,6 +7,7 @@ WORKSPACE_ROOT="${1:?Usage: rootfs.sh <workspace_root> <rust_target> <build_dir>
 RUST_TARGET="${2:?}"
 BUILD_DIR="${3:?}"
 OUTPUT="${4:?}"
+KERNEL_VERSION="${5:-7.0}"
 
 CARGO_RELEASE="${WORKSPACE_ROOT}/target/${RUST_TARGET}/release"
 ROOTFS="${BUILD_DIR}/rootfs"
@@ -49,10 +50,10 @@ APIEOF
 
 # Default runtime config
 cat > "${ROOTFS}/etc/ironkata/runtime.yaml" << 'RTEOF'
-# IronKata Dragonball runtime configuration
-kernel_path: /var/lib/ironkata/kernel/vmlinux.bin
-initrd_path: /var/lib/ironkata/kernel/initrd.img
-kernel_params: "console=hvc0 quiet rootfstype=virtiofs"
+# IronKata runtime-rs configuration
+kernel_path: /usr/lib/ironkata/kernel/vmlinux.bin
+initrd_path: /usr/lib/ironkata/kernel/initrd.img
+kernel_params: "console=ttyS1 agent.log_vport=1025"
 virtiofsd_path: /usr/local/bin/virtiofsd
 shim_path: /usr/local/bin/containerd-shim-kata-v2
 default_vcpus: 1
@@ -73,7 +74,7 @@ for bin in ${IRONKATA_BINS}; do
 done
 
 # External binaries (placeholders — these are downloaded in Dockerfile.builder)
-for ext_bin in containerd containerd-shim-kata-v2 virtiofsd; do
+for ext_bin in containerd virtiofsd; do
     if [ -f "${BUILD_DIR}/external/${ext_bin}" ]; then
         cp "${BUILD_DIR}/external/${ext_bin}" "${ROOTFS}/usr/local/bin/${ext_bin}"
     else
@@ -82,6 +83,21 @@ for ext_bin in containerd containerd-shim-kata-v2 virtiofsd; do
         chmod 0755 "${ROOTFS}/usr/local/bin/${ext_bin}"
     fi
 done
+
+# runtime-rs shim — extract from kata-static.tar.zst (static-pie, no glibc needed).
+KATA_TAR="${BUILD_DIR}/external/kata-static.tar.zst"
+if [ -f "${KATA_TAR}" ]; then
+    zstdcat "${KATA_TAR}" | tar -xO \
+        ./opt/kata/runtime-rs/bin/containerd-shim-kata-v2 \
+        > "${ROOTFS}/usr/local/bin/containerd-shim-kata-v2" 2>/dev/null
+    chmod 0755 "${ROOTFS}/usr/local/bin/containerd-shim-kata-v2"
+elif [ -f "${BUILD_DIR}/external/containerd-shim-kata-v2" ]; then
+    cp "${BUILD_DIR}/external/containerd-shim-kata-v2" "${ROOTFS}/usr/local/bin/containerd-shim-kata-v2"
+else
+    echo "WARN: containerd-shim-kata-v2 not found (placeholder created)" >&2
+    touch "${ROOTFS}/usr/local/bin/containerd-shim-kata-v2"
+    chmod 0755 "${ROOTFS}/usr/local/bin/containerd-shim-kata-v2"
+fi
 
 # Kata guest kernel + initrd
 mkdir -p "${ROOTFS}/var/lib/ironkata/kernel"
@@ -124,7 +140,7 @@ cat > "${ROOTFS}/etc/ironkata/build-info.json" << BIEOF
   "version": "${CARGO_VERSION}",
   "git_sha": "${GIT_SHA}",
   "build_date": "${BUILD_DATE}",
-  "kernel_version": "6.6.30",
+  "kernel_version": "${KERNEL_VERSION}",
   "rust_version": "${RUST_VERSION}",
   "target": "${RUST_TARGET}",
   "rootfs_sha256": "computed-after-squashfs",
@@ -188,7 +204,7 @@ cat > "${BUILD_DIR}/build-info.json" << BIEOF
   "version": "${CARGO_VERSION}",
   "git_sha": "${GIT_SHA}",
   "build_date": "${BUILD_DATE}",
-  "kernel_version": "6.6.30",
+  "kernel_version": "${KERNEL_VERSION}",
   "rust_version": "${RUST_VERSION}",
   "target": "${RUST_TARGET}",
   "rootfs_sha256": "${ROOTFS_SHA256}",

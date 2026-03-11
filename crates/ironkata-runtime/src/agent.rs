@@ -61,14 +61,38 @@ pub struct ExecProcessRequest {
 
 /// Stream of exec output bytes.
 pub struct ExecStream {
-    _fd: OwnedFd,
+    fd: OwnedFd,
 }
 
 impl ExecStream {
-    /// Read the next chunk of output. Returns None when the stream ends.
+    /// Read the next length-prefixed chunk of output from the vsock fd.
+    /// Returns None when the stream ends or on error.
     pub fn read_chunk(&self) -> Option<Vec<u8>> {
-        // Stub — real implementation would frame ttrpc responses.
-        None
+        use std::os::unix::io::AsRawFd;
+
+        // SAFETY: We create a duplicate File handle from the fd for reading.
+        // The fd is valid for the lifetime of ExecStream. We use dup() to
+        // avoid consuming the fd so we can call read_chunk multiple times.
+        let raw = self.fd.as_raw_fd();
+        let dup_raw = unsafe { nix::libc::dup(raw) };
+        if dup_raw < 0 {
+            return None;
+        }
+        // SAFETY: dup_raw is a freshly dup'd valid fd; wrapping in File gives ownership.
+        let mut file = unsafe { std::fs::File::from_raw_fd(dup_raw) };
+
+        // Read 4-byte length prefix.
+        let mut len_buf = [0u8; 4];
+        file.read_exact(&mut len_buf).ok()?;
+        let chunk_len = u32::from_be_bytes(len_buf) as usize;
+
+        if chunk_len == 0 {
+            return None;
+        }
+
+        let mut buf = vec![0u8; chunk_len];
+        file.read_exact(&mut buf).ok()?;
+        Some(buf)
     }
 }
 
@@ -180,7 +204,7 @@ impl AgentClient {
         .await
         .map_err(|e| IronKataRuntimeError::Serialization(format!("exec join: {e}")))??;
 
-        Ok(ExecStream { _fd: fd })
+        Ok(ExecStream { fd })
     }
 
     /// Request kata-agent to destroy the sandbox (graceful shutdown).

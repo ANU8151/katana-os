@@ -5,10 +5,9 @@
 
 pub mod agent;
 pub mod config;
+pub mod containerd;
 pub mod error;
 pub mod runtime;
-pub mod shim;
-pub mod virtiofsd;
 pub mod vm;
 
 pub use runtime::RuntimeManager;

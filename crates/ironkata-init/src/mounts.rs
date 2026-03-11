@@ -1,9 +1,10 @@
 use std::fs;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
 use nix::mount::{mount, MsFlags};
 use thiserror::Error;
-use tracing::info;
+use tracing::{info, warn};
 
 #[derive(Debug, Error)]
 pub enum MountError {
@@ -170,6 +171,185 @@ pub fn setup() -> Result<(), MountError> {
     info!(target: "mounts", "all filesystems mounted");
     Ok(())
 }
+
+// ── STATE partition ───────────────────────────────────────────────────────────
+
+const STATE_MOUNT: &str = "/var/lib/ironkata";
+const STATE_SUBDIRS: &[&str] = &[
+    "pki",
+    "pki/tenants",
+    "tenants",
+    "volumes",
+    "secrets",
+    "kernel",
+    "kata-rootfs",
+];
+
+/// Detect the STATE block device.
+///
+/// Resolution order:
+///   1. Kernel cmdline `ironkata.state=<dev>`
+///   2. `/dev/disk/by-label/IRONKATA_STATE` symlink (if udev is running)
+///   3. `/dev/vdb` fallback (second virtio disk — standard QEMU layout)
+fn detect_state_device() -> Option<String> {
+    // 1. Kernel cmdline.
+    if let Ok(cmdline) = fs::read_to_string("/proc/cmdline") {
+        for token in cmdline.split_whitespace() {
+            if let Some(dev) = token.strip_prefix("ironkata.state=") {
+                if Path::new(dev).exists() {
+                    info!(target: "mounts", device = %dev, "STATE device from cmdline");
+                    return Some(dev.to_string());
+                }
+                warn!(target: "mounts", device = %dev, "cmdline STATE device not found");
+            }
+        }
+    }
+
+    // 2. by-label symlink (requires udev).
+    let label_link = Path::new("/dev/disk/by-label/IRONKATA_STATE");
+    if label_link.exists() {
+        if let Ok(canon) = std::fs::canonicalize(label_link) {
+            let dev = canon.to_string_lossy().into_owned();
+            info!(target: "mounts", device = %dev, "STATE device from by-label");
+            return Some(dev);
+        }
+    }
+
+    // 3. Scan virtio block devices (/dev/vda, /dev/vdb, …).
+    // In a QEMU setup with a single virtio disk (no virtio boot disk), the STATE
+    // disk is /dev/vda. We probe each candidate and return the first ext4 one.
+    for dev in &["/dev/vda", "/dev/vdb", "/dev/vdc"] {
+        if Path::new(dev).exists() {
+            info!(target: "mounts", device = %dev, "STATE device fallback (virtio scan)");
+            return Some((*dev).to_string());
+        }
+    }
+
+    None
+}
+
+/// Return true if `device` contains an ext4 superblock.
+///
+/// Checks the magic bytes at offset 1080 (superblock base 1024 + magic offset 56).
+fn is_ext4(device: &str) -> bool {
+    let Ok(mut f) = fs::File::open(device) else { return false };
+    if f.seek(SeekFrom::Start(1080)).is_err() {
+        return false;
+    }
+    let mut magic = [0u8; 2];
+    if f.read_exact(&mut magic).is_err() {
+        return false;
+    }
+    // ext4 magic: 0xEF53 little-endian → bytes [0x53, 0xEF]
+    magic == [0x53, 0xEF]
+}
+
+/// Format `device` as ext4 with label IRONKATA_STATE.
+///
+/// Tries `mkfs.ext4` then `mke2fs`. Returns true on success.
+fn format_ext4(device: &str) -> bool {
+    for cmd in &["mkfs.ext4", "mke2fs"] {
+        match std::process::Command::new(cmd)
+            .args(["-L", "IRONKATA_STATE", "-F", device])
+            .output()
+        {
+            Ok(out) if out.status.success() => {
+                info!(target: "mounts", device = %device, formatter = %cmd, "formatted STATE partition as ext4");
+                return true;
+            }
+            Ok(out) => {
+                warn!(
+                    target: "mounts",
+                    device = %device,
+                    "ext4 format failed: {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                );
+                return false;
+            }
+            // Binary not found — try the next one.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                warn!(target: "mounts", device = %device, error = %e, "ext4 format command error");
+                return false;
+            }
+        }
+    }
+    warn!(target: "mounts", device = %device, "no ext4 formatter found (mkfs.ext4, mke2fs) — run: make state-disk");
+    false
+}
+
+/// Mount the STATE partition at `/var/lib/ironkata`.
+///
+/// Returns `true` if the partition was successfully mounted, `false` if no
+/// device was found or mounting failed (boot continues in ephemeral mode).
+pub fn mount_state() -> bool {
+    let Some(device) = detect_state_device() else {
+        warn!(
+            target: "mounts",
+            "no STATE partition found — /var/lib/ironkata is ephemeral \
+             (create one with: make -C build state-disk)"
+        );
+        return false;
+    };
+
+    if is_mounted(STATE_MOUNT) {
+        info!(target: "mounts", mount = STATE_MOUNT, "STATE already mounted, skipping");
+        return true;
+    }
+
+    if let Err(e) = ensure_dir(STATE_MOUNT) {
+        warn!(target: "mounts", error = %e, "failed to create STATE mount point");
+        return false;
+    }
+
+    // Format if the device is blank.
+    if !is_ext4(&device) {
+        warn!(target: "mounts", device = %device, "STATE device is not ext4, attempting format");
+        if !format_ext4(&device) {
+            warn!(target: "mounts", "STATE partition unusable — continuing in ephemeral mode");
+            return false;
+        }
+    }
+
+    match mount(
+        Some(device.as_str()),
+        STATE_MOUNT,
+        Some("ext4"),
+        MsFlags::MS_RELATIME,
+        None::<&str>,
+    ) {
+        Ok(()) => {
+            info!(target: "mounts", device = %device, mount = STATE_MOUNT, "STATE partition mounted");
+        }
+        Err(e) => {
+            warn!(target: "mounts", device = %device, error = %e, "STATE mount failed — continuing in ephemeral mode");
+            return false;
+        }
+    }
+
+    // Ensure required subdirectories exist on the STATE partition.
+    for subdir in STATE_SUBDIRS {
+        let path = format!("{STATE_MOUNT}/{subdir}");
+        if let Err(e) = ensure_dir(&path) {
+            warn!(target: "mounts", path = %path, error = %e, "failed to create STATE subdir");
+        }
+    }
+
+    true
+}
+
+/// Unmount the STATE partition. Called during shutdown before virtual FS teardown.
+pub fn teardown_state() {
+    if !is_mounted(STATE_MOUNT) {
+        return;
+    }
+    match nix::mount::umount(STATE_MOUNT) {
+        Ok(()) => info!(target: "mounts", mount = STATE_MOUNT, "STATE partition unmounted"),
+        Err(e) => warn!(target: "mounts", mount = STATE_MOUNT, error = %e, "STATE unmount failed"),
+    }
+}
+
+// ── Virtual filesystem teardown ───────────────────────────────────────────────
 
 /// Unmount all IronKata mounts in reverse order. Best-effort — errors are logged.
 pub fn teardown() {

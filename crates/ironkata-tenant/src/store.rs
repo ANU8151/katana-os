@@ -124,6 +124,16 @@ impl TenantStore {
         })
     }
 
+    /// Get a tenant record by name.
+    pub fn get_by_name(&self, name: &str) -> TenantResult<&TenantRecord> {
+        self.tenants
+            .values()
+            .find(|r| r.name == name)
+            .ok_or(TenantError::NotFound {
+                id: name.to_string(),
+            })
+    }
+
     /// List all tenant records.
     pub fn list(&self) -> Vec<&TenantRecord> {
         self.tenants.values().collect()
