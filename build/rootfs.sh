@@ -100,18 +100,22 @@ else
 fi
 
 # Kata guest kernel + initrd
-mkdir -p "${ROOTFS}/var/lib/ironkata/kernel"
-if [ -f "${BUILD_DIR}/kata-vmlinux.bin" ]; then
-    cp "${BUILD_DIR}/kata-vmlinux.bin" "${ROOTFS}/var/lib/ironkata/kernel/vmlinux.bin"
+# NOTE: /usr/lib/ not /var/lib/ — STATE ext4 is mounted at /var/lib/ironkata at
+# boot and would hide files placed there before the mount.
+mkdir -p "${ROOTFS}/usr/lib/ironkata/kernel"
+if [ -f "${BUILD_DIR}/external/kata-vmlinux.bin" ]; then
+    cp "${BUILD_DIR}/external/kata-vmlinux.bin" "${ROOTFS}/usr/lib/ironkata/kernel/vmlinux.bin"
+    echo "  bundled: kata guest kernel ($(du -sh "${BUILD_DIR}/external/kata-vmlinux.bin" | awk '{print $1}'))"
 else
     echo "WARN: Kata guest kernel not found (placeholder created)" >&2
-    touch "${ROOTFS}/var/lib/ironkata/kernel/vmlinux.bin"
+    touch "${ROOTFS}/usr/lib/ironkata/kernel/vmlinux.bin"
 fi
-if [ -f "${BUILD_DIR}/kata-initrd.img" ]; then
-    cp "${BUILD_DIR}/kata-initrd.img" "${ROOTFS}/var/lib/ironkata/kernel/initrd.img"
+if [ -f "${BUILD_DIR}/external/kata-initrd.img" ]; then
+    cp "${BUILD_DIR}/external/kata-initrd.img" "${ROOTFS}/usr/lib/ironkata/kernel/initrd.img"
+    echo "  bundled: kata guest initrd ($(du -sh "${BUILD_DIR}/external/kata-initrd.img" | awk '{print $1}'))"
 else
     echo "WARN: Kata guest initrd not found (placeholder created)" >&2
-    touch "${ROOTFS}/var/lib/ironkata/kernel/initrd.img"
+    touch "${ROOTFS}/usr/lib/ironkata/kernel/initrd.img"
 fi
 
 # Runtime directories (empty, populated at runtime)

@@ -47,7 +47,18 @@ if [ -z "${KERNEL}" ]; then
         HOST_KERNEL="/boot/vmlinuz-$(uname -r)"
         if [ -f "${HOST_KERNEL}" ]; then
             echo "WARN: Using host kernel ${HOST_KERNEL} for testing" >&2
-            KERNEL="${HOST_KERNEL}"
+            # /boot/vmlinuz is root-readable only; try passwordless sudo copy.
+            if [ ! -r "${HOST_KERNEL}" ]; then
+                if sudo -n cp "${HOST_KERNEL}" /tmp/ironkata-vmlinuz 2>/dev/null; then
+                    KERNEL="/tmp/ironkata-vmlinuz"
+                else
+                    echo "ERROR: Cannot read ${HOST_KERNEL}." >&2
+                    echo "  Fix: sudo cp ${HOST_KERNEL} /tmp/ironkata-vmlinuz" >&2
+                    exit 1
+                fi
+            else
+                KERNEL="${HOST_KERNEL}"
+            fi
         else
             echo "ERROR: No kernel found. Build with 'make kernel' first." >&2
             exit 1
@@ -83,6 +94,9 @@ mkdir -p \
     "${ISO_INITRD_DIR}/var/lib/ironkata/tenants" \
     "${ISO_INITRD_DIR}/var/lib/ironkata/pki" \
     "${ISO_INITRD_DIR}/var/lib/ironkata/kata-rootfs" \
+    "${ISO_INITRD_DIR}/var/lib/containerd" \
+    "${ISO_INITRD_DIR}/run/kata-containers" \
+    "${ISO_INITRD_DIR}/run/containerd" \
     "${ISO_INITRD_DIR}/proc" \
     "${ISO_INITRD_DIR}/sys" \
     "${ISO_INITRD_DIR}/dev" \
@@ -137,7 +151,7 @@ fi
 # NOTE: stored under /usr/lib/ NOT /var/lib/ — the STATE partition is mounted at
 # /var/lib/ironkata and would hide files placed there before the mount.
 mkdir -p "${ISO_INITRD_DIR}/usr/lib/ironkata/kernel" \
-         "${ISO_INITRD_DIR}/etc/kata-containers"
+         "${ISO_INITRD_DIR}/etc/kata-containers/runtime-rs"
 if [ -f "${BUILD_DIR}/external/kata-vmlinux.bin" ]; then
     cp "${BUILD_DIR}/external/kata-vmlinux.bin" "${ISO_INITRD_DIR}/usr/lib/ironkata/kernel/vmlinux.bin"
     echo "  bundled: kata guest kernel ($(du -sh "${BUILD_DIR}/external/kata-vmlinux.bin" | awk '{print $1}'))"
@@ -148,26 +162,66 @@ if [ -f "${BUILD_DIR}/external/kata-initrd.img" ]; then
 fi
 
 # Kata runtime-rs configuration for Dragonball hypervisor.
-cat > "${ISO_INITRD_DIR}/etc/kata-containers/configuration.toml" << 'KATAEOF'
+# runtime-rs looks for its config at /etc/kata-containers/runtime-rs/configuration.toml
+# Structure mirrors upstream configuration-dragonball.toml with local path overrides.
+cat > "${ISO_INITRD_DIR}/etc/kata-containers/runtime-rs/configuration.toml" << 'KATAEOF'
 [hypervisor.dragonball]
+path = ""
+ctlpath = ""
 kernel = "/usr/lib/ironkata/kernel/vmlinux.bin"
 initrd = "/usr/lib/ironkata/kernel/initrd.img"
+rootfs_type = "ext4"
+vm_rootfs_driver = "virtio-blk-pci"
+enable_annotations = ["enable_iommu", "virtio_fs_extra_args", "kernel_params", "kernel_verity_params", "default_vcpus", "default_memory"]
+valid_hypervisor_paths = []
+valid_ctlpaths = []
 kernel_params = "console=ttyS1 agent.log_vport=1025"
+firmware = ""
 default_vcpus = 1
-default_memory = 256
+default_maxvcpus = 0
+default_bridges = 0
+default_memory = 512
+default_maxmemory = 0
+block_device_driver = "virtio-blk-pci"
+enable_debug = true
+log_level = "debug"
+disable_nesting_checks = true
+disable_vhost_net = false
+guest_hook_path = ""
 shared_fs = "inline-virtio-fs"
-internetworking_model = "tcfilter"
-enable_annotations = ["kernel_params", "default_vcpus", "default_memory", "kernel", "initrd"]
+virtio_fs_cache_size = 0
+virtio_fs_extra_args = ["--thread-pool-size=1", "-o", "announce_submounts"]
+virtio_fs_cache = "auto"
+block_device_cache_direct = false
+queue_size = 128
+num_queues = 1
+network_queues = 1
+enable_hugepages = false
+disable_seccomp = false
+enable_guest_swap = false
+guest_swap_path = "/run/kata-containers/swap"
 
 [agent.kata]
+container_pipe_size = 1
+enable_debug = true
+log_level = "debug"
+# dial_timeout_ms: per-attempt vsock connect timeout (10ms = default, fast retry).
+# reconnect_timeout_ms: total retry window in ms. Retry count = reconnect/dial.
+# With nested KVM, guest boot takes ~20-60s, so use a 3-minute window.
+dial_timeout_ms = 1000
+reconnect_timeout_ms = 1200000
+create_container_timeout = 1800
 
 [runtime]
-internetworking_model = "tcfilter"
-sandbox_cgroup_only = true
+enable_debug = true
+log_level = "debug"
+internetworking_model = "none"
+name = "virt_container"
 hypervisor_name = "dragonball"
 agent_name = "kata"
-use_passfd_io = true
-passfd_listener_port = 1027
+disable_guest_seccomp = true
+sandbox_cgroup_only = true
+experimental = []
 KATAEOF
 
 # containerd runtime configuration — registers kata-v2 runtime.
@@ -185,7 +239,7 @@ version = 2
   runtime_type = "io.containerd.kata.v2"
 
 [plugins."io.containerd.grpc.v1.cri".containerd.runtimes.kata.options]
-  ConfigPath = "/etc/kata-containers/configuration.toml"
+  ConfigPath = "/etc/kata-containers/runtime-rs/configuration.toml"
 CTDEOF
 
 # busybox for network setup and shell (static binary, no extra deps).
@@ -259,10 +313,10 @@ initrd_path: /usr/lib/ironkata/kernel/initrd.img
 virtiofsd_path: /usr/local/bin/virtiofsd
 shim_path: /usr/local/bin/containerd-shim-kata-v2
 default_vcpus: 1
-default_memory_mb: 256
+default_memory_mb: 512
 vsock_cid_base: 100
-boot_timeout_ms: 5000
-agent_sock_timeout_ms: 10000
+boot_timeout_ms: 60000
+agent_sock_timeout_ms: 60000
 RTEOF
 
 # Kernel modules needed at runtime (vxlan for tenant networking).
@@ -270,14 +324,34 @@ RTEOF
 HOST_KVER="$(uname -r)"
 KMOD_DIR="${ISO_INITRD_DIR}/lib/modules/${HOST_KVER}"
 mkdir -p "${KMOD_DIR}"
-KMODS="udp_tunnel ip6_udp_tunnel vxlan"
+KMODS="udp_tunnel ip6_udp_tunnel vxlan kvm kvm_intel kvm_amd"
 for mod in ${KMODS}; do
-    mod_path="$(modprobe --show-depends "${mod}" 2>/dev/null | grep "^insmod" | awk '{print $2}' | tail -1)"
-    if [ -n "${mod_path}" ] && [ -f "${mod_path}" ]; then
-        mod_rel="${mod_path#/lib/modules/${HOST_KVER}/}"
-        mkdir -p "${KMOD_DIR}/$(dirname "${mod_rel}")"
-        cp "${mod_path}" "${KMOD_DIR}/${mod_rel}"
-        echo "  bundled module: ${mod}"
+    # Bundle ALL dependencies (not just the last one) via modprobe --show-depends.
+    dep_paths="$(modprobe --show-depends "${mod}" 2>/dev/null | grep "^insmod" | awk '{print $2}')"
+    if [ -n "${dep_paths}" ]; then
+        echo "${dep_paths}" | while read dep_path; do
+            if [ -f "${dep_path}" ]; then
+                dep_rel="${dep_path#/lib/modules/${HOST_KVER}/}"
+                # Strip compression suffix so insmod sees plain .ko (busybox insmod
+                # calls init_module() which does NOT decompress .ko.zst/.ko.xz).
+                dep_basename="$(basename "${dep_rel}")"
+                dep_dir="$(dirname "${dep_rel}")"
+                dep_ko="${dep_basename%.zst}"
+                dep_ko="${dep_ko%.xz}"
+                dep_ko="${dep_ko%.gz}"
+                mkdir -p "${KMOD_DIR}/${dep_dir}"
+                dest="${KMOD_DIR}/${dep_dir}/${dep_ko}"
+                if [ ! -f "${dest}" ]; then
+                    case "${dep_path}" in
+                        *.zst) zstd -d -q "${dep_path}" -o "${dest}" 2>/dev/null || cp "${dep_path}" "${KMOD_DIR}/${dep_rel}" ;;
+                        *.xz)  xz -d -k "${dep_path}" -c > "${dest}" 2>/dev/null || cp "${dep_path}" "${KMOD_DIR}/${dep_rel}" ;;
+                        *.gz)  gunzip -c "${dep_path}" > "${dest}" 2>/dev/null || cp "${dep_path}" "${KMOD_DIR}/${dep_rel}" ;;
+                        *)     cp "${dep_path}" "${dest}" ;;
+                    esac
+                fi
+            fi
+        done
+        echo "  bundled module: ${mod} (+ deps, decompressed)"
     else
         echo "  WARN: kernel module not found: ${mod}"
     fi
@@ -288,13 +362,74 @@ if [ -n "${BUSYBOX}" ]; then
     ln -sf busybox "${ISO_INITRD_DIR}/bin/insmod"
     cat > "${ISO_INITRD_DIR}/init" << INITEOF
 #!/bin/sh
-# Load kernel modules.
+# Mount essential pseudo-filesystems first so device nodes appear as modules load.
+mount -t proc proc /proc 2>/dev/null || true
+mount -t sysfs sysfs /sys 2>/dev/null || true
+mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
+mkdir -p /dev/pts
+mount -t devpts devpts /dev/pts 2>/dev/null || true
+# Load kernel modules (devtmpfs now mounted → device nodes auto-created).
 KVER=\$(uname -r)
-for mod in fuse udp_tunnel ip6_udp_tunnel vxlan; do
-    find /lib/modules/\${KVER} -name "\${mod}.ko*" | while read p; do
-        insmod "\$p" 2>/dev/null || true
+# Show VMX flag in guest CPU before loading KVM modules.
+VMX_COUNT=\$(grep -c "vmx" /proc/cpuinfo 2>/dev/null || echo 0)
+echo "ironkata-init: guest VMX CPUs: \${VMX_COUNT}" >/dev/console 2>/dev/null || true
+# Show initial /proc/modules (before we load anything).
+echo "=INITIAL MODULES=" >/dev/console 2>/dev/null || true
+grep -c "" /proc/modules 2>/dev/null >/dev/console 2>/dev/null; true
+grep "^kvm\|^virt" /proc/modules 2>/dev/null >/dev/console 2>/dev/null; true
+echo "=SYS MODULE KVM=" >/dev/console 2>/dev/null || true
+ls /sys/module/ 2>/dev/null | grep kvm >/dev/console 2>/dev/null; true
+for mod in udp_tunnel ip6_udp_tunnel vxlan irqbypass; do
+    find /lib/modules/\${KVER} -name "\${mod}.ko" | while read p; do
+        insmod "\$p" 2>/tmp/insmod-\${mod}.err
+        rc=\$?
+        errmsg="\$(cat /tmp/insmod-\${mod}.err 2>/dev/null)"
+        if [ \$rc -eq 0 ]; then
+            echo "ironkata-init: insmod \${mod}: ok [\${errmsg}]" >/dev/console 2>/dev/null || true
+        else
+            echo "ironkata-init: insmod \${mod}: FAILED [\${errmsg}]" >/dev/console 2>/dev/null || true
+        fi
     done
 done
+# Load kvm.ko first, then check /proc/misc, then kvm-intel.
+find /lib/modules/\${KVER} -name "kvm.ko" | while read p; do
+    insmod "\$p" 2>/tmp/insmod-kvm.err
+    rc=\$?
+    errmsg="\$(cat /tmp/insmod-kvm.err 2>/dev/null)"
+    echo "ironkata-init: insmod kvm: rc=\${rc} [\${errmsg}]" >/dev/console 2>/dev/null || true
+done
+echo "ironkata-init: /proc/misc after kvm.ko:" >/dev/console 2>/dev/null || true
+grep -E "kvm|misc" /proc/misc 2>/dev/null >/dev/console 2>/dev/null; true
+echo "ironkata-init: /sys/module/kvm exists: \$(ls /sys/module/kvm 2>/dev/null | head -3 || echo NOT_FOUND)" >/dev/console 2>/dev/null || true
+echo "ironkata-init: /proc/modules kvm lines:" >/dev/console 2>/dev/null || true
+grep "^kvm" /proc/modules 2>/dev/null >/dev/console 2>/dev/null; true
+# Load kvm-intel.ko.
+find /lib/modules/\${KVER} -name "kvm-intel.ko" | while read p; do
+    insmod "\$p" 2>/tmp/insmod-kvm-intel.err
+    rc=\$?
+    errmsg="\$(cat /tmp/insmod-kvm-intel.err 2>/dev/null)"
+    echo "ironkata-init: insmod kvm-intel: rc=\${rc} [\${errmsg}]" >/dev/console 2>/dev/null || true
+done
+sleep 2
+echo "ironkata-init: /proc/misc after kvm-intel.ko:" >/dev/console 2>/dev/null || true
+cat /proc/misc 2>/dev/null >/dev/console 2>/dev/null; true
+echo "ironkata-init: kvm in /proc/modules after kvm-intel:" >/dev/console 2>/dev/null || true
+grep '^kvm' /proc/modules 2>/dev/null >/dev/console 2>/dev/null; true
+# Load kvm-amd.ko (expected to fail on Intel).
+find /lib/modules/\${KVER} -name "kvm-amd.ko" | while read p; do
+    insmod "\$p" 2>/tmp/insmod-kvm-amd.err
+    rc=\$?
+    errmsg="\$(cat /tmp/insmod-kvm-amd.err 2>/dev/null)"
+    echo "ironkata-init: insmod kvm-amd: rc=\${rc} [\${errmsg}]" >/dev/console 2>/dev/null || true
+done
+if [ -c /dev/kvm ]; then
+    echo "ironkata-init: /dev/kvm present (KVM ready)" >/dev/console 2>/dev/null || true
+else
+    echo "ironkata-init: /dev/kvm NOT FOUND — trying mknod fallback" >/dev/console 2>/dev/null || true
+    mknod /dev/kvm c 10 232 2>/dev/null && \
+        echo "ironkata-init: /dev/kvm created via mknod" >/dev/console 2>/dev/null || \
+        echo "ironkata-init: mknod /dev/kvm also failed" >/dev/console 2>/dev/null || true
+fi
 # Bring up loopback (required for any service binding to 127.0.0.1).
 /bin/ip link set lo up 2>/dev/null || true
 # Configure the first ethernet interface for QEMU NAT.

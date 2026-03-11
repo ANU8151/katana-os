@@ -541,9 +541,7 @@ pub fn build_oci_spec(vm: &MicroVm, cfg: &DragonballConfig) -> Result<serde_json
             "io.katacontainers.config.hypervisor.initrd":
                 cfg.initrd_path.to_string_lossy().as_ref(),
             "io.katacontainers.config.hypervisor.default_vcpus":
-                vm.vcpus.to_string(),
-            "io.katacontainers.config.hypervisor.default_memory":
-                vm.memory_mb_min.to_string()
+                vm.vcpus.to_string()
         }
     }))
 }
