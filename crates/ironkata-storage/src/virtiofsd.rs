@@ -17,11 +17,7 @@ pub struct VirtiofsdHandle {
 
 impl VirtiofsdHandle {
     /// Spawn virtiofsd to serve `shared_dir` over a vhost-user socket.
-    pub async fn spawn(
-        shared_dir: &Path,
-        volume_id: &str,
-        cfg: &StorageConfig,
-    ) -> Result<Self> {
+    pub async fn spawn(shared_dir: &Path, volume_id: &str, cfg: &StorageConfig) -> Result<Self> {
         std::fs::create_dir_all(&cfg.virtiofsd_socket_dir)?;
 
         let socket_path = cfg.virtiofsd_socket_dir.join(format!("{volume_id}.sock"));
@@ -36,9 +32,7 @@ impl VirtiofsdHandle {
             .stderr(std::process::Stdio::piped())
             .spawn()
             .map_err(|e| {
-                StorageError::VirtiofsdFailed(format!(
-                    "spawn virtiofsd for {volume_id}: {e}"
-                ))
+                StorageError::VirtiofsdFailed(format!("spawn virtiofsd for {volume_id}: {e}"))
             })?;
 
         info!(

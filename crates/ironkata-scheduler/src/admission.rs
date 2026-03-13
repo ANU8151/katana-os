@@ -181,10 +181,7 @@ impl AdmissionController {
             return Err(SchedulerError::ResourceExhausted {
                 resource: "cpu".into(),
                 requested: format!("{max_cpu} vCPUs"),
-                available: format!(
-                    "{:.1} vCPUs",
-                    node.total_cpu - node.system_reserved_cpu
-                ),
+                available: format!("{:.1} vCPUs", node.total_cpu - node.system_reserved_cpu),
             });
         }
 
@@ -267,14 +264,13 @@ impl AdmissionController {
 
 /// Detect total logical CPUs from /sys/devices/system/cpu/present.
 fn detect_total_cpu() -> Result<f64> {
-    let present =
-        std::fs::read_to_string("/sys/devices/system/cpu/present").map_err(|e| {
-            SchedulerError::CgroupWrite {
-                path: "/sys/devices/system/cpu/present".into(),
-                key: String::new(),
-                reason: format!("read: {e}"),
-            }
-        })?;
+    let present = std::fs::read_to_string("/sys/devices/system/cpu/present").map_err(|e| {
+        SchedulerError::CgroupWrite {
+            path: "/sys/devices/system/cpu/present".into(),
+            key: String::new(),
+            reason: format!("read: {e}"),
+        }
+    })?;
 
     let count = crate::cpuset::CpuTopology::detect()
         .map(|t| t.logical_cpus)
@@ -298,13 +294,12 @@ fn detect_total_cpu() -> Result<f64> {
 
 /// Detect total RAM in GiB from /proc/meminfo.
 fn detect_total_ram_gib() -> Result<f64> {
-    let meminfo = std::fs::read_to_string("/proc/meminfo").map_err(|e| {
-        SchedulerError::CgroupWrite {
+    let meminfo =
+        std::fs::read_to_string("/proc/meminfo").map_err(|e| SchedulerError::CgroupWrite {
             path: "/proc/meminfo".into(),
             key: String::new(),
             reason: format!("read: {e}"),
-        }
-    })?;
+        })?;
 
     for line in meminfo.lines() {
         if let Some(rest) = line.strip_prefix("MemTotal:") {

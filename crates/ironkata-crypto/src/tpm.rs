@@ -11,7 +11,10 @@ impl SealedKey {
     pub fn seal(key_material: &mut [u8]) -> anyhow::Result<Self> {
         let blob = key_material.to_vec();
         key_material.zeroize();
-        info!(blob_len = blob.len(), "key material prepared for TPM2 sealing");
+        info!(
+            blob_len = blob.len(),
+            "key material prepared for TPM2 sealing"
+        );
         Ok(Self { blob })
     }
 

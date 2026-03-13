@@ -142,9 +142,8 @@ impl AgentClient {
             // Encode a CheckRequest.
             let req = CheckRequest {};
             let mut buf = Vec::new();
-            req.encode(&mut buf).map_err(|e| {
-                IronKataRuntimeError::Serialization(format!("encode ping: {e}"))
-            })?;
+            req.encode(&mut buf)
+                .map_err(|e| IronKataRuntimeError::Serialization(format!("encode ping: {e}")))?;
 
             // Write length-prefixed message.
             let len = (buf.len() as u32).to_be_bytes();
@@ -189,9 +188,8 @@ impl AgentClient {
                 env,
             };
             let mut buf = Vec::new();
-            req.encode(&mut buf).map_err(|e| {
-                IronKataRuntimeError::Serialization(format!("encode exec: {e}"))
-            })?;
+            req.encode(&mut buf)
+                .map_err(|e| IronKataRuntimeError::Serialization(format!("encode exec: {e}")))?;
 
             let mut stream = fd_to_stream(fd);
             let len = (buf.len() as u32).to_be_bytes();

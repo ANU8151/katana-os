@@ -41,7 +41,7 @@ CARGO_RELEASE = $(WORKSPACE_ROOT)/target/$(RUST_TARGET)/release
 
 # ── Phony targets ────────────────────────────────────────────────────────────
 
-.PHONY: all kernel rootfs image iso ikata clean sign check
+.PHONY: all kernel rootfs image iso uki disk verity-info ikata clean sign check
 
 all: kernel rootfs image
 	@echo "==> IronKata build complete. Image: $(IMAGE)"
@@ -153,6 +153,40 @@ iso: rust-binaries
 	chmod +x iso.sh
 	./iso.sh $(WORKSPACE_ROOT) $(RUST_TARGET) $(BUILD_DIR) $(OUTPUT_DIR) $(if $(wildcard $(BUILD_DIR)/vmlinuz),$(BUILD_DIR)/vmlinuz,)
 	@echo "==> ISO: $(ISO)"
+
+# ── UKI (Unified Kernel Image for UEFI direct boot) ──────────────────────────
+#
+# The UKI bundles kernel + mini-initrd + cmdline into a single PE/COFF binary
+# (EFI/BOOT/BOOTX64.EFI).  iso.sh generates it automatically if the EFI stub
+# is present; this target just reminds where the output lands.
+
+uki: iso
+	@if [ -f "$(OUTPUT_DIR)/ironkata.efi" ]; then \
+		echo "==> UKI: $(OUTPUT_DIR)/ironkata.efi ($(shell du -sh $(OUTPUT_DIR)/ironkata.efi | awk '{print $$1}'))"; \
+	else \
+		echo "==> UKI not generated (install systemd-boot-efi for UKI support)"; \
+	fi
+
+# ── dm-verity info ────────────────────────────────────────────────────────────
+
+verity-info:
+	@if [ -f "$(BUILD_DIR)/rootfs.squashfs.verity.info" ]; then \
+		cat "$(BUILD_DIR)/rootfs.squashfs.verity.info"; \
+	else \
+		echo "No verity info found — run 'make iso' with veritysetup installed."; \
+	fi
+
+# ── GPT disk image with A/B slots ────────────────────────────────────────────
+#
+# Produces a complete bootable disk image (EFI + slot-A rootfs + slot-B + META + STATE).
+# Requires root (losetup --partscan needs loop device access) or CAP_SYS_ADMIN.
+# Run: sudo make disk
+
+disk: iso
+	@mkdir -p $(OUTPUT_DIR)
+	chmod +x disk.sh
+	./disk.sh $(BUILD_DIR) $(OUTPUT_DIR)
+	@echo "==> Disk image: $(OUTPUT_DIR)/ironkata-disk.img"
 
 # ── Sign ─────────────────────────────────────────────────────────────────────
 

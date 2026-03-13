@@ -70,10 +70,8 @@ impl SecretStore {
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(
-                    &blob_path,
-                    std::fs::Permissions::from_mode(0o600),
-                );
+                let _ =
+                    std::fs::set_permissions(&blob_path, std::fs::Permissions::from_mode(0o600));
             }
 
             info!(secret_name, tenant, "NAS secret stored to disk (no TPM)");
@@ -100,28 +98,27 @@ impl SecretStore {
         let handle_file = secrets_dir.join(format!("{secret_name}.handle"));
         if handle_file.exists() && cfg.tpm_enabled {
             let handle_str = std::fs::read_to_string(&handle_file)?;
-            let handle: u32 = handle_str.trim().parse().map_err(|e| {
-                StorageError::SecretNotFound {
-                    secret_id: format!("{secret_name}: parse handle: {e}"),
-                }
-            })?;
+            let handle: u32 =
+                handle_str
+                    .trim()
+                    .parse()
+                    .map_err(|e| StorageError::SecretNotFound {
+                        secret_id: format!("{secret_name}: parse handle: {e}"),
+                    })?;
 
             raw_bytes = tpm::unseal_key(handle)?;
         } else {
             // Fallback: read disk blob.
             let blob_path = secrets_dir.join(format!("{secret_name}.sealed"));
-            raw_bytes = std::fs::read(&blob_path).map_err(|e| {
-                StorageError::SecretNotFound {
-                    secret_id: format!("{secret_name}: {e}"),
-                }
+            raw_bytes = std::fs::read(&blob_path).map_err(|e| StorageError::SecretNotFound {
+                secret_id: format!("{secret_name}: {e}"),
             })?;
         }
 
-        let creds: NasCredentials = serde_json::from_slice(&raw_bytes).map_err(|e| {
-            StorageError::SecretNotFound {
+        let creds: NasCredentials =
+            serde_json::from_slice(&raw_bytes).map_err(|e| StorageError::SecretNotFound {
                 secret_id: format!("{secret_name}: deserialize: {e}"),
-            }
-        })?;
+            })?;
 
         // Zeroize intermediate bytes.
         raw_bytes.zeroize();
@@ -191,10 +188,7 @@ impl SecretStore {
 
     /// Build the secrets directory path for a tenant.
     fn secrets_dir(&self, tenant: &str) -> PathBuf {
-        self.data_dir
-            .join("tenants")
-            .join(tenant)
-            .join("secrets")
+        self.data_dir.join("tenants").join(tenant).join("secrets")
     }
 
     /// Compute next TPM handle for secrets (in a different range from volume handles).
@@ -207,12 +201,7 @@ impl SecretStore {
             .into_iter()
             .flatten()
             .flatten()
-            .filter(|e| {
-                e.path()
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    == Some("handle")
-            })
+            .filter(|e| e.path().extension().and_then(|e| e.to_str()) == Some("handle"))
             .filter_map(|e| {
                 std::fs::read_to_string(e.path())
                     .ok()

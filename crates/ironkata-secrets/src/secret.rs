@@ -77,9 +77,7 @@ impl SecretStore {
                         let fname = file.file_name().to_string_lossy().to_string();
                         if fname.ends_with(".secret.json") {
                             if let Ok(content) = std::fs::read_to_string(file.path()) {
-                                if let Ok(record) =
-                                    serde_json::from_str::<SecretRecord>(&content)
-                                {
+                                if let Ok(record) = serde_json::from_str::<SecretRecord>(&content) {
                                     let key = format!("{}/{}", record.tenant, record.name);
                                     records.insert(key, record);
                                 }
@@ -107,11 +105,9 @@ impl SecretStore {
         std::fs::create_dir_all(&dir)?;
 
         let path = dir.join(format!("{}.secret.json", record.name));
-        let json = serde_json::to_string_pretty(&record).map_err(|e| {
-            SecretsError::SealFailed {
-                secret: record.name.clone(),
-                reason: format!("serialize: {e}"),
-            }
+        let json = serde_json::to_string_pretty(&record).map_err(|e| SecretsError::SealFailed {
+            secret: record.name.clone(),
+            reason: format!("serialize: {e}"),
         })?;
         std::fs::write(&path, &json)?;
 
@@ -267,14 +263,14 @@ impl SecretManager {
 
     /// Delete a secret and its sealed key files.
     pub async fn delete_secret(&self, tenant: &str, name: &str) -> Result<()> {
-        let record = self
-            .store
-            .get(tenant, name)
-            .await
-            .ok_or_else(|| SecretsError::SecretNotFound {
-                tenant: tenant.to_string(),
-                name: name.to_string(),
-            })?;
+        let record =
+            self.store
+                .get(tenant, name)
+                .await
+                .ok_or_else(|| SecretsError::SecretNotFound {
+                    tenant: tenant.to_string(),
+                    name: name.to_string(),
+                })?;
 
         // Delete TPM2 key files.
         tpm::delete_sealed_files(&record.key_pub_path, &record.key_priv_path)?;
@@ -287,25 +283,19 @@ impl SecretManager {
     }
 
     /// Rotate a secret: seal new value, replace old key files.
-    pub async fn rotate_secret(
-        &self,
-        tenant: &str,
-        name: &str,
-        new_value: &[u8],
-    ) -> Result<()> {
-        let record = self
-            .store
-            .get(tenant, name)
-            .await
-            .ok_or_else(|| SecretsError::SecretNotFound {
-                tenant: tenant.to_string(),
-                name: name.to_string(),
-            })?;
+    pub async fn rotate_secret(&self, tenant: &str, name: &str, new_value: &[u8]) -> Result<()> {
+        let record =
+            self.store
+                .get(tenant, name)
+                .await
+                .ok_or_else(|| SecretsError::SecretNotFound {
+                    tenant: tenant.to_string(),
+                    name: name.to_string(),
+                })?;
 
         // Seal new value with temp name.
         let temp_name = format!("{name}.rotating");
-        let (new_pub, new_priv) =
-            tpm::seal_secret(new_value, tenant, &temp_name, &self.config)?;
+        let (new_pub, new_priv) = tpm::seal_secret(new_value, tenant, &temp_name, &self.config)?;
 
         // Atomically replace old key files.
         std::fs::rename(&new_pub, &record.key_pub_path).map_err(|e| {

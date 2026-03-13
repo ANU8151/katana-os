@@ -26,13 +26,16 @@ impl TenantCa {
 
         let mut params = CertificateParams::default();
         params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
-        params
-            .distinguished_name
-            .push(rcgen::DnType::CommonName, format!("IronKata Tenant CA - {tenant_id}"));
+        params.distinguished_name.push(
+            rcgen::DnType::CommonName,
+            format!("IronKata Tenant CA - {tenant_id}"),
+        );
 
-        let ca_cert = params.self_signed(&key_pair).map_err(|e| TenantError::Pki {
-            message: format!("self-sign CA: {e}"),
-        })?;
+        let ca_cert = params
+            .self_signed(&key_pair)
+            .map_err(|e| TenantError::Pki {
+                message: format!("self-sign CA: {e}"),
+            })?;
 
         let ca_cert_pem = ca_cert.pem();
         let ca_key_pem = key_pair.serialize_pem();
@@ -59,17 +62,15 @@ impl TenantCa {
     pub fn load(tenant_id: &str, pki_base_dir: &Path) -> TenantResult<Self> {
         let pki_dir = pki_base_dir.join(tenant_id);
 
-        let ca_cert_pem = std::fs::read_to_string(pki_dir.join("ca.crt")).map_err(|e| {
-            TenantError::Pki {
+        let ca_cert_pem =
+            std::fs::read_to_string(pki_dir.join("ca.crt")).map_err(|e| TenantError::Pki {
                 message: format!("read CA cert: {e}"),
-            }
-        })?;
+            })?;
 
-        let ca_key_pem = std::fs::read_to_string(pki_dir.join("ca.key")).map_err(|e| {
-            TenantError::Pki {
+        let ca_key_pem =
+            std::fs::read_to_string(pki_dir.join("ca.key")).map_err(|e| TenantError::Pki {
                 message: format!("read CA key: {e}"),
-            }
-        })?;
+            })?;
 
         let ca_cert_der = pem_to_der(&ca_cert_pem)?;
         let fingerprint = compute_fingerprint(&ca_cert_der);
@@ -84,10 +85,7 @@ impl TenantCa {
     }
 
     /// Issue a workload certificate signed by this tenant CA.
-    pub fn issue_workload_cert(
-        &self,
-        workload_id: &str,
-    ) -> TenantResult<(String, String)> {
+    pub fn issue_workload_cert(&self, workload_id: &str) -> TenantResult<(String, String)> {
         let ca_key = KeyPair::from_pem(&self.ca_key_pem).map_err(|e| TenantError::Pki {
             message: format!("parse CA key: {e}"),
         })?;
@@ -99,9 +97,11 @@ impl TenantCa {
             rcgen::DnType::CommonName,
             format!("IronKata Tenant CA - {}", self.tenant_id),
         );
-        let ca_cert = ca_params.self_signed(&ca_key).map_err(|e| TenantError::Pki {
-            message: format!("re-sign CA for workload issuance: {e}"),
-        })?;
+        let ca_cert = ca_params
+            .self_signed(&ca_key)
+            .map_err(|e| TenantError::Pki {
+                message: format!("re-sign CA for workload issuance: {e}"),
+            })?;
 
         let wl_key = KeyPair::generate().map_err(|e| TenantError::Pki {
             message: format!("generate workload key: {e}"),

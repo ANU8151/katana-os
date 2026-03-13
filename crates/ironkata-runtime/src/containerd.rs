@@ -5,20 +5,14 @@
 
 use std::collections::HashMap;
 
-use containerd_client::services::v1::{
-    container,
-    containers_client::ContainersClient,
-    content_client::ContentClient,
-    images_client::ImagesClient,
-    tasks_client::TasksClient,
-    Container, CreateContainerRequest, DeleteContainerRequest,
-    CreateTaskRequest, DeleteTaskRequest, StartRequest, KillRequest,
-    GetImageRequest,
-    InfoRequest as ContentInfoRequest, ReadContentRequest,
-};
 use containerd_client::services::v1::snapshots::{
-    snapshots_client::SnapshotsClient,
-    MountsRequest, PrepareSnapshotRequest, RemoveSnapshotRequest,
+    snapshots_client::SnapshotsClient, MountsRequest, PrepareSnapshotRequest, RemoveSnapshotRequest,
+};
+use containerd_client::services::v1::{
+    container, containers_client::ContainersClient, content_client::ContentClient,
+    images_client::ImagesClient, tasks_client::TasksClient, Container, CreateContainerRequest,
+    CreateTaskRequest, DeleteContainerRequest, DeleteTaskRequest, GetImageRequest,
+    InfoRequest as ContentInfoRequest, KillRequest, ReadContentRequest, StartRequest,
 };
 use containerd_client::tonic::transport::Channel;
 use containerd_client::tonic::Request;
@@ -60,7 +54,10 @@ impl ContainerdClient {
         let channel = containerd_client::connect(socket_path)
             .await
             .map_err(|e| IronKataRuntimeError::ContainerdConnect(e.to_string()))?;
-        Ok(Self { channel, namespace: namespace.to_string() })
+        Ok(Self {
+            channel,
+            namespace: namespace.to_string(),
+        })
     }
 
     fn with_ns<T>(&self, payload: T) -> Request<T> {
@@ -75,7 +72,9 @@ impl ContainerdClient {
     /// Check if image exists; if not, attempt to pull via subprocess.
     pub async fn ensure_image(&self, image_ref: &str) -> Result<()> {
         let mut client = ImagesClient::new(self.channel.clone());
-        let req = self.with_ns(GetImageRequest { name: image_ref.to_string() });
+        let req = self.with_ns(GetImageRequest {
+            name: image_ref.to_string(),
+        });
         match client.get(req).await {
             Ok(_) => {
                 info!(image = image_ref, "image present in containerd");
@@ -101,10 +100,10 @@ impl ContainerdClient {
         if !out.status.success() {
             let stderr = String::from_utf8_lossy(&out.stderr);
             let stdout = String::from_utf8_lossy(&out.stdout);
-            return Err(IronKataRuntimeError::ContainerdApi(
-                format!("image pull failed for {image_ref}: exit {:?}\nstdout: {stdout}\nstderr: {stderr}",
-                    out.status.code())
-            ));
+            return Err(IronKataRuntimeError::ContainerdApi(format!(
+                "image pull failed for {image_ref}: exit {:?}\nstdout: {stdout}\nstderr: {stderr}",
+                out.status.code()
+            )));
         }
         info!(image = image_ref, "image pulled successfully");
         Ok(())
@@ -115,7 +114,9 @@ impl ContainerdClient {
         // 1. Get image to find manifest digest.
         let mut images = ImagesClient::new(self.channel.clone());
         let image = images
-            .get(self.with_ns(GetImageRequest { name: image_ref.to_string() }))
+            .get(self.with_ns(GetImageRequest {
+                name: image_ref.to_string(),
+            }))
             .await
             .map_err(|s| IronKataRuntimeError::ContainerdApi(s.to_string()))?
             .into_inner()
@@ -138,17 +139,22 @@ impl ContainerdClient {
         //    OCI image index has "manifests" array; Docker manifest list has same structure.
         let manifest_digest = if let Some(manifests) = top_manifest["manifests"].as_array() {
             // Multi-arch index: pick linux/amd64.
-            let platform_digest = manifests.iter().find_map(|m| {
-                let os = m["platform"]["os"].as_str().unwrap_or("");
-                let arch = m["platform"]["architecture"].as_str().unwrap_or("");
-                if os == "linux" && arch == "amd64" {
-                    m["digest"].as_str().map(|s| s.to_string())
-                } else {
-                    None
-                }
-            }).ok_or_else(|| IronKataRuntimeError::ContainerdApi(
-                "no linux/amd64 manifest found in image index".into()
-            ))?;
+            let platform_digest = manifests
+                .iter()
+                .find_map(|m| {
+                    let os = m["platform"]["os"].as_str().unwrap_or("");
+                    let arch = m["platform"]["architecture"].as_str().unwrap_or("");
+                    if os == "linux" && arch == "amd64" {
+                        m["digest"].as_str().map(|s| s.to_string())
+                    } else {
+                        None
+                    }
+                })
+                .ok_or_else(|| {
+                    IronKataRuntimeError::ContainerdApi(
+                        "no linux/amd64 manifest found in image index".into(),
+                    )
+                })?;
 
             // Read the platform-specific manifest.
             let manifest_bytes = self.read_content(&platform_digest).await?;
@@ -166,7 +172,9 @@ impl ContainerdClient {
         // 4. Find config digest and read image config.
         let config_digest = manifest["config"]["digest"]
             .as_str()
-            .ok_or_else(|| IronKataRuntimeError::ContainerdApi("manifest has no config digest".into()))?
+            .ok_or_else(|| {
+                IronKataRuntimeError::ContainerdApi("manifest has no config digest".into())
+            })?
             .to_string();
 
         let config_bytes = self.read_content(&config_digest).await?;
@@ -182,7 +190,9 @@ impl ContainerdClient {
             .collect();
 
         if diff_ids.is_empty() {
-            return Err(IronKataRuntimeError::ContainerdApi("image has no layers".into()));
+            return Err(IronKataRuntimeError::ContainerdApi(
+                "image has no layers".into(),
+            ));
         }
 
         Ok(compute_chain_id(&diff_ids))
@@ -194,9 +204,13 @@ impl ContainerdClient {
 
         // First, get the size.
         let info = client
-            .info(self.with_ns(ContentInfoRequest { digest: digest.to_string() }))
+            .info(self.with_ns(ContentInfoRequest {
+                digest: digest.to_string(),
+            }))
             .await
-            .map_err(|s| IronKataRuntimeError::ContainerdApi(format!("content info {digest}: {s}")))?
+            .map_err(|s| {
+                IronKataRuntimeError::ContainerdApi(format!("content info {digest}: {s}"))
+            })?
             .into_inner()
             .info
             .ok_or_else(|| IronKataRuntimeError::ContainerdApi("no content info".into()))?;
@@ -211,7 +225,9 @@ impl ContainerdClient {
                 size,
             }))
             .await
-            .map_err(|s| IronKataRuntimeError::ContainerdApi(format!("content read {digest}: {s}")))?
+            .map_err(|s| {
+                IronKataRuntimeError::ContainerdApi(format!("content read {digest}: {s}"))
+            })?
             .into_inner();
 
         let mut buf = Vec::with_capacity(size as usize);
@@ -303,7 +319,9 @@ impl ContainerdClient {
                 container: Some(container),
             }))
             .await
-            .map_err(|s| IronKataRuntimeError::ContainerdApi(format!("create container {id}: {s}")))?;
+            .map_err(|s| {
+                IronKataRuntimeError::ContainerdApi(format!("create container {id}: {s}"))
+            })?;
 
         info!(container_id = id, "containerd container created");
         Ok(())
@@ -319,7 +337,9 @@ impl ContainerdClient {
                 ..Default::default()
             }))
             .await
-            .map_err(|s| IronKataRuntimeError::ContainerdApi(format!("create task {container_id}: {s}")))?;
+            .map_err(|s| {
+                IronKataRuntimeError::ContainerdApi(format!("create task {container_id}: {s}"))
+            })?;
 
         let pid = resp.into_inner().pid;
         info!(container_id, pid, "containerd task created");
@@ -335,7 +355,9 @@ impl ContainerdClient {
                 exec_id: String::new(),
             }))
             .await
-            .map_err(|s| IronKataRuntimeError::ContainerdApi(format!("start task {container_id}: {s}")))?;
+            .map_err(|s| {
+                IronKataRuntimeError::ContainerdApi(format!("start task {container_id}: {s}"))
+            })?;
 
         info!(container_id, "containerd task started");
         Ok(())
@@ -467,10 +489,7 @@ pub fn build_oci_spec(vm: &MicroVm, cfg: &DragonballConfig) -> Result<serde_json
     for (i, bd) in vm.block_devices.iter().enumerate() {
         // Get the major:minor numbers for the block device.
         let stat = nix_stat(&bd.path).map_err(|e| {
-            IronKataRuntimeError::BlockDeviceSetup(format!(
-                "stat {}: {e}",
-                bd.path.display()
-            ))
+            IronKataRuntimeError::BlockDeviceSetup(format!("stat {}: {e}", bd.path.display()))
         })?;
 
         let major = nix::sys::stat::major(stat.st_rdev);

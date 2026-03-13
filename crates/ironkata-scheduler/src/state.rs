@@ -74,13 +74,14 @@ impl ResourceStateStore {
         let mut usages = Vec::with_capacity(map.len());
 
         for (id, state) in map.iter() {
-            let cpu_usage_usec = cgroup::get_cpu_usage_usec(&state.cgroup_path).unwrap_or_else(|e| {
-                warn!(workload_id = %id, error = %e, "failed to read cpu usage");
-                0
-            });
+            let cpu_usage_usec =
+                cgroup::get_cpu_usage_usec(&state.cgroup_path).unwrap_or_else(|e| {
+                    warn!(workload_id = %id, error = %e, "failed to read cpu usage");
+                    0
+                });
 
-            let memory_current_bytes =
-                cgroup::get_memory_current(&state.cgroup_path).unwrap_or_else(|e| {
+            let memory_current_bytes = cgroup::get_memory_current(&state.cgroup_path)
+                .unwrap_or_else(|e| {
                     warn!(workload_id = %id, error = %e, "failed to read memory.current");
                     0
                 });

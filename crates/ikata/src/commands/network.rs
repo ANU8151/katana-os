@@ -104,7 +104,8 @@ impl Printable for WireguardStatus {
             return;
         }
 
-        let mut table = output::styled_table(&["PUBLIC KEY", "ENDPOINT", "ALLOWED IPS", "RX", "TX"]);
+        let mut table =
+            output::styled_table(&["PUBLIC KEY", "ENDPOINT", "ALLOWED IPS", "RX", "TX"]);
         for p in &self.peers {
             table.add_row(vec![
                 comfy_table::Cell::new(&p.public_key),
@@ -219,12 +220,10 @@ pub async fn handle(cmd: NetworkCmd, client: &mut IkataClient, fmt: OutputFormat
             WireguardCmd::RemovePeer { pubkey } => {
                 client
                     .network
-                    .remove_wireguard_peer(
-                        ironkata_proto::network::RemoveWireguardPeerRequest {
-                            interface: "wg0".to_string(),
-                            public_key: pubkey.clone(),
-                        },
-                    )
+                    .remove_wireguard_peer(ironkata_proto::network::RemoveWireguardPeerRequest {
+                        interface: "wg0".to_string(),
+                        public_key: pubkey.clone(),
+                    })
                     .await
                     .map_err(IkataError::from)?;
 

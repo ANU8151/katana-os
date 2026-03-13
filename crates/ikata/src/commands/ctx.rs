@@ -143,12 +143,7 @@ pub fn handle(cmd: CtxCmd, fmt: OutputFormat) -> Result<()> {
             }
 
             if config.active_context == name {
-                config.active_context = config
-                    .contexts
-                    .keys()
-                    .next()
-                    .cloned()
-                    .unwrap_or_default();
+                config.active_context = config.contexts.keys().next().cloned().unwrap_or_default();
             }
 
             config.save()?;

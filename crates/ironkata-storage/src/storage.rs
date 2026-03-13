@@ -12,8 +12,8 @@ use uuid::Uuid;
 use crate::config::StorageConfig;
 use crate::crypt::{self, KeyGuard};
 use crate::error::{Result, StorageError};
-use crate::nas::{self, NasManager};
 use crate::nas::record::NasRecord;
+use crate::nas::{self, NasManager};
 use crate::snapshot as dm_snapshot;
 use crate::tpm;
 use crate::virtiofsd::VirtiofsdHandle;
@@ -103,10 +103,7 @@ impl StorageManager {
         let volume_id = Uuid::new_v4().to_string();
         let dm_name = format!("{}{}", self.config.dm_device_prefix, &volume_id[..8]);
 
-        let backing_dir = self
-            .config
-            .tenant_data_dir
-            .join(tenant_id);
+        let backing_dir = self.config.tenant_data_dir.join(tenant_id);
         let backing_path = backing_dir.join(format!("{volume_id}.img"));
 
         // 1. Create the sparse backing file.
@@ -199,7 +196,10 @@ impl StorageManager {
         {
             let vol = store.get_volume(volume_id)?;
             if let Some(ref dm_name) = vol.dm_name {
-                if matches!(vol.state, VolumeState::Opened | VolumeState::Attached | VolumeState::Detached) {
+                if matches!(
+                    vol.state,
+                    VolumeState::Opened | VolumeState::Attached | VolumeState::Detached
+                ) {
                     // Unmount if mounted.
                     if let Some(ref mount_path) = vol.mount_path {
                         let _ = crypt::umount(mount_path);
@@ -276,12 +276,7 @@ impl StorageManager {
         // For file volumes, spawn virtiofsd.
         if vol.volume_type == VolumeType::File {
             let shared_dir = vol.backing_path.parent().unwrap_or(&vol.backing_path);
-            let handle = VirtiofsdHandle::spawn(
-                shared_dir,
-                volume_id,
-                &self.config,
-            )
-            .await?;
+            let handle = VirtiofsdHandle::spawn(shared_dir, volume_id, &self.config).await?;
 
             let mut handles = self.virtiofsd_handles.write().await;
             handles.insert(volume_id.to_string(), handle);
@@ -297,10 +292,7 @@ impl StorageManager {
 
         info!(
             volume_id,
-            workload_id,
-            mount_path,
-            read_only,
-            "volume attached"
+            workload_id, mount_path, read_only, "volume attached"
         );
 
         Ok(())
@@ -345,11 +337,7 @@ impl StorageManager {
     /// List volumes for a tenant.
     pub async fn list_volumes(&self, tenant_id: &str) -> Vec<VolumeRecord> {
         let store = self.store.read().await;
-        store
-            .list_volumes(tenant_id)
-            .into_iter()
-            .cloned()
-            .collect()
+        store.list_volumes(tenant_id).into_iter().cloned().collect()
     }
 
     /// Get stats for a single volume.
@@ -362,11 +350,7 @@ impl StorageManager {
     // ── Snapshots ────────────────────────────────────────────────────────
 
     /// Create a snapshot of a volume.
-    pub async fn create_snapshot(
-        &self,
-        volume_id: &str,
-        name: &str,
-    ) -> Result<String> {
+    pub async fn create_snapshot(&self, volume_id: &str, name: &str) -> Result<String> {
         let volume_id = {
             let store = self.store.read().await;
             store.resolve_volume_id(volume_id)?
@@ -377,13 +361,14 @@ impl StorageManager {
             let store = self.store.read().await;
             let vol = store.get_volume(volume_id)?;
 
-            let dm = vol.dm_name.clone().ok_or_else(|| {
-                StorageError::InvalidState {
+            let dm = vol
+                .dm_name
+                .clone()
+                .ok_or_else(|| StorageError::InvalidState {
                     volume_id: volume_id.to_string(),
                     current_state: vol.state.to_string(),
                     action: "snapshot (no dm device)".to_string(),
-                }
-            })?;
+                })?;
 
             let cow = vol
                 .backing_path
@@ -435,13 +420,14 @@ impl StorageManager {
             let snap = store.get_snapshot(snapshot_id)?;
             let vol = store.get_volume(&snap.volume_id)?;
 
-            let origin = vol.dm_name.clone().ok_or_else(|| {
-                StorageError::InvalidState {
+            let origin = vol
+                .dm_name
+                .clone()
+                .ok_or_else(|| StorageError::InvalidState {
                     volume_id: snap.volume_id.clone(),
                     current_state: vol.state.to_string(),
                     action: "restore snapshot (no dm device)".to_string(),
-                }
-            })?;
+                })?;
 
             (origin, snap.cow_device.clone(), vol.id.clone())
         };
@@ -453,11 +439,7 @@ impl StorageManager {
         let mut store = self.store.write().await;
         store.remove_snapshot(snapshot_id)?;
 
-        info!(
-            snapshot_id,
-            new_name = new_volume_name,
-            "snapshot restored"
-        );
+        info!(snapshot_id, new_name = new_volume_name, "snapshot restored");
 
         Ok(origin_volume_id)
     }

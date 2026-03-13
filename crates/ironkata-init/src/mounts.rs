@@ -232,7 +232,9 @@ fn detect_state_device() -> Option<String> {
 ///
 /// Checks the magic bytes at offset 1080 (superblock base 1024 + magic offset 56).
 fn is_ext4(device: &str) -> bool {
-    let Ok(mut f) = fs::File::open(device) else { return false };
+    let Ok(mut f) = fs::File::open(device) else {
+        return false;
+    };
     if f.seek(SeekFrom::Start(1080)).is_err() {
         return false;
     }

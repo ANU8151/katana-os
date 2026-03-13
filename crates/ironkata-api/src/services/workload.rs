@@ -35,7 +35,13 @@ impl WorkloadServiceImpl {
         policy_store: Arc<PolicyStore>,
         dev_mode: bool,
     ) -> Self {
-        Self { runtime, tenants, storage, policy_store, dev_mode }
+        Self {
+            runtime,
+            tenants,
+            storage,
+            policy_store,
+            dev_mode,
+        }
     }
 }
 
@@ -171,7 +177,11 @@ impl WorkloadService for WorkloadServiceImpl {
         req: Request<ListWorkloadsRequest>,
     ) -> Result<Response<ListWorkloadsResponse>, Status> {
         let r = req.into_inner();
-        let tenant_filter = if r.tenant.is_empty() { None } else { Some(r.tenant.as_str()) };
+        let tenant_filter = if r.tenant.is_empty() {
+            None
+        } else {
+            Some(r.tenant.as_str())
+        };
 
         let summaries = self.runtime.list_workloads(tenant_filter).await;
         let workloads = summaries.into_iter().map(summary_to_info).collect();
@@ -201,7 +211,11 @@ impl WorkloadService for WorkloadServiceImpl {
     ) -> Result<Response<Self::GetWorkloadStatsStream>, Status> {
         let r = req.into_inner();
         let workload_id = r.workload_id.clone();
-        let interval_ms = if r.interval_ms > 0 { r.interval_ms } else { 1000 };
+        let interval_ms = if r.interval_ms > 0 {
+            r.interval_ms
+        } else {
+            1000
+        };
 
         let s = stream! {
             loop {

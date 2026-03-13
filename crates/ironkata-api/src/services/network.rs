@@ -58,10 +58,7 @@ async fn read_interfaces() -> Vec<NetworkInterface> {
         };
 
         let mac = read_sysfs(&name, "address").await;
-        let mtu: u32 = read_sysfs(&name, "mtu")
-            .await
-            .parse()
-            .unwrap_or(0);
+        let mtu: u32 = read_sysfs(&name, "mtu").await.parse().unwrap_or(0);
         let flags: u32 = read_sysfs(&name, "flags")
             .await
             .trim_start_matches("0x")

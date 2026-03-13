@@ -29,8 +29,12 @@ pub fn generate_node_pki(hostname: &str) -> anyhow::Result<NodePki> {
     let mut ca_params = CertificateParams::default();
     ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
     ca_params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
-    ca_params.distinguished_name.push(DnType::CommonName, "IronKata Node CA");
-    ca_params.distinguished_name.push(DnType::OrganizationName, "IronKata");
+    ca_params
+        .distinguished_name
+        .push(DnType::CommonName, "IronKata Node CA");
+    ca_params
+        .distinguished_name
+        .push(DnType::OrganizationName, "IronKata");
     ca_params.not_before = now;
     ca_params.not_after = now + Duration::days(3650);
 
@@ -43,7 +47,10 @@ pub fn generate_node_pki(hostname: &str) -> anyhow::Result<NodePki> {
     let (server_cert_pem, server_key_pem) = signed_server_cert(
         "ironkata-api",
         &[hostname, "localhost"],
-        &[IpAddr::V4(Ipv4Addr::LOCALHOST), IpAddr::V6(Ipv6Addr::LOCALHOST)],
+        &[
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            IpAddr::V6(Ipv6Addr::LOCALHOST),
+        ],
         now,
         &ca_cert,
         &ca_key,
@@ -54,7 +61,10 @@ pub fn generate_node_pki(hostname: &str) -> anyhow::Result<NodePki> {
     let (gateway_cert_pem, gateway_key_pem) = signed_server_cert(
         "ironkata-gateway",
         &["localhost"],
-        &[IpAddr::V4(Ipv4Addr::LOCALHOST), IpAddr::V6(Ipv6Addr::LOCALHOST)],
+        &[
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            IpAddr::V6(Ipv6Addr::LOCALHOST),
+        ],
         now,
         &ca_cert,
         &ca_key,

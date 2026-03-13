@@ -93,10 +93,7 @@ pub async fn run_proxy(
                 async move { handle_request(req, &router, &tenant).await }
             });
 
-            if let Err(e) = http1::Builder::new()
-                .serve_connection(io, service)
-                .await
-            {
+            if let Err(e) = http1::Builder::new().serve_connection(io, service).await {
                 if !e.is_incomplete_message() {
                     warn!(%peer_addr, tenant = %tenant, error = %e, "HTTP connection error");
                 }
@@ -161,14 +158,25 @@ async fn forward_to_upstream(
     Box<dyn std::error::Error + Send + Sync>,
 > {
     // Build upstream URI.
-    let path = original_req.uri().path_and_query().map(|pq| {
-        if let Some(ref prefix) = route.strip_prefix {
-            let stripped = pq.as_str().strip_prefix(prefix.as_str()).unwrap_or(pq.as_str());
-            if stripped.is_empty() { "/" } else { stripped }
-        } else {
-            pq.as_str()
-        }
-    }).unwrap_or("/");
+    let path = original_req
+        .uri()
+        .path_and_query()
+        .map(|pq| {
+            if let Some(ref prefix) = route.strip_prefix {
+                let stripped = pq
+                    .as_str()
+                    .strip_prefix(prefix.as_str())
+                    .unwrap_or(pq.as_str());
+                if stripped.is_empty() {
+                    "/"
+                } else {
+                    stripped
+                }
+            } else {
+                pq.as_str()
+            }
+        })
+        .unwrap_or("/");
 
     let upstream_uri = format!("http://{}{}", route.upstream, path);
 

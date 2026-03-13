@@ -76,8 +76,19 @@ impl Printable for NodeResourceInfo {
             0.0
         };
 
-        println!("CPU:     {}", ascii_bar(cpu_pct as f64, self.used_cpu as f64, self.total_cpu as f64, "vCPU"));
-        println!("RAM:     {}", ascii_bar(ram_pct, self.used_ram_gib, self.total_ram_gib, "GiB"));
+        println!(
+            "CPU:     {}",
+            ascii_bar(
+                cpu_pct as f64,
+                self.used_cpu as f64,
+                self.total_cpu as f64,
+                "vCPU"
+            )
+        );
+        println!(
+            "RAM:     {}",
+            ascii_bar(ram_pct, self.used_ram_gib, self.total_ram_gib, "GiB")
+        );
         println!("Tenants: {}", self.tenant_count);
         println!(
             "Reserved: {:.1} vCPU, {:.1} GiB RAM (system)",
@@ -111,7 +122,15 @@ impl Printable for TenantQuotaInfo {
         };
 
         println!("Tenant: {}", self.tenant_id);
-        println!("CPU:     {}", ascii_bar(cpu_pct as f64, self.used_vcpus as f64, self.max_vcpus as f64, "vCPU"));
+        println!(
+            "CPU:     {}",
+            ascii_bar(
+                cpu_pct as f64,
+                self.used_vcpus as f64,
+                self.max_vcpus as f64,
+                "vCPU"
+            )
+        );
         println!(
             "RAM:     {}",
             ascii_bar(
@@ -160,11 +179,7 @@ impl Printable for WorkloadUsageInfo {
     }
 }
 
-pub async fn handle(
-    cmd: ResourcesCmd,
-    client: &mut IkataClient,
-    fmt: OutputFormat,
-) -> Result<()> {
+pub async fn handle(cmd: ResourcesCmd, client: &mut IkataClient, fmt: OutputFormat) -> Result<()> {
     match cmd {
         ResourcesCmd::Node => {
             let resp = client
@@ -190,9 +205,7 @@ pub async fn handle(
         ResourcesCmd::Tenant { name } => {
             let resp = client
                 .resource
-                .get_tenant_quota(ironkata_proto::resource::TenantQuotaRequest {
-                    tenant_id: name,
-                })
+                .get_tenant_quota(ironkata_proto::resource::TenantQuotaRequest { tenant_id: name })
                 .await
                 .map_err(IkataError::from)?
                 .into_inner();

@@ -96,9 +96,7 @@ impl ResourceScheduler {
 
         // 3. Apply cgroup settings based on tier.
         let assigned_cpus = match req.tier {
-            WorkloadTier::Guaranteed => {
-                self.apply_guaranteed(&workload_cg, &req).await?
-            }
+            WorkloadTier::Guaranteed => self.apply_guaranteed(&workload_cg, &req).await?,
             WorkloadTier::Burstable => {
                 self.apply_burstable(&workload_cg, &req).await?;
                 None
@@ -194,12 +192,7 @@ impl ResourceScheduler {
     }
 
     /// Set a tenant's resource quota.
-    pub async fn set_tenant_quota(
-        &self,
-        tenant: &str,
-        cpu: f64,
-        ram_gib: f64,
-    ) -> Result<()> {
+    pub async fn set_tenant_quota(&self, tenant: &str, cpu: f64, ram_gib: f64) -> Result<()> {
         self.admission.set_tenant_quota(tenant, cpu, ram_gib).await
     }
 
@@ -211,12 +204,9 @@ impl ResourceScheduler {
             .await
             .ok_or_else(|| SchedulerError::WorkloadNotFound(workload_id.to_string()))?;
 
-        let cpu_usage_usec =
-            cgroup::get_cpu_usage_usec(&state.cgroup_path).unwrap_or(0);
-        let memory_current_bytes =
-            cgroup::get_memory_current(&state.cgroup_path).unwrap_or(0);
-        let memory_peak_bytes =
-            cgroup::get_memory_peak(&state.cgroup_path).unwrap_or(0);
+        let cpu_usage_usec = cgroup::get_cpu_usage_usec(&state.cgroup_path).unwrap_or(0);
+        let memory_current_bytes = cgroup::get_memory_current(&state.cgroup_path).unwrap_or(0);
+        let memory_peak_bytes = cgroup::get_memory_peak(&state.cgroup_path).unwrap_or(0);
 
         Ok(WorkloadUsage {
             workload_id: workload_id.to_string(),
@@ -300,11 +290,7 @@ impl ResourceScheduler {
         Ok(None)
     }
 
-    async fn apply_burstable(
-        &self,
-        cg: &CgroupPath,
-        req: &AdmissionRequest,
-    ) -> Result<()> {
+    async fn apply_burstable(&self, cg: &CgroupPath, req: &AdmissionRequest) -> Result<()> {
         // cpu.weight = 100
         cgroup::set_cpu_weight(cg, 100)?;
 
@@ -330,11 +316,7 @@ impl ResourceScheduler {
         Ok(())
     }
 
-    async fn apply_besteffort(
-        &self,
-        cg: &CgroupPath,
-        req: &AdmissionRequest,
-    ) -> Result<()> {
+    async fn apply_besteffort(&self, cg: &CgroupPath, req: &AdmissionRequest) -> Result<()> {
         // cpu.weight = 10
         cgroup::set_cpu_weight(cg, 10)?;
 

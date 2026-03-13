@@ -33,10 +33,19 @@ pub struct ServiceEntry {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ServiceState {
     Pending,
-    Running { pid: u32 },
-    Restarting { attempt: u32, next_restart_at: DateTime<Utc> },
-    Stopped { exit_code: Option<i32> },
-    Failed { reason: String },
+    Running {
+        pid: u32,
+    },
+    Restarting {
+        attempt: u32,
+        next_restart_at: DateTime<Utc>,
+    },
+    Stopped {
+        exit_code: Option<i32>,
+    },
+    Failed {
+        reason: String,
+    },
 }
 
 impl std::fmt::Display for ServiceState {
@@ -132,7 +141,11 @@ impl ServiceManager {
     /// `reaper_rx` is the notification channel from the SIGCHLD handler.
     pub fn new(reaper_rx: reaper::Receiver) -> Self {
         let (event_tx, _event_rx) = broadcast::channel::<ServiceEvent>(256);
-        let services = SERVICE_TABLE.iter().cloned().map(ManagedService::new).collect();
+        let services = SERVICE_TABLE
+            .iter()
+            .cloned()
+            .map(ManagedService::new)
+            .collect();
 
         Self {
             services,
@@ -170,7 +183,10 @@ impl ServiceManager {
             self.spawn_service(i).await;
         }
 
-        info!(count = self.services.len(), "initial launch complete, entering supervision loop");
+        info!(
+            count = self.services.len(),
+            "initial launch complete, entering supervision loop"
+        );
         self.supervision_loop().await;
 
         Ok(())
@@ -256,11 +272,7 @@ impl ServiceManager {
                 self.services[idx].state = ServiceState::Failed {
                     reason: reason.clone(),
                 };
-                self.emit_event(
-                    name,
-                    old,
-                    ServiceState::Failed { reason },
-                );
+                self.emit_event(name, old, ServiceState::Failed { reason });
             }
         }
     }
@@ -326,16 +338,15 @@ impl ServiceManager {
 
                     let should_restart = match svc.entry.restart_policy {
                         RestartPolicy::Always => !self.stop_requested,
-                        RestartPolicy::OnFailure => {
-                            code != Some(0) && !self.stop_requested
-                        }
+                        RestartPolicy::OnFailure => code != Some(0) && !self.stop_requested,
                         RestartPolicy::Never => false,
                     };
 
                     if should_restart {
                         svc.restart_attempt += 1;
                         let delay = backoff_duration(svc.restart_attempt);
-                        let next = Utc::now() + chrono::Duration::from_std(delay).unwrap_or_default();
+                        let next =
+                            Utc::now() + chrono::Duration::from_std(delay).unwrap_or_default();
                         svc.state = ServiceState::Restarting {
                             attempt: svc.restart_attempt,
                             next_restart_at: next,

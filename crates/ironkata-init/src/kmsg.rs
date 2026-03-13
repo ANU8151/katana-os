@@ -29,10 +29,7 @@ pub struct KmsgLayer {
 impl KmsgLayer {
     /// Open /dev/kmsg for writing. Falls back to stderr if /dev/kmsg is unavailable.
     pub fn new() -> Self {
-        let writer: Box<dyn Write + Send> = match OpenOptions::new()
-            .write(true)
-            .open("/dev/kmsg")
-        {
+        let writer: Box<dyn Write + Send> = match OpenOptions::new().write(true).open("/dev/kmsg") {
             Ok(f) => Box::new(f),
             Err(_) => Box::new(std::io::stderr()),
         };

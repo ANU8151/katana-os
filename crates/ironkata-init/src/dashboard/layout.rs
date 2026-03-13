@@ -20,11 +20,11 @@ impl DashboardLayout {
         let main_chunks = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
-                Constraint::Length(1),  // top bar
-                Constraint::Length(9),  // info panels (3 columns)
-                Constraint::Length(3),  // resource gauges
+                Constraint::Length(1), // top bar
+                Constraint::Length(9), // info panels (3 columns)
+                Constraint::Length(3), // resource gauges
                 Constraint::Min(6),    // bottom panels (tenants + logs)
-                Constraint::Length(1),  // footer
+                Constraint::Length(1), // footer
             ])
             .split(area);
 

@@ -45,41 +45,53 @@ pub async fn iscsi_discover(portal: &str) -> Result<Vec<String>> {
 /// never in command-line arguments.
 ///
 /// Returns the block device path after waiting for it to appear.
-pub async fn iscsi_login(
-    cfg: &IscsiConfig,
-    creds: Option<&NasCredentials>,
-) -> Result<PathBuf> {
+pub async fn iscsi_login(cfg: &IscsiConfig, creds: Option<&NasCredentials>) -> Result<PathBuf> {
     // Configure CHAP auth if credentials provided.
     if let Some(creds) = creds {
         // Set CHAP auth mode.
         run_iscsiadm(&[
-            "-m", "node",
-            "-T", &cfg.iqn,
-            "-p", &cfg.portal,
+            "-m",
+            "node",
+            "-T",
+            &cfg.iqn,
+            "-p",
+            &cfg.portal,
             "--op=update",
-            "-n", "node.session.auth.authmethod",
-            "-v", "CHAP",
+            "-n",
+            "node.session.auth.authmethod",
+            "-v",
+            "CHAP",
         ])?;
 
         // Set CHAP username.
         run_iscsiadm(&[
-            "-m", "node",
-            "-T", &cfg.iqn,
-            "-p", &cfg.portal,
+            "-m",
+            "node",
+            "-T",
+            &cfg.iqn,
+            "-p",
+            &cfg.portal,
             "--op=update",
-            "-n", "node.session.auth.username",
-            "-v", &creds.username,
+            "-n",
+            "node.session.auth.username",
+            "-v",
+            &creds.username,
         ])?;
 
         // Write CHAP password via stdin pipe — never in args.
         let mut child = Command::new("iscsiadm")
             .args([
-                "-m", "node",
-                "-T", &cfg.iqn,
-                "-p", &cfg.portal,
+                "-m",
+                "node",
+                "-T",
+                &cfg.iqn,
+                "-p",
+                &cfg.portal,
                 "--op=update",
-                "-n", "node.session.auth.password",
-                "-v", "-",
+                "-n",
+                "node.session.auth.password",
+                "-v",
+                "-",
             ])
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
@@ -107,12 +119,7 @@ pub async fn iscsi_login(
     }
 
     // Login to the target.
-    run_iscsiadm(&[
-        "-m", "node",
-        "-T", &cfg.iqn,
-        "-p", &cfg.portal,
-        "--login",
-    ])?;
+    run_iscsiadm(&["-m", "node", "-T", &cfg.iqn, "-p", &cfg.portal, "--login"])?;
 
     info!(
         iqn = %cfg.iqn,
@@ -127,12 +134,7 @@ pub async fn iscsi_login(
 
 /// Logout from an iSCSI target.
 pub async fn iscsi_logout(cfg: &IscsiConfig) -> Result<()> {
-    run_iscsiadm(&[
-        "-m", "node",
-        "-T", &cfg.iqn,
-        "-p", &cfg.portal,
-        "--logout",
-    ])?;
+    run_iscsiadm(&["-m", "node", "-T", &cfg.iqn, "-p", &cfg.portal, "--logout"])?;
 
     info!(
         iqn = %cfg.iqn,
@@ -174,8 +176,7 @@ pub fn find_iscsi_device(iqn: &str, lun: u32) -> Option<PathBuf> {
 
 /// Wait for an iSCSI block device to appear (up to `timeout_secs` seconds).
 fn wait_for_iscsi_device(iqn: &str, lun: u32, timeout_secs: u64) -> Result<PathBuf> {
-    let deadline = std::time::Instant::now()
-        + std::time::Duration::from_secs(timeout_secs);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
 
     while std::time::Instant::now() < deadline {
         if let Some(device) = find_iscsi_device(iqn, lun) {
@@ -214,9 +215,7 @@ pub fn ensure_initiator_name() -> Result<String> {
         for line in content.lines() {
             let line = line.trim();
             if line.starts_with("InitiatorName=") {
-                return Ok(line
-                    .trim_start_matches("InitiatorName=")
-                    .to_string());
+                return Ok(line.trim_start_matches("InitiatorName=").to_string());
             }
         }
     }

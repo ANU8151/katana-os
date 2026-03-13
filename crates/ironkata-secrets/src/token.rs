@@ -50,9 +50,8 @@ impl TokenSigner {
     pub fn load(key_path: &Path, _cfg: &SecretsConfig) -> Result<Self> {
         if key_path.exists() {
             // Load existing key.
-            let mut key_bytes = std::fs::read(key_path).map_err(|e| {
-                SecretsError::TokenInvalid(format!("read signing key: {e}"))
-            })?;
+            let mut key_bytes = std::fs::read(key_path)
+                .map_err(|e| SecretsError::TokenInvalid(format!("read signing key: {e}")))?;
 
             let signing_key = if key_bytes.len() == 32 {
                 let mut arr = [0u8; 32];
@@ -124,9 +123,8 @@ impl TokenSigner {
             pcr_fp: hex::encode(pcr_fingerprint),
         };
 
-        let claims_json = serde_json::to_string(&claims).map_err(|e| {
-            SecretsError::TokenInvalid(format!("serialize claims: {e}"))
-        })?;
+        let claims_json = serde_json::to_string(&claims)
+            .map_err(|e| SecretsError::TokenInvalid(format!("serialize claims: {e}")))?;
 
         let signature = self.signing_key.sign(claims_json.as_bytes());
 
@@ -160,9 +158,8 @@ impl TokenSigner {
             pcr_fp: hex::encode(token.pcr_fingerprint),
         };
 
-        let claims_json = serde_json::to_string(&claims).map_err(|e| {
-            SecretsError::TokenInvalid(format!("serialize claims: {e}"))
-        })?;
+        let claims_json = serde_json::to_string(&claims)
+            .map_err(|e| SecretsError::TokenInvalid(format!("serialize claims: {e}")))?;
 
         let sig_bytes: [u8; 64] = token
             .signature
@@ -214,9 +211,9 @@ impl TokenCache {
         drop(revoked);
 
         let tokens = self.valid_tokens.read().await;
-        let token = tokens.get(token_id).ok_or_else(|| {
-            SecretsError::TokenInvalid(format!("token '{token_id}' not found"))
-        })?;
+        let token = tokens
+            .get(token_id)
+            .ok_or_else(|| SecretsError::TokenInvalid(format!("token '{token_id}' not found")))?;
 
         // Verify expiration and signature.
         self.token_signer.verify(token)?;
@@ -248,11 +245,7 @@ impl TokenCache {
     }
 
     /// Find a token matching tenant+workload (for status queries).
-    pub async fn find_by_workload(
-        &self,
-        tenant: &str,
-        workload: &str,
-    ) -> Option<AttestationToken> {
+    pub async fn find_by_workload(&self, tenant: &str, workload: &str) -> Option<AttestationToken> {
         let tokens = self.valid_tokens.read().await;
         tokens
             .values()

@@ -58,9 +58,8 @@ pub async fn mount_smb(
 
     // Write credentials to a temp file with mode 0o400.
     let tmp_dir = PathBuf::from(format!("/tmp/{}", Uuid::new_v4()));
-    std::fs::create_dir_all(&tmp_dir).map_err(|e| {
-        StorageError::SmbFailed(format!("create temp dir: {e}"))
-    })?;
+    std::fs::create_dir_all(&tmp_dir)
+        .map_err(|e| StorageError::SmbFailed(format!("create temp dir: {e}")))?;
 
     let cred_file = tmp_dir.join("smb_creds");
     let domain_str = cfg.domain.as_deref().unwrap_or("");
@@ -69,9 +68,8 @@ pub async fn mount_smb(
         creds.username, creds.password, domain_str
     );
 
-    std::fs::write(&cred_file, cred_content.as_bytes()).map_err(|e| {
-        StorageError::SmbFailed(format!("write credentials file: {e}"))
-    })?;
+    std::fs::write(&cred_file, cred_content.as_bytes())
+        .map_err(|e| StorageError::SmbFailed(format!("write credentials file: {e}")))?;
 
     #[cfg(unix)]
     {
@@ -86,10 +84,7 @@ pub async fn mount_smb(
     let source = format!("//{}/{}", cfg.server, cfg.share);
 
     // Mount options.
-    let options = format!(
-        "credentials={},vers=3.0,uid=0,gid=0",
-        cred_file.display()
-    );
+    let options = format!("credentials={},vers=3.0,uid=0,gid=0", cred_file.display());
 
     mount(
         Some(source.as_str()),
@@ -99,10 +94,7 @@ pub async fn mount_smb(
         Some(options.as_str()),
     )
     .map_err(|e| {
-        StorageError::SmbFailed(format!(
-            "mount {source} -> {}: {e}",
-            mount_point.display()
-        ))
+        StorageError::SmbFailed(format!("mount {source} -> {}: {e}", mount_point.display()))
     })?;
 
     // Credential file is shredded when _guard drops here.
@@ -136,12 +128,8 @@ pub async fn share_smb_into_vm(
     workload_id: &str,
     storage_cfg: &StorageConfig,
 ) -> Result<VirtiofsdHandle> {
-    let handle = VirtiofsdHandle::spawn(
-        mount_point,
-        &format!("nas-smb-{workload_id}"),
-        storage_cfg,
-    )
-    .await?;
+    let handle =
+        VirtiofsdHandle::spawn(mount_point, &format!("nas-smb-{workload_id}"), storage_cfg).await?;
 
     info!(
         socket = %handle.socket_path.display(),

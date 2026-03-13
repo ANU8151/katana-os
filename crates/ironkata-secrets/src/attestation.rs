@@ -130,12 +130,10 @@ impl AttestationVerifier {
         let mut limiter = self.rate_limiter.lock().await;
         let now = Instant::now();
 
-        let entry = limiter
-            .entry(workload_id.to_string())
-            .or_insert(RateLimit {
-                attempts: 0,
-                window_start: now,
-            });
+        let entry = limiter.entry(workload_id.to_string()).or_insert(RateLimit {
+            attempts: 0,
+            window_start: now,
+        });
 
         // Reset window if more than 60 seconds elapsed.
         if now.duration_since(entry.window_start).as_secs() >= 60 {

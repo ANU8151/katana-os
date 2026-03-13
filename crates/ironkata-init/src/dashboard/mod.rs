@@ -76,12 +76,7 @@ pub async fn run(
 
             panels::top_bar::render(frame, layout.top_bar, &info_data);
 
-            panels::info_panels::render_left(
-                frame,
-                layout.left_panel,
-                &info_data,
-                &services,
-            );
+            panels::info_panels::render_left(frame, layout.left_panel, &info_data, &services);
             panels::info_panels::render_middle(frame, layout.middle_panel, &services);
             panels::info_panels::render_right(frame, layout.right_panel, &info_data);
 

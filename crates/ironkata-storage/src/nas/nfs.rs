@@ -14,11 +14,7 @@ use super::record::NfsConfig;
 /// Mount an NFS v4.1 share on the host.
 ///
 /// Uses `nix::mount::mount()` directly — no `Command::new("mount")`.
-pub async fn mount_nfs(
-    cfg: &NfsConfig,
-    tenant: &str,
-    mount_point: &Path,
-) -> Result<()> {
+pub async fn mount_nfs(cfg: &NfsConfig, tenant: &str, mount_point: &Path) -> Result<()> {
     // Ensure mount point directory exists.
     std::fs::create_dir_all(mount_point)?;
 
@@ -50,10 +46,7 @@ pub async fn mount_nfs(
         Some(options.as_str()),
     )
     .map_err(|e| {
-        StorageError::NfsFailed(format!(
-            "mount {source} -> {}: {e}",
-            mount_point.display()
-        ))
+        StorageError::NfsFailed(format!("mount {source} -> {}: {e}", mount_point.display()))
     })?;
 
     // Verify mount succeeded via statfs.
@@ -97,12 +90,8 @@ pub async fn share_nfs_into_vm(
     workload_id: &str,
     storage_cfg: &StorageConfig,
 ) -> Result<VirtiofsdHandle> {
-    let handle = VirtiofsdHandle::spawn(
-        mount_point,
-        &format!("nas-nfs-{workload_id}"),
-        storage_cfg,
-    )
-    .await?;
+    let handle =
+        VirtiofsdHandle::spawn(mount_point, &format!("nas-nfs-{workload_id}"), storage_cfg).await?;
 
     info!(
         socket = %handle.socket_path.display(),

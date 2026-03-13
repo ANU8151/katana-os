@@ -41,7 +41,10 @@ pub fn render_ram(frame: &mut Frame, area: Rect, info: &SystemInfoData) {
         0.0
     };
     let color = gauge_color(pct);
-    let label = format!("RAM {:.1}% ({:.1}/{:.1} GiB)", pct, info.used_ram_gib, info.total_ram_gib);
+    let label = format!(
+        "RAM {:.1}% ({:.1}/{:.1} GiB)",
+        pct, info.used_ram_gib, info.total_ram_gib
+    );
 
     let gauge = Gauge::default()
         .block(

@@ -36,9 +36,7 @@ pub fn create_snapshot(
     // 4. Create the snapshot via dmsetup.
     // Table: 0 <size> snapshot <origin> <cow> P 8
     // P = persistent, 8 = chunk size in sectors.
-    let table = format!(
-        "0 {sectors} snapshot /dev/mapper/{origin_dm_name} {loop_dev} P 8"
-    );
+    let table = format!("0 {sectors} snapshot /dev/mapper/{origin_dm_name} {loop_dev} P 8");
 
     let output = Command::new("dmsetup")
         .arg("create")
@@ -89,10 +87,7 @@ pub fn delete_snapshot(snapshot_dm_name: &str) -> Result<()> {
 /// Merge a snapshot back into the origin (restore).
 ///
 /// This suspends the origin, loads a snapshot-merge target, and resumes.
-pub fn merge_snapshot(
-    origin_dm_name: &str,
-    snapshot_dm_name: &str,
-) -> Result<()> {
+pub fn merge_snapshot(origin_dm_name: &str, snapshot_dm_name: &str) -> Result<()> {
     // 1. Suspend the origin.
     run_dmsetup(&["suspend", origin_dm_name])?;
 
@@ -147,9 +142,7 @@ fn setup_loop_device(file: &Path) -> Result<String> {
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(StorageError::DmSnapshotFailed(format!(
-            "losetup: {stderr}"
-        )));
+        return Err(StorageError::DmSnapshotFailed(format!("losetup: {stderr}")));
     }
 
     let dev = String::from_utf8_lossy(&output.stdout).trim().to_string();

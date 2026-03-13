@@ -24,17 +24,15 @@ pub struct TenantPanel {
 impl TenantPanel {
     pub fn new() -> Self {
         // Stub tenants for visual testing — real data comes in Part 5.
-        let rows = vec![
-            TenantRow {
-                name: "default".into(),
-                vms: 0,
-                network: "10.0.0.0/24".into(),
-                cpu_pct: 0.0,
-                ram_gib: 0.0,
-                storage_gib: 0.0,
-                healthy: true,
-            },
-        ];
+        let rows = vec![TenantRow {
+            name: "default".into(),
+            vms: 0,
+            network: "10.0.0.0/24".into(),
+            cpu_pct: 0.0,
+            ram_gib: 0.0,
+            storage_gib: 0.0,
+            healthy: true,
+        }];
 
         Self {
             rows,
@@ -47,7 +45,11 @@ impl TenantPanel {
         if len == 0 {
             return;
         }
-        let i = self.table_state.selected().map(|s| (s + 1) % len).unwrap_or(0);
+        let i = self
+            .table_state
+            .selected()
+            .map(|s| (s + 1) % len)
+            .unwrap_or(0);
         self.table_state.select(Some(i));
     }
 

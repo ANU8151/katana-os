@@ -28,7 +28,10 @@ pub fn render(frame: &mut Frame, area: Rect, active_panel: &ActivePanel) {
         Span::styled(" switch panel  ", desc_style),
         Span::styled(" ↑↓ ", key_style),
         Span::styled(" scroll  ", desc_style),
-        Span::styled(format!(" {panel_name} "), Style::default().fg(Color::Yellow)),
+        Span::styled(
+            format!(" {panel_name} "),
+            Style::default().fg(Color::Yellow),
+        ),
         Span::raw("  "),
         Span::styled(clock, clock_style),
     ]);

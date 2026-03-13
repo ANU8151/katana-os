@@ -6,9 +6,7 @@ use tonic::{Request, Response, Status};
 use ironkata_proto::gateway::gateway_service_server::GatewayService;
 use ironkata_proto::gateway::*;
 
-use ironkata_gateway::rules::{
-    Action, Direction, GatewayRule as InternalRule, RuleEngine,
-};
+use ironkata_gateway::rules::{Action, Direction, GatewayRule as InternalRule, RuleEngine};
 
 pub struct GatewayServiceImpl {
     rule_engine: Arc<RuleEngine>,
@@ -42,9 +40,7 @@ impl GatewayService for GatewayServiceImpl {
 
         let proto_rules: Vec<GatewayRule> = rules.into_iter().map(to_proto_rule).collect();
 
-        Ok(Response::new(ListRulesResponse {
-            rules: proto_rules,
-        }))
+        Ok(Response::new(ListRulesResponse { rules: proto_rules }))
     }
 
     async fn add_rule(
@@ -52,7 +48,9 @@ impl GatewayService for GatewayServiceImpl {
         req: Request<AddRuleRequest>,
     ) -> Result<Response<AddRuleResponse>, Status> {
         let r = req.into_inner();
-        let proto_rule = r.rule.ok_or_else(|| Status::invalid_argument("rule required"))?;
+        let proto_rule = r
+            .rule
+            .ok_or_else(|| Status::invalid_argument("rule required"))?;
 
         let internal_rule = from_proto_rule(proto_rule);
 
@@ -113,7 +111,11 @@ impl GatewayService for GatewayServiceImpl {
         let uptime = self.started_at.elapsed().as_secs();
 
         let (packets, bytes, drops) = match self.rule_engine.get_stats().await {
-            Some(stats) => (stats.packets_passed, stats.bytes_passed, stats.packets_dropped),
+            Some(stats) => (
+                stats.packets_passed,
+                stats.bytes_passed,
+                stats.packets_dropped,
+            ),
             None => (0, 0, 0),
         };
 

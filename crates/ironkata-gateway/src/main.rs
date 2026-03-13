@@ -28,11 +28,10 @@ async fn main() -> anyhow::Result<()> {
     info!("ironkata-gateway starting");
 
     // ── Load config ──────────────────────────────────────────────────
-    let cfg = GatewayConfig::load("/etc/ironkata/gateway.yaml")
-        .unwrap_or_else(|_| {
-            info!("using default gateway configuration");
-            GatewayConfig::default()
-        });
+    let cfg = GatewayConfig::load("/etc/ironkata/gateway.yaml").unwrap_or_else(|_| {
+        info!("using default gateway configuration");
+        GatewayConfig::default()
+    });
 
     info!(
         iface = %cfg.uplink_interface,
@@ -56,17 +55,14 @@ async fn main() -> anyhow::Result<()> {
     };
 
     // ── Build TLS config ─────────────────────────────────────────────
-    let tls_cfg = match tls::build_server_config(
-        &cfg.tls_cert_path,
-        &cfg.tls_key_path,
-        &cfg.ca_cert_path,
-    ) {
-        Ok(c) => Some(c),
-        Err(e) => {
-            warn!(error = %e, "TLS config not available — proxy disabled");
-            None
-        }
-    };
+    let tls_cfg =
+        match tls::build_server_config(&cfg.tls_cert_path, &cfg.tls_key_path, &cfg.ca_cert_path) {
+            Ok(c) => Some(c),
+            Err(e) => {
+                warn!(error = %e, "TLS config not available — proxy disabled");
+                None
+            }
+        };
 
     // ── Create router ────────────────────────────────────────────────
     let router = Arc::new(TenantRouter::new());

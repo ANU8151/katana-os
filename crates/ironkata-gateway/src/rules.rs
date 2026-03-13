@@ -97,10 +97,7 @@ impl RuleEngine {
                         if let Ok(dst_ip) = dst_cidr.parse::<Ipv4Addr>() {
                             let entry = DnatEntry {
                                 orig_dst_ip: u32::from(dst_ip),
-                                orig_dst_port: rule
-                                    .port_range
-                                    .map(|(start, _)| start)
-                                    .unwrap_or(0),
+                                orig_dst_port: rule.port_range.map(|(start, _)| start).unwrap_or(0),
                                 new_dst_ip: u32::from(*new_ip),
                                 new_dst_port: *new_port,
                             };
@@ -133,9 +130,7 @@ impl RuleEngine {
         let pos = rules
             .iter()
             .position(|r| r.id == rule_id)
-            .ok_or_else(|| {
-                GatewayError::RuleValidation(format!("rule not found: {rule_id}"))
-            })?;
+            .ok_or_else(|| GatewayError::RuleValidation(format!("rule not found: {rule_id}")))?;
 
         let rule = rules.remove(pos);
 

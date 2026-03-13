@@ -19,41 +19,44 @@ pub fn seal_key(key: &[u8], handle: u32) -> Result<()> {
     let key_file = format!("{tmp_dir}/key.bin");
     let ctx_file = format!("{tmp_dir}/seal.ctx");
 
-    std::fs::write(&key_file, key).map_err(|e| {
-        StorageError::TpmFailed(format!("write temp key: {e}"))
-    })?;
+    std::fs::write(&key_file, key)
+        .map_err(|e| StorageError::TpmFailed(format!("write temp key: {e}")))?;
 
     // 1. Create primary context under owner hierarchy.
     let primary_ctx = format!("{tmp_dir}/primary.ctx");
-    run_tpm2_cmd(&[
-        "tpm2_createprimary", "-C", "o", "-c", &primary_ctx,
-    ])?;
+    run_tpm2_cmd(&["tpm2_createprimary", "-C", "o", "-c", &primary_ctx])?;
 
     // 2. Seal the key data.
     let pub_file = format!("{tmp_dir}/seal.pub");
     let priv_file = format!("{tmp_dir}/seal.priv");
     run_tpm2_cmd(&[
         "tpm2_create",
-        "-C", &primary_ctx,
-        "-i", &key_file,
-        "-u", &pub_file,
-        "-r", &priv_file,
+        "-C",
+        &primary_ctx,
+        "-i",
+        &key_file,
+        "-u",
+        &pub_file,
+        "-r",
+        &priv_file,
     ])?;
 
     // 3. Load the sealed object.
     run_tpm2_cmd(&[
         "tpm2_load",
-        "-C", &primary_ctx,
-        "-u", &pub_file,
-        "-r", &priv_file,
-        "-c", &ctx_file,
+        "-C",
+        &primary_ctx,
+        "-u",
+        &pub_file,
+        "-r",
+        &priv_file,
+        "-c",
+        &ctx_file,
     ])?;
 
     // 4. Persist the sealed object.
     let handle_hex = format!("0x{handle:08x}");
-    run_tpm2_cmd(&[
-        "tpm2_evictcontrol", "-C", "o", "-c", &ctx_file, &handle_hex,
-    ])?;
+    run_tpm2_cmd(&["tpm2_evictcontrol", "-C", "o", "-c", &ctx_file, &handle_hex])?;
 
     // Cleanup temp files.
     let _ = std::fs::remove_dir_all(&tmp_dir);
@@ -108,9 +111,9 @@ pub fn evict_handle(handle: u32) -> Result<()> {
 
 /// Run a tpm2-tools command and check exit status.
 fn run_tpm2_cmd(args: &[&str]) -> Result<()> {
-    let (cmd, cmd_args) = args.split_first().ok_or_else(|| {
-        StorageError::TpmFailed("empty command".to_string())
-    })?;
+    let (cmd, cmd_args) = args
+        .split_first()
+        .ok_or_else(|| StorageError::TpmFailed("empty command".to_string()))?;
 
     let output = Command::new(cmd)
         .args(cmd_args)

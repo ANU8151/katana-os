@@ -3,7 +3,7 @@ use serde::Serialize;
 
 use crate::client::IkataClient;
 use crate::error::Result;
-use crate::output::{styled_table, state_cell, OutputFormat, Printable};
+use crate::output::{state_cell, styled_table, OutputFormat, Printable};
 
 use ironkata_proto::attestation::*;
 
@@ -72,7 +72,9 @@ fn parse_pcr(s: &str) -> std::result::Result<(u32, String), String> {
     if parts.len() != 2 {
         return Err("expected format: pcr_index=hex_value".to_string());
     }
-    let idx: u32 = parts[0].parse().map_err(|e| format!("invalid PCR index: {e}"))?;
+    let idx: u32 = parts[0]
+        .parse()
+        .map_err(|e| format!("invalid PCR index: {e}"))?;
     Ok((idx, parts[1].to_string()))
 }
 
@@ -151,7 +153,11 @@ impl Printable for PolicyList {
 
 // ── Handlers ────────────────────────────────────────────────────────────────
 
-pub async fn handle(cmd: AttestationCmd, client: &mut IkataClient, fmt: OutputFormat) -> Result<()> {
+pub async fn handle(
+    cmd: AttestationCmd,
+    client: &mut IkataClient,
+    fmt: OutputFormat,
+) -> Result<()> {
     match cmd {
         AttestationCmd::Policy(policy_cmd) => handle_policy(policy_cmd, client, fmt).await,
         AttestationCmd::Status { tenant, workload } => {

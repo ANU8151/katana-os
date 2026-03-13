@@ -73,7 +73,13 @@ pub struct RuleList(pub Vec<RuleListEntry>);
 impl Printable for RuleList {
     fn print_table(&self) {
         let mut table = output::styled_table(&[
-            "TENANT", "DIRECTION", "ACTION", "SRC CIDR", "DST CIDR", "PROTO", "PORTS",
+            "TENANT",
+            "DIRECTION",
+            "ACTION",
+            "SRC CIDR",
+            "DST CIDR",
+            "PROTO",
+            "PORTS",
         ]);
         for r in &self.0 {
             table.add_row(vec![
@@ -106,7 +112,10 @@ impl Printable for GatewayStatusInfo {
             output::state_cell(&self.ebpf_loaded.to_string()),
         ]);
         table.add_row(vec!["Active Rules", &self.active_rules.to_string()]);
-        table.add_row(vec!["Packets Processed", &self.packets_processed.to_string()]);
+        table.add_row(vec![
+            "Packets Processed",
+            &self.packets_processed.to_string(),
+        ]);
         table.add_row(vec!["Packets Dropped", &self.packets_dropped.to_string()]);
         println!("{table}");
     }
@@ -120,11 +129,7 @@ pub async fn handle(cmd: GatewayCmd, client: &mut IkataClient, fmt: OutputFormat
     }
 }
 
-async fn handle_rules(
-    cmd: RulesCmd,
-    client: &mut IkataClient,
-    fmt: OutputFormat,
-) -> Result<()> {
+async fn handle_rules(cmd: RulesCmd, client: &mut IkataClient, fmt: OutputFormat) -> Result<()> {
     match cmd {
         RulesCmd::List { tenant } => {
             let resp = client
@@ -140,7 +145,11 @@ async fn handle_rules(
                 .rules
                 .iter()
                 .map(|r| {
-                    let dir_str = if r.direction == 1 { "EGRESS" } else { "INGRESS" };
+                    let dir_str = if r.direction == 1 {
+                        "EGRESS"
+                    } else {
+                        "INGRESS"
+                    };
                     let action_str = match r.action {
                         1 => "DROP",
                         2 => "DNAT",
@@ -167,18 +176,27 @@ async fn handle_rules(
                 reason: e.to_string(),
             })?;
 
-            let doc: serde_yaml::Value = serde_yaml::from_str(&yaml).map_err(|e| {
-                IkataError::InvalidFile {
+            let doc: serde_yaml::Value =
+                serde_yaml::from_str(&yaml).map_err(|e| IkataError::InvalidFile {
                     path: "(stdin)".into(),
                     reason: format!("YAML parse: {e}"),
-                }
-            })?;
+                })?;
 
-            let direction = match doc["direction"].as_str().unwrap_or("ingress").to_lowercase().as_str() {
+            let direction = match doc["direction"]
+                .as_str()
+                .unwrap_or("ingress")
+                .to_lowercase()
+                .as_str()
+            {
                 "egress" => 1,
                 _ => 0,
             };
-            let action = match doc["action"].as_str().unwrap_or("allow").to_lowercase().as_str() {
+            let action = match doc["action"]
+                .as_str()
+                .unwrap_or("allow")
+                .to_lowercase()
+                .as_str()
+            {
                 "drop" => 1,
                 "dnat" => 2,
                 _ => 0,
@@ -194,10 +212,14 @@ async fn handle_rules(
                         action,
                         src_cidr: doc["src_cidr"].as_str().unwrap_or("").to_string(),
                         dst_cidr: doc["dst_cidr"].as_str().unwrap_or("").to_string(),
-                        proto: doc["proto"].as_str().map(|s| s.to_string())
+                        proto: doc["proto"]
+                            .as_str()
+                            .map(|s| s.to_string())
                             .or_else(|| doc["proto"].as_u64().map(|n| n.to_string()))
                             .unwrap_or_default(),
-                        port_range: doc["port_range"].as_str().map(|s| s.to_string())
+                        port_range: doc["port_range"]
+                            .as_str()
+                            .map(|s| s.to_string())
                             .or_else(|| doc["port_range"].as_u64().map(|n| format!("{n}-{n}")))
                             .unwrap_or_default(),
                         priority: doc["priority"].as_u64().unwrap_or(100) as u32,
@@ -226,11 +248,7 @@ async fn handle_rules(
     Ok(())
 }
 
-async fn handle_bpf(
-    cmd: BpfCmd,
-    client: &mut IkataClient,
-    fmt: OutputFormat,
-) -> Result<()> {
+async fn handle_bpf(cmd: BpfCmd, client: &mut IkataClient, fmt: OutputFormat) -> Result<()> {
     match cmd {
         BpfCmd::Maps { inspect: map_name } => {
             let resp = client

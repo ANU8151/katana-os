@@ -33,7 +33,10 @@ pub fn render(frame: &mut Frame, area: Rect, info: &SystemInfoData) {
     let procs = format!("PROCS {}", info.process_count);
     let cpu_pct = format!("CPU {:.1}%", info.cpu_usage_pct);
     let ram_pct = if info.total_ram_gib > 0.0 {
-        format!("RAM {:.1}%", (info.used_ram_gib / info.total_ram_gib) * 100.0)
+        format!(
+            "RAM {:.1}%",
+            (info.used_ram_gib / info.total_ram_gib) * 100.0
+        )
     } else {
         "RAM 0.0%".into()
     };

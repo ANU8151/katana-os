@@ -88,7 +88,14 @@ pub struct WorkloadList(pub Vec<WorkloadListEntry>);
 impl Printable for WorkloadList {
     fn print_table(&self) {
         let mut table = output::styled_table(&[
-            "NAME", "TENANT", "STATE", "vCPUs", "RAM", "TIER", "VSOCK CID", "AGE",
+            "NAME",
+            "TENANT",
+            "STATE",
+            "vCPUs",
+            "RAM",
+            "TIER",
+            "VSOCK CID",
+            "AGE",
         ]);
         for w in &self.0 {
             table.add_row(vec![
@@ -114,12 +121,11 @@ pub async fn handle(cmd: WorkloadCmd, client: &mut IkataClient, fmt: OutputForma
                 reason: e.to_string(),
             })?;
 
-            let doc: serde_yaml::Value = serde_yaml::from_str(&yaml).map_err(|e| {
-                IkataError::InvalidFile {
+            let doc: serde_yaml::Value =
+                serde_yaml::from_str(&yaml).map_err(|e| IkataError::InvalidFile {
                     path: "(stdin)".into(),
                     reason: format!("YAML parse: {e}"),
-                }
-            })?;
+                })?;
 
             let name = doc["name"].as_str().unwrap_or("").to_string();
             let tenant_name = tenant
@@ -128,7 +134,11 @@ pub async fn handle(cmd: WorkloadCmd, client: &mut IkataClient, fmt: OutputForma
             let image = doc["image"].as_str().unwrap_or("").to_string();
             let command: Vec<String> = doc["command"]
                 .as_sequence()
-                .map(|s| s.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+                .map(|s| {
+                    s.iter()
+                        .filter_map(|v| v.as_str().map(String::from))
+                        .collect()
+                })
                 .unwrap_or_default();
 
             let env: HashMap<String, String> = doc["env"]
@@ -142,21 +152,26 @@ pub async fn handle(cmd: WorkloadCmd, client: &mut IkataClient, fmt: OutputForma
                 })
                 .unwrap_or_default();
 
-            let tier = match doc["tier"].as_str().unwrap_or("guaranteed").to_lowercase().as_str() {
+            let tier = match doc["tier"]
+                .as_str()
+                .unwrap_or("guaranteed")
+                .to_lowercase()
+                .as_str()
+            {
                 "burstable" => 1,
                 "besteffort" | "best_effort" => 2,
                 _ => 0,
             };
 
-            let resources = doc.get("resources").map(|r| {
-                ironkata_proto::workload::KataResources {
+            let resources = doc
+                .get("resources")
+                .map(|r| ironkata_proto::workload::KataResources {
                     vcpus: r["vcpus"].as_u64().unwrap_or(1) as u32,
                     memory_mb_min: r["memory_mb_min"].as_u64().unwrap_or(256),
                     memory_mb_max: r["memory_mb_max"].as_u64().unwrap_or(256),
                     hugepages: r["hugepages"].as_bool().unwrap_or(false),
                     balloon: r["balloon"].as_bool().unwrap_or(false),
-                }
-            });
+                });
 
             let resp = client
                 .workload
@@ -225,8 +240,14 @@ pub async fn handle(cmd: WorkloadCmd, client: &mut IkataClient, fmt: OutputForma
             output::print(&WorkloadList(entries), fmt);
         }
 
-        WorkloadCmd::Delete { name, tenant, force } => {
-            if !force && !output::confirm(&format!("Delete workload '{name}' in tenant '{tenant}'?")) {
+        WorkloadCmd::Delete {
+            name,
+            tenant,
+            force,
+        } => {
+            if !force
+                && !output::confirm(&format!("Delete workload '{name}' in tenant '{tenant}'?"))
+            {
                 println!("Aborted.");
                 return Ok(());
             }
@@ -243,7 +264,11 @@ pub async fn handle(cmd: WorkloadCmd, client: &mut IkataClient, fmt: OutputForma
             println!("Workload '{name}' deleted.");
         }
 
-        WorkloadCmd::Stats { name, tenant: _, interval } => {
+        WorkloadCmd::Stats {
+            name,
+            tenant: _,
+            interval,
+        } => {
             let mut stream = client
                 .workload
                 .get_workload_stats(ironkata_proto::workload::WorkloadStatsRequest {
@@ -288,7 +313,11 @@ pub async fn handle(cmd: WorkloadCmd, client: &mut IkataClient, fmt: OutputForma
             }
         }
 
-        WorkloadCmd::Exec { name, tenant: _, command } => {
+        WorkloadCmd::Exec {
+            name,
+            tenant: _,
+            command,
+        } => {
             let mut stream = client
                 .workload
                 .exec_in_workload(ironkata_proto::workload::ExecRequest {

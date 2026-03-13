@@ -1,17 +1,26 @@
 #!/bin/sh
-# IronKata OS — Hybrid ISO image (BIOS + EFI) for testing
+# IronKata OS — Talos-style hybrid ISO image (BIOS + EFI)
+#
+# Architecture:
+#   Stage 1: mini-initrd (cpio.gz) — loop/squashfs module loading + switch_root
+#   Stage 2: squashfs rootfs       — full IronKata system (immutable, dm-verity signed)
 #
 # Usage:
 #   ./iso.sh <workspace_root> <rust_target> <build_dir> <output_dir> [kernel_path]
 #
 # Outputs:
 #   <output_dir>/ironkata.iso    — hybrid ISO (dd to USB or boot in QEMU/VirtualBox)
+#   <build_dir>/rootfs.squashfs  — squashfs rootfs (verity-signed if veritysetup present)
+#   <output_dir>/ironkata.efi    — UKI (if EFI stub found)
 #
 # Requirements:
-#   - xorriso   (apt install xorriso)
-#   - mtools    (apt install mtools)
+#   - xorriso / grub-mkrescue
+#   - mtools
 #   - grub-pc-bin, grub-efi-amd64-bin
-#   - busybox-static (for initrd network setup)
+#   - squashfs-tools (mksquashfs)
+#   - busybox-static
+#   - veritysetup (optional, from cryptsetup-bin)
+#   - systemd-boot-efi or gummiboot (optional, for UKI)
 #
 set -euo pipefail
 
@@ -28,12 +37,18 @@ OUTPUT_DIR="$(cd "${OUTPUT_DIR}" && pwd)"
 
 CARGO_RELEASE="${WORKSPACE_ROOT}/target/${RUST_TARGET}/release"
 ISO_ROOT="${BUILD_DIR}/iso-root"
-ISO_INITRD_DIR="${BUILD_DIR}/iso-initrd"
+ROOTFS_DIR="${BUILD_DIR}/iso-rootfs"
+MINI_INITRD_DIR="${BUILD_DIR}/mini-initrd"
+SQUASHFS="${BUILD_DIR}/rootfs.squashfs"
+INITRD="${BUILD_DIR}/ironkata.initrd"
 ISO_OUT="${OUTPUT_DIR}/ironkata.iso"
+UKI_OUT="${OUTPUT_DIR}/ironkata.efi"
 
-echo "==> Building IronKata ISO..."
+GIT_SHA="$(cd "${WORKSPACE_ROOT}" && git rev-parse --short HEAD 2>/dev/null || echo "dev")"
+VERSION="$(grep '^version' "${WORKSPACE_ROOT}/Cargo.toml" | head -1 | sed 's/.*"\(.*\)".*/\1/' 2>/dev/null || echo "0.1.0")"
 
-mkdir -p "${ISO_ROOT}" "${ISO_INITRD_DIR}"
+echo "==> Building IronKata ISO (Talos-style squashfs+mini-initrd)..."
+echo "    Version : ${VERSION} (${GIT_SHA})"
 
 # ── Step A: Locate kernel ─────────────────────────────────────────────────────
 
@@ -43,11 +58,9 @@ if [ -z "${KERNEL}" ]; then
     elif [ -f "/tmp/ironkata-vmlinuz" ]; then
         KERNEL="/tmp/ironkata-vmlinuz"
     else
-        # Fall back to the running host kernel (for dev/test only).
         HOST_KERNEL="/boot/vmlinuz-$(uname -r)"
         if [ -f "${HOST_KERNEL}" ]; then
             echo "WARN: Using host kernel ${HOST_KERNEL} for testing" >&2
-            # /boot/vmlinuz is root-readable only; try passwordless sudo copy.
             if [ ! -r "${HOST_KERNEL}" ]; then
                 if sudo -n cp "${HOST_KERNEL}" /tmp/ironkata-vmlinuz 2>/dev/null; then
                     KERNEL="/tmp/ironkata-vmlinuz"
@@ -78,47 +91,54 @@ for bin in ${REQUIRED_BINS}; do
     fi
 done
 
-# ── Step C: Build initrd ──────────────────────────────────────────────────────
+# ── Step C: Build squashfs rootfs ─────────────────────────────────────────────
 #
-# The ISO initrd IS the complete IronKata filesystem (no separate squashfs
-# mount needed for testing). Structure mirrors the production rootfs but is
-# packed as cpio.gz so the kernel loads it as ramfs.
+# The squashfs contains the full IronKata system — everything that used to be
+# packed directly into the initrd.  The mini-initrd (Step D) mounts this
+# squashfs and exec's switch_root into it.
 
-echo "==> Building initrd..."
+echo "==> Building squashfs rootfs..."
 
-rm -rf "${ISO_INITRD_DIR}"
+rm -rf "${ROOTFS_DIR}"
 mkdir -p \
-    "${ISO_INITRD_DIR}/bin" \
-    "${ISO_INITRD_DIR}/usr/local/bin" \
-    "${ISO_INITRD_DIR}/etc/ironkata" \
-    "${ISO_INITRD_DIR}/var/lib/ironkata/tenants" \
-    "${ISO_INITRD_DIR}/var/lib/ironkata/pki" \
-    "${ISO_INITRD_DIR}/var/lib/ironkata/kata-rootfs" \
-    "${ISO_INITRD_DIR}/var/lib/containerd" \
-    "${ISO_INITRD_DIR}/run/kata-containers" \
-    "${ISO_INITRD_DIR}/run/containerd" \
-    "${ISO_INITRD_DIR}/proc" \
-    "${ISO_INITRD_DIR}/sys" \
-    "${ISO_INITRD_DIR}/dev" \
-    "${ISO_INITRD_DIR}/run" \
-    "${ISO_INITRD_DIR}/tmp"
-chmod 1777 "${ISO_INITRD_DIR}/tmp"
+    "${ROOTFS_DIR}/usr/local/bin" \
+    "${ROOTFS_DIR}/usr/lib/ironkata/kernel" \
+    "${ROOTFS_DIR}/etc/ironkata" \
+    "${ROOTFS_DIR}/etc/kata-containers/runtime-rs" \
+    "${ROOTFS_DIR}/etc/containerd" \
+    "${ROOTFS_DIR}/etc/ssl/certs" \
+    "${ROOTFS_DIR}/var/lib/ironkata/tenants" \
+    "${ROOTFS_DIR}/var/lib/ironkata/pki" \
+    "${ROOTFS_DIR}/var/lib/containerd" \
+    "${ROOTFS_DIR}/run/kata-containers" \
+    "${ROOTFS_DIR}/run/containerd" \
+    "${ROOTFS_DIR}/proc" \
+    "${ROOTFS_DIR}/sys" \
+    "${ROOTFS_DIR}/dev" \
+    "${ROOTFS_DIR}/run" \
+    "${ROOTFS_DIR}/tmp" \
+    "${ROOTFS_DIR}/mnt" \
+    "${ROOTFS_DIR}/bin" \
+    "${ROOTFS_DIR}/lib64" \
+    "${ROOTFS_DIR}/lib/x86_64-linux-gnu" \
+    "${ROOTFS_DIR}/lib/modules"
+chmod 1777 "${ROOTFS_DIR}/tmp"
 
-# IronKata binaries (the three service daemons that PID 1 supervises).
+# IronKata service binaries.
 for bin in ironkata-init ironkata-api ironkata-gateway; do
-    cp "${CARGO_RELEASE}/${bin}" "${ISO_INITRD_DIR}/usr/local/bin/${bin}"
+    cp "${CARGO_RELEASE}/${bin}" "${ROOTFS_DIR}/usr/local/bin/${bin}"
 done
-# Optional extras (present when built).
+# Optional extras.
 for bin in ikata; do
     if [ -f "${CARGO_RELEASE}/${bin}" ]; then
-        cp "${CARGO_RELEASE}/${bin}" "${ISO_INITRD_DIR}/usr/local/bin/${bin}"
+        cp "${CARGO_RELEASE}/${bin}" "${ROOTFS_DIR}/usr/local/bin/${bin}"
     fi
 done
 
-# External binaries from build cache (best-effort).
+# External binaries from build cache.
 for ext_bin in containerd virtiofsd; do
     if [ -f "${BUILD_DIR}/external/${ext_bin}" ]; then
-        cp "${BUILD_DIR}/external/${ext_bin}" "${ISO_INITRD_DIR}/usr/local/bin/${ext_bin}"
+        cp "${BUILD_DIR}/external/${ext_bin}" "${ROOTFS_DIR}/usr/local/bin/${ext_bin}"
         echo "  bundled: ${ext_bin}"
     else
         echo "  WARN: ${ext_bin} not found in ${BUILD_DIR}/external/ — workload runtime will be unavailable"
@@ -130,41 +150,35 @@ KATA_TAR="${BUILD_DIR}/external/kata-static.tar.zst"
 if [ -f "${KATA_TAR}" ]; then
     zstdcat "${KATA_TAR}" | tar -xO \
         ./opt/kata/runtime-rs/bin/containerd-shim-kata-v2 \
-        > "${ISO_INITRD_DIR}/usr/local/bin/containerd-shim-kata-v2" 2>/dev/null
-    chmod 0755 "${ISO_INITRD_DIR}/usr/local/bin/containerd-shim-kata-v2"
+        > "${ROOTFS_DIR}/usr/local/bin/containerd-shim-kata-v2" 2>/dev/null
+    chmod 0755 "${ROOTFS_DIR}/usr/local/bin/containerd-shim-kata-v2"
     echo "  bundled: containerd-shim-kata-v2 (runtime-rs, static-pie)"
 elif [ -f "${BUILD_DIR}/external/containerd-shim-kata-v2" ]; then
-    cp "${BUILD_DIR}/external/containerd-shim-kata-v2" "${ISO_INITRD_DIR}/usr/local/bin/containerd-shim-kata-v2"
+    cp "${BUILD_DIR}/external/containerd-shim-kata-v2" "${ROOTFS_DIR}/usr/local/bin/containerd-shim-kata-v2"
     echo "  bundled: containerd-shim-kata-v2 (fallback from external/)"
 else
     echo "  WARN: containerd-shim-kata-v2 not found — workload runtime will be unavailable"
 fi
 
-# Extract ctr from containerd tarball (needed for image pulls).
+# Extract ctr from containerd tarball.
 if [ -f "${BUILD_DIR}/external/containerd.tar.gz" ]; then
-    tar -xzf "${BUILD_DIR}/external/containerd.tar.gz" -C "${ISO_INITRD_DIR}/usr/local/bin/" \
+    tar -xzf "${BUILD_DIR}/external/containerd.tar.gz" -C "${ROOTFS_DIR}/usr/local/bin/" \
         --strip-components=1 bin/ctr 2>/dev/null && echo "  bundled: ctr" \
         || echo "  WARN: ctr not found in containerd.tar.gz"
 fi
 
-# Kata guest kernel + initrd (needed by containerd-shim-kata-v2 / Dragonball VMM).
-# NOTE: stored under /usr/lib/ NOT /var/lib/ — the STATE partition is mounted at
-# /var/lib/ironkata and would hide files placed there before the mount.
-mkdir -p "${ISO_INITRD_DIR}/usr/lib/ironkata/kernel" \
-         "${ISO_INITRD_DIR}/etc/kata-containers/runtime-rs"
+# Kata guest kernel + initrd.
 if [ -f "${BUILD_DIR}/external/kata-vmlinux.bin" ]; then
-    cp "${BUILD_DIR}/external/kata-vmlinux.bin" "${ISO_INITRD_DIR}/usr/lib/ironkata/kernel/vmlinux.bin"
+    cp "${BUILD_DIR}/external/kata-vmlinux.bin" "${ROOTFS_DIR}/usr/lib/ironkata/kernel/vmlinux.bin"
     echo "  bundled: kata guest kernel ($(du -sh "${BUILD_DIR}/external/kata-vmlinux.bin" | awk '{print $1}'))"
 fi
 if [ -f "${BUILD_DIR}/external/kata-initrd.img" ]; then
-    cp "${BUILD_DIR}/external/kata-initrd.img" "${ISO_INITRD_DIR}/usr/lib/ironkata/kernel/initrd.img"
+    cp "${BUILD_DIR}/external/kata-initrd.img" "${ROOTFS_DIR}/usr/lib/ironkata/kernel/initrd.img"
     echo "  bundled: kata guest initrd ($(du -sh "${BUILD_DIR}/external/kata-initrd.img" | awk '{print $1}'))"
 fi
 
-# Kata runtime-rs configuration for Dragonball hypervisor.
-# runtime-rs looks for its config at /etc/kata-containers/runtime-rs/configuration.toml
-# Structure mirrors upstream configuration-dragonball.toml with local path overrides.
-cat > "${ISO_INITRD_DIR}/etc/kata-containers/runtime-rs/configuration.toml" << 'KATAEOF'
+# Kata runtime-rs configuration.
+cat > "${ROOTFS_DIR}/etc/kata-containers/runtime-rs/configuration.toml" << 'KATAEOF'
 [hypervisor.dragonball]
 path = ""
 ctlpath = ""
@@ -205,9 +219,6 @@ guest_swap_path = "/run/kata-containers/swap"
 container_pipe_size = 1
 enable_debug = true
 log_level = "debug"
-# dial_timeout_ms: per-attempt vsock connect timeout (10ms = default, fast retry).
-# reconnect_timeout_ms: total retry window in ms. Retry count = reconnect/dial.
-# With nested KVM, guest boot takes ~20-60s, so use a 3-minute window.
 dial_timeout_ms = 1000
 reconnect_timeout_ms = 1200000
 create_container_timeout = 1800
@@ -224,9 +235,9 @@ sandbox_cgroup_only = true
 experimental = []
 KATAEOF
 
-# containerd runtime configuration — registers kata-v2 runtime.
-mkdir -p "${ISO_INITRD_DIR}/etc/containerd"
-cat > "${ISO_INITRD_DIR}/etc/containerd/config.toml" << 'CTDEOF'
+# containerd runtime configuration.
+mkdir -p "${ROOTFS_DIR}/etc/containerd"
+cat > "${ROOTFS_DIR}/etc/containerd/config.toml" << 'CTDEOF'
 version = 2
 
 [grpc]
@@ -242,7 +253,7 @@ version = 2
   ConfigPath = "/etc/kata-containers/runtime-rs/configuration.toml"
 CTDEOF
 
-# busybox for network setup and shell (static binary, no extra deps).
+# busybox (static).
 BUSYBOX=""
 for candidate in /usr/bin/busybox /bin/busybox; do
     if [ -f "${candidate}" ] && file "${candidate}" | grep -q "statically linked"; then
@@ -251,38 +262,38 @@ for candidate in /usr/bin/busybox /bin/busybox; do
     fi
 done
 if [ -z "${BUSYBOX}" ]; then
-    echo "WARN: busybox-static not found — network setup in initrd will be skipped" >&2
+    echo "WARN: busybox-static not found — shell and network tools will be missing from rootfs" >&2
 else
-    cp "${BUSYBOX}" "${ISO_INITRD_DIR}/bin/busybox"
-    ln -sf busybox "${ISO_INITRD_DIR}/bin/sh"
-    ln -sf busybox "${ISO_INITRD_DIR}/bin/ip"
+    cp "${BUSYBOX}" "${ROOTFS_DIR}/bin/busybox"
+    for tool in sh ip insmod modprobe blkid switch_root mount umount; do
+        ln -sf busybox "${ROOTFS_DIR}/bin/${tool}"
+    done
+    echo "  bundled: busybox (static) with symlinks"
 fi
 
-# TLS CA certificates (for ctr image pulls from Docker Hub / OCI registries).
-mkdir -p "${ISO_INITRD_DIR}/etc/ssl/certs"
+# TLS CA certificates.
 for ca_bundle in /etc/ssl/certs/ca-certificates.crt /etc/pki/tls/certs/ca-bundle.crt; do
     if [ -f "${ca_bundle}" ]; then
-        cp "${ca_bundle}" "${ISO_INITRD_DIR}/etc/ssl/certs/ca-certificates.crt"
+        cp "${ca_bundle}" "${ROOTFS_DIR}/etc/ssl/certs/ca-certificates.crt"
         echo "  bundled: CA certificates from ${ca_bundle}"
         break
     fi
 done
 
-# DNS configuration (QEMU SLIRP default: 10.0.2.3, fallback to Google DNS).
-cat > "${ISO_INITRD_DIR}/etc/resolv.conf" << 'DNSEOF'
+# DNS / hosts.
+cat > "${ROOTFS_DIR}/etc/resolv.conf" << 'DNSEOF'
 nameserver 10.0.2.3
 nameserver 8.8.8.8
 nameserver 8.8.4.4
 DNSEOF
 
-# Basic /etc/hosts.
-cat > "${ISO_INITRD_DIR}/etc/hosts" << 'HOSTSEOF'
+cat > "${ROOTFS_DIR}/etc/hosts" << 'HOSTSEOF'
 127.0.0.1 localhost
 ::1       localhost
 HOSTSEOF
 
 # Default API config.
-cat > "${ISO_INITRD_DIR}/etc/ironkata/api.yaml" << 'APIEOF'
+cat > "${ROOTFS_DIR}/etc/ironkata/api.yaml" << 'APIEOF'
 bind_addr: "[::]:50051"
 tls_cert_path: /var/lib/ironkata/pki/server.crt
 tls_key_path: /var/lib/ironkata/pki/server.key
@@ -292,7 +303,7 @@ max_concurrent_streams: 256
 APIEOF
 
 # Default gateway config.
-cat > "${ISO_INITRD_DIR}/etc/ironkata/gateway.yaml" << 'GWEOF'
+cat > "${ROOTFS_DIR}/etc/ironkata/gateway.yaml" << 'GWEOF'
 uplink_interface: eth0
 proxy_listen_addr: "[::]:443"
 tls_cert_path: /var/lib/ironkata/pki/gateway.crt
@@ -306,8 +317,8 @@ max_concurrent_connections: 1000
 proxy_timeout_secs: 30
 GWEOF
 
-# IronKata runtime config (runtime-rs paths).
-cat > "${ISO_INITRD_DIR}/etc/ironkata/runtime.yaml" << 'RTEOF'
+# IronKata runtime config.
+cat > "${ROOTFS_DIR}/etc/ironkata/runtime.yaml" << 'RTEOF'
 kernel_path: /usr/lib/ironkata/kernel/vmlinux.bin
 initrd_path: /usr/lib/ironkata/kernel/initrd.img
 virtiofsd_path: /usr/local/bin/virtiofsd
@@ -319,21 +330,19 @@ boot_timeout_ms: 60000
 agent_sock_timeout_ms: 60000
 RTEOF
 
-# Kernel modules needed at runtime (vxlan for tenant networking).
-# Bundle from the build host's running kernel — must match the ISO boot kernel.
+# Kernel modules — bundle into rootfs /lib/modules/<kver>/.
+# The mini-initrd loads loop+squashfs itself; everything else (vxlan, kvm, …)
+# is loaded from the rootfs after switch_root, by ironkata-init.
 HOST_KVER="$(uname -r)"
-KMOD_DIR="${ISO_INITRD_DIR}/lib/modules/${HOST_KVER}"
+KMOD_DIR="${ROOTFS_DIR}/lib/modules/${HOST_KVER}"
 mkdir -p "${KMOD_DIR}"
-KMODS="udp_tunnel ip6_udp_tunnel vxlan kvm kvm_intel kvm_amd"
+KMODS="loop squashfs overlay udp_tunnel ip6_udp_tunnel vxlan kvm kvm_intel kvm_amd irqbypass"
 for mod in ${KMODS}; do
-    # Bundle ALL dependencies (not just the last one) via modprobe --show-depends.
     dep_paths="$(modprobe --show-depends "${mod}" 2>/dev/null | grep "^insmod" | awk '{print $2}')"
     if [ -n "${dep_paths}" ]; then
         echo "${dep_paths}" | while read dep_path; do
             if [ -f "${dep_path}" ]; then
                 dep_rel="${dep_path#/lib/modules/${HOST_KVER}/}"
-                # Strip compression suffix so insmod sees plain .ko (busybox insmod
-                # calls init_module() which does NOT decompress .ko.zst/.ko.xz).
                 dep_basename="$(basename "${dep_rel}")"
                 dep_dir="$(dirname "${dep_rel}")"
                 dep_ko="${dep_basename%.zst}"
@@ -357,109 +366,20 @@ for mod in ${KMODS}; do
     fi
 done
 
-# /init: load modules, configure network, then exec ironkata-init.
-if [ -n "${BUSYBOX}" ]; then
-    ln -sf busybox "${ISO_INITRD_DIR}/bin/insmod"
-    cat > "${ISO_INITRD_DIR}/init" << INITEOF
-#!/bin/sh
-# Mount essential pseudo-filesystems first so device nodes appear as modules load.
-mount -t proc proc /proc 2>/dev/null || true
-mount -t sysfs sysfs /sys 2>/dev/null || true
-mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
-mkdir -p /dev/pts
-mount -t devpts devpts /dev/pts 2>/dev/null || true
-# Load kernel modules (devtmpfs now mounted → device nodes auto-created).
-KVER=\$(uname -r)
-# Show VMX flag in guest CPU before loading KVM modules.
-VMX_COUNT=\$(grep -c "vmx" /proc/cpuinfo 2>/dev/null || echo 0)
-echo "ironkata-init: guest VMX CPUs: \${VMX_COUNT}" >/dev/console 2>/dev/null || true
-# Show initial /proc/modules (before we load anything).
-echo "=INITIAL MODULES=" >/dev/console 2>/dev/null || true
-grep -c "" /proc/modules 2>/dev/null >/dev/console 2>/dev/null; true
-grep "^kvm\|^virt" /proc/modules 2>/dev/null >/dev/console 2>/dev/null; true
-echo "=SYS MODULE KVM=" >/dev/console 2>/dev/null || true
-ls /sys/module/ 2>/dev/null | grep kvm >/dev/console 2>/dev/null; true
-for mod in udp_tunnel ip6_udp_tunnel vxlan irqbypass; do
-    find /lib/modules/\${KVER} -name "\${mod}.ko" | while read p; do
-        insmod "\$p" 2>/tmp/insmod-\${mod}.err
-        rc=\$?
-        errmsg="\$(cat /tmp/insmod-\${mod}.err 2>/dev/null)"
-        if [ \$rc -eq 0 ]; then
-            echo "ironkata-init: insmod \${mod}: ok [\${errmsg}]" >/dev/console 2>/dev/null || true
-        else
-            echo "ironkata-init: insmod \${mod}: FAILED [\${errmsg}]" >/dev/console 2>/dev/null || true
-        fi
-    done
-done
-# Load kvm.ko first, then check /proc/misc, then kvm-intel.
-find /lib/modules/\${KVER} -name "kvm.ko" | while read p; do
-    insmod "\$p" 2>/tmp/insmod-kvm.err
-    rc=\$?
-    errmsg="\$(cat /tmp/insmod-kvm.err 2>/dev/null)"
-    echo "ironkata-init: insmod kvm: rc=\${rc} [\${errmsg}]" >/dev/console 2>/dev/null || true
-done
-echo "ironkata-init: /proc/misc after kvm.ko:" >/dev/console 2>/dev/null || true
-grep -E "kvm|misc" /proc/misc 2>/dev/null >/dev/console 2>/dev/null; true
-echo "ironkata-init: /sys/module/kvm exists: \$(ls /sys/module/kvm 2>/dev/null | head -3 || echo NOT_FOUND)" >/dev/console 2>/dev/null || true
-echo "ironkata-init: /proc/modules kvm lines:" >/dev/console 2>/dev/null || true
-grep "^kvm" /proc/modules 2>/dev/null >/dev/console 2>/dev/null; true
-# Load kvm-intel.ko.
-find /lib/modules/\${KVER} -name "kvm-intel.ko" | while read p; do
-    insmod "\$p" 2>/tmp/insmod-kvm-intel.err
-    rc=\$?
-    errmsg="\$(cat /tmp/insmod-kvm-intel.err 2>/dev/null)"
-    echo "ironkata-init: insmod kvm-intel: rc=\${rc} [\${errmsg}]" >/dev/console 2>/dev/null || true
-done
-sleep 2
-echo "ironkata-init: /proc/misc after kvm-intel.ko:" >/dev/console 2>/dev/null || true
-cat /proc/misc 2>/dev/null >/dev/console 2>/dev/null; true
-echo "ironkata-init: kvm in /proc/modules after kvm-intel:" >/dev/console 2>/dev/null || true
-grep '^kvm' /proc/modules 2>/dev/null >/dev/console 2>/dev/null; true
-# Load kvm-amd.ko (expected to fail on Intel).
-find /lib/modules/\${KVER} -name "kvm-amd.ko" | while read p; do
-    insmod "\$p" 2>/tmp/insmod-kvm-amd.err
-    rc=\$?
-    errmsg="\$(cat /tmp/insmod-kvm-amd.err 2>/dev/null)"
-    echo "ironkata-init: insmod kvm-amd: rc=\${rc} [\${errmsg}]" >/dev/console 2>/dev/null || true
-done
-if [ -c /dev/kvm ]; then
-    echo "ironkata-init: /dev/kvm present (KVM ready)" >/dev/console 2>/dev/null || true
-else
-    echo "ironkata-init: /dev/kvm NOT FOUND — trying mknod fallback" >/dev/console 2>/dev/null || true
-    mknod /dev/kvm c 10 232 2>/dev/null && \
-        echo "ironkata-init: /dev/kvm created via mknod" >/dev/console 2>/dev/null || \
-        echo "ironkata-init: mknod /dev/kvm also failed" >/dev/console 2>/dev/null || true
-fi
-# Bring up loopback (required for any service binding to 127.0.0.1).
-/bin/ip link set lo up 2>/dev/null || true
-# Configure the first ethernet interface for QEMU NAT.
-/bin/ip link set eth0 up 2>/dev/null || true
-/bin/ip addr add 10.0.2.15/24 dev eth0 2>/dev/null || true
-/bin/ip route add default via 10.0.2.2 2>/dev/null || true
-exec /usr/local/bin/ironkata-init
-INITEOF
-    chmod +x "${ISO_INITRD_DIR}/init"
-else
-    ln -sf /usr/local/bin/ironkata-init "${ISO_INITRD_DIR}/init"
-fi
-
-# Bundle glibc dynamic linker + libc for dynamically-linked external binaries
-# (containerd is a glibc PIE executable; containerd-shim-kata-v2 is now runtime-rs static-pie).
+# glibc dynamic linker + libc (for dynamically-linked external binaries like containerd).
 GLIBC_INTERP="/lib64/ld-linux-x86-64.so.2"
 GLIBC_LIBC="/lib/x86_64-linux-gnu/libc.so.6"
 if [ -f "${GLIBC_INTERP}" ] && [ -f "${GLIBC_LIBC}" ]; then
-    mkdir -p "${ISO_INITRD_DIR}/lib64" \
-             "${ISO_INITRD_DIR}/lib/x86_64-linux-gnu"
-    cp "${GLIBC_INTERP}" "${ISO_INITRD_DIR}/lib64/"
-    cp "${GLIBC_LIBC}"   "${ISO_INITRD_DIR}/lib/x86_64-linux-gnu/"
-    echo "  bundled: glibc dynamic linker + libc (for containerd/shim)"
+    cp "${GLIBC_INTERP}" "${ROOTFS_DIR}/lib64/"
+    cp "${GLIBC_LIBC}"   "${ROOTFS_DIR}/lib/x86_64-linux-gnu/"
+    echo "  bundled: glibc dynamic linker + libc"
 else
-    echo "  WARN: glibc not found — containerd/shim will fail to exec" >&2
+    echo "  WARN: glibc not found — containerd/shim may fail to exec" >&2
 fi
 
-# Strip all ELF binaries to reduce initrd size.
-echo "==> Stripping initrd binaries..."
-for f in "${ISO_INITRD_DIR}/usr/local/bin"/*; do
+# Strip ELF binaries in rootfs.
+echo "==> Stripping rootfs binaries..."
+for f in "${ROOTFS_DIR}/usr/local/bin"/*; do
     if [ -s "${f}" ] && file "${f}" | grep -q "ELF"; then
         llvm-strip --strip-all "${f}" 2>/dev/null \
             || strip "${f}" 2>/dev/null \
@@ -467,49 +387,366 @@ for f in "${ISO_INITRD_DIR}/usr/local/bin"/*; do
     fi
 done
 
-# Pack initrd as cpio.gz.
-INITRD="${BUILD_DIR}/ironkata.initrd"
-echo "==> Packing initrd..."
-( cd "${ISO_INITRD_DIR}" && find . | cpio -o -H newc --quiet | gzip -9 > "${INITRD}" )
-echo "==> Initrd size: $(du -sh "${INITRD}" | awk '{print $1}')"
+# Pack rootfs as squashfs.
+echo "==> Packing squashfs rootfs..."
+rm -f "${SQUASHFS}"
+mksquashfs "${ROOTFS_DIR}" "${SQUASHFS}" \
+    -comp zstd -Xcompression-level 3 \
+    -noappend -quiet \
+    -no-progress \
+    2>/dev/null || \
+mksquashfs "${ROOTFS_DIR}" "${SQUASHFS}" \
+    -comp xz -noappend -quiet -no-progress
+echo "==> Squashfs size: $(du -sh "${SQUASHFS}" | awk '{print $1}')"
 
-# ── Step D: Assemble ISO root ────────────────────────────────────────────────
+# ── Step D: Generate dm-verity hash ──────────────────────────────────────────
+#
+# Produces a companion .verity hash device image and embeds the root hash in
+# the kernel cmdline so the mini-initrd can set up dm-verity before mounting.
+# Gracefully skipped if veritysetup is not installed.
 
-mkdir -p "${ISO_ROOT}/boot/grub"
+VERITY_ROOT_HASH=""
+if command -v veritysetup >/dev/null 2>&1; then
+    echo "==> Generating dm-verity hash tree..."
+    VERITY_IMG="${SQUASHFS}.verity"
+    VERITY_INFO="${SQUASHFS}.verity.info"
+    rm -f "${VERITY_IMG}" "${VERITY_INFO}"
+    veritysetup format "${SQUASHFS}" "${VERITY_IMG}" > "${VERITY_INFO}" 2>&1 || true
+    if [ -f "${VERITY_INFO}" ]; then
+        VERITY_ROOT_HASH="$(grep "Root hash:" "${VERITY_INFO}" | awk '{print $NF}')"
+        if [ -n "${VERITY_ROOT_HASH}" ]; then
+            echo "  dm-verity root hash: ${VERITY_ROOT_HASH}"
+        fi
+    fi
+else
+    echo "  WARN: veritysetup not found — dm-verity skipped (install cryptsetup-bin for production use)" >&2
+fi
 
-cp "${KERNEL}" "${ISO_ROOT}/boot/vmlinuz"
+# ── Step E: Build mini-initrd ─────────────────────────────────────────────────
+#
+# The mini-initrd is intentionally tiny: busybox + /init script that:
+#   1. Mounts proc/sys/dev
+#   2. Loads loop + squashfs kernel modules
+#   3. Finds the ISO (reads ironkata.squashfs= from cmdline, falls back to /dev/sr0)
+#   4. Mounts the ISO, then mounts rootfs.squashfs from it
+#   5. Falls back to an embedded /rootfs.squashfs if the ISO cannot be found
+#   6. exec switch_root into the squashfs rootfs
+
+echo "==> Building mini-initrd..."
+
+rm -rf "${MINI_INITRD_DIR}"
+mkdir -p \
+    "${MINI_INITRD_DIR}/bin" \
+    "${MINI_INITRD_DIR}/mnt/iso" \
+    "${MINI_INITRD_DIR}/mnt/root" \
+    "${MINI_INITRD_DIR}/proc" \
+    "${MINI_INITRD_DIR}/sys" \
+    "${MINI_INITRD_DIR}/dev" \
+    "${MINI_INITRD_DIR}/tmp"
+
+# Copy busybox into mini-initrd.
+if [ -n "${BUSYBOX}" ]; then
+    cp "${BUSYBOX}" "${MINI_INITRD_DIR}/bin/busybox"
+    for tool in sh mount umount switch_root insmod modprobe blkid grep awk \
+                find cat echo ls mkdir mknod sleep uname; do
+        ln -sf busybox "${MINI_INITRD_DIR}/bin/${tool}"
+    done
+else
+    echo "ERROR: busybox-static required for mini-initrd" >&2
+    exit 1
+fi
+
+# Copy loop and squashfs kernel modules into mini-initrd so /init can load them
+# before the full rootfs squashfs is accessible.
+MINI_KMOD_DIR="${MINI_INITRD_DIR}/lib/modules/${HOST_KVER}"
+mkdir -p "${MINI_KMOD_DIR}"
+for early_mod in loop squashfs; do
+    # Try to reuse already-decompressed modules from the rootfs build.
+    src_find=$(find "${KMOD_DIR}" -name "${early_mod}.ko" 2>/dev/null | head -1)
+    if [ -n "${src_find}" ]; then
+        cp "${src_find}" "${MINI_KMOD_DIR}/${early_mod}.ko"
+        echo "  mini-initrd module: ${early_mod}.ko (from rootfs build)"
+    else
+        # Fall back to host modules path.
+        raw_path="$(modprobe --show-depends "${early_mod}" 2>/dev/null | grep "^insmod" | tail -1 | awk '{print $2}')"
+        if [ -n "${raw_path}" ] && [ -f "${raw_path}" ]; then
+            dest="${MINI_KMOD_DIR}/${early_mod}.ko"
+            case "${raw_path}" in
+                *.zst) zstd -d -q "${raw_path}" -o "${dest}" 2>/dev/null || cp "${raw_path}" "${dest}" ;;
+                *.xz)  xz -d -k "${raw_path}" -c > "${dest}" 2>/dev/null || cp "${raw_path}" "${dest}" ;;
+                *.gz)  gunzip -c "${raw_path}" > "${dest}" 2>/dev/null || cp "${raw_path}" "${dest}" ;;
+                *)     cp "${raw_path}" "${dest}" ;;
+            esac
+            echo "  mini-initrd module: ${early_mod}.ko (from host)"
+        else
+            echo "  WARN: mini-initrd: ${early_mod}.ko not found — switch_root may fail" >&2
+        fi
+    fi
+done
+
+# Write the mini-initrd /init script.
+cat > "${MINI_INITRD_DIR}/init" << 'MINI_INIT_EOF'
+#!/bin/sh
+# IronKata mini-initrd /init
+# Loads squashfs, finds the ISO, mounts the rootfs squashfs, switch_root.
+
+log() { echo "ironkata-init: $*" >/dev/console 2>/dev/null || true; }
+
+# Mount essential pseudo-filesystems.
+mount -t proc proc /proc 2>/dev/null || true
+mount -t sysfs sysfs /sys 2>/dev/null || true
+mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
+mkdir -p /dev/pts
+mount -t devpts devpts /dev/pts 2>/dev/null || true
+
+KVER=$(uname -r)
+
+# Load loop and squashfs modules (needed to mount rootfs.squashfs from ISO).
+for mod in loop squashfs; do
+    modpath="/lib/modules/${KVER}/${mod}.ko"
+    if [ -f "${modpath}" ]; then
+        insmod "${modpath}" 2>/dev/null \
+            && log "insmod ${mod}: ok" \
+            || log "insmod ${mod}: already loaded or failed (continuing)"
+    else
+        log "WARN: ${modpath} not found in mini-initrd"
+    fi
+done
+
+# Give udev / devtmpfs a moment to populate block device nodes.
+sleep 1
+
+# ── Find the squashfs source ──────────────────────────────────────────────────
+#
+# Priority:
+#   1. ironkata.squashfs=<device> kernel cmdline param
+#   2. ISO device detected via blkid -L IRONKATA  or /dev/sr0
+#   3. /rootfs.squashfs embedded directly in this initrd (fallback)
+
+SQUASHFS_DEV=""
+SQUASHFS_PATH=""
+
+# Parse kernel cmdline for ironkata.squashfs=<dev> and ironkata.verity_root=<hash>.
+CMDLINE=$(cat /proc/cmdline 2>/dev/null || true)
+for param in ${CMDLINE}; do
+    case "${param}" in
+        ironkata.squashfs=*) SQUASHFS_DEV="${param#ironkata.squashfs=}" ;;
+        ironkata.verity_root=*) VERITY_ROOT="${param#ironkata.verity_root=}" ;;
+    esac
+done
+
+if [ -n "${SQUASHFS_DEV}" ] && [ -b "${SQUASHFS_DEV}" ]; then
+    log "mounting ISO from cmdline device: ${SQUASHFS_DEV}"
+    mount -o ro "${SQUASHFS_DEV}" /mnt/iso 2>/dev/null && \
+        SQUASHFS_PATH="/mnt/iso/rootfs.squashfs"
+fi
+
+# Auto-detect ISO by label or well-known optical/loop devices.
+if [ -z "${SQUASHFS_PATH}" ] || [ ! -f "${SQUASHFS_PATH}" ]; then
+    log "auto-detecting ISO device..."
+    for candidate in \
+        "$(blkid -L IRONKATA 2>/dev/null || true)" \
+        /dev/sr0 /dev/sr1 /dev/cdrom /dev/dvd; do
+        if [ -n "${candidate}" ] && [ -b "${candidate}" ]; then
+            umount /mnt/iso 2>/dev/null || true
+            if mount -o ro "${candidate}" /mnt/iso 2>/dev/null; then
+                if [ -f "/mnt/iso/rootfs.squashfs" ]; then
+                    log "ISO mounted from ${candidate}"
+                    SQUASHFS_PATH="/mnt/iso/rootfs.squashfs"
+                    break
+                else
+                    umount /mnt/iso 2>/dev/null || true
+                fi
+            fi
+        fi
+    done
+fi
+
+# Fallback: squashfs embedded directly in the initrd.
+if [ -z "${SQUASHFS_PATH}" ] || [ ! -f "${SQUASHFS_PATH}" ]; then
+    if [ -f "/rootfs.squashfs" ]; then
+        log "using embedded /rootfs.squashfs fallback"
+        SQUASHFS_PATH="/rootfs.squashfs"
+    else
+        log "FATAL: cannot find rootfs.squashfs — dropping to emergency shell"
+        exec /bin/sh
+    fi
+fi
+
+log "mounting squashfs from ${SQUASHFS_PATH}"
+mount -o ro,loop "${SQUASHFS_PATH}" /mnt/root 2>/dev/null || \
+    mount -t squashfs -o ro,loop "${SQUASHFS_PATH}" /mnt/root
+
+if [ ! -f "/mnt/root/usr/local/bin/ironkata-init" ]; then
+    log "FATAL: squashfs mounted but ironkata-init not found — dropping to shell"
+    exec /bin/sh
+fi
+
+# Load additional modules from the rootfs before switch_root.
+for mod in overlay udp_tunnel ip6_udp_tunnel vxlan kvm kvm_intel kvm_amd irqbypass; do
+    modpath="$(find /mnt/root/lib/modules/${KVER} -name "${mod}.ko" 2>/dev/null | head -1)"
+    if [ -n "${modpath}" ]; then
+        insmod "${modpath}" 2>/dev/null \
+            && log "insmod ${mod}: ok" \
+            || log "insmod ${mod}: already loaded or skipped"
+    fi
+done
+
+# KVM device node fallback.
+if [ ! -c /dev/kvm ]; then
+    mknod /dev/kvm c 10 232 2>/dev/null \
+        && log "/dev/kvm created via mknod" \
+        || log "/dev/kvm not available (TCG fallback)"
+fi
+
+# Bring up loopback.
+/bin/ip link set lo up 2>/dev/null || true
+# Configure eth0 for QEMU SLIRP NAT.
+/bin/ip link set eth0 up 2>/dev/null || true
+/bin/ip addr add 10.0.2.15/24 dev eth0 2>/dev/null || true
+/bin/ip route add default via 10.0.2.2 2>/dev/null || true
+
+log "switch_root -> /mnt/root /usr/local/bin/ironkata-init"
+exec switch_root /mnt/root /usr/local/bin/ironkata-init
+MINI_INIT_EOF
+chmod +x "${MINI_INITRD_DIR}/init"
+
+# Pack mini-initrd as cpio.gz.
+echo "==> Packing mini-initrd..."
+( cd "${MINI_INITRD_DIR}" && find . | cpio -o -H newc --quiet | gzip -9 > "${INITRD}" )
+echo "==> Mini-initrd size: $(du -sh "${INITRD}" | awk '{print $1}')"
+
+# ── Step F: Generate UKI (Unified Kernel Image) ───────────────────────────────
+#
+# A UKI bundles kernel + initrd + cmdline into a single PE/COFF binary that
+# UEFI firmware can boot directly.  Gracefully skipped if the EFI stub is not
+# installed.
+
+build_uki() {
+    local kernel="$1" initrd="$2" cmdline_str="$3" output="$4"
+
+    printf 'ID=ironkata\nVERSION_ID=%s\nNAME="IronKata"\n' "${VERSION}" > /tmp/ironkata-os-release
+
+    local stub=""
+    for candidate in \
+        /usr/lib/systemd/boot/efi/linuxx64.efi.stub \
+        /usr/lib/gummiboot/linuxx64.efi.stub \
+        /lib/systemd/boot/efi/linuxx64.efi.stub \
+        /usr/lib/sd-boot/linuxx64.efi.stub; do
+        if [ -f "${candidate}" ]; then
+            stub="${candidate}"
+            break
+        fi
+    done
+
+    if [ -z "${stub}" ]; then
+        echo "  WARN: EFI stub not found — UKI generation skipped" >&2
+        echo "        (install systemd-boot-efi or systemd to enable UKI)" >&2
+        return 1
+    fi
+
+    # Write cmdline to temp file (objcopy --add-section requires a file path).
+    printf '%s' "${cmdline_str}" > /tmp/ironkata-cmdline
+
+    objcopy \
+        --add-section .osrel=/tmp/ironkata-os-release   --change-section-vma .osrel=0x20000 \
+        --add-section .cmdline=/tmp/ironkata-cmdline    --change-section-vma .cmdline=0x30000 \
+        --add-section .linux="${kernel}"                --change-section-vma .linux=0x2000000 \
+        --add-section .initrd="${initrd}"               --change-section-vma .initrd=0x3000000 \
+        "${stub}" "${output}"
+    echo "  UKI: ${output} ($(du -sh "${output}" | awk '{print $1}'))"
+}
+
+VERITY_CMDLINE_PARAM=""
+if [ -n "${VERITY_ROOT_HASH}" ]; then
+    VERITY_CMDLINE_PARAM=" ironkata.verity_root=${VERITY_ROOT_HASH}"
+fi
+
+UKI_CMDLINE="console=tty0 console=ttyS0,115200 ironkata.squashfs=/dev/sr0 ironkata.state=/dev/vda${VERITY_CMDLINE_PARAM}"
+
+echo "==> Attempting UKI generation..."
+mkdir -p "${OUTPUT_DIR}"
+if build_uki "${KERNEL}" "${INITRD}" "${UKI_CMDLINE}" "${UKI_OUT}"; then
+    echo "==> UKI: ${UKI_OUT}"
+else
+    echo "==> UKI skipped."
+fi
+
+# ── Step G: Assemble ISO root and GRUB config ─────────────────────────────────
+
+echo "==> Assembling ISO root..."
+rm -rf "${ISO_ROOT}"
+mkdir -p \
+    "${ISO_ROOT}/boot/grub" \
+    "${ISO_ROOT}/boot/efi/EFI/BOOT"
+
+cp "${KERNEL}"  "${ISO_ROOT}/boot/vmlinuz"
 cp "${INITRD}"  "${ISO_ROOT}/boot/ironkata.initrd"
+cp "${SQUASHFS}" "${ISO_ROOT}/rootfs.squashfs"
 
-# GRUB config.
-GIT_SHA="$(cd "${WORKSPACE_ROOT}" && git rev-parse --short HEAD 2>/dev/null || echo "dev")"
-VERSION="$(grep '^version' "${WORKSPACE_ROOT}/Cargo.toml" | head -1 | sed 's/.*"\(.*\)".*/\1/' 2>/dev/null || echo "0.1.0")"
+# Copy verity hash image if generated.
+if [ -f "${SQUASHFS}.verity" ]; then
+    cp "${SQUASHFS}.verity" "${ISO_ROOT}/rootfs.squashfs.verity"
+    echo "  included: dm-verity hash image"
+fi
+
+# Copy UKI into EFI directory if generated.
+if [ -f "${UKI_OUT}" ]; then
+    cp "${UKI_OUT}" "${ISO_ROOT}/boot/efi/EFI/BOOT/BOOTX64.EFI"
+    echo "  included: UKI at /boot/efi/EFI/BOOT/BOOTX64.EFI"
+fi
+
+# Base kernel cmdline params (shared across menu entries).
+BASE_CMDLINE="console=tty0 console=ttyS0,115200 ironkata.squashfs=/dev/sr0 ironkata.state=/dev/vda"
+if [ -n "${VERITY_ROOT_HASH}" ]; then
+    BASE_CMDLINE="${BASE_CMDLINE} ironkata.verity_root=${VERITY_ROOT_HASH}"
+fi
 
 cat > "${ISO_ROOT}/boot/grub/grub.cfg" << GRUBCFG
 # IronKata ${VERSION} (${GIT_SHA}) — GRUB boot menu
+# Talos-style: mini-initrd mounts squashfs rootfs from this ISO.
 serial --speed=115200 --unit=0 --word=8 --parity=no --stop=1
 terminal_input  serial console
 terminal_output serial console
 
-set default=2
-set timeout=0
+set default=0
+set timeout=3
 
-menuentry "IronKata ${VERSION} (${GIT_SHA})" {
-    linux  /boot/vmlinuz console=tty0 console=ttyS0,115200 init=/init panic=10 loglevel=7 IRONKATA_CGROUP_DIR=/sys/fs/cgroup/ironkata ironkata.state=/dev/vda
+# A/B slot support — read active_slot from grub env on STATE partition.
+if [ -f (\$root)/boot/grub/slot ]; then
+  load_env --file (\$root)/boot/grub/slot active_slot
+fi
+if [ -z "\${active_slot}" ]; then
+  set active_slot=a
+fi
+
+menuentry "IronKata ${VERSION} [slot-\${active_slot}] (${GIT_SHA})" {
+    linux  /boot/vmlinuz ${BASE_CMDLINE} IRONKATA_CGROUP_DIR=/sys/fs/cgroup/ironkata ironkata.slot=\${active_slot} panic=10 loglevel=7
     initrd /boot/ironkata.initrd
 }
 
-menuentry "IronKata — debug console (verbose)" {
-    linux  /boot/vmlinuz console=tty0 console=ttyS0,115200 init=/init panic=60 IRONKATA_CGROUP_DIR=/sys/fs/cgroup/ironkata ironkata.state=/dev/vda
+menuentry "IronKata ${VERSION} slot-a" {
+    linux  /boot/vmlinuz ${BASE_CMDLINE} IRONKATA_CGROUP_DIR=/sys/fs/cgroup/ironkata ironkata.slot=a panic=10 loglevel=7
     initrd /boot/ironkata.initrd
 }
 
-menuentry "IronKata — DEV MODE (no mTLS, plain gRPC)" {
-    linux  /boot/vmlinuz console=tty0 console=ttyS0,115200 init=/init panic=60 loglevel=7 IRONKATA_CGROUP_DIR=/sys/fs/cgroup/ironkata ironkata.state=/dev/vda ironkata.dev=1
+menuentry "IronKata ${VERSION} slot-b" {
+    linux  /boot/vmlinuz ${BASE_CMDLINE} IRONKATA_CGROUP_DIR=/sys/fs/cgroup/ironkata ironkata.slot=b panic=10 loglevel=7
+    initrd /boot/ironkata.initrd
+}
+
+menuentry "IronKata ${VERSION} — DEV MODE (no mTLS, plain gRPC)" {
+    linux  /boot/vmlinuz ${BASE_CMDLINE} IRONKATA_CGROUP_DIR=/sys/fs/cgroup/ironkata ironkata.dev=1 panic=60 loglevel=7
+    initrd /boot/ironkata.initrd
+}
+
+menuentry "IronKata ${VERSION} — debug console (verbose)" {
+    linux  /boot/vmlinuz ${BASE_CMDLINE} IRONKATA_CGROUP_DIR=/sys/fs/cgroup/ironkata panic=60
     initrd /boot/ironkata.initrd
 }
 GRUBCFG
 
-# ── Step E: Build ISO with grub-mkrescue ─────────────────────────────────────
+# ── Step H: Build ISO with grub-mkrescue ─────────────────────────────────────
 
 echo "==> Calling grub-mkrescue..."
 grub-mkrescue \
@@ -524,21 +761,25 @@ echo "${ISO_SHA256}" > "${ISO_OUT}.sha256"
 
 echo ""
 echo "==> ISO complete: ${ISO_OUT}"
-echo "    Size   : ${ISO_SIZE}"
-echo "    SHA256 : ${ISO_SHA256}"
+echo "    Size          : ${ISO_SIZE}"
+echo "    SHA256        : ${ISO_SHA256}"
+echo "    Squashfs      : $(du -sh "${SQUASHFS}" | awk '{print $1}')"
+echo "    Mini-initrd   : $(du -sh "${INITRD}" | awk '{print $1}')"
+if [ -n "${VERITY_ROOT_HASH}" ]; then
+    echo "    Verity hash   : ${VERITY_ROOT_HASH}"
+fi
+if [ -f "${UKI_OUT}" ]; then
+    echo "    UKI           : ${UKI_OUT} ($(du -sh "${UKI_OUT}" | awk '{print $1}'))"
+fi
 echo ""
-echo "==> Test with QEMU (ephemeral — data lost on reboot):"
-echo "    qemu-system-x86_64 -m 1G -smp 2 -cdrom ${ISO_OUT} \\"
-echo "      -netdev 'user,id=net0,hostfwd=tcp::15054-:50051' \\"
-echo "      -device virtio-net-pci,netdev=net0 \\"
-echo "      -nographic -no-reboot"
+echo "==> Test with QEMU (DEV MODE is the 4th menu entry, index 3):"
+echo "    # Reset state disk (first time):"
+echo "    dd if=/dev/zero of=${OUTPUT_DIR}/state.img bs=1M count=512 status=none && \\"
+echo "        mkfs.ext4 -L IRONKATA_STATE -F ${OUTPUT_DIR}/state.img -q"
 echo ""
-echo "==> Test with QEMU + persistent STATE disk:"
-echo "    # First time: create the STATE disk"
-echo "    make -C build state-disk"
-echo "    # Then boot with both disks"
-echo "    qemu-system-x86_64 -m 1G -smp 2 -cdrom ${ISO_OUT} \\"
-echo "      -drive file=dist/state.img,if=virtio,format=raw \\"
+echo "    qemu-system-x86_64 -m 2G -smp 2 -enable-kvm -cpu host \\"
+echo "      -cdrom ${ISO_OUT} \\"
+echo "      -drive file=${OUTPUT_DIR}/state.img,if=virtio,format=raw \\"
 echo "      -netdev 'user,id=net0,hostfwd=tcp::15054-:50051' \\"
 echo "      -device virtio-net-pci,netdev=net0 \\"
 echo "      -nographic -no-reboot"

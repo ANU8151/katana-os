@@ -90,11 +90,7 @@ pub fn render_left(
 }
 
 /// Render the middle panel: service types and statuses.
-pub fn render_middle(
-    frame: &mut Frame,
-    area: Rect,
-    services: &[(String, ServiceState)],
-) {
+pub fn render_middle(frame: &mut Frame, area: Rect, services: &[(String, ServiceState)]) {
     let mut lines: Vec<Line<'static>> = Vec::new();
 
     for (name, state) in services {

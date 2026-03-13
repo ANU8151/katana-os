@@ -13,7 +13,10 @@ pub enum PkiError {
     #[error("cert generation: {0}")]
     Generate(#[from] anyhow::Error),
     #[error("write {path}: {source}")]
-    Write { path: String, source: std::io::Error },
+    Write {
+        path: String,
+        source: std::io::Error,
+    },
 }
 
 /// Bootstrap node PKI on first boot.

@@ -60,7 +60,8 @@ pub struct TenantList(pub Vec<TenantListEntry>);
 
 impl Printable for TenantList {
     fn print_table(&self) {
-        let mut table = output::styled_table(&["NAME", "VMs", "NETWORK", "CPU%", "RAM", "STORAGE", "HEALTH"]);
+        let mut table =
+            output::styled_table(&["NAME", "VMs", "NETWORK", "CPU%", "RAM", "STORAGE", "HEALTH"]);
         for t in &self.0 {
             table.add_row(vec![
                 comfy_table::Cell::new(&t.name),
@@ -97,7 +98,10 @@ impl Printable for TenantStatusInfo {
         table.add_row(vec!["VM Count", &self.vm_count.to_string()]);
         table.add_row(vec!["CPU Used", &format!("{:.1}%", self.cpu_used)]);
         table.add_row(vec!["RAM Used", &format!("{:.1} GiB", self.ram_used_gib)]);
-        table.add_row(vec!["Storage Used", &format!("{:.1} GiB", self.storage_used_gib)]);
+        table.add_row(vec![
+            "Storage Used",
+            &format!("{:.1} GiB", self.storage_used_gib),
+        ]);
         table.add_row(vec!["Health", &self.health]);
         println!("{table}");
     }
@@ -112,12 +116,11 @@ pub async fn handle(cmd: TenantCmd, client: &mut IkataClient, fmt: OutputFormat)
             })?;
 
             // Parse tenant YAML to extract fields.
-            let doc: serde_yaml::Value = serde_yaml::from_str(&yaml).map_err(|e| {
-                IkataError::InvalidFile {
+            let doc: serde_yaml::Value =
+                serde_yaml::from_str(&yaml).map_err(|e| IkataError::InvalidFile {
                     path: "(stdin)".into(),
                     reason: format!("YAML parse: {e}"),
-                }
-            })?;
+                })?;
 
             let name = doc["name"].as_str().unwrap_or("").to_string();
             let network_cidr = doc["network_cidr"].as_str().unwrap_or("").to_string();
@@ -226,11 +229,7 @@ pub async fn handle(cmd: TenantCmd, client: &mut IkataClient, fmt: OutputFormat)
         }
 
         TenantCmd::RotateKey { name, force } => {
-            if !force
-                && !output::confirm(
-                    "This will re-encrypt all tenant volumes. Continue?",
-                )
-            {
+            if !force && !output::confirm("This will re-encrypt all tenant volumes. Continue?") {
                 println!("Aborted.");
                 return Ok(());
             }

@@ -118,7 +118,5 @@ fn load_private_key(path: &Path) -> Result<PrivateKeyDer<'static>> {
 
     rustls_pemfile::private_key(&mut reader)
         .map_err(|e| GatewayError::TlsConfig(format!("parse key {}: {e}", path.display())))?
-        .ok_or_else(|| {
-            GatewayError::TlsConfig(format!("no private key in {}", path.display()))
-        })
+        .ok_or_else(|| GatewayError::TlsConfig(format!("no private key in {}", path.display())))
 }

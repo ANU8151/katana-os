@@ -82,11 +82,7 @@ pub fn seal_secret(
 }
 
 /// Unseal secret data from TPM2 key files.
-pub fn unseal_secret(
-    pub_path: &Path,
-    priv_path: &Path,
-    cfg: &SecretsConfig,
-) -> Result<Vec<u8>> {
+pub fn unseal_secret(pub_path: &Path, priv_path: &Path, cfg: &SecretsConfig) -> Result<Vec<u8>> {
     if !cfg.tpm_enabled {
         // File-based fallback: read directly.
         let data = std::fs::read(priv_path).map_err(|e| SecretsError::UnsealFailed {
@@ -194,19 +190,19 @@ pub fn verify_tpm2_quote(
 }
 
 fn run_tpm2_cmd(args: &[&str]) -> Result<()> {
-    let (cmd, cmd_args) = args
-        .split_first()
-        .ok_or_else(|| SecretsError::SealFailed {
-            secret: String::new(),
-            reason: "empty command".to_string(),
-        })?;
-
-    let output = Command::new(cmd).args(cmd_args).output().map_err(|e| {
-        SecretsError::SealFailed {
-            secret: String::new(),
-            reason: format!("{cmd} spawn: {e}"),
-        }
+    let (cmd, cmd_args) = args.split_first().ok_or_else(|| SecretsError::SealFailed {
+        secret: String::new(),
+        reason: "empty command".to_string(),
     })?;
+
+    let output =
+        Command::new(cmd)
+            .args(cmd_args)
+            .output()
+            .map_err(|e| SecretsError::SealFailed {
+                secret: String::new(),
+                reason: format!("{cmd} spawn: {e}"),
+            })?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);

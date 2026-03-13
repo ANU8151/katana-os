@@ -47,21 +47,16 @@ impl PolicyStore {
                 if !path.is_dir() {
                     continue;
                 }
-                let _tenant = entry
-                    .file_name()
-                    .to_string_lossy()
-                    .to_string();
+                let _tenant = entry.file_name().to_string_lossy().to_string();
 
                 if let Ok(files) = std::fs::read_dir(&path) {
                     for file in files.flatten() {
                         let fname = file.file_name().to_string_lossy().to_string();
                         if fname.ends_with(".policy.json") {
                             if let Ok(content) = std::fs::read_to_string(file.path()) {
-                                if let Ok(policy) =
-                                    serde_json::from_str::<WorkloadPolicy>(&content)
+                                if let Ok(policy) = serde_json::from_str::<WorkloadPolicy>(&content)
                                 {
-                                    let key =
-                                        format!("{}/{}", policy.tenant, policy.workload);
+                                    let key = format!("{}/{}", policy.tenant, policy.workload);
                                     policies.insert(key, policy);
                                 }
                             }
@@ -87,11 +82,10 @@ impl PolicyStore {
         std::fs::create_dir_all(&dir)?;
 
         let path = dir.join(format!("{}.policy.json", policy.workload));
-        let json = serde_json::to_string_pretty(&policy).map_err(|e| {
-            SecretsError::PolicyNotFound {
+        let json =
+            serde_json::to_string_pretty(&policy).map_err(|e| SecretsError::PolicyNotFound {
                 tenant: format!("serialize: {e}"),
-            }
-        })?;
+            })?;
 
         // Atomic write via temp file + rename.
         let tmp_path = dir.join(format!(".{}.policy.json.tmp", policy.workload));
@@ -108,11 +102,12 @@ impl PolicyStore {
     pub async fn get_policy(&self, tenant: &str, workload: &str) -> Result<WorkloadPolicy> {
         let key = format!("{tenant}/{workload}");
         let policies = self.policies.read().await;
-        policies.get(&key).cloned().ok_or_else(|| {
-            SecretsError::PolicyNotFound {
+        policies
+            .get(&key)
+            .cloned()
+            .ok_or_else(|| SecretsError::PolicyNotFound {
                 tenant: tenant.to_string(),
-            }
-        })
+            })
     }
 
     /// List all policies for a tenant.

@@ -220,7 +220,13 @@ pub struct VolumeList(pub Vec<VolumeListEntry>);
 impl Printable for VolumeList {
     fn print_table(&self) {
         let mut table = output::styled_table(&[
-            "NAME", "TENANT", "TYPE", "SIZE", "USED", "ENCRYPTED", "ATTACHED TO",
+            "NAME",
+            "TENANT",
+            "TYPE",
+            "SIZE",
+            "USED",
+            "ENCRYPTED",
+            "ATTACHED TO",
         ]);
         for v in &self.0 {
             table.add_row(vec![
@@ -304,11 +310,7 @@ pub async fn handle(cmd: StorageCmd, client: &mut IkataClient, fmt: OutputFormat
     }
 }
 
-async fn handle_volume(
-    cmd: VolumeCmd,
-    client: &mut IkataClient,
-    fmt: OutputFormat,
-) -> Result<()> {
+async fn handle_volume(cmd: VolumeCmd, client: &mut IkataClient, fmt: OutputFormat) -> Result<()> {
     match cmd {
         VolumeCmd::Create {
             name,
@@ -369,7 +371,11 @@ async fn handle_volume(
             output::print(&VolumeList(entries), fmt);
         }
 
-        VolumeCmd::Delete { vol, tenant: _, force } => {
+        VolumeCmd::Delete {
+            vol,
+            tenant: _,
+            force,
+        } => {
             if !force && !output::confirm(&format!("Delete volume '{vol}'?")) {
                 println!("Aborted.");
                 return Ok(());
@@ -414,7 +420,11 @@ async fn handle_volume(
 
 async fn handle_snapshot(cmd: SnapshotCmd, client: &mut IkataClient) -> Result<()> {
     match cmd {
-        SnapshotCmd::Create { vol, tenant: _, name } => {
+        SnapshotCmd::Create {
+            vol,
+            tenant: _,
+            name,
+        } => {
             let resp = client
                 .storage
                 .create_snapshot(ironkata_proto::storage::CreateSnapshotRequest {
@@ -462,14 +472,18 @@ async fn handle_nas(cmd: NasCmd, client: &mut IkataClient, fmt: OutputFormat) ->
                 reason: e.to_string(),
             })?;
 
-            let doc: serde_yaml::Value = serde_yaml::from_str(&yaml).map_err(|e| {
-                IkataError::InvalidFile {
+            let doc: serde_yaml::Value =
+                serde_yaml::from_str(&yaml).map_err(|e| IkataError::InvalidFile {
                     path: "(stdin)".into(),
                     reason: format!("YAML parse: {e}"),
-                }
-            })?;
+                })?;
 
-            let nas_type = match doc["type"].as_str().unwrap_or("nfs").to_lowercase().as_str() {
+            let nas_type = match doc["type"]
+                .as_str()
+                .unwrap_or("nfs")
+                .to_lowercase()
+                .as_str()
+            {
                 "smb" => 1,
                 "iscsi" => 2,
                 _ => 0,
@@ -500,7 +514,10 @@ async fn handle_nas(cmd: NasCmd, client: &mut IkataClient, fmt: OutputFormat) ->
                 .map_err(IkataError::from)?
                 .into_inner();
 
-            println!("NAS attached (id: {}, path: {})", resp.nas_id, resp.result_path);
+            println!(
+                "NAS attached (id: {}, path: {})",
+                resp.nas_id, resp.result_path
+            );
         }
 
         NasCmd::Detach { name, tenant } => {

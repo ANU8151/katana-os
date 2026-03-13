@@ -82,11 +82,8 @@ impl DragonballConfig {
             return Ok(Self::default());
         }
 
-        let content =
-            std::fs::read_to_string(path).map_err(|e| IronKataRuntimeError::Config(format!(
-                "read {}: {e}",
-                path.display()
-            )))?;
+        let content = std::fs::read_to_string(path)
+            .map_err(|e| IronKataRuntimeError::Config(format!("read {}: {e}", path.display())))?;
 
         serde_yaml::from_str(&content)
             .map_err(|e| IronKataRuntimeError::Config(format!("parse: {e}")))

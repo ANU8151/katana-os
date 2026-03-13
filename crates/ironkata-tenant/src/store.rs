@@ -98,9 +98,10 @@ impl TenantStore {
 
     /// Remove a tenant record from memory and disk.
     pub fn remove(&mut self, id: Uuid) -> TenantResult<TenantRecord> {
-        let record = self.tenants.remove(&id).ok_or(TenantError::NotFound {
-            id: id.to_string(),
-        })?;
+        let record = self
+            .tenants
+            .remove(&id)
+            .ok_or(TenantError::NotFound { id: id.to_string() })?;
 
         let path = self.record_path(id);
         if path.exists() {
@@ -112,16 +113,16 @@ impl TenantStore {
 
     /// Get a tenant record by ID.
     pub fn get(&self, id: Uuid) -> TenantResult<&TenantRecord> {
-        self.tenants.get(&id).ok_or(TenantError::NotFound {
-            id: id.to_string(),
-        })
+        self.tenants
+            .get(&id)
+            .ok_or(TenantError::NotFound { id: id.to_string() })
     }
 
     /// Get a mutable reference to a tenant record.
     pub fn get_mut(&mut self, id: Uuid) -> TenantResult<&mut TenantRecord> {
-        self.tenants.get_mut(&id).ok_or(TenantError::NotFound {
-            id: id.to_string(),
-        })
+        self.tenants
+            .get_mut(&id)
+            .ok_or(TenantError::NotFound { id: id.to_string() })
     }
 
     /// Get a tenant record by name.
@@ -161,9 +162,10 @@ impl TenantStore {
 
     /// Update a record on disk after in-memory mutation.
     pub fn persist(&self, id: Uuid) -> TenantResult<()> {
-        let record = self.tenants.get(&id).ok_or(TenantError::NotFound {
-            id: id.to_string(),
-        })?;
+        let record = self
+            .tenants
+            .get(&id)
+            .ok_or(TenantError::NotFound { id: id.to_string() })?;
 
         let path = self.record_path(id);
         let data = serde_json::to_string_pretty(record).map_err(|e| TenantError::Store {

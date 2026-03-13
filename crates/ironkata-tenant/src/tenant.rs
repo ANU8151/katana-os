@@ -55,9 +55,7 @@ impl TenantManager {
 
         // Check for duplicate name.
         if store.name_exists(&name) {
-            return Err(TenantError::AlreadyExists {
-                name: name.clone(),
-            });
+            return Err(TenantError::AlreadyExists { name: name.clone() });
         }
 
         let tenant_id = Uuid::new_v4();

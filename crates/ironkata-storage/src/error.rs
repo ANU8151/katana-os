@@ -13,7 +13,10 @@ pub enum StorageError {
     VolumeAlreadyExists { tenant_id: String, name: String },
 
     #[error("volume {volume_id} is currently attached to {workload_id}")]
-    VolumeInUse { volume_id: String, workload_id: String },
+    VolumeInUse {
+        volume_id: String,
+        workload_id: String,
+    },
 
     #[error("snapshot not found: {snapshot_id}")]
     SnapshotNotFound { snapshot_id: String },

@@ -165,16 +165,15 @@ impl VolumeStore {
 
     /// Remove a volume record.
     pub fn remove_volume(&mut self, volume_id: &str) -> Result<VolumeRecord> {
-        let record = self
-            .volumes
-            .remove(volume_id)
-            .ok_or_else(|| StorageError::VolumeNotFound {
-                volume_id: volume_id.to_string(),
-            })?;
+        let record =
+            self.volumes
+                .remove(volume_id)
+                .ok_or_else(|| StorageError::VolumeNotFound {
+                    volume_id: volume_id.to_string(),
+                })?;
 
         // Also remove associated snapshots.
-        self.snapshots
-            .retain(|_, snap| snap.volume_id != volume_id);
+        self.snapshots.retain(|_, snap| snap.volume_id != volume_id);
 
         self.save()?;
         Ok(record)

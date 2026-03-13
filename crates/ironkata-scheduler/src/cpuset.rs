@@ -44,9 +44,7 @@ impl CpuTopology {
 
         info!(
             logical_cpus,
-            physical_cores,
-            numa_nodes,
-            "CPU topology detected"
+            physical_cores, numa_nodes, "CPU topology detected"
         );
 
         Ok(Self {
@@ -165,10 +163,7 @@ impl CpusetAllocator {
             return Err(SchedulerError::CpuPinFailed {
                 workload: workload_id.to_string(),
                 cores: vec![],
-                reason: format!(
-                    "need {vcpu_count} CPUs but only {} free",
-                    free.len()
-                ),
+                reason: format!("need {vcpu_count} CPUs but only {} free", free.len()),
             });
         }
 
@@ -195,8 +190,7 @@ impl CpusetAllocator {
     /// Return CPUs available for shared (Burstable/BestEffort) workloads.
     pub async fn shared_pool(&self) -> Vec<usize> {
         let map = self.allocated.read().await;
-        let dedicated: std::collections::HashSet<usize> =
-            map.values().flatten().copied().collect();
+        let dedicated: std::collections::HashSet<usize> = map.values().flatten().copied().collect();
 
         self.all_cpus
             .iter()

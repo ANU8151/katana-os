@@ -93,11 +93,7 @@ impl NasManager {
     }
 
     /// Attach a NAS share for a tenant.
-    pub async fn attach_nas(
-        &self,
-        tenant: &str,
-        mut record: NasRecord,
-    ) -> Result<NasAttachResult> {
+    pub async fn attach_nas(&self, tenant: &str, mut record: NasRecord) -> Result<NasAttachResult> {
         // Verify tenant ownership.
         if record.tenant != tenant {
             return Err(StorageError::NasNotFound {
@@ -111,9 +107,7 @@ impl NasManager {
         let result = match &record.config {
             NasConfig::Nfs(nfs_cfg) => self.attach_nfs(tenant, &record.name, nfs_cfg).await,
             NasConfig::Smb(smb_cfg) => self.attach_smb(tenant, &record.name, smb_cfg).await,
-            NasConfig::Iscsi(iscsi_cfg) => {
-                self.attach_iscsi(tenant, &record.name, iscsi_cfg).await
-            }
+            NasConfig::Iscsi(iscsi_cfg) => self.attach_iscsi(tenant, &record.name, iscsi_cfg).await,
         };
 
         match result {
@@ -320,12 +314,8 @@ impl NasManager {
         nfs::mount_nfs(nfs_cfg, tenant, &mount_point).await?;
 
         // 2. Start virtiofsd to share into VM.
-        let handle = nfs::share_nfs_into_vm(
-            &mount_point,
-            &format!("{tenant}-{name}"),
-            &self.config,
-        )
-        .await?;
+        let handle =
+            nfs::share_nfs_into_vm(&mount_point, &format!("{tenant}-{name}"), &self.config).await?;
 
         let socket_path = handle.socket_path.clone();
 
@@ -358,12 +348,8 @@ impl NasManager {
         creds.zeroize();
 
         // 4. Start virtiofsd to share into VM.
-        let handle = smb::share_smb_into_vm(
-            &mount_point,
-            &format!("{tenant}-{name}"),
-            &self.config,
-        )
-        .await?;
+        let handle =
+            smb::share_smb_into_vm(&mount_point, &format!("{tenant}-{name}"), &self.config).await?;
 
         let socket_path = handle.socket_path.clone();
 
@@ -409,8 +395,6 @@ impl NasManager {
             "iSCSI block device ready"
         );
 
-        Ok(NasAttachResult::BlockDevice {
-            path: block_device,
-        })
+        Ok(NasAttachResult::BlockDevice { path: block_device })
     }
 }

@@ -136,7 +136,8 @@ impl LogPanel {
         let end = total.saturating_sub(self.scroll_offset);
         let start = end.saturating_sub(visible_lines);
 
-        let lines: Vec<Line<'_>> = self.entries
+        let lines: Vec<Line<'_>> = self
+            .entries
             .iter()
             .skip(start)
             .take(end - start)

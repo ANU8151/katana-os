@@ -56,9 +56,7 @@ impl EbpfLoader {
 
         xdp_program
             .attach(iface, xdp_flags)
-            .map_err(|e| {
-                GatewayError::ProgramAttach(format!("xdp attach to {iface}: {e}"))
-            })?;
+            .map_err(|e| GatewayError::ProgramAttach(format!("xdp attach to {iface}: {e}")))?;
 
         info!(iface, mode = ?cfg.xdp_mode, "XDP program attached");
 
@@ -78,9 +76,7 @@ impl EbpfLoader {
 
         tc_program
             .attach(iface, TcAttachType::Egress)
-            .map_err(|e| {
-                GatewayError::ProgramAttach(format!("tc attach to {iface}: {e}"))
-            })?;
+            .map_err(|e| GatewayError::ProgramAttach(format!("tc attach to {iface}: {e}")))?;
 
         info!(iface, "TC egress program attached");
 
