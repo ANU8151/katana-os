@@ -3,6 +3,10 @@
 mod config;
 mod interceptor;
 mod services;
+mod tls_watch;
+mod upgrade;
+
+use std::sync::Arc;
 
 use tonic::transport::{Identity, Server, ServerTlsConfig};
 use tracing::info;
@@ -46,7 +50,8 @@ async fn main() -> anyhow::Result<()> {
 
     // ── Auth interceptor ─────────────────────────────────────────────────
     let dev_mode = tls.is_none();
-    let auth_interceptor = interceptor::make_auth_interceptor(cfg.allowed_client_cns.clone(), dev_mode);
+    let auth_interceptor =
+        interceptor::make_auth_interceptor(cfg.allowed_client_cns.clone(), dev_mode);
 
     // ── Resolve data root (dev override via IRONKATA_DATA_DIR) ───────────
     let data_root = std::env::var("IRONKATA_DATA_DIR")
@@ -54,10 +59,12 @@ async fn main() -> anyhow::Result<()> {
         .unwrap_or_else(|_| std::path::PathBuf::from("/var/lib/ironkata"));
 
     // ── Initialize tenant manager ─────────────────────────────────────────
-    let mut tenant_config = ironkata_tenant::config::TenantEngineConfig::default();
-    tenant_config.state_dir = data_root.join("tenants");
-    tenant_config.pki_dir = data_root.join("pki/tenants");
-    let tenant_manager = std::sync::Arc::new(
+    let tenant_config = ironkata_tenant::config::TenantEngineConfig {
+        state_dir: data_root.join("tenants"),
+        pki_dir: data_root.join("pki/tenants"),
+        ..Default::default()
+    };
+    let tenant_manager = Arc::new(
         ironkata_tenant::TenantManager::new(tenant_config)
             .await
             .map_err(|e| anyhow::anyhow!("tenant manager: {e}"))?,
@@ -68,48 +75,73 @@ async fn main() -> anyhow::Result<()> {
     if let Ok(cgroup_base) = std::env::var("IRONKATA_CGROUP_DIR") {
         scheduler_config.cgroup_root = std::path::PathBuf::from(cgroup_base);
     }
-    let resource_scheduler = std::sync::Arc::new(
+    let resource_scheduler = Arc::new(
         ironkata_scheduler::ResourceScheduler::new(scheduler_config)
             .await
             .map_err(|e| anyhow::anyhow!("resource scheduler: {e}"))?,
     );
 
     // ── Initialize storage manager ──────────────────────────────────────
-    let mut storage_config = ironkata_storage::StorageConfig::default();
-    storage_config.tenant_data_dir = data_root.join("volumes");
-    storage_config.virtiofsd_socket_dir = data_root.join("virtiofsd");
-    storage_config.state_file = data_root.join("storage-state.json");
-    let storage_manager = std::sync::Arc::new(
+    let storage_config = ironkata_storage::StorageConfig {
+        tenant_data_dir: data_root.join("volumes"),
+        virtiofsd_socket_dir: data_root.join("virtiofsd"),
+        state_file: data_root.join("storage-state.json"),
+        ..Default::default()
+    };
+    let storage_manager = Arc::new(
         ironkata_storage::StorageManager::new(storage_config)
             .await
             .map_err(|e| anyhow::anyhow!("storage manager: {e}"))?,
     );
 
     // ── Initialize runtime manager ──────────────────────────────────────
-    let runtime_manager = std::sync::Arc::new(
-        ironkata_runtime::runtime::RuntimeManager::new(ironkata_runtime::config::DragonballConfig::default())
-            .await
-            .map_err(|e| anyhow::anyhow!("runtime manager: {e}"))?,
+    let runtime_manager = Arc::new(
+        ironkata_runtime::runtime::RuntimeManager::new(
+            ironkata_runtime::config::DragonballConfig::default(),
+        )
+        .await
+        .map_err(|e| anyhow::anyhow!("runtime manager: {e}"))?,
     );
     runtime_manager.register_arc();
 
+    // ── Start controller runtime ──────────────────────────────────────────────
+    {
+        let mut ctrl_runtime = ironkata_controller::runtime::ControllerRuntime::new();
+        ctrl_runtime.register(
+            ironkata_controller::workload_controller::WorkloadController::new(Arc::clone(
+                &runtime_manager,
+            )),
+        );
+        ctrl_runtime.register(
+            ironkata_controller::tenant_controller::TenantController::new(Arc::clone(
+                &tenant_manager,
+            )),
+        );
+        ctrl_runtime.register(
+            ironkata_controller::volume_controller::VolumeController::new(Arc::clone(
+                &storage_manager,
+            )),
+        );
+        tokio::spawn(ctrl_runtime.run());
+    }
+
     // ── Initialize gateway rule engine ─────────────────────────────────
-    let gateway_rule_engine = std::sync::Arc::new(
-        ironkata_gateway::RuleEngine::standalone(),
-    );
+    let gateway_rule_engine = Arc::new(ironkata_gateway::RuleEngine::standalone());
 
     // ── Initialize secrets / attestation ─────────────────────────────────
-    let mut secrets_config = ironkata_secrets::config::SecretsConfig::default();
-    secrets_config.token_signing_key_path = data_root.join("secrets/token.key");
-    secrets_config.secret_store_dir = data_root.join("secrets");
-    secrets_config.known_good_pcrs_dir = data_root.join("attestation");
+    let secrets_config = ironkata_secrets::config::SecretsConfig {
+        token_signing_key_path: data_root.join("secrets/token.key"),
+        secret_store_dir: data_root.join("secrets"),
+        known_good_pcrs_dir: data_root.join("attestation"),
+        ..Default::default()
+    };
 
-    let policy_store = std::sync::Arc::new(
+    let policy_store = Arc::new(
         ironkata_secrets::policy::PolicyStore::new(secrets_config.known_good_pcrs_dir.clone())
             .map_err(|e| anyhow::anyhow!("policy store: {e}"))?,
     );
 
-    let token_signer = std::sync::Arc::new(
+    let token_signer = Arc::new(
         ironkata_secrets::token::TokenSigner::load(
             &secrets_config.token_signing_key_path,
             &secrets_config,
@@ -117,86 +149,200 @@ async fn main() -> anyhow::Result<()> {
         .map_err(|e| anyhow::anyhow!("token signer: {e}"))?,
     );
 
-    let token_cache = std::sync::Arc::new(
-        ironkata_secrets::token::TokenCache::new(token_signer.clone()),
-    );
+    let token_cache = Arc::new(ironkata_secrets::token::TokenCache::new(
+        token_signer.clone(),
+    ));
     token_cache.spawn_cleanup();
 
-    let attestation_verifier = std::sync::Arc::new(
-        ironkata_secrets::AttestationVerifier::new(
-            policy_store.clone(),
-            token_signer,
-            token_cache.clone(),
-            secrets_config.max_attestation_attempts,
-        ),
-    );
+    let attestation_verifier = Arc::new(ironkata_secrets::AttestationVerifier::new(
+        policy_store.clone(),
+        token_signer,
+        token_cache.clone(),
+        secrets_config.max_attestation_attempts,
+    ));
 
-    let secret_manager = std::sync::Arc::new(
+    let secret_manager = Arc::new(
         ironkata_secrets::SecretManager::new(secrets_config.clone(), token_cache)
             .await
             .map_err(|e| anyhow::anyhow!("secret manager: {e}"))?,
     );
 
-    // ── Build gRPC server with all 9 services ────────────────────────────
-    let machine_svc =
-        MachineServiceServer::with_interceptor(services::machine::MachineServiceImpl, auth_interceptor.clone());
-    let network_svc =
-        NetworkServiceServer::with_interceptor(services::network::NetworkServiceImpl, auth_interceptor.clone());
-    let workload_svc =
-        WorkloadServiceServer::with_interceptor(services::workload::WorkloadServiceImpl::new(runtime_manager, tenant_manager.clone(), storage_manager.clone(), policy_store.clone(), dev_mode), auth_interceptor.clone());
-    let tenant_svc =
-        TenantServiceServer::with_interceptor(services::tenant::TenantServiceImpl::new(tenant_manager), auth_interceptor.clone());
-    let resource_svc =
-        ResourceServiceServer::with_interceptor(services::resource::ResourceServiceImpl::new(resource_scheduler), auth_interceptor.clone());
-    let storage_svc =
-        StorageServiceServer::with_interceptor(services::storage::StorageServiceImpl::new(storage_manager), auth_interceptor.clone());
-    let gateway_svc =
-        GatewayServiceServer::with_interceptor(services::gateway::GatewayServiceImpl::new(gateway_rule_engine), auth_interceptor.clone());
-    let attestation_svc =
-        AttestationServiceServer::with_interceptor(services::attestation::AttestationServiceImpl::new(attestation_verifier, policy_store, secrets_config.clone()), auth_interceptor.clone());
-    let secret_svc =
-        SecretServiceServer::with_interceptor(services::secret::SecretServiceImpl::new(secret_manager), auth_interceptor);
-
-    info!(
-        addr = %cfg.bind_addr,
-        max_streams = cfg.max_concurrent_streams,
-        "starting gRPC server"
+    // ── Build shared service impls ────────────────────────────────────────
+    // Each impl wraps Arc<Manager>, so cloning is cheap.
+    let machine_impl = services::machine::MachineServiceImpl;
+    let network_impl = services::network::NetworkServiceImpl;
+    let workload_impl = services::workload::WorkloadServiceImpl::new(
+        Arc::clone(&runtime_manager),
+        Arc::clone(&tenant_manager),
+        Arc::clone(&storage_manager),
+        Arc::clone(&policy_store),
+        dev_mode,
     );
+    let tenant_impl = services::tenant::TenantServiceImpl::new(Arc::clone(&tenant_manager));
+    let resource_impl = services::resource::ResourceServiceImpl::new(
+        Arc::clone(&resource_scheduler),
+        Arc::clone(&runtime_manager),
+        Arc::clone(&tenant_manager),
+        Arc::clone(&storage_manager),
+    );
+    let storage_impl = services::storage::StorageServiceImpl::new(Arc::clone(&storage_manager));
+    let gateway_impl = services::gateway::GatewayServiceImpl::new(Arc::clone(&gateway_rule_engine));
+    let attestation_impl = services::attestation::AttestationServiceImpl::new(
+        Arc::clone(&attestation_verifier),
+        Arc::clone(&policy_store),
+        secrets_config.clone(),
+    );
+    let secret_impl = services::secret::SecretServiceImpl::new(Arc::clone(&secret_manager));
 
-    let mut builder = Server::builder();
-
-    // Apply TLS if certs were loaded successfully.
-    if let Some(tls_config) = tls {
-        builder = builder
-            .tls_config(tls_config)
-            .map_err(|e| anyhow::anyhow!("tls config: {e}"))?;
+    // ── Internal Unix socket server (all services, no auth) ──────────────
+    let sock_path = std::path::Path::new("/run/ironkata/internal.sock");
+    let _ = std::fs::remove_file(sock_path);
+    if let Some(parent) = sock_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
     }
 
-    let router = builder
-        .concurrency_limit_per_connection(cfg.max_concurrent_streams as usize)
-        .add_service(machine_svc)
-        .add_service(network_svc)
-        .add_service(workload_svc)
-        .add_service(tenant_svc)
-        .add_service(resource_svc)
-        .add_service(storage_svc)
-        .add_service(gateway_svc)
-        .add_service(attestation_svc)
-        .add_service(secret_svc);
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let mut shutdown_rx1 = shutdown_rx.clone();
+    let mut shutdown_rx2 = shutdown_rx;
 
-    // ── Graceful shutdown on SIGTERM ──────────────────────────────────────
-    let shutdown = async {
+    // SIGTERM listener
+    let shutdown_tx2 = shutdown_tx.clone();
+    tokio::spawn(async move {
         tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
             .expect("SIGTERM handler")
             .recv()
             .await;
-        info!("received SIGTERM, shutting down gRPC server");
+        info!("received SIGTERM, shutting down");
+        let _ = shutdown_tx2.send(true);
+    });
+
+    info!(
+        addr = %cfg.bind_addr,
+        max_streams = cfg.max_concurrent_streams,
+        "starting gRPC servers (internal Unix + external TCP)"
+    );
+
+    // Duplicate impls for the internal server (each Arc::clone is O(1))
+    let internal_fut = {
+        // Build additional clones for the external server after this block
+        let uds = tokio::net::UnixListener::bind(sock_path)
+            .map_err(|e| anyhow::anyhow!("unix socket bind {}: {e}", sock_path.display()))?;
+        let uds_stream = tokio_stream::wrappers::UnixListenerStream::new(uds);
+
+        Server::builder()
+            .add_service(MachineServiceServer::new(
+                services::machine::MachineServiceImpl,
+            ))
+            .add_service(NetworkServiceServer::new(
+                services::network::NetworkServiceImpl,
+            ))
+            .add_service(WorkloadServiceServer::new(
+                services::workload::WorkloadServiceImpl::new(
+                    Arc::clone(&runtime_manager),
+                    Arc::clone(&tenant_manager),
+                    Arc::clone(&storage_manager),
+                    Arc::clone(&policy_store),
+                    dev_mode,
+                ),
+            ))
+            .add_service(TenantServiceServer::new(
+                services::tenant::TenantServiceImpl::new(Arc::clone(&tenant_manager)),
+            ))
+            .add_service(ResourceServiceServer::new(
+                services::resource::ResourceServiceImpl::new(
+                    Arc::clone(&resource_scheduler),
+                    Arc::clone(&runtime_manager),
+                    Arc::clone(&tenant_manager),
+                    Arc::clone(&storage_manager),
+                ),
+            ))
+            .add_service(StorageServiceServer::new(
+                services::storage::StorageServiceImpl::new(Arc::clone(&storage_manager)),
+            ))
+            .add_service(GatewayServiceServer::new(
+                services::gateway::GatewayServiceImpl::new(Arc::clone(&gateway_rule_engine)),
+            ))
+            .add_service(AttestationServiceServer::new(
+                services::attestation::AttestationServiceImpl::new(
+                    Arc::clone(&attestation_verifier),
+                    Arc::clone(&policy_store),
+                    secrets_config.clone(),
+                ),
+            ))
+            .add_service(SecretServiceServer::new(
+                services::secret::SecretServiceImpl::new(Arc::clone(&secret_manager)),
+            ))
+            .serve_with_incoming_shutdown(uds_stream, async move {
+                shutdown_rx1.changed().await.ok();
+            })
     };
 
-    router
-        .serve_with_shutdown(cfg.bind_addr, shutdown)
-        .await
-        .map_err(|e| anyhow::anyhow!("server: {e}"))?;
+    // ── External TCP server (public services, mTLS interceptor) ──────────
+    let external_fut = {
+        let mut builder = Server::builder();
+
+        if let Some(tls_config) = tls {
+            builder = builder
+                .tls_config(tls_config)
+                .map_err(|e| anyhow::anyhow!("tls config: {e}"))?;
+        }
+
+        builder
+            .concurrency_limit_per_connection(cfg.max_concurrent_streams as usize)
+            .add_service(MachineServiceServer::with_interceptor(
+                machine_impl,
+                auth_interceptor.clone(),
+            ))
+            .add_service(NetworkServiceServer::with_interceptor(
+                network_impl,
+                auth_interceptor.clone(),
+            ))
+            .add_service(WorkloadServiceServer::with_interceptor(
+                workload_impl,
+                auth_interceptor.clone(),
+            ))
+            .add_service(TenantServiceServer::with_interceptor(
+                tenant_impl,
+                auth_interceptor.clone(),
+            ))
+            .add_service(ResourceServiceServer::with_interceptor(
+                resource_impl,
+                auth_interceptor.clone(),
+            ))
+            .add_service(StorageServiceServer::with_interceptor(
+                storage_impl,
+                auth_interceptor.clone(),
+            ))
+            .add_service(GatewayServiceServer::with_interceptor(
+                gateway_impl,
+                auth_interceptor.clone(),
+            ))
+            .add_service(AttestationServiceServer::with_interceptor(
+                attestation_impl,
+                auth_interceptor.clone(),
+            ))
+            .add_service(SecretServiceServer::with_interceptor(
+                secret_impl,
+                auth_interceptor,
+            ))
+            .serve_with_shutdown(cfg.bind_addr, async move {
+                shutdown_rx2.changed().await.ok();
+            })
+    };
+
+    // Run both servers concurrently.
+    tokio::try_join!(
+        async {
+            internal_fut
+                .await
+                .map_err(|e| anyhow::anyhow!("internal server: {e}"))
+        },
+        async {
+            external_fut
+                .await
+                .map_err(|e| anyhow::anyhow!("external server: {e}"))
+        },
+    )?;
 
     info!("ironkata-api stopped");
     Ok(())

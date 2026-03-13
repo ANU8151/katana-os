@@ -2,6 +2,7 @@ pub mod attestation;
 pub mod completion;
 pub mod ctx;
 pub mod gateway;
+pub mod get;
 pub mod logs;
 pub mod machine;
 pub mod network;
@@ -62,4 +63,7 @@ pub enum Command {
     /// Generate shell completions
     #[command(subcommand)]
     Completion(completion::CompletionCmd),
+
+    /// Get resources by type (Workload, Tenant, Volume)
+    Get(get::GetArgs),
 }

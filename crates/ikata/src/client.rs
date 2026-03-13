@@ -17,24 +17,21 @@ use ironkata_proto::workload::workload_service_client::WorkloadServiceClient;
 
 /// Build a gRPC channel with mTLS from a node context.
 pub async fn build_channel(ctx: &NodeContext) -> Result<Channel> {
-    let cert_pem = std::fs::read_to_string(&ctx.client_cert).map_err(|e| {
-        IkataError::ConnectionFailed {
+    let cert_pem =
+        std::fs::read_to_string(&ctx.client_cert).map_err(|e| IkataError::ConnectionFailed {
             endpoint: ctx.endpoint.clone(),
             reason: format!("read client cert: {e}"),
-        }
-    })?;
-    let key_pem = std::fs::read_to_string(&ctx.client_key).map_err(|e| {
-        IkataError::ConnectionFailed {
+        })?;
+    let key_pem =
+        std::fs::read_to_string(&ctx.client_key).map_err(|e| IkataError::ConnectionFailed {
             endpoint: ctx.endpoint.clone(),
             reason: format!("read client key: {e}"),
-        }
-    })?;
-    let ca_pem = std::fs::read_to_string(&ctx.ca_cert).map_err(|e| {
-        IkataError::ConnectionFailed {
+        })?;
+    let ca_pem =
+        std::fs::read_to_string(&ctx.ca_cert).map_err(|e| IkataError::ConnectionFailed {
             endpoint: ctx.endpoint.clone(),
             reason: format!("read CA cert: {e}"),
-        }
-    })?;
+        })?;
 
     let identity = tonic::transport::Identity::from_pem(cert_pem, key_pem);
     let ca = tonic::transport::Certificate::from_pem(ca_pem);
@@ -81,6 +78,41 @@ impl IkataClient {
     /// Create a new client connected to the given context.
     pub async fn new(ctx: &NodeContext) -> Result<Self> {
         let channel = build_channel(ctx).await?;
+        Ok(Self {
+            machine: MachineServiceClient::new(channel.clone()),
+            network: NetworkServiceClient::new(channel.clone()),
+            workload: WorkloadServiceClient::new(channel.clone()),
+            tenant: TenantServiceClient::new(channel.clone()),
+            resource: ResourceServiceClient::new(channel.clone()),
+            storage: StorageServiceClient::new(channel.clone()),
+            gateway: GatewayServiceClient::new(channel.clone()),
+            attestation: AttestationServiceClient::new(channel.clone()),
+            secret: SecretServiceClient::new(channel),
+        })
+    }
+
+    /// Create a client connected to the internal Unix socket.
+    pub async fn from_unix_socket(path: &str) -> Result<Self> {
+        let path = path.to_string();
+        let channel = tonic::transport::Endpoint::try_from("http://[::]:50051")
+            .expect("valid dummy URI")
+            .connect_with_connector(tower::service_fn(move |_: tonic::transport::Uri| {
+                let p = path.clone();
+                async move {
+                    let stream = tokio::net::UnixStream::connect(p)
+                        .await
+                        .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?;
+                    Ok::<_, Box<dyn std::error::Error + Send + Sync>>(hyper_util::rt::TokioIo::new(
+                        stream,
+                    ))
+                }
+            }))
+            .await
+            .map_err(|e| IkataError::ConnectionFailed {
+                endpoint: "unix:///run/ironkata/internal.sock".into(),
+                reason: e.to_string(),
+            })?;
+
         Ok(Self {
             machine: MachineServiceClient::new(channel.clone()),
             network: NetworkServiceClient::new(channel.clone()),

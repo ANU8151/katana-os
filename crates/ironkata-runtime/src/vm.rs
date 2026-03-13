@@ -7,7 +7,6 @@ use tracing::{error, info, warn};
 
 use crate::error::{IronKataRuntimeError, Result};
 
-
 // ── Types ────────────────────────────────────────────────────────────────────
 
 /// Runtime state of a microVM.
@@ -143,14 +142,11 @@ impl MicroVm {
                 });
             }
 
-            match crate::agent::AgentClient::connect(self.vsock_cid).await {
-                Ok(client) => {
-                    if client.ping().await.is_ok() {
-                        info!(vm_id = %self.id, "kata-agent responsive");
-                        return Ok(());
-                    }
+            if let Ok(client) = crate::agent::AgentClient::connect(self.vsock_cid).await {
+                if client.ping().await.is_ok() {
+                    info!(vm_id = %self.id, "kata-agent responsive");
+                    return Ok(());
                 }
-                Err(_) => {}
             }
 
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;

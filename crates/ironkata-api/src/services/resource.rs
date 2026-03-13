@@ -4,15 +4,31 @@ use tonic::{Request, Response, Status};
 
 use ironkata_proto::resource::resource_service_server::ResourceService;
 use ironkata_proto::resource::*;
+use ironkata_runtime::RuntimeManager;
 use ironkata_scheduler::ResourceScheduler;
+use ironkata_storage::StorageManager;
+use ironkata_tenant::TenantManager;
 
 pub struct ResourceServiceImpl {
     scheduler: Arc<ResourceScheduler>,
+    runtime: Arc<RuntimeManager>,
+    tenant: Arc<TenantManager>,
+    storage: Arc<StorageManager>,
 }
 
 impl ResourceServiceImpl {
-    pub fn new(scheduler: Arc<ResourceScheduler>) -> Self {
-        Self { scheduler }
+    pub fn new(
+        scheduler: Arc<ResourceScheduler>,
+        runtime: Arc<RuntimeManager>,
+        tenant: Arc<TenantManager>,
+        storage: Arc<StorageManager>,
+    ) -> Self {
+        Self {
+            scheduler,
+            runtime,
+            tenant,
+            storage,
+        }
     }
 }
 
@@ -121,6 +137,77 @@ impl ResourceService for ResourceServiceImpl {
             memory_some_avg10: mem_pct as f32,
             io_some_avg10: 0.0,
         }))
+    }
+
+    async fn get_resource(
+        &self,
+        req: Request<GetResourceRequest>,
+    ) -> Result<Response<GetResourceResponse>, Status> {
+        let r = req.into_inner();
+        let resources = match r.r#type.as_str() {
+            "Workload" => {
+                let filter = if r.id.is_empty() {
+                    None
+                } else {
+                    Some(r.id.as_str())
+                };
+                self.runtime
+                    .list_workloads(filter)
+                    .await
+                    .into_iter()
+                    .map(|w| Resource {
+                        r#type: "Workload".into(),
+                        id: w.vm_id,
+                        name: w.workload_name,
+                        phase: w.state,
+                        spec_json: format!(
+                            r#"{{"tenant":"{}","vcpus":{},"memory_mb":{}}}"#,
+                            w.tenant, w.vcpus, w.memory_mb
+                        ),
+                    })
+                    .collect()
+            }
+            "Tenant" => self
+                .tenant
+                .list()
+                .await
+                .into_iter()
+                .filter(|t| r.id.is_empty() || t.id.to_string() == r.id || t.name == r.id)
+                .map(|t| Resource {
+                    r#type: "Tenant".into(),
+                    id: t.id.to_string(),
+                    name: t.name,
+                    phase: "Active".into(),
+                    spec_json: format!(
+                        r#"{{"max_vcpus":{},"max_memory_mb":{}}}"#,
+                        t.max_vcpus, t.max_memory_mb
+                    ),
+                })
+                .collect(),
+            "Volume" => self
+                .storage
+                .list_volumes("")
+                .await
+                .into_iter()
+                .filter(|v| r.id.is_empty() || v.id == r.id || v.name == r.id)
+                .map(|v| Resource {
+                    r#type: "Volume".into(),
+                    id: v.id.clone(),
+                    name: v.name.clone(),
+                    phase: format!("{:?}", v.state),
+                    spec_json: format!(
+                        r#"{{"size_gib":{},"encrypted":{}}}"#,
+                        v.size_gib, v.encrypted
+                    ),
+                })
+                .collect(),
+            other => {
+                return Err(Status::invalid_argument(format!(
+                    "unknown resource type: {other}"
+                )));
+            }
+        };
+        Ok(Response::new(GetResourceResponse { resources }))
     }
 }
 

@@ -10,6 +10,7 @@ use ironkata_proto::machine::*;
 
 type LogsStream = Pin<Box<dyn Stream<Item = Result<LogEvent, Status>> + Send>>;
 type StatsStream = Pin<Box<dyn Stream<Item = Result<StatsEvent, Status>> + Send>>;
+type UpgradeStream = Pin<Box<dyn Stream<Item = Result<UpgradeEvent, Status>> + Send>>;
 
 pub struct MachineServiceImpl;
 
@@ -73,10 +74,7 @@ impl MachineService for MachineServiceImpl {
 
     type LogsStream = LogsStream;
 
-    async fn logs(
-        &self,
-        req: Request<LogsRequest>,
-    ) -> Result<Response<Self::LogsStream>, Status> {
+    async fn logs(&self, req: Request<LogsRequest>) -> Result<Response<Self::LogsStream>, Status> {
         let params = req.into_inner();
         info!(
             service = %params.service,
@@ -86,6 +84,52 @@ impl MachineService for MachineServiceImpl {
         );
 
         Err(Status::unimplemented("logs streaming coming in part 10"))
+    }
+
+    async fn get_boot_phase(
+        &self,
+        _req: Request<BootPhaseRequest>,
+    ) -> Result<Response<BootPhaseResponse>, Status> {
+        let phase = tokio::fs::read_to_string("/run/ironkata/boot-phase")
+            .await
+            .unwrap_or_else(|_| "Unknown".to_string())
+            .trim()
+            .to_string();
+        Ok(Response::new(BootPhaseResponse { phase }))
+    }
+
+    type UpgradeStream = UpgradeStream;
+
+    async fn upgrade(
+        &self,
+        req: Request<UpgradeRequest>,
+    ) -> Result<Response<Self::UpgradeStream>, Status> {
+        let params = req.into_inner();
+        info!(image = %params.image, preserve = params.preserve, "upgrade requested");
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<(u32, String)>(16);
+
+        // Spawn the upgrade task
+        let image = params.image.clone();
+        tokio::spawn(async move {
+            let slot = crate::upgrade::Slot::B; // always upgrade to B slot
+            if let Err(e) = crate::upgrade::perform_upgrade(&image, slot, tx.clone()).await {
+                let _ = tx.send((0, format!("Error: {e}"))).await;
+            }
+        });
+
+        let stream = async_stream::stream! {
+            while let Some((pct, msg)) = rx.recv().await {
+                let phase = if pct < 100 { "Upgrading" } else { "Done" };
+                yield Ok(UpgradeEvent {
+                    phase: phase.into(),
+                    progress_pct: pct,
+                    message: msg,
+                });
+            }
+        };
+
+        Ok(Response::new(Box::pin(stream) as Self::UpgradeStream))
     }
 
     type StatsStream = StatsStream;
@@ -142,7 +186,11 @@ async fn read_uptime_secs() -> u64 {
     tokio::fs::read_to_string("/proc/uptime")
         .await
         .ok()
-        .and_then(|s| s.split_whitespace().next().and_then(|v| v.parse::<f64>().ok()))
+        .and_then(|s| {
+            s.split_whitespace()
+                .next()
+                .and_then(|v| v.parse::<f64>().ok())
+        })
         .map(|f| f as u64)
         .unwrap_or(0)
 }

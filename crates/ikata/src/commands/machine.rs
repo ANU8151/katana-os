@@ -3,6 +3,7 @@ use serde::Serialize;
 
 use crate::client::IkataClient;
 use crate::error::{IkataError, Result};
+use crate::multi_node::MultiNodeClient;
 use crate::output::{self, OutputFormat, Printable};
 
 #[derive(Subcommand)]
@@ -61,6 +62,80 @@ pub enum MachineCmd {
         #[arg(long, default_value = "2")]
         interval: u32,
     },
+
+    /// Show current boot phase
+    Phase,
+
+    /// Upgrade to a new OS image
+    Upgrade {
+        /// Path or URL to the new OS image
+        image: String,
+
+        /// Preserve existing state across upgrade
+        #[arg(long)]
+        preserve: bool,
+    },
+}
+
+#[derive(Debug, Serialize)]
+pub struct MultiNodeVersionEntry {
+    pub node: String,
+    pub version: String,
+    pub git_sha: String,
+    pub kernel: String,
+    pub arch: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct MultiNodeVersionList(pub Vec<MultiNodeVersionEntry>);
+
+impl Printable for MultiNodeVersionList {
+    fn print_table(&self) {
+        let mut table = output::styled_table(&["NODE", "VERSION", "GIT SHA", "KERNEL", "ARCH"]);
+        for e in &self.0 {
+            table.add_row(vec![
+                comfy_table::Cell::new(&e.node),
+                comfy_table::Cell::new(&e.version),
+                comfy_table::Cell::new(&e.git_sha),
+                comfy_table::Cell::new(&e.kernel),
+                comfy_table::Cell::new(&e.arch),
+            ]);
+        }
+        println!("{table}");
+    }
+}
+
+pub async fn handle_multi_node_version(mut mnc: MultiNodeClient, fmt: OutputFormat) -> Result<()> {
+    let mut entries = Vec::new();
+    for (node, client) in mnc.nodes.iter().zip(mnc.clients.iter_mut()) {
+        match client
+            .machine
+            .get_version(ironkata_proto::machine::VersionRequest {})
+            .await
+        {
+            Ok(resp) => {
+                let r = resp.into_inner();
+                entries.push(MultiNodeVersionEntry {
+                    node: node.clone(),
+                    version: r.version,
+                    git_sha: r.build_hash,
+                    kernel: r.kernel_version,
+                    arch: r.arch,
+                });
+            }
+            Err(e) => {
+                entries.push(MultiNodeVersionEntry {
+                    node: node.clone(),
+                    version: "ERROR".into(),
+                    git_sha: e.to_string(),
+                    kernel: String::new(),
+                    arch: String::new(),
+                });
+            }
+        }
+    }
+    output::print(&MultiNodeVersionList(entries), fmt);
+    Ok(())
 }
 
 #[derive(Debug, Serialize)]
@@ -104,7 +179,11 @@ pub async fn handle(cmd: MachineCmd, client: &mut IkataClient, fmt: OutputFormat
             output::print(&info, fmt);
         }
 
-        MachineCmd::ConfigApply { file, dry_run, mode } => {
+        MachineCmd::ConfigApply {
+            file,
+            dry_run,
+            mode,
+        } => {
             let yaml = std::fs::read_to_string(&file).map_err(|e| IkataError::InvalidFile {
                 path: file.into(),
                 reason: e.to_string(),
@@ -173,7 +252,11 @@ pub async fn handle(cmd: MachineCmd, client: &mut IkataClient, fmt: OutputFormat
             println!("Shutdown initiated.");
         }
 
-        MachineCmd::Logs { service, follow, tail } => {
+        MachineCmd::Logs {
+            service,
+            follow,
+            tail,
+        } => {
             let mut stream = client
                 .machine
                 .logs(ironkata_proto::machine::LogsRequest {
@@ -204,6 +287,55 @@ pub async fn handle(cmd: MachineCmd, client: &mut IkataClient, fmt: OutputFormat
                                     "{}  {}  {}  {}",
                                     event.timestamp_ns, event.service, level_str, event.message
                                 );
+                            }
+                            Ok(None) => break,
+                            Err(e) => {
+                                eprintln!("Stream error: {e}");
+                                break;
+                            }
+                        }
+                    }
+                    _ = &mut ctrl_c => {
+                        break;
+                    }
+                }
+            }
+        }
+
+        MachineCmd::Phase => {
+            let resp = client
+                .machine
+                .get_boot_phase(ironkata_proto::machine::BootPhaseRequest {})
+                .await
+                .map_err(IkataError::from)?
+                .into_inner();
+            println!("Boot phase: {}", resp.phase);
+        }
+
+        MachineCmd::Upgrade { image, preserve } => {
+            println!("Initiating upgrade from: {image}");
+            let mut stream = client
+                .machine
+                .upgrade(ironkata_proto::machine::UpgradeRequest {
+                    image: image.clone(),
+                    preserve,
+                })
+                .await
+                .map_err(IkataError::from)?
+                .into_inner();
+
+            let ctrl_c = tokio::signal::ctrl_c();
+            tokio::pin!(ctrl_c);
+
+            loop {
+                tokio::select! {
+                    msg = stream.message() => {
+                        match msg {
+                            Ok(Some(event)) => {
+                                println!("[{}%] {} — {}", event.progress_pct, event.phase, event.message);
+                                if event.progress_pct >= 100 {
+                                    break;
+                                }
                             }
                             Ok(None) => break,
                             Err(e) => {

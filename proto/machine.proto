@@ -10,6 +10,8 @@ service MachineService {
     rpc Shutdown (ShutdownRequest) returns (ShutdownResponse);
     rpc Logs (LogsRequest) returns (stream LogEvent);
     rpc Stats (StatsRequest) returns (stream StatsEvent);
+    rpc GetBootPhase (BootPhaseRequest) returns (BootPhaseResponse);
+    rpc Upgrade (UpgradeRequest) returns (stream UpgradeEvent);
 }
 
 // ── Version ──────────────────────────────────────────────────────────────────
@@ -98,4 +100,25 @@ message StatsEvent {
     uint64 uptime_secs = 4;
     uint32 process_count = 5;
     uint64 timestamp_ns = 6;
+}
+
+// ── Boot phase ────────────────────────────────────────────────────────────
+
+message BootPhaseRequest {}
+
+message BootPhaseResponse {
+    string phase = 1;
+}
+
+// ── Upgrade ───────────────────────────────────────────────────────────────
+
+message UpgradeRequest {
+    string image = 1;
+    bool preserve = 2;
+}
+
+message UpgradeEvent {
+    string phase = 1;
+    uint32 progress_pct = 2;
+    string message = 3;
 }

@@ -102,8 +102,7 @@ pub async fn handle(cmd: SecretCmd, client: &mut IkataClient, fmt: OutputFormat)
         } => {
             // Prompt for secret value via hidden input — NEVER accept as CLI arg.
             eprint!("Enter secret value for '{name}': ");
-            let value = rpassword::read_password()
-                .map_err(|e| crate::error::IkataError::from(e))?;
+            let value = rpassword::read_password().map_err(crate::error::IkataError::from)?;
 
             let rotation_secs = parse_rotation(&rotation);
 
@@ -149,13 +148,13 @@ pub async fn handle(cmd: SecretCmd, client: &mut IkataClient, fmt: OutputFormat)
             name,
             force,
         } => {
-            if !force {
-                if !crate::output::confirm(&format!(
+            if !force
+                && !crate::output::confirm(&format!(
                     "Delete secret '{name}' from tenant '{tenant}'?"
-                )) {
-                    println!("Cancelled.");
-                    return Ok(());
-                }
+                ))
+            {
+                println!("Cancelled.");
+                return Ok(());
             }
 
             client
@@ -171,8 +170,7 @@ pub async fn handle(cmd: SecretCmd, client: &mut IkataClient, fmt: OutputFormat)
         }
         SecretCmd::Rotate { tenant, name } => {
             eprint!("Enter new value for '{name}': ");
-            let new_value = rpassword::read_password()
-                .map_err(|e| crate::error::IkataError::from(e))?;
+            let new_value = rpassword::read_password().map_err(crate::error::IkataError::from)?;
 
             client
                 .secret
@@ -186,7 +184,11 @@ pub async fn handle(cmd: SecretCmd, client: &mut IkataClient, fmt: OutputFormat)
             println!("Secret '{name}' rotated.");
             Ok(())
         }
-        SecretCmd::Show { tenant: _, name, token } => {
+        SecretCmd::Show {
+            tenant: _,
+            name,
+            token,
+        } => {
             let resp = client
                 .secret
                 .get_secret(GetSecretRequest {
@@ -210,12 +212,8 @@ pub async fn handle(cmd: SecretCmd, client: &mut IkataClient, fmt: OutputFormat)
 fn parse_rotation(s: &str) -> u64 {
     match s.to_lowercase().as_str() {
         "never" | "0" => 0,
-        s if s.ends_with('h') => {
-            s[..s.len() - 1].parse::<u64>().unwrap_or(0) * 3600
-        }
-        s if s.ends_with('d') => {
-            s[..s.len() - 1].parse::<u64>().unwrap_or(0) * 86400
-        }
+        s if s.ends_with('h') => s[..s.len() - 1].parse::<u64>().unwrap_or(0) * 3600,
+        s if s.ends_with('d') => s[..s.len() - 1].parse::<u64>().unwrap_or(0) * 86400,
         _ => s.parse().unwrap_or(0),
     }
 }

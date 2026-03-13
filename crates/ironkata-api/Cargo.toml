@@ -21,10 +21,13 @@ ironkata-storage = { workspace = true }
 ironkata-gateway = { workspace = true }
 ironkata-runtime = { workspace = true }
 ironkata-secrets = { workspace = true }
+ironkata-controller = { workspace = true }
 chrono = { workspace = true }
 hex = "0.4"
 zeroize = { workspace = true }
 uuid = { workspace = true }
-tokio-stream = "0.1"
+tokio-stream = { version = "0.1", features = ["net"] }
 async-stream = "0.3"
 rustls = { workspace = true }
+serde_json = { workspace = true }
+rustls-pemfile = "2"

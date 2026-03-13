@@ -1246,6 +1246,7 @@ dependencies = [
  "clap_complete",
  "comfy-table",
  "hex",
+ "hyper-util",
  "ironkata-proto",
  "rpassword",
  "serde",
@@ -1254,6 +1255,7 @@ dependencies = [
  "thiserror 2.0.18",
  "tokio",
  "tonic 0.12.3",
+ "tower 0.4.13",
  "tracing",
  "tracing-subscriber",
 ]
@@ -1320,6 +1322,7 @@ dependencies = [
  "chrono",
  "hex",
  "ironkata-common",
+ "ironkata-controller",
  "ironkata-gateway",
  "ironkata-proto",
  "ironkata-runtime",
@@ -1329,7 +1332,9 @@ dependencies = [
  "ironkata-tenant",
  "prost 0.13.5",
  "rustls",
+ "rustls-pemfile",
  "serde",
+ "serde_json",
  "serde_yaml",
  "thiserror 2.0.18",
  "tokio",
@@ -1352,6 +1357,20 @@ dependencies = [
  "thiserror 2.0.18",
  "tracing",
  "uuid",
+]
+
+[[package]]
+name = "ironkata-controller"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "ironkata-runtime",
+ "ironkata-storage",
+ "ironkata-tenant",
+ "thiserror 2.0.18",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]

@@ -104,8 +104,9 @@ impl GatewayMaps {
         let stats_map = bpf
             .take_map("STATS_MAP")
             .ok_or_else(|| GatewayError::MapNotFound("STATS_MAP".into()))?;
-        let stats: AyaArray<MapData, u64> =
-            stats_map.try_into().map_err(|e| GatewayError::MapError(format!("{e}")))?;
+        let stats: AyaArray<MapData, u64> = stats_map
+            .try_into()
+            .map_err(|e| GatewayError::MapError(format!("{e}")))?;
 
         Ok(Self {
             tenant_vni: Mutex::new(tenant_vni),
@@ -121,7 +122,7 @@ impl GatewayMaps {
 
     pub async fn add_tenant(&self, vni: u32, entry: TenantVniEntry) -> Result<()> {
         let mut map = self.tenant_vni.lock().await;
-        map.insert(&vni, entry, 0)
+        map.insert(vni, entry, 0)
             .map_err(|e| GatewayError::MapError(format!("insert tenant_vni: {e}")))?;
         info!(vni, "tenant added to BPF map");
         Ok(())
@@ -139,7 +140,7 @@ impl GatewayMaps {
 
     pub async fn block_ip(&self, ip: u32) -> Result<()> {
         let mut map = self.blocklist.lock().await;
-        map.insert(&ip, 1u8, 0)
+        map.insert(ip, 1u8, 0)
             .map_err(|e| GatewayError::MapError(format!("block ip: {e}")))?;
         info!(ip = format_ip(ip), "IP blocked");
         Ok(())
@@ -164,7 +165,7 @@ impl GatewayMaps {
             // pps tokens per second = pps / 1_000_000_000 tokens per nanosecond.
             refill_rate: pps.checked_div(1_000_000_000).unwrap_or(1),
         };
-        map.insert(&ip, entry, 0)
+        map.insert(ip, entry, 0)
             .map_err(|e| GatewayError::MapError(format!("set rate limit: {e}")))?;
         info!(ip = format_ip(ip), pps, "rate limit set");
         Ok(())
@@ -174,7 +175,7 @@ impl GatewayMaps {
 
     pub async fn add_dnat_rule(&self, dst_ip: u32, entry: DnatEntry) -> Result<()> {
         let mut map = self.dnat.lock().await;
-        map.insert(&dst_ip, entry, 0)
+        map.insert(dst_ip, entry, 0)
             .map_err(|e| GatewayError::MapError(format!("add dnat: {e}")))?;
         info!(dst_ip = format_ip(dst_ip), "DNAT rule added");
         Ok(())
@@ -192,15 +193,9 @@ impl GatewayMaps {
 
     pub async fn get_stats(&self) -> Result<GatewayStats> {
         let map = self.stats.lock().await;
-        let packets_passed = map
-            .get(&STAT_PACKETS_PASSED, 0)
-            .unwrap_or(0);
-        let packets_dropped = map
-            .get(&STAT_PACKETS_DROPPED, 0)
-            .unwrap_or(0);
-        let bytes_passed = map
-            .get(&STAT_BYTES_PASSED, 0)
-            .unwrap_or(0);
+        let packets_passed = map.get(&STAT_PACKETS_PASSED, 0).unwrap_or(0);
+        let packets_dropped = map.get(&STAT_PACKETS_DROPPED, 0).unwrap_or(0);
+        let bytes_passed = map.get(&STAT_BYTES_PASSED, 0).unwrap_or(0);
 
         Ok(GatewayStats {
             packets_passed,

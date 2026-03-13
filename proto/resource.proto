@@ -8,6 +8,7 @@ service ResourceService {
     rpc SetTenantQuota (SetTenantQuotaRequest) returns (SetTenantQuotaResponse);
     rpc GetWorkloadUsage (WorkloadUsageRequest) returns (WorkloadUsageResponse);
     rpc ListResourcePressure (ResourcePressureRequest) returns (ResourcePressureResponse);
+    rpc GetResource (GetResourceRequest) returns (GetResourceResponse);
 }
 
 // ── Node resources ───────────────────────────────────────────────────────────
@@ -82,4 +83,23 @@ message ResourcePressureResponse {
     float cpu_some_avg10 = 4;
     float memory_some_avg10 = 5;
     float io_some_avg10 = 6;
+}
+
+// ── Generic resource query ────────────────────────────────────────────────
+
+message GetResourceRequest {
+    string type = 1;
+    string id = 2;
+}
+
+message GetResourceResponse {
+    repeated Resource resources = 1;
+}
+
+message Resource {
+    string type = 1;
+    string id = 2;
+    string name = 3;
+    string phase = 4;
+    string spec_json = 5;
 }

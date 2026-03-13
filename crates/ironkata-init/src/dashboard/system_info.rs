@@ -105,30 +105,40 @@ impl SystemInfo {
         let mut prev_total: u64 = 0;
 
         loop {
-            let mut data = SystemInfoData::default();
+            let uuid = read_machine_id().await;
+            let hostname = read_hostname();
+            let uptime_secs = read_uptime().await;
+            let cpu_count = read_cpu_count().await;
+            let cpu_freq_mhz = read_cpu_freq().await;
 
-            // All reads are best-effort — failures produce default values.
-            data.uuid = read_machine_id().await;
-            data.hostname = read_hostname();
-            data.uptime_secs = read_uptime().await;
-            data.cpu_count = read_cpu_count().await;
-            data.cpu_freq_mhz = read_cpu_freq().await;
-
-            let (usage, idle, total) = read_cpu_usage(prev_idle, prev_total).await;
-            data.cpu_usage_pct = usage;
+            let (cpu_usage_pct, idle, total) = read_cpu_usage(prev_idle, prev_total).await;
             prev_idle = idle;
             prev_total = total;
 
-            let (total_ram, used_ram) = read_memory().await;
-            data.total_ram_gib = total_ram;
-            data.used_ram_gib = used_ram;
+            let (total_ram_gib, used_ram_gib) = read_memory().await;
 
-            data.ip_address = read_ip_address().await;
-            data.gateway = read_gateway().await;
-            data.connectivity = check_connectivity().await;
-            data.secure_boot = check_secure_boot().await;
-            data.process_count = count_processes().await;
-            data.stage = MachineStage::Running;
+            let ip_address = read_ip_address().await;
+            let gateway = read_gateway().await;
+            let connectivity = check_connectivity().await;
+            let secure_boot = check_secure_boot().await;
+            let process_count = count_processes().await;
+
+            let data = SystemInfoData {
+                uuid,
+                hostname,
+                uptime_secs,
+                cpu_count,
+                cpu_freq_mhz,
+                cpu_usage_pct,
+                total_ram_gib,
+                used_ram_gib,
+                ip_address,
+                gateway,
+                connectivity,
+                secure_boot,
+                process_count,
+                stage: MachineStage::Running,
+            };
 
             {
                 let mut guard = self.data.write().await;
@@ -169,12 +179,15 @@ async fn read_uptime() -> u64 {
 
 async fn read_cpu_count() -> usize {
     let content = read_file("/proc/cpuinfo").await;
-    content.lines().filter(|l| l.starts_with("processor")).count().max(1)
+    content
+        .lines()
+        .filter(|l| l.starts_with("processor"))
+        .count()
+        .max(1)
 }
 
 async fn read_cpu_freq() -> u64 {
-    let content =
-        read_file("/sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq").await;
+    let content = read_file("/sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq").await;
     content
         .trim()
         .parse::<u64>()
@@ -239,11 +252,7 @@ async fn read_memory() -> (f64, f64) {
 }
 
 fn parse_meminfo_kb(s: &str) -> u64 {
-    s.trim()
-        .trim_end_matches("kB")
-        .trim()
-        .parse()
-        .unwrap_or(0)
+    s.trim().trim_end_matches("kB").trim().parse().unwrap_or(0)
 }
 
 /// Get first non-loopback IPv4 address from /proc/net/fib_trie.

@@ -32,6 +32,12 @@ pub struct TenantRouter {
     routes: Arc<RwLock<Vec<Route>>>,
 }
 
+impl Default for TenantRouter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl TenantRouter {
     pub fn new() -> Self {
         Self {

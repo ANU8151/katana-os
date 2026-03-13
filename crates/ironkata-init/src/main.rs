@@ -5,6 +5,7 @@ mod kmsg;
 mod mounts;
 mod pki;
 mod reaper;
+mod sequencer;
 mod services;
 mod shutdown;
 mod tui;
@@ -26,8 +27,7 @@ async fn main() -> anyhow::Result<()> {
     }
 
     // ── 2. Initialize tracing with /dev/kmsg layer ──────────────────────────
-    let env_filter =
-        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    let env_filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
 
     tracing_subscriber::registry()
         .with(env_filter)
@@ -35,6 +35,10 @@ async fn main() -> anyhow::Result<()> {
         .init();
 
     info!(pid = pid.as_raw(), "IronKata init starting");
+
+    // ── Boot sequencer ────────────────────────────────────────────────────────
+    let seq = sequencer::Sequencer::new();
+    seq.transition(sequencer::Phase::Initialize);
 
     // ── 3. Mount essential filesystems ───────────────────────────────────────
     if let Err(e) = mounts::setup() {
@@ -79,6 +83,8 @@ async fn main() -> anyhow::Result<()> {
         .map(|c| c.split_whitespace().any(|t| t == "ironkata.dev=1"))
         .unwrap_or(false);
 
+    seq.transition(sequencer::Phase::Bootstrap);
+
     if dev_mode {
         warn!("ironkata.dev=1 — skipping PKI bootstrap, services will run WITHOUT mTLS");
     } else {
@@ -96,11 +102,13 @@ async fn main() -> anyhow::Result<()> {
     })?;
 
     // ── 7. Create service manager and launch all services ────────────────────
+    seq.transition(sequencer::Phase::Boot);
     let mut manager = services::ServiceManager::new(reaper_rx);
     let events_rx = manager.subscribe();
     let service_snapshot = manager.snapshot();
 
     // ── 8. Start system info collector ───────────────────────────────────────
+    seq.transition(sequencer::Phase::Running);
     let sys_info = dashboard::system_info::SystemInfo::new();
 
     // ── 9. Race supervision loop, dashboard, and shutdown signal ─────────────
@@ -162,6 +170,7 @@ async fn main() -> anyhow::Result<()> {
     }
 
     // ── 10. Graceful shutdown sequence ───────────────────────────────────────
+    seq.transition(sequencer::Phase::Shutdown);
     info!("initiating graceful shutdown");
     manager.stop_all();
     manager.sigterm_all();

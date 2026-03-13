@@ -162,7 +162,7 @@ impl NasStore {
 
     /// Walk the data directory tree and load all NAS JSON files.
     fn load_all_records(
-        data_dir: &PathBuf,
+        data_dir: &std::path::Path,
         records: &mut HashMap<String, NasRecord>,
     ) -> Result<()> {
         // Expect: data_dir/tenants/<tenant>/nas/<name>.json
@@ -276,9 +276,7 @@ impl NasStore {
 
         let mut records = self.records.write().await;
         if !records.contains_key(&key) {
-            return Err(StorageError::NasNotFound {
-                nas_id: key,
-            });
+            return Err(StorageError::NasNotFound { nas_id: key });
         }
 
         self.persist_record(&record)?;
@@ -291,9 +289,11 @@ impl NasStore {
         let key = format!("{tenant}/{name}");
 
         let mut records = self.records.write().await;
-        let record = records.remove(&key).ok_or_else(|| StorageError::NasNotFound {
-            nas_id: key.clone(),
-        })?;
+        let record = records
+            .remove(&key)
+            .ok_or_else(|| StorageError::NasNotFound {
+                nas_id: key.clone(),
+            })?;
 
         self.remove_record_file(tenant, name)?;
         info!(key = %key, "NAS record removed");
@@ -307,9 +307,7 @@ impl NasStore {
         records
             .get(&key)
             .cloned()
-            .ok_or_else(|| StorageError::NasNotFound {
-                nas_id: key,
-            })
+            .ok_or(StorageError::NasNotFound { nas_id: key })
     }
 
     /// Get a NAS record by ID.
@@ -329,7 +327,7 @@ impl NasStore {
         let records = self.records.read().await;
         records
             .values()
-            .filter(|r| tenant.map_or(true, |t| r.tenant == t))
+            .filter(|r| tenant.is_none_or(|t| r.tenant == t))
             .cloned()
             .collect()
     }

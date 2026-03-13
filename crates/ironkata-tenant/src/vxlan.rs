@@ -35,10 +35,7 @@ pub fn allocate_vni(config: &TenantEngineConfig, used: &[u32]) -> TenantResult<u
 }
 
 /// Allocate the next available subnet from the pool.
-pub fn allocate_subnet(
-    config: &TenantEngineConfig,
-    used: &[Ipv4Net],
-) -> TenantResult<Ipv4Net> {
+pub fn allocate_subnet(config: &TenantEngineConfig, used: &[Ipv4Net]) -> TenantResult<Ipv4Net> {
     let subnets = config
         .subnet_pool
         .subnets(config.tenant_prefix_len)
@@ -160,7 +157,7 @@ fn nla_put(buf: &mut Vec<u8>, attr_type: u16, data: &[u8]) {
     buf.extend_from_slice(&attr_type.to_ne_bytes());
     buf.extend_from_slice(data);
     // Pad to 4-byte alignment.
-    while buf.len() % 4 != 0 {
+    while !buf.len().is_multiple_of(4) {
         buf.push(0);
     }
 }
@@ -174,7 +171,7 @@ fn nla_nest_start(buf: &mut Vec<u8>, attr_type: u16) -> usize {
 }
 
 /// Fill the length of a nested NLA.
-fn nla_nest_end(buf: &mut Vec<u8>, start: usize) {
+fn nla_nest_end(buf: &mut [u8], start: usize) {
     let len = (buf.len() - start) as u16;
     buf[start..start + 2].copy_from_slice(&len.to_ne_bytes());
 }
@@ -197,7 +194,14 @@ const IFA_LOCAL: u16 = 2;
 const IFA_ADDRESS: u16 = 1;
 
 /// Write nlmsghdr + ifinfomsg header.
-fn write_ifinfo_header(buf: &mut Vec<u8>, msg_type: u16, flags: u16, ifindex: i32, ifi_flags: u32, ifi_change: u32) {
+fn write_ifinfo_header(
+    buf: &mut Vec<u8>,
+    msg_type: u16,
+    flags: u16,
+    ifindex: i32,
+    ifi_flags: u32,
+    ifi_change: u32,
+) {
     // nlmsghdr (16 bytes) — length filled later
     let hdr_pos = buf.len();
     buf.extend_from_slice(&0u32.to_ne_bytes()); // nlmsg_len placeholder
@@ -228,7 +232,14 @@ fn create_vxlan_netlink(iface: &str, vni: u32) -> TenantResult<()> {
     let sock = netlink_socket()?;
     let mut buf = Vec::with_capacity(128);
 
-    write_ifinfo_header(&mut buf, RTM_NEWLINK, NLM_F_REQUEST | NLM_F_CREATE | NLM_F_EXCL, 0, 0, 0);
+    write_ifinfo_header(
+        &mut buf,
+        RTM_NEWLINK,
+        NLM_F_REQUEST | NLM_F_CREATE | NLM_F_EXCL,
+        0,
+        0,
+        0,
+    );
 
     // IFLA_IFNAME
     let mut name_bytes = iface.as_bytes().to_vec();
@@ -283,12 +294,9 @@ fn move_iface_to_netns(iface: &str, netns_name: &str) -> TenantResult<()> {
 /// Configure IP address and bring up the interface inside a namespace.
 fn configure_iface_in_netns(iface: &str, subnet: Ipv4Net, netns_name: &str) -> TenantResult<()> {
     crate::netns::run_in_netns(netns_name, || {
-        let gateway_ip = subnet
-            .hosts()
-            .next()
-            .ok_or_else(|| TenantError::Network {
-                message: format!("no hosts in subnet {subnet}"),
-            })?;
+        let gateway_ip = subnet.hosts().next().ok_or_else(|| TenantError::Network {
+            message: format!("no hosts in subnet {subnet}"),
+        })?;
 
         assign_address(iface, gateway_ip, subnet.prefix_len())?;
         set_iface_up(iface)?;
@@ -376,7 +384,14 @@ fn set_iface_up(iface: &str) -> TenantResult<()> {
     let mut buf = Vec::with_capacity(48);
 
     let iff_up = libc::IFF_UP as u32;
-    write_ifinfo_header(&mut buf, RTM_NEWLINK, NLM_F_REQUEST, ifindex, iff_up, iff_up);
+    write_ifinfo_header(
+        &mut buf,
+        RTM_NEWLINK,
+        NLM_F_REQUEST,
+        ifindex,
+        iff_up,
+        iff_up,
+    );
 
     fill_nlmsg_len(&mut buf);
     netlink_send_and_ack(&sock, &buf)

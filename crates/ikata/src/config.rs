@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::{IkataError, Result};
 
 /// ikata CLI configuration.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct IkataConfig {
     pub active_context: String,
     pub contexts: HashMap<String, NodeContext>,
@@ -86,14 +86,5 @@ impl IkataConfig {
         self.contexts
             .get(name)
             .ok_or_else(|| IkataError::ContextNotFound(name.to_string()))
-    }
-}
-
-impl Default for IkataConfig {
-    fn default() -> Self {
-        Self {
-            active_context: String::new(),
-            contexts: HashMap::new(),
-        }
     }
 }

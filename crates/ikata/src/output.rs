@@ -5,17 +5,12 @@ use comfy_table::presets::UTF8_FULL;
 use comfy_table::{Cell, CellAlignment, Color, ContentArrangement, Table};
 
 /// Output format for CLI commands.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
 pub enum OutputFormat {
+    #[default]
     Table,
     Json,
     Yaml,
-}
-
-impl Default for OutputFormat {
-    fn default() -> Self {
-        Self::Table
-    }
 }
 
 /// Trait for types that can be printed in multiple formats.
@@ -50,7 +45,11 @@ pub fn styled_table(headers: &[&str]) -> Table {
 
     let header_cells: Vec<Cell> = headers
         .iter()
-        .map(|h| Cell::new(h).fg(Color::White).set_alignment(CellAlignment::Left))
+        .map(|h| {
+            Cell::new(h)
+                .fg(Color::White)
+                .set_alignment(CellAlignment::Left)
+        })
         .collect();
     table.set_header(header_cells);
 

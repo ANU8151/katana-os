@@ -6,12 +6,12 @@ use uuid::Uuid;
 
 use ironkata_proto::storage::storage_service_server::StorageService;
 use ironkata_proto::storage::*;
-use ironkata_storage::{volume_used_gib, StorageManager};
 use ironkata_storage::nas::record::{
     IscsiConfig, NasConfig, NasRecord, NasState, NasType, NfsConfig, SmbConfig,
 };
 use ironkata_storage::nas::NasAttachResult;
 use ironkata_storage::volume::VolumeType as InternalVolumeType;
+use ironkata_storage::{volume_used_gib, StorageManager};
 
 pub struct StorageServiceImpl {
     manager: Arc<StorageManager>,
@@ -219,12 +219,8 @@ impl StorageService for StorageServiceImpl {
             .map_err(|e| Status::internal(e.to_string()))?;
 
         let result_path = match &result {
-            NasAttachResult::SharedFs { socket_path } => {
-                socket_path.display().to_string()
-            }
-            NasAttachResult::BlockDevice { path } => {
-                path.display().to_string()
-            }
+            NasAttachResult::SharedFs { socket_path } => socket_path.display().to_string(),
+            NasAttachResult::BlockDevice { path } => path.display().to_string(),
         };
 
         // Get NAS ID from the stored record.
@@ -380,10 +376,7 @@ fn build_nas_config(nas_type: NasType, req: &AttachNasRequest) -> NasConfig {
                 .map(|(k, v)| format!("{k}={v}"))
                 .collect::<Vec<_>>()
                 .join(","),
-            use_krb5: req
-                .options
-                .get("sec")
-                .map_or(false, |v| v.contains("krb5")),
+            use_krb5: req.options.get("sec").is_some_and(|v| v.contains("krb5")),
         }),
         NasType::Smb => NasConfig::Smb(SmbConfig {
             server: req.server.clone(),
@@ -397,7 +390,11 @@ fn build_nas_config(nas_type: NasType, req: &AttachNasRequest) -> NasConfig {
                 .unwrap_or_default(),
         }),
         NasType::Iscsi => NasConfig::Iscsi(IscsiConfig {
-            portal: format!("{}:{}", req.server, req.options.get("port").map_or("3260", |v| v.as_str())),
+            portal: format!(
+                "{}:{}",
+                req.server,
+                req.options.get("port").map_or("3260", |v| v.as_str())
+            ),
             iqn: req.share.clone(),
             lun: req
                 .options

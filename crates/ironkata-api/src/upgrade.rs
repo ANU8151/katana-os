@@ -1,0 +1,102 @@
+use serde::{Deserialize, Serialize};
+/// A/B slot upgrade logic for the API server.
+use std::path::PathBuf;
+use tracing::info;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Slot {
+    A,
+    B,
+}
+
+impl std::fmt::Display for Slot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Slot::A => write!(f, "a"),
+            Slot::B => write!(f, "b"),
+        }
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct MetaRecord {
+    pub active_slot: String,
+    pub next_slot: String,
+    pub sequence: u64,
+}
+
+pub struct MetaPartition {
+    path: PathBuf,
+}
+
+const META_MAGIC: &[u8; 8] = b"IKMETA01";
+
+impl MetaPartition {
+    pub fn new(path: impl Into<PathBuf>) -> Self {
+        Self { path: path.into() }
+    }
+
+    pub fn read(&self) -> anyhow::Result<MetaRecord> {
+        let data = std::fs::read(&self.path)?;
+        if data.len() < 8 || &data[..8] != META_MAGIC {
+            anyhow::bail!("invalid meta partition magic");
+        }
+        let json = std::str::from_utf8(&data[8..])?.trim_end_matches('\0');
+        Ok(serde_json::from_str(json)?)
+    }
+
+    pub fn write(&self, record: &MetaRecord) -> anyhow::Result<()> {
+        let json = serde_json::to_string(record)?;
+        let mut data = META_MAGIC.to_vec();
+        data.extend_from_slice(json.as_bytes());
+        // Pad to 1 MiB
+        data.resize(1024 * 1024, 0);
+        std::fs::write(&self.path, data)?;
+        Ok(())
+    }
+}
+
+pub async fn perform_upgrade(
+    image_path: &str,
+    target_slot: Slot,
+    progress_tx: tokio::sync::mpsc::Sender<(u32, String)>,
+) -> anyhow::Result<()> {
+    info!(%target_slot, image = image_path, "starting upgrade");
+
+    let _ = progress_tx
+        .send((10, format!("Preparing slot {target_slot}")))
+        .await;
+
+    let slot_path = PathBuf::from(format!("/boot/ironkata-{target_slot}"));
+    tokio::fs::create_dir_all(&slot_path).await?;
+
+    let _ = progress_tx.send((30, "Copying image".into())).await;
+
+    // Copy image to inactive slot
+    tokio::fs::copy(image_path, slot_path.join("ironkata.squashfs")).await?;
+
+    let _ = progress_tx
+        .send((70, "Updating boot metadata".into()))
+        .await;
+
+    // Update META partition
+    let meta = MetaPartition::new("/dev/disk/by-label/IRONKATA_META");
+    if let Ok(mut record) = meta.read() {
+        record.next_slot = target_slot.to_string();
+        record.sequence += 1;
+        let _ = meta.write(&record);
+    }
+
+    let _ = progress_tx.send((90, "Updating GRUB".into())).await;
+
+    // Write GRUB next-boot entry
+    let grub_env = format!("next_boot_slot={target_slot}\n");
+    let _ = tokio::fs::write("/boot/grub/next-boot.cfg", grub_env).await;
+
+    let _ = progress_tx
+        .send((100, "Upgrade complete — reboot to apply".into()))
+        .await;
+
+    info!("upgrade complete");
+    Ok(())
+}

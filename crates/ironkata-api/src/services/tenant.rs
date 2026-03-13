@@ -32,7 +32,13 @@ impl TenantService for TenantServiceImpl {
 
         let tenant_id = self
             .manager
-            .create(r.name, cidr, r.max_vcpus, r.max_memory_mb, r.max_storage_gib)
+            .create(
+                r.name,
+                cidr,
+                r.max_vcpus,
+                r.max_memory_mb,
+                r.max_storage_gib,
+            )
             .await
             .map_err(|e| Status::internal(e.to_string()))?;
 
@@ -49,9 +55,7 @@ impl TenantService for TenantServiceImpl {
             .delete(&r.tenant_id, r.force)
             .await
             .map_err(|e| match &e {
-                ironkata_tenant::TenantError::NotFound { .. } => {
-                    Status::not_found(e.to_string())
-                }
+                ironkata_tenant::TenantError::NotFound { .. } => Status::not_found(e.to_string()),
                 _ => Status::internal(e.to_string()),
             })?;
 
@@ -74,7 +78,7 @@ impl TenantService for TenantServiceImpl {
                 cpu_used: 0.0,
                 ram_used_gib: 0.0,
                 storage_used_gib: 0.0,
-                health: store_health_to_proto(r.health).into(),
+                health: store_health_to_proto(r.health),
             })
             .collect();
 
@@ -92,9 +96,7 @@ impl TenantService for TenantServiceImpl {
             .get_status(&r.tenant_id)
             .await
             .map_err(|e| match &e {
-                ironkata_tenant::TenantError::NotFound { .. } => {
-                    Status::not_found(e.to_string())
-                }
+                ironkata_tenant::TenantError::NotFound { .. } => Status::not_found(e.to_string()),
                 _ => Status::internal(e.to_string()),
             })?;
 
@@ -106,7 +108,7 @@ impl TenantService for TenantServiceImpl {
             cpu_used: 0.0,
             ram_used_gib: 0.0,
             storage_used_gib: 0.0,
-            health: store_health_to_proto(record.health).into(),
+            health: store_health_to_proto(record.health),
         };
 
         Ok(Response::new(GetTenantStatusResponse {
@@ -125,9 +127,7 @@ impl TenantService for TenantServiceImpl {
             .rotate_key(&r.tenant_id)
             .await
             .map_err(|e| match &e {
-                ironkata_tenant::TenantError::NotFound { .. } => {
-                    Status::not_found(e.to_string())
-                }
+                ironkata_tenant::TenantError::NotFound { .. } => Status::not_found(e.to_string()),
                 _ => Status::internal(e.to_string()),
             })?;
 

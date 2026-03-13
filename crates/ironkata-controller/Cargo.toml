@@ -1,0 +1,14 @@
+[package]
+name = "ironkata-controller"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+ironkata-runtime = { workspace = true }
+ironkata-tenant = { workspace = true }
+ironkata-storage = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+anyhow = { workspace = true }
+thiserror = { workspace = true }
+async-trait = "0.1"

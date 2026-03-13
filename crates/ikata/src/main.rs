@@ -4,6 +4,7 @@ mod client;
 mod commands;
 mod config;
 mod error;
+mod multi_node;
 mod output;
 
 use clap::Parser;
@@ -27,6 +28,14 @@ struct Cli {
     /// Override node endpoint for this invocation
     #[arg(long, global = true)]
     node: Option<String>,
+
+    /// Use the internal Unix socket (no TLS, local only)
+    #[arg(long, global = true)]
+    internal: bool,
+
+    /// Comma-separated list of node endpoints for multi-node fan-out
+    #[arg(long, global = true, value_delimiter = ',')]
+    nodes: Option<Vec<String>>,
 
     #[command(subcommand)]
     command: Command,
@@ -58,8 +67,28 @@ async fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
         _ => {}
     }
 
+    // Multi-node fan-out for machine version
+    if let Some(ref node_list) = cli.nodes {
+        if node_list.len() > 1 {
+            if let Command::Machine(commands::machine::MachineCmd::Version) = &cli.command {
+                let mnc = multi_node::MultiNodeClient::connect_all(node_list).await?;
+                commands::machine::handle_multi_node_version(mnc, fmt).await?;
+                return Ok(());
+            }
+        }
+    }
+
     // For all other commands, build a gRPC client.
-    let mut ikc = if let Some(ref endpoint) = cli.node {
+    let mut ikc = if cli.internal {
+        client::IkataClient::from_unix_socket("/run/ironkata/internal.sock").await?
+    } else if let Some(ref nodes) = cli.nodes {
+        // Single node in --nodes, treat same as --node
+        let endpoint = nodes
+            .first()
+            .map(String::as_str)
+            .unwrap_or("http://[::1]:50051");
+        client::IkataClient::from_endpoint(endpoint).await?
+    } else if let Some(ref endpoint) = cli.node {
         // Direct endpoint override — no TLS (dev mode).
         client::IkataClient::from_endpoint(endpoint).await?
     } else {
@@ -84,6 +113,7 @@ async fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
         Command::Logs(cmd) => commands::logs::handle(cmd, &mut ikc, fmt).await?,
         Command::Attestation(cmd) => commands::attestation::handle(cmd, &mut ikc, fmt).await?,
         Command::Secret(cmd) => commands::secret::handle(cmd, &mut ikc, fmt).await?,
+        Command::Get(args) => commands::get::handle(args, &mut ikc, fmt).await?,
         // Already handled above.
         Command::Ctx(_) | Command::Completion(_) => unreachable!(),
     }

@@ -12,6 +12,7 @@ members = [
     "crates/ironkata-gateway",
     "crates/ironkata-init",
     "crates/ironkata-secrets",
+    "crates/ironkata-controller",
     "crates/ikata",
 ]
 
@@ -81,6 +82,7 @@ ironkata-scheduler = { path = "crates/ironkata-scheduler" }
 ironkata-storage = { path = "crates/ironkata-storage" }
 ironkata-gateway = { path = "crates/ironkata-gateway" }
 ironkata-secrets = { path = "crates/ironkata-secrets" }
+ironkata-controller = { path = "crates/ironkata-controller" }
 
 # Ed25519 signatures
 ed25519-dalek = { version = "2.1", features = ["rand_core"] }

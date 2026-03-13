@@ -6,20 +6,15 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 /// XDP attach mode.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
 pub enum XdpMode {
     /// Generic SKB mode (works everywhere).
+    #[default]
     SkbMode,
     /// Native driver mode (requires driver support).
     DriverMode,
     /// Hardware offload mode (requires NIC support).
     HwMode,
-}
-
-impl Default for XdpMode {
-    fn default() -> Self {
-        Self::SkbMode
-    }
 }
 
 /// Gateway configuration.

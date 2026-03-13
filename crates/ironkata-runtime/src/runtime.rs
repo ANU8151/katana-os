@@ -113,9 +113,21 @@ impl RuntimeManager {
         // Extract resource config or use defaults.
         let (vcpus, mem_min, mem_max, hugepages, balloon) = match req.resources {
             Some(ref res) => (
-                if res.vcpus > 0 { res.vcpus } else { self.config.default_vcpus },
-                if res.memory_mb_min > 0 { res.memory_mb_min as u32 } else { self.config.default_memory_mb },
-                if res.memory_mb_max > 0 { res.memory_mb_max as u32 } else { self.config.default_memory_mb },
+                if res.vcpus > 0 {
+                    res.vcpus
+                } else {
+                    self.config.default_vcpus
+                },
+                if res.memory_mb_min > 0 {
+                    res.memory_mb_min as u32
+                } else {
+                    self.config.default_memory_mb
+                },
+                if res.memory_mb_max > 0 {
+                    res.memory_mb_max as u32
+                } else {
+                    self.config.default_memory_mb
+                },
                 res.hugepages,
                 res.balloon,
             ),
@@ -301,7 +313,7 @@ impl RuntimeManager {
         let vm_clone = Arc::clone(&vm);
         let tx_clone = self.event_tx.clone();
         let ctd_clone = Arc::clone(&self.containerd);
-        let weak_self = self.self_weak.read().unwrap().clone().unwrap_or(Weak::new());
+        let weak_self = self.self_weak.read().unwrap().clone().unwrap_or_default();
         tokio::spawn(Self::supervise(vm_clone, tx_clone, ctd_clone, weak_self));
 
         info!(vm_id = %vm_id, tenant = %req.tenant, workload = %req.name, "workload created");
@@ -313,12 +325,12 @@ impl RuntimeManager {
     pub async fn delete_workload(&self, vm_id: &str) -> Result<()> {
         let vm = {
             let vms = self.vms.read().await;
-            vms.get(vm_id).cloned().ok_or_else(|| {
-                IronKataRuntimeError::VmStop {
+            vms.get(vm_id)
+                .cloned()
+                .ok_or_else(|| IronKataRuntimeError::VmStop {
                     vm_id: vm_id.to_string(),
                     reason: "not found".to_string(),
-                }
-            })?
+                })?
         };
 
         let tenant = {
@@ -363,16 +375,22 @@ impl RuntimeManager {
     pub async fn restart_workload(&self, vm_id: &str) -> Result<()> {
         let vm = {
             let vms = self.vms.read().await;
-            vms.get(vm_id).cloned().ok_or_else(|| IronKataRuntimeError::VmStart {
-                vm_id: vm_id.to_string(),
-                reason: "not found for restart".to_string(),
-            })?
+            vms.get(vm_id)
+                .cloned()
+                .ok_or_else(|| IronKataRuntimeError::VmStart {
+                    vm_id: vm_id.to_string(),
+                    reason: "not found for restart".to_string(),
+                })?
         };
 
         // Snapshot the fields needed to recreate the VM.
         let (image, tenant, workload_name) = {
             let locked = vm.lock().await;
-            (locked.image.clone(), locked.tenant.clone(), locked.workload_name.clone())
+            (
+                locked.image.clone(),
+                locked.tenant.clone(),
+                locked.workload_name.clone(),
+            )
         };
 
         // Transition to Creating.

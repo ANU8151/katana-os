@@ -13,6 +13,7 @@ pub struct CallerIdentity {
 /// The CN is passed via the `x-client-cert-cn` metadata header, which is set by
 /// the mTLS termination layer. If `allowed_cns` is non-empty, only listed CNs
 /// are accepted.
+#[allow(clippy::result_large_err)]
 pub fn make_auth_interceptor(
     allowed_cns: Vec<String>,
     dev_mode: bool,
@@ -46,9 +47,8 @@ pub fn make_auth_interceptor(
             )));
         }
 
-        req.extensions_mut().insert(CallerIdentity {
-            common_name: cn,
-        });
+        req.extensions_mut()
+            .insert(CallerIdentity { common_name: cn });
 
         Ok(req)
     }
