@@ -1,12 +1,16 @@
+use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use nix::sys::wait::{waitpid, WaitPidFlag, WaitStatus};
 use nix::unistd::Pid;
 use tokio::process::{Child, Command};
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, RwLock};
 use tracing::{error, info, warn};
 
+use crate::event_log::{EventKind, EventRingBuffer, ServiceHistoryEvent};
+use crate::health::HealthCheckKind;
 use crate::reaper;
 
 // ── Types ────────────────────────────────────────────────────────────────────
@@ -21,12 +25,18 @@ pub enum RestartPolicy {
 }
 
 /// Static description of a supervised service.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 pub struct ServiceEntry {
     pub name: &'static str,
     pub bin_path: &'static str,
     pub args: &'static [&'static str],
     pub restart_policy: RestartPolicy,
+    /// Names of services that must be healthy before this one is spawned.
+    pub depends_on: &'static [&'static str],
+    /// Optional health check polled every 5 s after the service is spawned.
+    pub health_check: Option<HealthCheckKind>,
+    /// Timeout passed to each individual health check attempt.
+    pub health_timeout: Duration,
 }
 
 /// Runtime state of a single service.
@@ -79,6 +89,11 @@ pub const SERVICE_TABLE: &[ServiceEntry] = &[
         bin_path: "/usr/local/bin/containerd",
         args: &[],
         restart_policy: RestartPolicy::Always,
+        depends_on: &[],
+        health_check: Some(HealthCheckKind::UnixSocket {
+            path: "/run/containerd/containerd.sock",
+        }),
+        health_timeout: Duration::from_secs(5),
     },
     // ironkata-api: gRPC control plane (embeds scheduler, storage, tenant managers).
     ServiceEntry {
@@ -86,6 +101,9 @@ pub const SERVICE_TABLE: &[ServiceEntry] = &[
         bin_path: "/usr/local/bin/ironkata-api",
         args: &[],
         restart_policy: RestartPolicy::Always,
+        depends_on: &["containerd"],
+        health_check: Some(HealthCheckKind::Tcp { addr: "[::1]:50051" }),
+        health_timeout: Duration::from_secs(5),
     },
     // ironkata-gateway: eBPF/XDP network gateway and L7 proxy.
     ServiceEntry {
@@ -93,6 +111,9 @@ pub const SERVICE_TABLE: &[ServiceEntry] = &[
         bin_path: "/usr/local/bin/ironkata-gateway",
         args: &[],
         restart_policy: RestartPolicy::Always,
+        depends_on: &[],
+        health_check: None,
+        health_timeout: Duration::from_secs(5),
     },
 ];
 
@@ -111,6 +132,9 @@ struct ManagedService {
     state: ServiceState,
     child: Option<Child>,
     restart_attempt: u32,
+    event_log: EventRingBuffer,
+    #[allow(dead_code)]
+    healthy: bool,
 }
 
 impl ManagedService {
@@ -120,6 +144,8 @@ impl ManagedService {
             state: ServiceState::Pending,
             child: None,
             restart_attempt: 0,
+            event_log: EventRingBuffer::new(),
+            healthy: false,
         }
     }
 }
@@ -133,17 +159,22 @@ pub struct ServiceManager {
     _event_rx: broadcast::Receiver<ServiceEvent>,
     reaper_rx: reaper::Receiver,
     stop_requested: bool,
+    /// Shared health state updated by background health-watcher tasks.
+    health_state: Arc<RwLock<HashMap<&'static str, bool>>>,
 }
 
 impl ServiceManager {
-    /// Create a new ServiceManager with the built-in service table.
+    /// Create a new ServiceManager.
     ///
     /// `reaper_rx` is the notification channel from the SIGCHLD handler.
-    pub fn new(reaper_rx: reaper::Receiver) -> Self {
+    /// `maintenance_mode` — when true, only `ironkata-api` is started (containerd and gateway
+    ///   are skipped so the system starts quickly for recovery operations).
+    pub fn new(reaper_rx: reaper::Receiver, maintenance_mode: bool) -> Self {
         let (event_tx, _event_rx) = broadcast::channel::<ServiceEvent>(256);
         let services = SERVICE_TABLE
             .iter()
-            .cloned()
+            .copied()
+            .filter(|e| !maintenance_mode || e.name == "ironkata-api")
             .map(ManagedService::new)
             .collect();
 
@@ -153,6 +184,7 @@ impl ServiceManager {
             _event_rx,
             reaper_rx,
             stop_requested: false,
+            health_state: Arc::new(RwLock::new(HashMap::new())),
         }
     }
 
@@ -175,20 +207,15 @@ impl ServiceManager {
             .collect()
     }
 
-    /// Launch all services in order, then enter the supervision loop.
+    /// Launch all services respecting dependency order, then enter the supervision loop.
     pub async fn run(&mut self) -> anyhow::Result<()> {
-        info!("starting all supervised services");
-
-        for i in 0..self.services.len() {
-            self.spawn_service(i).await;
-        }
-
+        info!("starting all supervised services (dependency-ordered)");
+        self.spawn_all_ordered().await;
         info!(
             count = self.services.len(),
             "initial launch complete, entering supervision loop"
         );
         self.supervision_loop().await;
-
         Ok(())
     }
 
@@ -241,6 +268,75 @@ impl ServiceManager {
 
     // ── Internal ─────────────────────────────────────────────────────────────
 
+    /// Spawn services one by one, waiting for each service's deps to become healthy first.
+    async fn spawn_all_ordered(&mut self) {
+        for i in 0..self.services.len() {
+            let deps = self.services[i].entry.depends_on;
+            let name = self.services[i].entry.name;
+
+            if !deps.is_empty() {
+                info!(service = name, deps = ?deps, "waiting for dependencies to become healthy");
+                self.wait_for_deps(deps).await;
+            }
+
+            self.spawn_service(i).await;
+
+            // Start background health-watcher task if configured.
+            if let Some(hc) = self.services[i].entry.health_check {
+                let timeout = self.services[i].entry.health_timeout;
+                self.start_health_watcher(name, hc, timeout);
+            }
+        }
+    }
+
+    /// Block until all named dependencies report healthy (or 60 s timeout).
+    async fn wait_for_deps(&self, deps: &[&'static str]) {
+        let timeout = Duration::from_secs(60);
+        let start = tokio::time::Instant::now();
+
+        loop {
+            {
+                let hs = self.health_state.read().await;
+                if deps.iter().all(|d| *hs.get(*d).unwrap_or(&false)) {
+                    return;
+                }
+            }
+
+            if start.elapsed() >= timeout {
+                warn!("dependency wait timed out after 60s — spawning service anyway");
+                return;
+            }
+
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    }
+
+    /// Spawn a background task that polls `hc` every 5 s and updates `health_state`.
+    fn start_health_watcher(
+        &self,
+        name: &'static str,
+        hc: HealthCheckKind,
+        timeout: Duration,
+    ) {
+        let health_state = Arc::clone(&self.health_state);
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(5));
+            loop {
+                interval.tick().await;
+                let is_healthy = hc.check(timeout).await.is_ok();
+                let old = *health_state.read().await.get(name).unwrap_or(&false);
+                if is_healthy != old {
+                    if is_healthy {
+                        info!(service = name, "health check OK");
+                    } else {
+                        warn!(service = name, "health check FAILED");
+                    }
+                }
+                health_state.write().await.insert(name, is_healthy);
+            }
+        });
+    }
+
     async fn spawn_service(&mut self, idx: usize) {
         let svc = &self.services[idx];
         let name = svc.entry.name;
@@ -262,6 +358,9 @@ impl ServiceManager {
                 self.services[idx].child = Some(child);
                 self.services[idx].state = ServiceState::Running { pid };
                 self.services[idx].restart_attempt = 0;
+                self.services[idx]
+                    .event_log
+                    .push(ServiceHistoryEvent::new(EventKind::Started));
                 self.emit_event(name, old, self.services[idx].state.clone());
                 info!(service = name, pid, "running");
             }
@@ -347,6 +446,9 @@ impl ServiceManager {
                         let delay = backoff_duration(svc.restart_attempt);
                         let next =
                             Utc::now() + chrono::Duration::from_std(delay).unwrap_or_default();
+                        svc.event_log.push(ServiceHistoryEvent::new(EventKind::Restarted {
+                            attempt: svc.restart_attempt,
+                        }));
                         svc.state = ServiceState::Restarting {
                             attempt: svc.restart_attempt,
                             next_restart_at: next,
@@ -358,6 +460,9 @@ impl ServiceManager {
                             "scheduling restart"
                         );
                     } else {
+                        svc.event_log.push(ServiceHistoryEvent::new(EventKind::Stopped {
+                            exit_code: code,
+                        }));
                         svc.state = ServiceState::Stopped { exit_code: code };
                     }
 

@@ -1,6 +1,6 @@
 use async_trait::async_trait;
 use std::sync::Arc;
-use tracing::info;
+use tracing::{info, warn};
 
 use ironkata_runtime::RuntimeManager;
 
@@ -32,16 +32,38 @@ impl Controller for WorkloadController {
                 info!(
                     controller = "workload",
                     count = workloads.len(),
-                    "reconcile: listed workloads"
+                    "periodic reconcile"
                 );
+
+                for w in &workloads {
+                    if w.state == "Failed" {
+                        warn!(
+                            controller = "workload",
+                            vm_id = %w.vm_id,
+                            tenant = %w.tenant,
+                            "workload in Failed state — triggering restart"
+                        );
+                        if let Err(e) = self.runtime.restart_workload(&w.vm_id).await {
+                            warn!(
+                                controller = "workload",
+                                vm_id = %w.vm_id,
+                                error = %e,
+                                "restart failed"
+                            );
+                        }
+                    }
+                }
+
+                Ok(ReconcileResult::Requeue(std::time::Duration::from_secs(30)))
             }
             ReconcileTrigger::ResourceCreated(id) | ReconcileTrigger::ResourceUpdated(id) => {
-                info!(controller = "workload", id, "reconcile triggered");
+                info!(controller = "workload", id, "reconcile triggered by event");
+                Ok(ReconcileResult::Ok)
             }
             ReconcileTrigger::ResourceDeleted(id) => {
                 info!(controller = "workload", id, "reconcile: workload deleted");
+                Ok(ReconcileResult::Ok)
             }
         }
-        Ok(ReconcileResult::Ok)
     }
 }

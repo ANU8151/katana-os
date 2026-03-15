@@ -22,6 +22,7 @@ ironkata-gateway = { workspace = true }
 ironkata-runtime = { workspace = true }
 ironkata-secrets = { workspace = true }
 ironkata-controller = { workspace = true }
+ironkata-bootloader = { path = "../ironkata-bootloader" }
 chrono = { workspace = true }
 hex = "0.4"
 zeroize = { workspace = true }

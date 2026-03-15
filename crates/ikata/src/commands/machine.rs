@@ -66,6 +66,22 @@ pub enum MachineCmd {
     /// Show current boot phase
     Phase,
 
+    /// Enter maintenance mode (blocks all non-Machine API calls)
+    #[command(name = "maintenance")]
+    Maintenance {
+        /// Enter maintenance mode
+        #[arg(long, conflicts_with = "exit")]
+        enter: bool,
+
+        /// Exit maintenance mode
+        #[arg(long, conflicts_with = "enter")]
+        exit: bool,
+
+        /// Reason (only used with --enter)
+        #[arg(long, default_value = "requested via CLI")]
+        reason: String,
+    },
+
     /// Upgrade to a new OS image
     Upgrade {
         /// Path or URL to the new OS image
@@ -310,6 +326,51 @@ pub async fn handle(cmd: MachineCmd, client: &mut IkataClient, fmt: OutputFormat
                 .map_err(IkataError::from)?
                 .into_inner();
             println!("Boot phase: {}", resp.phase);
+        }
+
+        MachineCmd::Maintenance { enter, exit, reason } => {
+            if enter {
+                let resp = client
+                    .machine
+                    .enter_maintenance(ironkata_proto::machine::MaintenanceRequest {
+                        reason: reason.clone(),
+                    })
+                    .await
+                    .map_err(IkataError::from)?
+                    .into_inner();
+                println!(
+                    "Maintenance mode {}: {}",
+                    if resp.active { "enabled" } else { "failed" },
+                    resp.message
+                );
+            } else if exit {
+                let resp = client
+                    .machine
+                    .exit_maintenance(ironkata_proto::machine::MaintenanceRequest {
+                        reason: String::new(),
+                    })
+                    .await
+                    .map_err(IkataError::from)?
+                    .into_inner();
+                println!(
+                    "Maintenance mode {}: {}",
+                    if resp.active { "still active" } else { "disabled" },
+                    resp.message
+                );
+            } else {
+                // Default: show status
+                let resp = client
+                    .machine
+                    .get_maintenance_status(ironkata_proto::machine::MaintenanceStatusRequest {})
+                    .await
+                    .map_err(IkataError::from)?
+                    .into_inner();
+                if resp.active {
+                    println!("Maintenance mode: ACTIVE — {}", resp.reason);
+                } else {
+                    println!("Maintenance mode: inactive");
+                }
+            }
         }
 
         MachineCmd::Upgrade { image, preserve } => {

@@ -1,6 +1,6 @@
 use async_trait::async_trait;
 use std::sync::Arc;
-use tracing::info;
+use tracing::{info, warn};
 
 use ironkata_tenant::TenantManager;
 
@@ -32,16 +32,38 @@ impl Controller for TenantController {
                 info!(
                     controller = "tenant",
                     count = tenants.len(),
-                    "reconcile: listed tenants"
+                    "periodic reconcile — checking network namespaces"
                 );
+
+                // Check each tenant's netns; if missing, the reconcile() call will
+                // re-create it along with the VXLAN interface.
+                let missing = tenants
+                    .iter()
+                    .filter(|t| {
+                        !std::path::Path::new(&format!("/var/run/netns/{}", t.netns_name))
+                            .exists()
+                    })
+                    .count();
+
+                if missing > 0 {
+                    warn!(
+                        controller = "tenant",
+                        missing,
+                        "netns missing for some tenants — reconciling"
+                    );
+                    self.tenant.reconcile().await;
+                }
+
+                Ok(ReconcileResult::Requeue(std::time::Duration::from_secs(60)))
             }
             ReconcileTrigger::ResourceCreated(id) | ReconcileTrigger::ResourceUpdated(id) => {
-                info!(controller = "tenant", id, "reconcile triggered");
+                info!(controller = "tenant", id, "reconcile triggered by event");
+                Ok(ReconcileResult::Ok)
             }
             ReconcileTrigger::ResourceDeleted(id) => {
                 info!(controller = "tenant", id, "reconcile: tenant deleted");
+                Ok(ReconcileResult::Ok)
             }
         }
-        Ok(ReconcileResult::Ok)
     }
 }

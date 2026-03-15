@@ -87,11 +87,19 @@ pub async fn perform_upgrade(
         let _ = meta.write(&record);
     }
 
-    let _ = progress_tx.send((90, "Updating GRUB".into())).await;
+    let _ = progress_tx
+        .send((90, "Updating bootloader".into()))
+        .await;
 
-    // Write GRUB next-boot entry
-    let grub_env = format!("next_boot_slot={target_slot}\n");
-    let _ = tokio::fs::write("/boot/grub/next-boot.cfg", grub_env).await;
+    // Use the Bootloader trait — works for both GRUB and sd-boot.
+    let bootloader = ironkata_bootloader::detect();
+    let bl_slot = match target_slot {
+        Slot::A => ironkata_bootloader::Slot::A,
+        Slot::B => ironkata_bootloader::Slot::B,
+    };
+    if let Err(e) = bootloader.set_next_slot(bl_slot).await {
+        tracing::warn!(error = %e, "bootloader set_next_slot failed (continuing)");
+    }
 
     let _ = progress_tx
         .send((100, "Upgrade complete — reboot to apply".into()))

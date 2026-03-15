@@ -1321,6 +1321,7 @@ dependencies = [
  "async-stream",
  "chrono",
  "hex",
+ "ironkata-bootloader",
  "ironkata-common",
  "ironkata-controller",
  "ironkata-gateway",
@@ -1344,6 +1345,16 @@ dependencies = [
  "tracing-subscriber",
  "uuid",
  "zeroize",
+]
+
+[[package]]
+name = "ironkata-bootloader"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "thiserror 2.0.18",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -1422,14 +1433,28 @@ dependencies = [
  "crossterm 0.28.1",
  "ironkata-common",
  "ironkata-crypto",
+ "ironkata-platform",
  "libc",
  "nix",
  "ratatui",
+ "serde_json",
  "sysinfo",
  "thiserror 2.0.18",
  "tokio",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "ironkata-platform"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.18",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]

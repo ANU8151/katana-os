@@ -1,6 +1,8 @@
 #![allow(unsafe_code)] // Required for reaper (signal handler + pipe) and libc calls.
 
 mod dashboard;
+mod event_log;
+mod health;
 mod kmsg;
 mod mounts;
 mod pki;
@@ -79,9 +81,9 @@ async fn main() -> anyhow::Result<()> {
     // ── 5b. Bootstrap PKI (first boot only) ─────────────────────────────────
     // Skip PKI bootstrap when `ironkata.dev=1` is present in the kernel cmdline.
     // This allows the API to start in plaintext dev mode for testing.
-    let dev_mode = std::fs::read_to_string("/proc/cmdline")
-        .map(|c| c.split_whitespace().any(|t| t == "ironkata.dev=1"))
-        .unwrap_or(false);
+    let cmdline = std::fs::read_to_string("/proc/cmdline").unwrap_or_default();
+    let dev_mode = cmdline.split_whitespace().any(|t| t == "ironkata.dev=1");
+    let maintenance_mode = cmdline.split_whitespace().any(|t| t == "ironkata.maintenance=1");
 
     seq.transition(sequencer::Phase::Bootstrap);
 
@@ -95,10 +97,26 @@ async fn main() -> anyhow::Result<()> {
         }
     }
 
-    // ── 5c. Bring up network interface ───────────────────────────────────────
-    // Find the first non-loopback Ethernet interface and request a DHCP lease.
-    // This enables the gRPC API port to be reachable (e.g. via QEMU SLIRP).
-    setup_network();
+    // ── 5c. Detect platform and configure network ─────────────────────────────
+    // Identifies the environment (QEMU, AWS, Azure, bare-metal) from DMI sysfs,
+    // then runs the platform-appropriate network configuration (DHCP for all).
+    {
+        let platform = ironkata_platform::detect();
+        info!(platform = platform.name(), "platform detected");
+        if let Err(e) = platform.configure_network().await {
+            warn!(error = %e, "platform network setup failed");
+        }
+        if let Ok(info) = platform.platform_info().await {
+            match serde_json::to_vec(&info) {
+                Ok(bytes) => {
+                    let _ = std::fs::create_dir_all("/run/ironkata");
+                    let _ = std::fs::write("/run/ironkata/platform-info.json", bytes);
+                    info!(platform = %info.platform, "platform info written to /run/ironkata/platform-info.json");
+                }
+                Err(e) => warn!(error = %e, "failed to serialize platform info"),
+            }
+        }
+    }
 
     // ── 6. Install zombie reaper ─────────────────────────────────────────────
     let reaper_rx = reaper::install().map_err(|e| {
@@ -107,8 +125,16 @@ async fn main() -> anyhow::Result<()> {
     })?;
 
     // ── 7. Create service manager and launch all services ────────────────────
-    seq.transition(sequencer::Phase::Boot);
-    let mut manager = services::ServiceManager::new(reaper_rx);
+    if maintenance_mode {
+        seq.transition(sequencer::Phase::Maintenance);
+        warn!("ironkata.maintenance=1 — entering maintenance mode; only ironkata-api will start");
+        // Write flag file so ironkata-api can read it and block non-Machine services.
+        let _ = std::fs::create_dir_all("/run/ironkata");
+        let _ = std::fs::write("/run/ironkata/maintenance", "1");
+    } else {
+        seq.transition(sequencer::Phase::Boot);
+    }
+    let mut manager = services::ServiceManager::new(reaper_rx, maintenance_mode);
     let events_rx = manager.subscribe();
     let service_snapshot = manager.snapshot();
 
@@ -211,56 +237,4 @@ async fn main() -> anyhow::Result<()> {
 
     info!("IronKata init shutdown complete");
     Ok(())
-}
-
-/// Bring up the first non-loopback network interface using DHCP.
-///
-/// Reads `/sys/class/net/` to discover Ethernet interfaces, calls
-/// `ip link set <iface> up`, then spawns `busybox udhcpc -n -q` for
-/// one-shot DHCP.  Both `ip` and `udhcpc` are expected to live in `/bin/`
-/// (busybox multi-call binary).  Failures are logged as warnings — missing
-/// network does not abort boot.
-fn setup_network() {
-    let Ok(entries) = std::fs::read_dir("/sys/class/net") else {
-        warn!("could not read /sys/class/net — skipping network setup");
-        return;
-    };
-
-    for entry in entries.flatten() {
-        let iface = entry.file_name().to_string_lossy().into_owned();
-        if iface == "lo" {
-            continue;
-        }
-        // Only handle real Ethernet or virtual (virtio) NICs.
-        // Skip wlan, tunX, etc. — they need separate configuration.
-        let dev_type_path = entry.path().join("type");
-        if let Ok(dev_type) = std::fs::read_to_string(&dev_type_path) {
-            // ARPHRD_ETHER = 1
-            if dev_type.trim() != "1" {
-                continue;
-            }
-        }
-
-        // Bring the interface up.
-        let up_status = std::process::Command::new("/bin/ip")
-            .args(["link", "set", &iface, "up"])
-            .status();
-        match up_status {
-            Ok(s) if s.success() => info!(iface = %iface, "network interface up"),
-            Ok(s) => warn!(iface = %iface, code = %s, "ip link set up returned non-zero"),
-            Err(e) => warn!(iface = %iface, error = %e, "ip link set up failed"),
-        }
-
-        // Run DHCP (-n = fail if no lease, -q = quit after lease, -i = iface).
-        match std::process::Command::new("/bin/busybox")
-            .args(["udhcpc", "-n", "-q", "-i", &iface])
-            .status()
-        {
-            Ok(s) if s.success() => info!(iface = %iface, "DHCP lease obtained"),
-            Ok(s) => warn!(iface = %iface, code = %s, "udhcpc returned non-zero"),
-            Err(e) => warn!(iface = %iface, error = %e, "udhcpc failed"),
-        }
-
-        break; // Only configure the first suitable interface.
-    }
 }

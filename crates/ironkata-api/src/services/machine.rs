@@ -1,9 +1,11 @@
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use tokio_stream::Stream;
 use tonic::{Request, Response, Status};
-use tracing::info;
+use tracing::{info, warn};
 
 use ironkata_proto::machine::machine_service_server::MachineService;
 use ironkata_proto::machine::*;
@@ -12,7 +14,33 @@ type LogsStream = Pin<Box<dyn Stream<Item = Result<LogEvent, Status>> + Send>>;
 type StatsStream = Pin<Box<dyn Stream<Item = Result<StatsEvent, Status>> + Send>>;
 type UpgradeStream = Pin<Box<dyn Stream<Item = Result<UpgradeEvent, Status>> + Send>>;
 
-pub struct MachineServiceImpl;
+pub struct MachineServiceImpl {
+    /// Runtime maintenance flag. Toggled by EnterMaintenance / ExitMaintenance RPCs.
+    /// Also persisted to /run/ironkata/maintenance for ironkata-init to read.
+    pub maintenance: Arc<AtomicBool>,
+}
+
+impl MachineServiceImpl {
+    /// Create a new MachineServiceImpl.
+    ///
+    /// The initial maintenance state is read from `/run/ironkata/maintenance` if that
+    /// file exists (written by ironkata-init when booted with `ironkata.maintenance=1`).
+    pub fn new() -> Self {
+        let active = std::path::Path::new("/run/ironkata/maintenance").exists();
+        if active {
+            warn!("maintenance mode active (detected /run/ironkata/maintenance)");
+        }
+        Self {
+            maintenance: Arc::new(AtomicBool::new(active)),
+        }
+    }
+}
+
+impl Default for MachineServiceImpl {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 #[tonic::async_trait]
 impl MachineService for MachineServiceImpl {
@@ -130,6 +158,51 @@ impl MachineService for MachineServiceImpl {
         };
 
         Ok(Response::new(Box::pin(stream) as Self::UpgradeStream))
+    }
+
+    async fn enter_maintenance(
+        &self,
+        req: Request<MaintenanceRequest>,
+    ) -> Result<Response<MaintenanceResponse>, Status> {
+        let reason = req.into_inner().reason;
+        info!(reason, "entering maintenance mode");
+        self.maintenance.store(true, Ordering::Relaxed);
+        let _ = std::fs::create_dir_all("/run/ironkata");
+        let _ = std::fs::write("/run/ironkata/maintenance", "1");
+        let _ = std::fs::write("/run/ironkata/boot-phase", "Maintenance");
+        Ok(Response::new(MaintenanceResponse {
+            active: true,
+            message: format!("maintenance mode enabled: {reason}"),
+        }))
+    }
+
+    async fn exit_maintenance(
+        &self,
+        _req: Request<MaintenanceRequest>,
+    ) -> Result<Response<MaintenanceResponse>, Status> {
+        info!("exiting maintenance mode");
+        self.maintenance.store(false, Ordering::Relaxed);
+        let _ = std::fs::remove_file("/run/ironkata/maintenance");
+        let _ = std::fs::write("/run/ironkata/boot-phase", "Running");
+        Ok(Response::new(MaintenanceResponse {
+            active: false,
+            message: "maintenance mode disabled".to_string(),
+        }))
+    }
+
+    async fn get_maintenance_status(
+        &self,
+        _req: Request<MaintenanceStatusRequest>,
+    ) -> Result<Response<MaintenanceStatusResponse>, Status> {
+        let active = self.maintenance.load(Ordering::Relaxed);
+        let reason = if active {
+            tokio::fs::read_to_string("/run/ironkata/boot-phase")
+                .await
+                .unwrap_or_else(|_| "active".to_string())
+        } else {
+            String::new()
+        };
+        Ok(Response::new(MaintenanceStatusResponse { active, reason }))
     }
 
     type StatsStream = StatsStream;

@@ -7,6 +7,7 @@ pub enum Phase {
     Bootstrap,
     Boot,
     Running,
+    Maintenance,
     Shutdown,
     #[allow(dead_code)]
     Upgrade,
@@ -19,6 +20,7 @@ impl std::fmt::Display for Phase {
             Phase::Bootstrap => "Bootstrap",
             Phase::Boot => "Boot",
             Phase::Running => "Running",
+            Phase::Maintenance => "Maintenance",
             Phase::Shutdown => "Shutdown",
             Phase::Upgrade => "Upgrade",
         };

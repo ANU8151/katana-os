@@ -14,3 +14,4 @@ pub use config::StorageConfig;
 pub use error::StorageError;
 pub use nas::NasManager;
 pub use storage::{volume_used_gib, StorageManager};
+pub use volume::VolumeState;

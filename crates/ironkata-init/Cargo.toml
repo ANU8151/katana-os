@@ -6,6 +6,8 @@ edition = "2021"
 [dependencies]
 ironkata-common = { workspace = true }
 ironkata-crypto = { workspace = true }
+ironkata-platform = { path = "../ironkata-platform" }
+serde_json = { workspace = true }
 libc = "0.2"
 tokio = { workspace = true }
 tracing = { workspace = true }

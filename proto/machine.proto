@@ -12,6 +12,9 @@ service MachineService {
     rpc Stats (StatsRequest) returns (stream StatsEvent);
     rpc GetBootPhase (BootPhaseRequest) returns (BootPhaseResponse);
     rpc Upgrade (UpgradeRequest) returns (stream UpgradeEvent);
+    rpc EnterMaintenance (MaintenanceRequest) returns (MaintenanceResponse);
+    rpc ExitMaintenance (MaintenanceRequest) returns (MaintenanceResponse);
+    rpc GetMaintenanceStatus (MaintenanceStatusRequest) returns (MaintenanceStatusResponse);
 }
 
 // ── Version ──────────────────────────────────────────────────────────────────
@@ -121,4 +124,22 @@ message UpgradeEvent {
     string phase = 1;
     uint32 progress_pct = 2;
     string message = 3;
+}
+
+// ── Maintenance ───────────────────────────────────────────────────────────
+
+message MaintenanceRequest {
+    string reason = 1;
+}
+
+message MaintenanceResponse {
+    bool active = 1;
+    string message = 2;
+}
+
+message MaintenanceStatusRequest {}
+
+message MaintenanceStatusResponse {
+    bool active = 1;
+    string reason = 2;
 }

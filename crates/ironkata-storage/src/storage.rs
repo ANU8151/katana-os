@@ -340,6 +340,25 @@ impl StorageManager {
         store.list_volumes(tenant_id).into_iter().cloned().collect()
     }
 
+    /// List all volumes across all tenants. Used by the controller reconciler.
+    pub async fn list_all_volumes(&self) -> Vec<VolumeRecord> {
+        let store = self.store.read().await;
+        store.list_volumes("").into_iter().cloned().collect()
+    }
+
+    /// Mark an Opened or Attached volume as Detached when the backing device is
+    /// no longer present. Called by the VolumeController reconciler.
+    pub async fn mark_volume_detached(&self, volume_id: &str) {
+        let mut store = self.store.write().await;
+        if let Ok(vol) = store.get_volume_mut(volume_id) {
+            if matches!(vol.state, VolumeState::Opened | VolumeState::Attached) {
+                vol.state = VolumeState::Detached;
+                vol.updated_at = chrono::Utc::now();
+                let _ = store.save();
+            }
+        }
+    }
+
     /// Get stats for a single volume.
     pub async fn get_volume_stats(&self, volume_id: &str) -> Result<VolumeRecord> {
         let store = self.store.read().await;

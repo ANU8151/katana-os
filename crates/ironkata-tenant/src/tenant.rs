@@ -231,9 +231,11 @@ impl TenantManager {
     }
 
     /// Reconcile persisted tenant state with actual system state.
-    /// Called on startup to re-create namespaces and VXLAN interfaces
-    /// that may have been lost across node reboots.
-    async fn reconcile(&self) {
+    ///
+    /// Re-creates missing network namespaces and VXLAN interfaces for all tenants.
+    /// Safe to call repeatedly — idempotent if the namespace already exists.
+    /// Called on startup and periodically by the TenantController.
+    pub async fn reconcile(&self) {
         let store = self.store.read().await;
         let tenants = store.list();
 

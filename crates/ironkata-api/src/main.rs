@@ -169,7 +169,7 @@ async fn main() -> anyhow::Result<()> {
 
     // ── Build shared service impls ────────────────────────────────────────
     // Each impl wraps Arc<Manager>, so cloning is cheap.
-    let machine_impl = services::machine::MachineServiceImpl;
+    let machine_impl = services::machine::MachineServiceImpl::new();
     let network_impl = services::network::NetworkServiceImpl;
     let workload_impl = services::workload::WorkloadServiceImpl::new(
         Arc::clone(&runtime_manager),
@@ -231,7 +231,7 @@ async fn main() -> anyhow::Result<()> {
 
         Server::builder()
             .add_service(MachineServiceServer::new(
-                services::machine::MachineServiceImpl,
+                services::machine::MachineServiceImpl::new(),
             ))
             .add_service(NetworkServiceServer::new(
                 services::network::NetworkServiceImpl,
