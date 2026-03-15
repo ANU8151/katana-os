@@ -270,7 +270,24 @@ else
     for tool in sh ip insmod modprobe blkid switch_root mount umount; do
         ln -sf busybox "${ROOTFS_DIR}/bin/${tool}"
     done
-    echo "  bundled: busybox (static) with symlinks"
+    # udhcpc DHCP client script — configures IP/route after lease
+    mkdir -p "${ROOTFS_DIR}/etc/udhcpc"
+    cat > "${ROOTFS_DIR}/etc/udhcpc/default.script" << 'UDHCPCEOF'
+#!/bin/sh
+# Minimal udhcpc script for IronKata.  Called by busybox udhcpc.
+case "$1" in
+    bound|renew)
+        ip addr flush dev "$interface" 2>/dev/null
+        ip addr add "${ip}/${mask}" dev "$interface"
+        [ -n "$router" ] && ip route add default via "$router" dev "$interface"
+        ;;
+    deconfig)
+        ip addr flush dev "$interface" 2>/dev/null
+        ;;
+esac
+UDHCPCEOF
+    chmod +x "${ROOTFS_DIR}/etc/udhcpc/default.script"
+    echo "  bundled: busybox (static) with symlinks + udhcpc script"
 fi
 
 # TLS CA certificates.

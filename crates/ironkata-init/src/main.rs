@@ -95,6 +95,11 @@ async fn main() -> anyhow::Result<()> {
         }
     }
 
+    // ── 5c. Bring up network interface ───────────────────────────────────────
+    // Find the first non-loopback Ethernet interface and request a DHCP lease.
+    // This enables the gRPC API port to be reachable (e.g. via QEMU SLIRP).
+    setup_network();
+
     // ── 6. Install zombie reaper ─────────────────────────────────────────────
     let reaper_rx = reaper::install().map_err(|e| {
         error!(error = %e, "reaper install failed");
@@ -206,4 +211,56 @@ async fn main() -> anyhow::Result<()> {
 
     info!("IronKata init shutdown complete");
     Ok(())
+}
+
+/// Bring up the first non-loopback network interface using DHCP.
+///
+/// Reads `/sys/class/net/` to discover Ethernet interfaces, calls
+/// `ip link set <iface> up`, then spawns `busybox udhcpc -n -q` for
+/// one-shot DHCP.  Both `ip` and `udhcpc` are expected to live in `/bin/`
+/// (busybox multi-call binary).  Failures are logged as warnings — missing
+/// network does not abort boot.
+fn setup_network() {
+    let Ok(entries) = std::fs::read_dir("/sys/class/net") else {
+        warn!("could not read /sys/class/net — skipping network setup");
+        return;
+    };
+
+    for entry in entries.flatten() {
+        let iface = entry.file_name().to_string_lossy().into_owned();
+        if iface == "lo" {
+            continue;
+        }
+        // Only handle real Ethernet or virtual (virtio) NICs.
+        // Skip wlan, tunX, etc. — they need separate configuration.
+        let dev_type_path = entry.path().join("type");
+        if let Ok(dev_type) = std::fs::read_to_string(&dev_type_path) {
+            // ARPHRD_ETHER = 1
+            if dev_type.trim() != "1" {
+                continue;
+            }
+        }
+
+        // Bring the interface up.
+        let up_status = std::process::Command::new("/bin/ip")
+            .args(["link", "set", &iface, "up"])
+            .status();
+        match up_status {
+            Ok(s) if s.success() => info!(iface = %iface, "network interface up"),
+            Ok(s) => warn!(iface = %iface, code = %s, "ip link set up returned non-zero"),
+            Err(e) => warn!(iface = %iface, error = %e, "ip link set up failed"),
+        }
+
+        // Run DHCP (-n = fail if no lease, -q = quit after lease, -i = iface).
+        match std::process::Command::new("/bin/busybox")
+            .args(["udhcpc", "-n", "-q", "-i", &iface])
+            .status()
+        {
+            Ok(s) if s.success() => info!(iface = %iface, "DHCP lease obtained"),
+            Ok(s) => warn!(iface = %iface, code = %s, "udhcpc returned non-zero"),
+            Err(e) => warn!(iface = %iface, error = %e, "udhcpc failed"),
+        }
+
+        break; // Only configure the first suitable interface.
+    }
 }

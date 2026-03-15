@@ -61,9 +61,26 @@ impl TokenSigner {
                 sk
             } else {
                 key_bytes.zeroize();
-                return Err(SecretsError::TokenInvalid(
-                    "invalid signing key length".to_string(),
-                ));
+                // Key file is corrupted or wrong format — remove and regenerate.
+                tracing::warn!(
+                    ?key_path,
+                    len = key_path.metadata().map(|m| m.len()).unwrap_or(0),
+                    "token signing key has wrong length, regenerating"
+                );
+                let _ = std::fs::remove_file(key_path);
+                let mut rng = rand::thread_rng();
+                let sk = SigningKey::generate(&mut rng);
+                std::fs::write(key_path, sk.to_bytes())?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = std::fs::set_permissions(
+                        key_path,
+                        std::fs::Permissions::from_mode(0o600),
+                    );
+                }
+                info!("regenerated Ed25519 token signing key (replaced corrupted file)");
+                sk
             };
 
             key_bytes.zeroize();

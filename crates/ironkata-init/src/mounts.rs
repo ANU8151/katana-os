@@ -183,6 +183,13 @@ const STATE_SUBDIRS: &[&str] = &[
     "secrets",
     "kernel",
     "kata-rootfs",
+    "containerd",
+];
+
+/// Directories on the read-only squashfs rootfs that need writable backing
+/// from the STATE partition. Each tuple is (state_subdir, target_mountpoint).
+const WRITABLE_BIND_MOUNTS: &[(&str, &str)] = &[
+    ("containerd", "/var/lib/containerd"),
 ];
 
 /// Detect the STATE block device.
@@ -334,6 +341,30 @@ pub fn mount_state() -> bool {
         let path = format!("{STATE_MOUNT}/{subdir}");
         if let Err(e) = ensure_dir(&path) {
             warn!(target: "mounts", path = %path, error = %e, "failed to create STATE subdir");
+        }
+    }
+
+    // Bind-mount writable STATE subdirs over read-only rootfs paths so that
+    // system daemons (containerd, etc.) can write to them.
+    for (subdir, target) in WRITABLE_BIND_MOUNTS {
+        let source = format!("{STATE_MOUNT}/{subdir}");
+        if let Err(e) = ensure_dir(target) {
+            warn!(target: "mounts", path = %target, error = %e, "failed to create bind-mount target");
+            continue;
+        }
+        if is_mounted(target) {
+            info!(target: "mounts", mount = target, "already bind-mounted, skipping");
+            continue;
+        }
+        match mount(
+            Some(source.as_str()),
+            *target,
+            None::<&str>,
+            MsFlags::MS_BIND,
+            None::<&str>,
+        ) {
+            Ok(()) => info!(target: "mounts", source = %source, mount = target, "bind-mounted writable dir"),
+            Err(e) => warn!(target: "mounts", source = %source, mount = target, error = %e, "bind-mount failed"),
         }
     }
 
