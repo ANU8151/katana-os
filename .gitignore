@@ -14,3 +14,6 @@ build/squashfs-root/
 
 # Downloaded packages
 *.deb
+
+# Test logs (generated at runtime)
+test/*.log
