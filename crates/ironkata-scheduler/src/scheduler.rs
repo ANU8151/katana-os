@@ -51,7 +51,9 @@ impl ResourceScheduler {
     pub async fn new(cfg: SchedulerConfig) -> Result<Self> {
         // Ensure cgroup root exists.
         let root = CgroupPath::root(&cfg);
-        root.create()?;
+        if let Err(e) = root.create() {
+            warn!(error = %e, path = ?root.path(), "cgroup root unavailable — resource isolation disabled");
+        }
 
         // Detect CPU topology.
         let topology = CpuTopology::detect()?;

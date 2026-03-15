@@ -46,6 +46,9 @@ pub enum IronKataRuntimeError {
 
     #[error("block device setup failed: {0}")]
     BlockDeviceSetup(String),
+
+    #[error("containerd unavailable — is containerd running?")]
+    ContainerdUnavailable,
 }
 
 pub type Result<T> = std::result::Result<T, IronKataRuntimeError>;

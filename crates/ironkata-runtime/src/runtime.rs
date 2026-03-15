@@ -57,7 +57,7 @@ pub struct RuntimeManager {
     config: DragonballConfig,
     event_tx: broadcast::Sender<VmEvent>,
     cid_counter: AtomicU32,
-    containerd: Arc<crate::containerd::ContainerdClient>,
+    containerd: Option<Arc<crate::containerd::ContainerdClient>>,
     self_weak: std::sync::RwLock<Option<Weak<RuntimeManager>>>,
 }
 
@@ -67,13 +67,21 @@ impl RuntimeManager {
         let (event_tx, _) = broadcast::channel(256);
         let cid_base = cfg.vsock_cid_base;
 
-        let containerd = Arc::new(
-            crate::containerd::ContainerdClient::connect(
-                crate::containerd::CONTAINERD_SOCK,
-                crate::containerd::NAMESPACE,
-            )
-            .await?,
-        );
+        let containerd = match crate::containerd::ContainerdClient::connect(
+            crate::containerd::CONTAINERD_SOCK,
+            crate::containerd::NAMESPACE,
+        )
+        .await
+        {
+            Ok(c) => {
+                info!("connected to containerd");
+                Some(Arc::new(c))
+            }
+            Err(e) => {
+                warn!(error = %e, "containerd unavailable — workload operations will fail until containerd is reachable");
+                None
+            }
+        };
 
         Ok(Self {
             vms: Arc::new(RwLock::new(HashMap::new())),
@@ -83,6 +91,13 @@ impl RuntimeManager {
             containerd,
             self_weak: std::sync::RwLock::new(None),
         })
+    }
+
+    /// Return the containerd client, or an error if containerd is unavailable.
+    fn containerd_client(&self) -> Result<Arc<crate::containerd::ContainerdClient>> {
+        self.containerd
+            .clone()
+            .ok_or(IronKataRuntimeError::ContainerdUnavailable)
     }
 
     /// Register the Arc<Self> so supervise tasks can upgrade back.
@@ -220,7 +235,8 @@ impl RuntimeManager {
         }
 
         // 1. Ensure image is available in containerd.
-        if let Err(e) = self.containerd.ensure_image(&req.image).await {
+        let ctd = self.containerd_client()?;
+        if let Err(e) = ctd.ensure_image(&req.image).await {
             let mut vms = self.vms.write().await;
             vms.remove(&vm_id);
             let _ = self.event_tx.send(VmEvent::Failed {
@@ -232,7 +248,7 @@ impl RuntimeManager {
         }
 
         // 2. Prepare snapshot.
-        let mounts = match self.containerd.prepare_snapshot(&vm_id, &req.image).await {
+        let mounts = match ctd.prepare_snapshot(&vm_id, &req.image).await {
             Ok(m) => m,
             Err(e) => {
                 let mut vms = self.vms.write().await;
@@ -247,12 +263,11 @@ impl RuntimeManager {
         };
 
         // 3. Create container record.
-        if let Err(e) = self
-            .containerd
+        if let Err(e) = ctd
             .create_container(&vm_id, &req.image, &vm_id, oci_bytes)
             .await
         {
-            let _ = self.containerd.remove_snapshot(&vm_id).await;
+            let _ = ctd.remove_snapshot(&vm_id).await;
             let mut vms = self.vms.write().await;
             vms.remove(&vm_id);
             let _ = self.event_tx.send(VmEvent::Failed {
@@ -265,17 +280,17 @@ impl RuntimeManager {
 
         // 4. Create + start task.
         let pid = match async {
-            let pid = self.containerd.create_task(&vm_id, mounts).await?;
-            self.containerd.start_task(&vm_id).await?;
+            let pid = ctd.create_task(&vm_id, mounts).await?;
+            ctd.start_task(&vm_id).await?;
             Ok::<u32, IronKataRuntimeError>(pid)
         }
         .await
         {
             Ok(pid) => pid,
             Err(e) => {
-                let _ = self.containerd.delete_task(&vm_id).await;
-                let _ = self.containerd.delete_container(&vm_id).await;
-                let _ = self.containerd.remove_snapshot(&vm_id).await;
+                let _ = ctd.delete_task(&vm_id).await;
+                let _ = ctd.delete_container(&vm_id).await;
+                let _ = ctd.remove_snapshot(&vm_id).await;
                 let mut vms = self.vms.write().await;
                 vms.remove(&vm_id);
                 let _ = self.event_tx.send(VmEvent::Failed {
@@ -312,7 +327,7 @@ impl RuntimeManager {
         // Spawn supervision task.
         let vm_clone = Arc::clone(&vm);
         let tx_clone = self.event_tx.clone();
-        let ctd_clone = Arc::clone(&self.containerd);
+        let ctd_clone = Arc::clone(&ctd);
         let weak_self = self.self_weak.read().unwrap().clone().unwrap_or_default();
         tokio::spawn(Self::supervise(vm_clone, tx_clone, ctd_clone, weak_self));
 
@@ -340,12 +355,14 @@ impl RuntimeManager {
 
         let vm_id_str = vm_id.to_string();
 
-        // Stop via containerd API.
-        let _ = self.containerd.kill_task(&vm_id_str).await;
-        tokio::time::sleep(Duration::from_secs(3)).await;
-        let _ = self.containerd.delete_task(&vm_id_str).await;
-        let _ = self.containerd.delete_container(&vm_id_str).await;
-        let _ = self.containerd.remove_snapshot(&vm_id_str).await;
+        // Stop via containerd API (best-effort — containerd may be unavailable).
+        if let Some(ref ctd) = self.containerd {
+            let _ = ctd.kill_task(&vm_id_str).await;
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            let _ = ctd.delete_task(&vm_id_str).await;
+            let _ = ctd.delete_container(&vm_id_str).await;
+            let _ = ctd.remove_snapshot(&vm_id_str).await;
+        }
 
         // Cleanup cgroup and transition to Stopped.
         {
@@ -400,11 +417,13 @@ impl RuntimeManager {
             *s = VmState::Creating;
         }
 
+        let ctd = self.containerd_client()?;
+
         // Best-effort cleanup of stale containerd resources.
-        let _ = self.containerd.kill_task(vm_id).await;
-        let _ = self.containerd.delete_task(vm_id).await;
-        let _ = self.containerd.delete_container(vm_id).await;
-        let _ = self.containerd.remove_snapshot(vm_id).await;
+        let _ = ctd.kill_task(vm_id).await;
+        let _ = ctd.delete_task(vm_id).await;
+        let _ = ctd.delete_container(vm_id).await;
+        let _ = ctd.remove_snapshot(vm_id).await;
 
         // Build OCI spec with current VM fields.
         let oci_spec = {
@@ -415,20 +434,19 @@ impl RuntimeManager {
             .map_err(|e| IronKataRuntimeError::Serialization(e.to_string()))?;
 
         // Ensure image.
-        self.containerd.ensure_image(&image).await?;
+        ctd.ensure_image(&image).await?;
 
         // Prepare snapshot.
-        let mounts = self.containerd.prepare_snapshot(vm_id, &image).await?;
+        let mounts = ctd.prepare_snapshot(vm_id, &image).await?;
 
         // Create container.
-        self.containerd
-            .create_container(vm_id, &image, vm_id, oci_bytes)
+        ctd.create_container(vm_id, &image, vm_id, oci_bytes)
             .await?;
 
         // Create + start task.
         let pid = {
-            let pid = self.containerd.create_task(vm_id, mounts).await?;
-            self.containerd.start_task(vm_id).await?;
+            let pid = ctd.create_task(vm_id, mounts).await?;
+            ctd.start_task(vm_id).await?;
             pid
         };
 

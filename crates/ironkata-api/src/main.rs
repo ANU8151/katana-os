@@ -195,7 +195,9 @@ async fn main() -> anyhow::Result<()> {
     let secret_impl = services::secret::SecretServiceImpl::new(Arc::clone(&secret_manager));
 
     // ── Internal Unix socket server (all services, no auth) ──────────────
-    let sock_path = std::path::Path::new("/run/ironkata/internal.sock");
+    let sock_path_buf = std::env::var("IRONKATA_INTERNAL_SOCK")
+        .unwrap_or_else(|_| "/run/ironkata/internal.sock".to_string());
+    let sock_path = std::path::Path::new(&sock_path_buf);
     let _ = std::fs::remove_file(sock_path);
     if let Some(parent) = sock_path.parent() {
         let _ = std::fs::create_dir_all(parent);
