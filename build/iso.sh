@@ -14,13 +14,15 @@
 #   <output_dir>/ironkata.efi    — UKI (if EFI stub found)
 #
 # Requirements:
-#   - xorriso / grub-mkrescue
-#   - mtools
-#   - grub-pc-bin, grub-efi-amd64-bin
-#   - squashfs-tools (mksquashfs)
+#   - xorriso              (ISO assembly — apt install xorriso)
+#   - grub-pc-bin          (grub-mkstandalone for BIOS El Torito)
+#   - grub-efi-amd64-bin   (grub-mkrescue fallback)
+#   - mtools               (mmd/mcopy for FAT ESP image — apt install mtools)
+#   - squashfs-tools       (mksquashfs)
 #   - busybox-static
-#   - veritysetup (optional, from cryptsetup-bin)
-#   - systemd-boot-efi or gummiboot (optional, for UKI)
+#   - systemd-boot         (systemd-bootx64.efi — apt install systemd-boot)
+#   - veritysetup          (optional, from cryptsetup-bin)
+#   - ovmf                 (optional, for UEFI QEMU testing)
 #
 set -euo pipefail
 
@@ -336,9 +338,9 @@ RTEOF
 HOST_KVER="$(uname -r)"
 KMOD_DIR="${ROOTFS_DIR}/lib/modules/${HOST_KVER}"
 mkdir -p "${KMOD_DIR}"
-KMODS="loop squashfs overlay udp_tunnel ip6_udp_tunnel vxlan kvm kvm_intel kvm_amd irqbypass"
+KMODS="loop squashfs isofs overlay udp_tunnel ip6_udp_tunnel vxlan kvm kvm_intel kvm_amd irqbypass"
 for mod in ${KMODS}; do
-    dep_paths="$(modprobe --show-depends "${mod}" 2>/dev/null | grep "^insmod" | awk '{print $2}')"
+    dep_paths="$(modprobe --show-depends "${mod}" 2>/dev/null | grep "^insmod" | awk '{print $2}')" || true
     if [ -n "${dep_paths}" ]; then
         echo "${dep_paths}" | while read dep_path; do
             if [ -f "${dep_path}" ]; then
@@ -460,7 +462,7 @@ fi
 # before the full rootfs squashfs is accessible.
 MINI_KMOD_DIR="${MINI_INITRD_DIR}/lib/modules/${HOST_KVER}"
 mkdir -p "${MINI_KMOD_DIR}"
-for early_mod in loop squashfs; do
+for early_mod in loop squashfs isofs; do
     # Try to reuse already-decompressed modules from the rootfs build.
     src_find=$(find "${KMOD_DIR}" -name "${early_mod}.ko" 2>/dev/null | head -1)
     if [ -n "${src_find}" ]; then
@@ -468,7 +470,7 @@ for early_mod in loop squashfs; do
         echo "  mini-initrd module: ${early_mod}.ko (from rootfs build)"
     else
         # Fall back to host modules path.
-        raw_path="$(modprobe --show-depends "${early_mod}" 2>/dev/null | grep "^insmod" | tail -1 | awk '{print $2}')"
+        raw_path="$(modprobe --show-depends "${early_mod}" 2>/dev/null | grep "^insmod" | tail -1 | awk '{print $2}')" || true
         if [ -n "${raw_path}" ] && [ -f "${raw_path}" ]; then
             dest="${MINI_KMOD_DIR}/${early_mod}.ko"
             case "${raw_path}" in
@@ -501,8 +503,9 @@ mount -t devpts devpts /dev/pts 2>/dev/null || true
 
 KVER=$(uname -r)
 
-# Load loop and squashfs modules (needed to mount rootfs.squashfs from ISO).
-for mod in loop squashfs; do
+# Load loop, squashfs, and isofs (iso9660) modules.
+# isofs is needed to mount the ISO CD-ROM (/dev/sr0) in UEFI boot mode.
+for mod in loop squashfs isofs; do
     modpath="/lib/modules/${KVER}/${mod}.ko"
     if [ -f "${modpath}" ]; then
         insmod "${modpath}" 2>/dev/null \
@@ -616,144 +619,216 @@ echo "==> Packing mini-initrd..."
 ( cd "${MINI_INITRD_DIR}" && find . | cpio -o -H newc --quiet | gzip -9 > "${INITRD}" )
 echo "==> Mini-initrd size: $(du -sh "${INITRD}" | awk '{print $1}')"
 
-# ── Step F: Generate UKI (Unified Kernel Image) ───────────────────────────────
+# ── Step F: Build systemd-boot ESP (FAT32 image for UEFI El Torito) ──────────
 #
-# A UKI bundles kernel + initrd + cmdline into a single PE/COFF binary that
-# UEFI firmware can boot directly.  Gracefully skipped if the EFI stub is not
-# installed.
+# Creates a self-contained FAT32 ESP image containing:
+#   EFI/BOOT/BOOTX64.EFI            — systemd-boot binary (UEFI loads this)
+#   EFI/systemd/systemd-bootx64.efi — canonical path (for bootctl)
+#   loader/loader.conf               — default entry + timeout
+#   loader/entries/ironkata-*.conf   — slot-a, slot-b, dev mode entries
+#   ironkata/vmlinuz                 — kernel
+#   ironkata/initrd                  — mini-initrd
+#
+# xorriso embeds this image as the El Torito EFI boot entry so UEFI firmware
+# mounts it as a virtual FAT ESP and executes EFI/BOOT/BOOTX64.EFI directly.
 
-build_uki() {
-    local kernel="$1" initrd="$2" cmdline_str="$3" output="$4"
+ESP_IMG="${BUILD_DIR}/esp.img"
+ESP_BUILT=false
 
-    printf 'ID=ironkata\nVERSION_ID=%s\nNAME="IronKata"\n' "${VERSION}" > /tmp/ironkata-os-release
-
-    local stub=""
-    for candidate in \
-        /usr/lib/systemd/boot/efi/linuxx64.efi.stub \
-        /usr/lib/gummiboot/linuxx64.efi.stub \
-        /lib/systemd/boot/efi/linuxx64.efi.stub \
-        /usr/lib/sd-boot/linuxx64.efi.stub; do
-        if [ -f "${candidate}" ]; then
-            stub="${candidate}"
-            break
-        fi
-    done
-
-    if [ -z "${stub}" ]; then
-        echo "  WARN: EFI stub not found — UKI generation skipped" >&2
-        echo "        (install systemd-boot-efi or systemd to enable UKI)" >&2
-        return 1
-    fi
-
-    # Write cmdline to temp file (objcopy --add-section requires a file path).
-    printf '%s' "${cmdline_str}" > /tmp/ironkata-cmdline
-
-    objcopy \
-        --add-section .osrel=/tmp/ironkata-os-release   --change-section-vma .osrel=0x20000 \
-        --add-section .cmdline=/tmp/ironkata-cmdline    --change-section-vma .cmdline=0x30000 \
-        --add-section .linux="${kernel}"                --change-section-vma .linux=0x2000000 \
-        --add-section .initrd="${initrd}"               --change-section-vma .initrd=0x3000000 \
-        "${stub}" "${output}"
-    echo "  UKI: ${output} ($(du -sh "${output}" | awk '{print $1}'))"
-}
-
-VERITY_CMDLINE_PARAM=""
+VERITY_PARAM=""
 if [ -n "${VERITY_ROOT_HASH}" ]; then
-    VERITY_CMDLINE_PARAM=" ironkata.verity_root=${VERITY_ROOT_HASH}"
+    VERITY_PARAM=" ironkata.verity_root=${VERITY_ROOT_HASH}"
 fi
+BASE_OPTS="console=tty0 console=ttyS0,115200 ironkata.squashfs=/dev/sr0 ironkata.state=/dev/vda${VERITY_PARAM} IRONKATA_CGROUP_DIR=/sys/fs/cgroup/ironkata panic=10 loglevel=7"
 
-UKI_CMDLINE="console=tty0 console=ttyS0,115200 ironkata.squashfs=/dev/sr0 ironkata.state=/dev/vda${VERITY_CMDLINE_PARAM}"
+# Locate systemd-boot EFI binary.
+SDBOOT_EFI=""
+for candidate in \
+    /usr/lib/systemd/boot/efi/systemd-bootx64.efi \
+    /usr/lib/sd-boot/systemd-bootx64.efi \
+    /usr/share/systemd/systemd-bootx64.efi; do
+    if [ -f "${candidate}" ]; then
+        SDBOOT_EFI="${candidate}"
+        break
+    fi
+done
 
-echo "==> Attempting UKI generation..."
-mkdir -p "${OUTPUT_DIR}"
-if build_uki "${KERNEL}" "${INITRD}" "${UKI_CMDLINE}" "${UKI_OUT}"; then
-    echo "==> UKI: ${UKI_OUT}"
+echo "==> Building systemd-boot ESP..."
+if [ -n "${SDBOOT_EFI}" ]; then
+    KERNEL_MB="$(( ($(stat -c%s "${KERNEL}") + 1048575) / 1048576 ))"
+    INITRD_MB="$(( ($(stat -c%s "${INITRD}") + 1048575) / 1048576 ))"
+    ESP_MB="$(( KERNEL_MB + INITRD_MB + 16 ))"
+    [ "${ESP_MB}" -lt 48 ] && ESP_MB=48
+
+    rm -f "${ESP_IMG}"
+    dd if=/dev/zero of="${ESP_IMG}" bs=1M count="${ESP_MB}" status=none
+    mkfs.fat -F 32 -n "IK-EFI" "${ESP_IMG}" >/dev/null
+
+    mmd -i "${ESP_IMG}" \
+        ::/EFI ::/EFI/BOOT ::/EFI/systemd \
+        ::/loader ::/loader/entries ::/ironkata
+
+    mcopy -i "${ESP_IMG}" "${SDBOOT_EFI}" ::/EFI/BOOT/BOOTX64.EFI
+    mcopy -i "${ESP_IMG}" "${SDBOOT_EFI}" ::/EFI/systemd/systemd-bootx64.efi
+
+    printf 'default        ironkata-slot-a.conf\ntimeout        3\neditor         yes\nauto-firmware  yes\nconsole-mode   keep\n' \
+        > /tmp/ik-loader.conf
+    mcopy -i "${ESP_IMG}" /tmp/ik-loader.conf ::/loader/loader.conf
+
+    printf 'title   IronKata %s [slot-a] (%s)\nlinux   /ironkata/vmlinuz\ninitrd  /ironkata/initrd\noptions %s ironkata.slot=a\n' \
+        "${VERSION}" "${GIT_SHA}" "${BASE_OPTS}" > /tmp/ik-entry.conf
+    mcopy -i "${ESP_IMG}" /tmp/ik-entry.conf ::/loader/entries/ironkata-slot-a.conf
+
+    printf 'title   IronKata %s [slot-b]\nlinux   /ironkata/vmlinuz\ninitrd  /ironkata/initrd\noptions %s ironkata.slot=b\n' \
+        "${VERSION}" "${BASE_OPTS}" > /tmp/ik-entry.conf
+    mcopy -i "${ESP_IMG}" /tmp/ik-entry.conf ::/loader/entries/ironkata-slot-b.conf
+
+    printf 'title   IronKata %s — DEV MODE (no mTLS)\nlinux   /ironkata/vmlinuz\ninitrd  /ironkata/initrd\noptions %s ironkata.dev=1 panic=60\n' \
+        "${VERSION}" "${BASE_OPTS}" > /tmp/ik-entry.conf
+    mcopy -i "${ESP_IMG}" /tmp/ik-entry.conf ::/loader/entries/ironkata-dev.conf
+
+    mcopy -i "${ESP_IMG}" "${KERNEL}" ::/ironkata/vmlinuz
+    mcopy -i "${ESP_IMG}" "${INITRD}" ::/ironkata/initrd
+
+    ESP_BUILT=true
+    echo "  systemd-boot ESP: ${ESP_IMG} (${ESP_MB} MiB) — entries: slot-a, slot-b, dev"
 else
-    echo "==> UKI skipped."
+    echo "  WARN: systemd-bootx64.efi not found — EFI will fall back to GRUB" >&2
+    echo "        (install: apt install systemd-boot)" >&2
 fi
 
-# ── Step G: Assemble ISO root and GRUB config ─────────────────────────────────
+# ── Step G: Assemble ISO root ─────────────────────────────────────────────────
 
 echo "==> Assembling ISO root..."
 rm -rf "${ISO_ROOT}"
-mkdir -p \
-    "${ISO_ROOT}/boot/grub" \
-    "${ISO_ROOT}/boot/efi/EFI/BOOT"
+mkdir -p "${ISO_ROOT}/boot/grub"
 
-cp "${KERNEL}"  "${ISO_ROOT}/boot/vmlinuz"
-cp "${INITRD}"  "${ISO_ROOT}/boot/ironkata.initrd"
+cp "${KERNEL}"   "${ISO_ROOT}/boot/vmlinuz"
+cp "${INITRD}"   "${ISO_ROOT}/boot/ironkata.initrd"
 cp "${SQUASHFS}" "${ISO_ROOT}/rootfs.squashfs"
 
-# Copy verity hash image if generated.
 if [ -f "${SQUASHFS}.verity" ]; then
     cp "${SQUASHFS}.verity" "${ISO_ROOT}/rootfs.squashfs.verity"
     echo "  included: dm-verity hash image"
 fi
 
-# Copy UKI into EFI directory if generated.
-if [ -f "${UKI_OUT}" ]; then
-    cp "${UKI_OUT}" "${ISO_ROOT}/boot/efi/EFI/BOOT/BOOTX64.EFI"
-    echo "  included: UKI at /boot/efi/EFI/BOOT/BOOTX64.EFI"
-fi
-
-# Base kernel cmdline params (shared across menu entries).
+# GRUB config — used for the BIOS El Torito path and grub-mkrescue fallback.
 BASE_CMDLINE="console=tty0 console=ttyS0,115200 ironkata.squashfs=/dev/sr0 ironkata.state=/dev/vda"
 if [ -n "${VERITY_ROOT_HASH}" ]; then
     BASE_CMDLINE="${BASE_CMDLINE} ironkata.verity_root=${VERITY_ROOT_HASH}"
 fi
 
 cat > "${ISO_ROOT}/boot/grub/grub.cfg" << GRUBCFG
-# IronKata ${VERSION} (${GIT_SHA}) — GRUB boot menu
-# Talos-style: mini-initrd mounts squashfs rootfs from this ISO.
+# IronKata ${VERSION} (${GIT_SHA}) — GRUB BIOS boot menu
 serial --speed=115200 --unit=0 --word=8 --parity=no --stop=1
 terminal_input  serial console
 terminal_output serial console
-
 set default=0
 set timeout=3
 
-# A/B slot support — read active_slot from grub env on STATE partition.
-if [ -f (\$root)/boot/grub/slot ]; then
-  load_env --file (\$root)/boot/grub/slot active_slot
-fi
-if [ -z "\${active_slot}" ]; then
-  set active_slot=a
-fi
-
-menuentry "IronKata ${VERSION} [slot-\${active_slot}] (${GIT_SHA})" {
-    linux  /boot/vmlinuz ${BASE_CMDLINE} IRONKATA_CGROUP_DIR=/sys/fs/cgroup/ironkata ironkata.slot=\${active_slot} panic=10 loglevel=7
-    initrd /boot/ironkata.initrd
-}
-
-menuentry "IronKata ${VERSION} slot-a" {
+menuentry "IronKata ${VERSION} [slot-a] (${GIT_SHA})" {
     linux  /boot/vmlinuz ${BASE_CMDLINE} IRONKATA_CGROUP_DIR=/sys/fs/cgroup/ironkata ironkata.slot=a panic=10 loglevel=7
     initrd /boot/ironkata.initrd
 }
-
-menuentry "IronKata ${VERSION} slot-b" {
+menuentry "IronKata ${VERSION} [slot-b]" {
     linux  /boot/vmlinuz ${BASE_CMDLINE} IRONKATA_CGROUP_DIR=/sys/fs/cgroup/ironkata ironkata.slot=b panic=10 loglevel=7
     initrd /boot/ironkata.initrd
 }
-
 menuentry "IronKata ${VERSION} — DEV MODE (no mTLS, plain gRPC)" {
     linux  /boot/vmlinuz ${BASE_CMDLINE} IRONKATA_CGROUP_DIR=/sys/fs/cgroup/ironkata ironkata.dev=1 panic=60 loglevel=7
     initrd /boot/ironkata.initrd
 }
-
 menuentry "IronKata ${VERSION} — debug console (verbose)" {
     linux  /boot/vmlinuz ${BASE_CMDLINE} IRONKATA_CGROUP_DIR=/sys/fs/cgroup/ironkata panic=60
     initrd /boot/ironkata.initrd
 }
 GRUBCFG
 
-# ── Step H: Build ISO with grub-mkrescue ─────────────────────────────────────
+# ── Step H: Build ISO ─────────────────────────────────────────────────────────
+#
+# Strategy (in priority order):
+#   1. xorriso + grub-mkstandalone: systemd-boot for UEFI, GRUB for BIOS.
+#      Produces a proper dual-boot ISO with two El Torito boot catalog entries.
+#   2. grub-mkrescue fallback: GRUB handles both UEFI and BIOS.
+#      systemd-boot ESP embedded as boot/esp.img for manual extraction.
 
-echo "==> Calling grub-mkrescue..."
-grub-mkrescue \
-    --output="${ISO_OUT}" \
-    --compress=xz \
-    "${ISO_ROOT}" \
-    2>&1
+echo "==> Assembling ISO..."
+
+ISO_METHOD="unknown"
+
+if [ "${ESP_BUILT}" = true ] && command -v xorriso >/dev/null 2>&1; then
+
+    # BIOS El Torito: grub-mkimage creates a compact loader (~140K) that reads
+    # grub modules from the ISO filesystem (boot/grub/i386-pc/).
+    # This avoids the grub-mkstandalone size limit (0x78000).
+    BIOS_ELTORITO="${BUILD_DIR}/bios-eltorito.img"
+    GRUB_MOD_DIR="/usr/lib/grub/i386-pc"
+    BIOS_OK=false
+    if [ -d "${GRUB_MOD_DIR}" ] && command -v grub-mkimage >/dev/null 2>&1; then
+        if grub-mkimage \
+            -O i386-pc-eltorito \
+            -d "${GRUB_MOD_DIR}" \
+            -o "${BIOS_ELTORITO}" \
+            -p /boot/grub \
+            biosdisk iso9660 linux echo search normal search_label \
+            2>/dev/null; then
+            # Copy grub modules into ISO root so the loader can find them.
+            mkdir -p "${ISO_ROOT}/boot/grub"
+            cp -r "${GRUB_MOD_DIR}" "${ISO_ROOT}/boot/grub/i386-pc"
+            cp "${BIOS_ELTORITO}" "${ISO_ROOT}/boot/grub/bios-eltorito.img"
+            BIOS_OK=true
+            echo "  BIOS: GRUB El Torito image built (grub-mkimage, $(du -sh "${BIOS_ELTORITO}" | awk '{print $1}'))"
+        else
+            echo "  WARN: grub-mkimage failed — BIOS boot unavailable" >&2
+        fi
+    else
+        echo "  WARN: grub-mkimage or ${GRUB_MOD_DIR} not found — BIOS boot unavailable" >&2
+    fi
+
+    # Hybrid MBR for USB dd support.
+    HYBRID_MBR="${GRUB_MOD_DIR}/boot_hybrid.img"
+    [ -f "${HYBRID_MBR}" ] || HYBRID_MBR=""
+
+    # Copy ESP into ISO root.
+    cp "${ESP_IMG}" "${ISO_ROOT}/boot/esp.img"
+
+    if [ "${BIOS_OK}" = true ]; then
+        XORRISO_CMD="xorriso -as mkisofs"
+        XORRISO_CMD="${XORRISO_CMD} -iso-level 3 -r -J -V IRONKATA"
+        XORRISO_CMD="${XORRISO_CMD} -b boot/grub/bios-eltorito.img"
+        XORRISO_CMD="${XORRISO_CMD} -no-emul-boot -boot-load-size 4 -boot-info-table"
+        if [ -n "${HYBRID_MBR}" ]; then
+            XORRISO_CMD="${XORRISO_CMD} --embedded-boot ${HYBRID_MBR} -partition_offset 16"
+        fi
+        XORRISO_CMD="${XORRISO_CMD} -eltorito-alt-boot"
+        XORRISO_CMD="${XORRISO_CMD} --efi-boot boot/esp.img -efi-boot-part --efi-boot-image"
+        XORRISO_CMD="${XORRISO_CMD} -c boot/boot.cat"
+        XORRISO_CMD="${XORRISO_CMD} -o ${ISO_OUT}"
+        # shellcheck disable=SC2086
+        eval ${XORRISO_CMD} "${ISO_ROOT}" 2>&1 | grep -Ev '^$' || true
+        ISO_METHOD="xorriso (systemd-boot UEFI + GRUB BIOS)"
+    else
+        # EFI-only ISO via xorriso (no BIOS El Torito).
+        xorriso -as mkisofs \
+            -iso-level 3 -r -J -V IRONKATA \
+            -eltorito-alt-boot \
+            --efi-boot boot/esp.img -efi-boot-part --efi-boot-image \
+            -c boot/boot.cat \
+            -o "${ISO_OUT}" \
+            "${ISO_ROOT}" 2>&1 | grep -Ev '^$' || true
+        ISO_METHOD="xorriso (systemd-boot UEFI only — no BIOS)"
+    fi
+
+else
+    # Pure grub-mkrescue fallback.
+    if [ "${ESP_BUILT}" = true ]; then
+        cp "${ESP_IMG}" "${ISO_ROOT}/boot/esp.img"
+        echo "  NOTE: systemd-boot ESP embedded as boot/esp.img"
+        echo "        (install xorriso + grub-mkstandalone for proper UEFI systemd-boot)"
+    fi
+    grub-mkrescue --output="${ISO_OUT}" --compress=xz "${ISO_ROOT}" 2>&1
+    ISO_METHOD="grub-mkrescue"
+fi
 
 ISO_SIZE="$(du -sh "${ISO_OUT}" | awk '{print $1}')"
 ISO_SHA256="$(sha256sum "${ISO_OUT}" | awk '{print $1}')"
@@ -763,17 +838,17 @@ echo ""
 echo "==> ISO complete: ${ISO_OUT}"
 echo "    Size          : ${ISO_SIZE}"
 echo "    SHA256        : ${ISO_SHA256}"
+echo "    Boot method   : ${ISO_METHOD}"
 echo "    Squashfs      : $(du -sh "${SQUASHFS}" | awk '{print $1}')"
 echo "    Mini-initrd   : $(du -sh "${INITRD}" | awk '{print $1}')"
 if [ -n "${VERITY_ROOT_HASH}" ]; then
     echo "    Verity hash   : ${VERITY_ROOT_HASH}"
 fi
-if [ -f "${UKI_OUT}" ]; then
-    echo "    UKI           : ${UKI_OUT} ($(du -sh "${UKI_OUT}" | awk '{print $1}'))"
+if [ "${ESP_BUILT}" = true ]; then
+    echo "    sdboot ESP    : ${ESP_IMG} ($(du -sh "${ESP_IMG}" | awk '{print $1}'))"
 fi
 echo ""
-echo "==> Test with QEMU (DEV MODE is the 4th menu entry, index 3):"
-echo "    # Reset state disk (first time):"
+echo "==> Test with QEMU (BIOS, DEV MODE = entry 3):"
 echo "    dd if=/dev/zero of=${OUTPUT_DIR}/state.img bs=1M count=512 status=none && \\"
 echo "        mkfs.ext4 -L IRONKATA_STATE -F ${OUTPUT_DIR}/state.img -q"
 echo ""
@@ -784,5 +859,14 @@ echo "      -netdev 'user,id=net0,hostfwd=tcp::15054-:50051' \\"
 echo "      -device virtio-net-pci,netdev=net0 \\"
 echo "      -nographic -no-reboot"
 echo ""
-echo "==> Write to USB:"
+echo "==> Test with QEMU UEFI (systemd-boot, requires OVMF):"
+echo "    qemu-system-x86_64 -m 2G -smp 2 -enable-kvm -cpu host \\"
+echo "      -bios /usr/share/ovmf/OVMF.fd \\"
+echo "      -cdrom ${ISO_OUT} \\"
+echo "      -drive file=${OUTPUT_DIR}/state.img,if=virtio,format=raw \\"
+echo "      -netdev 'user,id=net0,hostfwd=tcp::15054-:50051' \\"
+echo "      -device virtio-net-pci,netdev=net0 \\"
+echo "      -nographic -no-reboot"
+echo ""
+echo "==> Write to USB (hybrid MBR — boots on both BIOS and UEFI):"
 echo "    sudo dd if=${ISO_OUT} of=/dev/sdX bs=4M status=progress && sync"

@@ -41,7 +41,7 @@ CARGO_RELEASE = $(WORKSPACE_ROOT)/target/$(RUST_TARGET)/release
 
 # ── Phony targets ────────────────────────────────────────────────────────────
 
-.PHONY: all kernel rootfs image iso uki disk verity-info ikata clean sign check
+.PHONY: all kernel rootfs image iso uki disk verity-info ikata clean sign check qemu-uefi
 
 all: kernel rootfs image
 	@echo "==> IronKata build complete. Image: $(IMAGE)"
@@ -154,18 +154,36 @@ iso: rust-binaries
 	./iso.sh $(WORKSPACE_ROOT) $(RUST_TARGET) $(BUILD_DIR) $(OUTPUT_DIR) $(if $(wildcard $(BUILD_DIR)/vmlinuz),$(BUILD_DIR)/vmlinuz,)
 	@echo "==> ISO: $(ISO)"
 
-# ── UKI (Unified Kernel Image for UEFI direct boot) ──────────────────────────
+# ── systemd-boot ESP info ─────────────────────────────────────────────────────
 #
-# The UKI bundles kernel + mini-initrd + cmdline into a single PE/COFF binary
-# (EFI/BOOT/BOOTX64.EFI).  iso.sh generates it automatically if the EFI stub
-# is present; this target just reminds where the output lands.
+# iso.sh builds a FAT32 ESP image (boot/esp.img inside the ISO) containing
+# systemd-boot + loader entries for slot-a, slot-b, and dev mode.
+# disk.sh installs systemd-boot directly onto the EFI System Partition.
 
 uki: iso
-	@if [ -f "$(OUTPUT_DIR)/ironkata.efi" ]; then \
-		echo "==> UKI: $(OUTPUT_DIR)/ironkata.efi ($(shell du -sh $(OUTPUT_DIR)/ironkata.efi | awk '{print $$1}'))"; \
+	@if [ -f "$(BUILD_DIR)/esp.img" ]; then \
+		echo "==> systemd-boot ESP: $(BUILD_DIR)/esp.img ($(shell du -sh $(BUILD_DIR)/esp.img | awk '{print $$1}'))"; \
+		echo "    Entries: slot-a, slot-b, dev mode"; \
 	else \
-		echo "==> UKI not generated (install systemd-boot-efi for UKI support)"; \
+		echo "==> systemd-boot ESP not built (install systemd-boot: apt install systemd-boot)"; \
 	fi
+
+# ── UEFI QEMU test (systemd-boot path) ───────────────────────────────────────
+
+qemu-uefi: iso
+	@if [ ! -f "/usr/share/ovmf/OVMF.fd" ] && [ ! -f "/usr/share/OVMF/OVMF_CODE.fd" ]; then \
+		echo "ERROR: OVMF not found — install: apt install ovmf"; exit 1; \
+	fi
+	@OVMF="$$(ls /usr/share/ovmf/OVMF.fd /usr/share/OVMF/OVMF_CODE.fd 2>/dev/null | head -1)"; \
+	echo "==> Booting $(ISO) with systemd-boot (UEFI via OVMF)..."; \
+	echo "    DEV MODE entry: select 'IronKata ... DEV MODE' in the systemd-boot menu"; \
+	qemu-system-x86_64 -m 2G -smp 2 -enable-kvm -cpu host \
+	  -bios "$$OVMF" \
+	  -cdrom $(ISO) \
+	  -drive file=$(OUTPUT_DIR)/state.img,if=virtio,format=raw \
+	  -netdev "user,id=net0,hostfwd=tcp::15054-:50051" \
+	  -device virtio-net-pci,netdev=net0 \
+	  -nographic -no-reboot
 
 # ── dm-verity info ────────────────────────────────────────────────────────────
 

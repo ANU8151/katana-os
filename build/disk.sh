@@ -2,7 +2,7 @@
 # disk.sh — Create a production GPT disk image with A/B slots for IronKata OS
 #
 # Partition layout:
-#   Part 1 (EFI,  100 MiB, FAT32)  — GRUB EFI + UKI (BOOTX64.EFI)
+#   Part 1 (EFI,  100 MiB, FAT32)  — systemd-boot + loader entries (UEFI)
 #   Part 2 (slot-a, squashfs+pad)  — active rootfs squashfs (slot A)
 #   Part 3 (slot-b, same size)     — upgrade target (initially zeroed)
 #   Part 4 (META, 1 MiB, raw)      — active_slot env for GRUB
@@ -12,11 +12,12 @@
 #   ./disk.sh <build_dir> <output_dir>
 #
 # Requirements:
-#   - sgdisk   (gdisk / gptfdisk package)
-#   - mkfs.fat / mkfs.vfat  (dosfstools)
-#   - mkfs.ext4             (e2fsprogs)
-#   - grub-install          (grub-pc-bin + grub-efi-amd64-bin)
-#   - mtools                (mcopy / mmd — for FAT manipulation without root)
+#   - sgdisk        (gdisk / gptfdisk package)
+#   - mkfs.fat      (dosfstools)
+#   - mkfs.ext4     (e2fsprogs)
+#   - systemd-boot  (systemd-bootx64.efi for UEFI — apt install systemd-boot)
+#   - grub-pc-bin   (grub-install for BIOS MBR)
+#   - ovmf          (optional, for UEFI QEMU testing)
 #
 set -euo pipefail
 
@@ -136,7 +137,7 @@ dd if="${SQUASHFS}" of="${SLOT_A_DEV}" bs=4M status=none
 echo "  slot-A: squashfs written (${SQUASHFS_MIB} MiB)"
 # Slot-B intentionally left zeroed (upgrade target).
 
-# ── Install GRUB (EFI + BIOS) ─────────────────────────────────────────────────
+# ── Install systemd-boot (EFI) + GRUB (BIOS MBR) ─────────────────────────────
 
 MNT_EFI="$(mktemp -d)"
 mount "${EFI_DEV}" "${MNT_EFI}"
@@ -148,28 +149,10 @@ cleanup_all() {
 }
 trap cleanup_all EXIT
 
-mkdir -p "${MNT_EFI}/EFI/BOOT" "${MNT_EFI}/boot/grub"
-
-# Copy UKI if available.
-if [ -f "${UKI}" ]; then
-    cp "${UKI}" "${MNT_EFI}/EFI/BOOT/BOOTX64.EFI"
-    echo "  EFI: UKI installed as BOOTX64.EFI"
-fi
-
-# Copy kernel and initrd into EFI partition for GRUB BIOS fallback.
-cp "${KERNEL}" "${MNT_EFI}/boot/vmlinuz"
-cp "${INITRD}"  "${MNT_EFI}/boot/ironkata.initrd"
-
-# Determine squashfs device path for the running disk.
-# On real hardware slot-A will be partition 2; we embed the partition PARTUUID
-# approach but fall back to the label.  At boot time ironkata.squashfs=
-# can be overridden from cmdline.
-SLOT_A_PARTUUID="$(sgdisk -i 2 "${DISK}" 2>/dev/null | grep "Partition unique GUID" | awk '{print tolower($NF)}' || true)"
-SQUASHFS_PARAM="ironkata.squashfs=PARTLABEL=IRONKATA-A"
-
-# Write GRUB config into EFI partition.
 GIT_SHA="$(git -C "$(dirname "${BUILD_DIR}")" rev-parse --short HEAD 2>/dev/null || echo "dev")"
 VERSION="$(grep '^version' "$(dirname "${BUILD_DIR}")/Cargo.toml" | head -1 | sed 's/.*"\(.*\)".*/\1/' 2>/dev/null || echo "0.1.0")"
+
+SQUASHFS_PARAM="ironkata.squashfs=PARTLABEL=IRONKATA-A"
 
 VERITY_PARAM=""
 VERITY_INFO="${SQUASHFS}.verity.info"
@@ -180,68 +163,115 @@ if [ -f "${VERITY_INFO}" ]; then
     fi
 fi
 
-BASE_CMDLINE="console=tty0 console=ttyS0,115200 ${SQUASHFS_PARAM} ironkata.state=PARTLABEL=IRONKATA-STATE${VERITY_PARAM}"
+BASE_OPTS="console=tty0 console=ttyS0,115200 ${SQUASHFS_PARAM} ironkata.state=PARTLABEL=IRONKATA-STATE${VERITY_PARAM} IRONKATA_CGROUP_DIR=/sys/fs/cgroup/ironkata panic=10 loglevel=7"
+
+mkdir -p \
+    "${MNT_EFI}/EFI/BOOT" \
+    "${MNT_EFI}/EFI/systemd" \
+    "${MNT_EFI}/loader/entries" \
+    "${MNT_EFI}/ironkata" \
+    "${MNT_EFI}/boot/grub"
+
+# Kernel + initrd live on the ESP so both systemd-boot and GRUB can find them.
+cp "${KERNEL}" "${MNT_EFI}/ironkata/vmlinuz"
+cp "${INITRD}"  "${MNT_EFI}/ironkata/initrd"
+# Symlinks for GRUB paths (grub.cfg references /boot/vmlinuz, /boot/ironkata.initrd).
+ln -sf ../ironkata/vmlinuz  "${MNT_EFI}/boot/vmlinuz"
+ln -sf ../ironkata/initrd   "${MNT_EFI}/boot/ironkata.initrd"
+
+# ── systemd-boot ──────────────────────────────────────────────────────────────
+
+SDBOOT_EFI=""
+for candidate in \
+    /usr/lib/systemd/boot/efi/systemd-bootx64.efi \
+    /usr/lib/sd-boot/systemd-bootx64.efi \
+    /usr/share/systemd/systemd-bootx64.efi; do
+    if [ -f "${candidate}" ]; then
+        SDBOOT_EFI="${candidate}"
+        break
+    fi
+done
+
+if [ -n "${SDBOOT_EFI}" ]; then
+    cp "${SDBOOT_EFI}" "${MNT_EFI}/EFI/BOOT/BOOTX64.EFI"
+    cp "${SDBOOT_EFI}" "${MNT_EFI}/EFI/systemd/systemd-bootx64.efi"
+    echo "  systemd-boot: installed ($(du -sh "${SDBOOT_EFI}" | awk '{print $1}'))"
+
+    cat > "${MNT_EFI}/loader/loader.conf" << LOADEREOF
+default        ironkata-slot-a.conf
+timeout        3
+editor         yes
+auto-firmware  yes
+console-mode   keep
+LOADEREOF
+
+    cat > "${MNT_EFI}/loader/entries/ironkata-slot-a.conf" << ENTRYEOF
+title   IronKata ${VERSION} [slot-a] (${GIT_SHA})
+linux   /ironkata/vmlinuz
+initrd  /ironkata/initrd
+options ${BASE_OPTS} ironkata.slot=a
+ENTRYEOF
+
+    cat > "${MNT_EFI}/loader/entries/ironkata-slot-b.conf" << ENTRYEOF
+title   IronKata ${VERSION} [slot-b]
+linux   /ironkata/vmlinuz
+initrd  /ironkata/initrd
+options ${BASE_OPTS} ironkata.slot=b
+ENTRYEOF
+
+    cat > "${MNT_EFI}/loader/entries/ironkata-dev.conf" << ENTRYEOF
+title   IronKata ${VERSION} — DEV MODE (no mTLS)
+linux   /ironkata/vmlinuz
+initrd  /ironkata/initrd
+options ${BASE_OPTS} ironkata.dev=1 panic=60
+ENTRYEOF
+
+    echo "  systemd-boot: loader entries written (slot-a, slot-b, dev)"
+else
+    echo "  WARN: systemd-bootx64.efi not found (install systemd-boot package)" >&2
+    echo "        Falling back to UKI as BOOTX64.EFI" >&2
+    if [ -f "${UKI}" ]; then
+        cp "${UKI}" "${MNT_EFI}/EFI/BOOT/BOOTX64.EFI"
+        echo "  EFI: UKI installed as BOOTX64.EFI (fallback)"
+    fi
+fi
+
+# ── GRUB BIOS (MBR) — legacy / QEMU -bios compatibility ──────────────────────
+#
+# systemd-boot is UEFI-only; keep GRUB for BIOS boot.
 
 cat > "${MNT_EFI}/boot/grub/grub.cfg" << GRUBCFG
-# IronKata ${VERSION} (${GIT_SHA}) — GPT disk boot menu
+# IronKata ${VERSION} (${GIT_SHA}) — GRUB BIOS fallback menu
 serial --speed=115200 --unit=0 --word=8 --parity=no --stop=1
 terminal_input  serial console
 terminal_output serial console
-
 set default=0
 set timeout=3
 
-# Load active_slot from META partition env block.
-if [ -f (\$root)/boot/grub/grubenv ]; then
-  load_env active_slot
-fi
-if [ -z "\${active_slot}" ]; then
-  set active_slot=a
-fi
-
-menuentry "IronKata ${VERSION} [slot-\${active_slot}] (${GIT_SHA})" {
-    linux  /boot/vmlinuz ${BASE_CMDLINE} IRONKATA_CGROUP_DIR=/sys/fs/cgroup/ironkata ironkata.slot=\${active_slot} panic=10 loglevel=7
+menuentry "IronKata ${VERSION} [slot-a] (${GIT_SHA})" {
+    linux  /boot/vmlinuz ${BASE_OPTS} ironkata.slot=a
     initrd /boot/ironkata.initrd
 }
-
-menuentry "IronKata ${VERSION} slot-a" {
-    linux  /boot/vmlinuz ${BASE_CMDLINE} IRONKATA_CGROUP_DIR=/sys/fs/cgroup/ironkata ironkata.slot=a panic=10 loglevel=7
+menuentry "IronKata ${VERSION} [slot-b]" {
+    linux  /boot/vmlinuz ${BASE_OPTS} ironkata.slot=b
     initrd /boot/ironkata.initrd
 }
-
-menuentry "IronKata ${VERSION} slot-b" {
-    linux  /boot/vmlinuz ${BASE_CMDLINE} IRONKATA_CGROUP_DIR=/sys/fs/cgroup/ironkata ironkata.slot=b panic=10 loglevel=7
-    initrd /boot/ironkata.initrd
-}
-
-menuentry "IronKata ${VERSION} — DEV MODE (no mTLS, plain gRPC)" {
-    linux  /boot/vmlinuz ${BASE_CMDLINE} IRONKATA_CGROUP_DIR=/sys/fs/cgroup/ironkata ironkata.dev=1 panic=60 loglevel=7
+menuentry "IronKata ${VERSION} — DEV MODE" {
+    linux  /boot/vmlinuz ${BASE_OPTS} ironkata.dev=1 panic=60
     initrd /boot/ironkata.initrd
 }
 GRUBCFG
 
-# Install GRUB EFI image (grub-efi-amd64-bin required).
 if command -v grub-install >/dev/null 2>&1; then
-    grub-install \
-        --target=x86_64-efi \
-        --efi-directory="${MNT_EFI}" \
-        --boot-directory="${MNT_EFI}/boot" \
-        --removable \
-        --no-nvram \
-        2>/dev/null \
-        && echo "  GRUB EFI installed" \
-        || echo "  WARN: grub-install EFI failed — UKI is the only EFI boot path"
-
-    # Install GRUB BIOS (MBR) into the disk image.
     grub-install \
         --target=i386-pc \
         --boot-directory="${MNT_EFI}/boot" \
         "${DISK}" \
         2>/dev/null \
         && echo "  GRUB BIOS (MBR) installed" \
-        || echo "  WARN: grub-install BIOS failed — EFI only"
+        || echo "  WARN: grub-install BIOS failed — UEFI boot only"
 else
-    echo "  WARN: grub-install not found — disk image will only boot via UKI" >&2
+    echo "  WARN: grub-install not found — UEFI boot only (install grub-pc-bin for BIOS)" >&2
 fi
 
 sync
