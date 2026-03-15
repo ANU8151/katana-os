@@ -1,0 +1,7 @@
+tenant: alpha
+direction: 0
+action: 1
+src_cidr: "0.0.0.0/0"
+dst_cidr: "0.0.0.0/0"
+proto: "0"
+port_range: "0-65535"

@@ -1,0 +1,4 @@
+name: alpha
+cpu_limit: 4.0
+memory_gib: 8.0
+storage_gib: 50

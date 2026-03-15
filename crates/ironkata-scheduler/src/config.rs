@@ -23,8 +23,8 @@ pub struct SchedulerConfig {
 impl Default for SchedulerConfig {
     fn default() -> Self {
         Self {
-            system_reserved_cpu: 2.0,
-            system_reserved_ram_gib: 2.0,
+            system_reserved_cpu: 0.5,
+            system_reserved_ram_gib: 0.5,
             cgroup_root: PathBuf::from("/sys/fs/cgroup/ironkata"),
             cpuset_exclusive: true,
             overcommit_ratio: 1.5,

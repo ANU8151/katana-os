@@ -1,0 +1,5 @@
+name: data-vol
+tenant: alpha
+size_gib: 10
+encrypted: true
+volume_type: 0

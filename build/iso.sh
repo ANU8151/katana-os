@@ -125,6 +125,8 @@ mkdir -p \
     "${ROOTFS_DIR}/lib/x86_64-linux-gnu" \
     "${ROOTFS_DIR}/lib/modules"
 chmod 1777 "${ROOTFS_DIR}/tmp"
+# /var/run → /run symlink (modern Linux convention; netns bind-mounts go here)
+ln -sfn /run "${ROOTFS_DIR}/var/run"
 
 # IronKata service binaries.
 for bin in ironkata-init ironkata-api ironkata-gateway; do
@@ -688,21 +690,24 @@ if [ -n "${SDBOOT_EFI}" ]; then
     mcopy -i "${ESP_IMG}" "${SDBOOT_EFI}" ::/EFI/BOOT/BOOTX64.EFI
     mcopy -i "${ESP_IMG}" "${SDBOOT_EFI}" ::/EFI/systemd/systemd-bootx64.efi
 
+    IK_LOADER_CONF="${BUILD_DIR}/ik-loader.conf"
+    IK_ENTRY_CONF="${BUILD_DIR}/ik-entry.conf"
+
     printf 'default        ironkata-slot-a.conf\ntimeout        3\neditor         yes\nauto-firmware  yes\nconsole-mode   keep\n' \
-        > /tmp/ik-loader.conf
-    mcopy -i "${ESP_IMG}" /tmp/ik-loader.conf ::/loader/loader.conf
+        > "${IK_LOADER_CONF}"
+    mcopy -i "${ESP_IMG}" "${IK_LOADER_CONF}" ::/loader/loader.conf
 
     printf 'title   IronKata %s [slot-a] (%s)\nlinux   /ironkata/vmlinuz\ninitrd  /ironkata/initrd\noptions %s ironkata.slot=a\n' \
-        "${VERSION}" "${GIT_SHA}" "${BASE_OPTS}" > /tmp/ik-entry.conf
-    mcopy -i "${ESP_IMG}" /tmp/ik-entry.conf ::/loader/entries/ironkata-slot-a.conf
+        "${VERSION}" "${GIT_SHA}" "${BASE_OPTS}" > "${IK_ENTRY_CONF}"
+    mcopy -i "${ESP_IMG}" "${IK_ENTRY_CONF}" ::/loader/entries/ironkata-slot-a.conf
 
     printf 'title   IronKata %s [slot-b]\nlinux   /ironkata/vmlinuz\ninitrd  /ironkata/initrd\noptions %s ironkata.slot=b\n' \
-        "${VERSION}" "${BASE_OPTS}" > /tmp/ik-entry.conf
-    mcopy -i "${ESP_IMG}" /tmp/ik-entry.conf ::/loader/entries/ironkata-slot-b.conf
+        "${VERSION}" "${BASE_OPTS}" > "${IK_ENTRY_CONF}"
+    mcopy -i "${ESP_IMG}" "${IK_ENTRY_CONF}" ::/loader/entries/ironkata-slot-b.conf
 
     printf 'title   IronKata %s — DEV MODE (no mTLS)\nlinux   /ironkata/vmlinuz\ninitrd  /ironkata/initrd\noptions %s ironkata.dev=1 panic=60\n' \
-        "${VERSION}" "${BASE_OPTS}" > /tmp/ik-entry.conf
-    mcopy -i "${ESP_IMG}" /tmp/ik-entry.conf ::/loader/entries/ironkata-dev.conf
+        "${VERSION}" "${BASE_OPTS}" > "${IK_ENTRY_CONF}"
+    mcopy -i "${ESP_IMG}" "${IK_ENTRY_CONF}" ::/loader/entries/ironkata-dev.conf
 
     mcopy -i "${ESP_IMG}" "${KERNEL}" ::/ironkata/vmlinuz
     mcopy -i "${ESP_IMG}" "${INITRD}" ::/ironkata/initrd

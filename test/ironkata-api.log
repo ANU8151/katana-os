@@ -1,0 +1,59 @@
+{"timestamp":"2026-03-15T19:31:23.412045Z","level":"INFO","fields":{"message":"ironkata-api starting"},"target":"ironkata_api"}
+{"timestamp":"2026-03-15T19:31:23.412272Z","level":"WARN","fields":{"message":"config file not found, using defaults","path":"\"/etc/ironkata/api.yaml\""},"target":"ironkata_api::config"}
+{"timestamp":"2026-03-15T19:31:23.412332Z","level":"INFO","fields":{"message":"configuration loaded","bind":"[::]:50051"},"target":"ironkata_api"}
+{"timestamp":"2026-03-15T19:31:23.412371Z","level":"WARN","fields":{"message":"TLS cert/key not found — running WITHOUT mTLS (dev mode only)","cert_path":"\"/var/lib/ironkata/pki/server.crt\"","key_path":"\"/var/lib/ironkata/pki/server.key\""},"target":"ironkata_api"}
+{"timestamp":"2026-03-15T19:31:23.412569Z","level":"INFO","fields":{"message":"loaded tenant record","tenant_id":"bdf1800c-84cb-4180-b0d7-103a4d2f550c","name":"beta"},"target":"ironkata_tenant::store"}
+{"timestamp":"2026-03-15T19:31:23.412682Z","level":"INFO","fields":{"message":"loaded tenant record","tenant_id":"f8040ed6-da0a-40d4-9926-cd3c6a9ad8f8","name":"alpha"},"target":"ironkata_tenant::store"}
+{"timestamp":"2026-03-15T19:31:23.412725Z","level":"INFO","fields":{"message":"tenant store loaded","count":2},"target":"ironkata_tenant::store"}
+{"timestamp":"2026-03-15T19:31:23.412812Z","level":"INFO","fields":{"message":"reconciling tenant state","count":2},"target":"ironkata_tenant::tenant"}
+{"timestamp":"2026-03-15T19:31:23.412862Z","level":"WARN","fields":{"message":"BPF reconciliation skipped","tenant_id":"bdf1800c-84cb-4180-b0d7-103a4d2f550c","error":"isolation error: BPF map not found at /sys/fs/bpf/ironkata/tenant_vni_map"},"target":"ironkata_tenant::tenant"}
+{"timestamp":"2026-03-15T19:31:23.412909Z","level":"WARN","fields":{"message":"BPF reconciliation skipped","tenant_id":"f8040ed6-da0a-40d4-9926-cd3c6a9ad8f8","error":"isolation error: BPF map not found at /sys/fs/bpf/ironkata/tenant_vni_map"},"target":"ironkata_tenant::tenant"}
+{"timestamp":"2026-03-15T19:31:23.412943Z","level":"INFO","fields":{"message":"tenant reconciliation complete"},"target":"ironkata_tenant::tenant"}
+{"timestamp":"2026-03-15T19:31:23.413130Z","level":"INFO","fields":{"message":"CPU topology detected","logical_cpus":6,"physical_cores":6,"numa_nodes":1},"target":"ironkata_scheduler::cpuset"}
+{"timestamp":"2026-03-15T19:31:23.413224Z","level":"INFO","fields":{"message":"cpuset allocator initialized","reserved":"[0, 1]","total":6},"target":"ironkata_scheduler::cpuset"}
+{"timestamp":"2026-03-15T19:31:23.413409Z","level":"INFO","fields":{"message":"CPU topology detected","logical_cpus":6,"physical_cores":6,"numa_nodes":1},"target":"ironkata_scheduler::cpuset"}
+{"timestamp":"2026-03-15T19:31:23.413501Z","level":"INFO","fields":{"message":"admission controller initialized","total_cpu":6.0,"total_ram_gib":30.670249938964844,"reserved_cpu":2.0,"reserved_ram_gib":2.0},"target":"ironkata_scheduler::admission"}
+{"timestamp":"2026-03-15T19:31:23.413585Z","level":"INFO","fields":{"message":"resource scheduler initialized","cgroup_root":"\"/sys/fs/cgroup/ironkata\"","overcommit":1.5},"target":"ironkata_scheduler::scheduler"}
+{"timestamp":"2026-03-15T19:31:23.414467Z","level":"INFO","fields":{"message":"connected to containerd"},"target":"ironkata_runtime::runtime"}
+{"timestamp":"2026-03-15T19:31:23.414743Z","level":"INFO","fields":{"message":"loaded attestation policies","count":0},"target":"ironkata_secrets::policy"}
+{"timestamp":"2026-03-15T19:31:23.414817Z","level":"INFO","fields":{"message":"controller started","controller":"volume"},"target":"ironkata_controller::runtime"}
+{"timestamp":"2026-03-15T19:31:23.414818Z","level":"INFO","fields":{"message":"controller started","controller":"tenant"},"target":"ironkata_controller::runtime"}
+{"timestamp":"2026-03-15T19:31:23.414840Z","level":"INFO","fields":{"message":"controller started","controller":"workload"},"target":"ironkata_controller::runtime"}
+{"timestamp":"2026-03-15T19:31:23.414894Z","level":"INFO","fields":{"message":"periodic reconcile — checking device presence","controller":"volume","count":0},"target":"ironkata_controller::volume_controller"}
+{"timestamp":"2026-03-15T19:31:23.414903Z","level":"INFO","fields":{"message":"periodic reconcile — checking network namespaces","controller":"tenant","count":2},"target":"ironkata_controller::tenant_controller"}
+{"timestamp":"2026-03-15T19:31:23.414915Z","level":"INFO","fields":{"message":"periodic reconcile","controller":"workload","count":0},"target":"ironkata_controller::workload_controller"}
+{"timestamp":"2026-03-15T19:31:23.415056Z","level":"INFO","fields":{"message":"loaded Ed25519 token signing key"},"target":"ironkata_secrets::token"}
+{"timestamp":"2026-03-15T19:31:23.415178Z","level":"INFO","fields":{"message":"starting gRPC servers (internal Unix + external TCP)","addr":"[::]:50051","max_streams":256},"target":"ironkata_api"}
+{"timestamp":"2026-03-15T19:31:28.529102Z","level":"INFO","fields":{"message":"logs stream requested","service":"","tail":20,"follow":false},"target":"ironkata_api::services::machine"}
+{"timestamp":"2026-03-15T19:31:28.569413Z","level":"INFO","fields":{"message":"entering maintenance mode","reason":"automated test window"},"target":"ironkata_api::services::machine"}
+{"timestamp":"2026-03-15T19:31:28.620863Z","level":"INFO","fields":{"message":"exiting maintenance mode"},"target":"ironkata_api::services::machine"}
+{"timestamp":"2026-03-15T19:31:28.814806Z","level":"INFO","fields":{"message":"rotating tenant CA","tenant_id":"alpha"},"target":"ironkata_tenant::ca"}
+{"timestamp":"2026-03-15T19:31:28.815308Z","level":"INFO","fields":{"message":"tenant CA generated","tenant_id":"alpha","fingerprint":"1e084be0e4d1a27968d7ee2472cdd2c2a501f12f29ed0fe384df93d9c178933a"},"target":"ironkata_tenant::ca"}
+{"timestamp":"2026-03-15T19:31:28.815440Z","level":"INFO","fields":{"message":"tenant key rotated","tenant_id":"alpha","fingerprint":"1e084be0e4d1a27968d7ee2472cdd2c2a501f12f29ed0fe384df93d9c178933a"},"target":"ironkata_tenant::tenant"}
+{"timestamp":"2026-03-15T19:31:28.837952Z","level":"INFO","fields":{"message":"deleting tenant","tenant_id":"beta","name":"beta","force":true},"target":"ironkata_tenant::tenant"}
+{"timestamp":"2026-03-15T19:31:28.838044Z","level":"WARN","fields":{"message":"BPF map not available, skipping removal","vni":1001,"error":"isolation error: BPF map not found at /sys/fs/bpf/ironkata/tenant_vni_map"},"target":"ironkata_tenant::isolation"}
+{"timestamp":"2026-03-15T19:31:28.838109Z","level":"INFO","fields":{"message":"tenant PKI deleted","tenant_id":"beta"},"target":"ironkata_tenant::ca"}
+{"timestamp":"2026-03-15T19:31:28.861617Z","level":"INFO","fields":{"message":"VXLAN tunnel torn down","vni":1001,"iface":"vxlan1001"},"target":"ironkata_tenant::vxlan"}
+{"timestamp":"2026-03-15T19:31:28.866635Z","level":"INFO","fields":{"message":"network namespace deleted","name":"ik-bdf1800c"},"target":"ironkata_tenant::netns"}
+{"timestamp":"2026-03-15T19:31:28.866708Z","level":"INFO","fields":{"message":"tenant deleted","tenant_id":"beta","name":"beta"},"target":"ironkata_tenant::tenant"}
+{"timestamp":"2026-03-15T19:31:28.916829Z","level":"INFO","fields":{"message":"tenant quota set","tenant":"alpha","max_cpu":4.0,"max_ram_gib":8.0},"target":"ironkata_scheduler::admission"}
+{"timestamp":"2026-03-15T19:31:29.119903Z","level":"WARN","fields":{"message":"token revoked","token_id":"fake-token-0000"},"target":"ironkata_secrets::token"}
+{"timestamp":"2026-03-15T19:31:29.170386Z","level":"INFO","fields":{"message":"secret sealed (file-based fallback)","tenant":"alpha","name":"db-password"},"target":"ironkata_secrets::tpm"}
+{"timestamp":"2026-03-15T19:31:29.170684Z","level":"INFO","fields":{"message":"secret created","tenant":"alpha","name":"db-password"},"target":"ironkata_secrets::secret"}
+{"timestamp":"2026-03-15T19:31:29.189871Z","level":"INFO","fields":{"message":"secret sealed (file-based fallback)","tenant":"alpha","name":"api-key"},"target":"ironkata_secrets::tpm"}
+{"timestamp":"2026-03-15T19:31:29.190069Z","level":"INFO","fields":{"message":"secret created","tenant":"alpha","name":"api-key"},"target":"ironkata_secrets::secret"}
+{"timestamp":"2026-03-15T19:31:29.268558Z","level":"INFO","fields":{"message":"secret sealed (file-based fallback)","tenant":"alpha","name":"db-password.rotating"},"target":"ironkata_secrets::tpm"}
+{"timestamp":"2026-03-15T19:31:29.271743Z","level":"INFO","fields":{"message":"secret rotated","tenant":"alpha","name":"db-password"},"target":"ironkata_secrets::secret"}
+{"timestamp":"2026-03-15T19:31:29.300152Z","level":"INFO","fields":{"message":"secret deleted","tenant":"alpha","name":"api-key"},"target":"ironkata_secrets::secret"}
+{"timestamp":"2026-03-15T19:31:29.343908Z","level":"INFO","fields":{"message":"secret deleted","tenant":"alpha","name":"db-password"},"target":"ironkata_secrets::secret"}
+{"timestamp":"2026-03-15T19:31:29.357637Z","level":"INFO","fields":{"message":"rule added","rule_id":"e76cb0b3-d582-4bf3-a35f-6d39438ebe37"},"target":"ironkata_gateway::rules"}
+{"timestamp":"2026-03-15T19:31:29.378794Z","level":"INFO","fields":{"message":"rule added","rule_id":"209ef1a9-531e-4759-b738-17242011ac52"},"target":"ironkata_gateway::rules"}
+{"timestamp":"2026-03-15T19:31:29.396749Z","level":"INFO","fields":{"message":"rule added","rule_id":"4a0dd36e-753b-4f2c-a56b-c92dda87ff85"},"target":"ironkata_gateway::rules"}
+{"timestamp":"2026-03-15T19:31:29.472208Z","level":"INFO","fields":{"message":"rule removed","rule_id":"e76cb0b3-d582-4bf3-a35f-6d39438ebe37"},"target":"ironkata_gateway::rules"}
+{"timestamp":"2026-03-15T19:31:29.493826Z","level":"INFO","fields":{"message":"creating workload","tenant":"alpha","workload":"nginx","image":"docker.io/library/nginx:alpine"},"target":"ironkata_api::services::workload"}
+{"timestamp":"2026-03-15T19:31:29.494203Z","level":"INFO","fields":{"message":"cgroup configured","vm_id":"698b5c5b-7e3d-4231-8be1-938e430ec48f","cgroup":"\"/sys/fs/cgroup/ironkata/alpha/nginx\"","tier":"Guaranteed"},"target":"ironkata_runtime::vm"}
+{"timestamp":"2026-03-15T19:31:29.497811Z","level":"INFO","fields":{"message":"image not found, pulling via ctr","image":"docker.io/library/nginx:alpine"},"target":"ironkata_runtime::containerd"}
+{"timestamp":"2026-03-15T19:31:29.499676Z","level":"WARN","fields":{"message":"cgroup cleanup failed on drop","path":"\"/sys/fs/cgroup/ironkata/alpha/nginx\"","error":"Operation not permitted (os error 1)"},"target":"ironkata_runtime::vm"}
+{"timestamp":"2026-03-15T19:31:32.585392Z","level":"INFO","fields":{"message":"backing file created","path":"\"/tmp/ironkata-test/data/volumes/alpha/52b80aef-56bf-436d-a10f-86db5e13bc13.img\"","size_gib":10},"target":"ironkata_storage::crypt"}
+{"timestamp":"2026-03-15T19:31:32.746858Z","level":"INFO","fields":{"message":"received SIGTERM, shutting down"},"target":"ironkata_api"}
+{"timestamp":"2026-03-15T19:31:32.747143Z","level":"INFO","fields":{"message":"ironkata-api stopped"},"target":"ironkata_api"}

@@ -1,0 +1,12 @@
+name: nginx
+tenant: alpha
+image: docker.io/library/nginx:alpine
+tier: 0
+command: []
+env: {}
+resources:
+  vcpus: 1
+  memory_mb_min: 256
+  memory_mb_max: 512
+  hugepages: false
+  balloon: false

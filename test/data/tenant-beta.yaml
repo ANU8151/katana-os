@@ -1,0 +1,4 @@
+name: beta
+cpu_limit: 2.0
+memory_gib: 4.0
+storage_gib: 20

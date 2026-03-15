@@ -11,7 +11,9 @@ use tracing::{info, warn};
 
 use crate::error::{TenantError, TenantResult};
 
-const NETNS_DIR: &str = "/var/run/netns";
+// Use /run/netns directly — /var/run is a squashfs directory (read-only) that
+// is NOT a symlink to /run in the IronKata rootfs. The tmpfs at /run is writable.
+const NETNS_DIR: &str = "/run/netns";
 
 /// Create a named network namespace for a tenant.
 ///
