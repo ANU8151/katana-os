@@ -6,3 +6,11 @@ target/
 .vscode/
 *.swp
 *.swo
+
+# Build artifacts
+build/_build/
+build/dist/
+build/squashfs-root/
+
+# Downloaded packages
+*.deb
