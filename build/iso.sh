@@ -56,15 +56,79 @@ VERSION="$(grep '^version' "${WORKSPACE_ROOT}/Cargo.toml" | head -1 | sed 's/.*"
 echo "==> Building IronKata ISO (Talos-style squashfs+mini-initrd)..."
 echo "    Version : ${VERSION} (${GIT_SHA})"
 
-# ── Step A: Locate kernel ─────────────────────────────────────────────────────
+# ── Kernel version (must be set before Step A) ────────────────────────────────
+#
+# IRONKATA_KERNEL_VER pins the kernel to a specific version for reproducible
+# builds (e.g. IRONKATA_KERNEL_VER=6.8.0-57-generic for Ubuntu 24.04 LTS).
+# Defaults to the running kernel so dev builds work out of the box.
+HOST_KVER="${IRONKATA_KERNEL_VER:-$(uname -r)}"
 
+# ── Step A: Locate kernel (prefer pinned deb extract) ────────────────────────
+#
+# Priority:
+#   1. Explicit $5 kernel argument
+#   2. _build/external/vmlinuz-${HOST_KVER} (extracted from deb — reproducible)
+#   3. _build/vmlinuz (pre-placed production kernel)
+#   4. Host /boot/vmlinuz-$(uname -r) (dev fallback, never used in CI)
+#
+# For priority 2 we download the kernel deb on demand and cache it so
+# subsequent builds are instant.  The extracted kernel + its modules are
+# self-consistent regardless of what is installed on the build machine.
+
+KERNEL_CACHE="${BUILD_DIR}/external/kernel-${HOST_KVER}"
+KERNEL_EXTRACTED="${BUILD_DIR}/external/vmlinuz-${HOST_KVER}"
+
+if [ ! -f "${KERNEL_EXTRACTED}" ]; then
+    echo "==> Downloading kernel deb for ${HOST_KVER}..."
+    KERNEL_DEB="${BUILD_DIR}/external/linux-image-${HOST_KVER}.deb"
+    if [ ! -f "${KERNEL_DEB}" ]; then
+        mkdir -p "${BUILD_DIR}/external"
+        # apt-get download always writes to CWD — cd into external/ first.
+        ( cd "${BUILD_DIR}/external" && \
+          for pkg in "linux-image-${HOST_KVER}" "linux-image-unsigned-${HOST_KVER}"; do
+              if apt-get download "${pkg}" 2>/dev/null; then
+                  found_deb="$(find . -maxdepth 1 -name "linux-image*.deb" 2>/dev/null | head -1)"
+                  if [ -n "${found_deb}" ]; then
+                      mv "${found_deb}" "$(basename "${KERNEL_DEB}")"
+                      break
+                  fi
+              fi
+          done
+        )
+    fi
+    if [ -f "${KERNEL_DEB}" ]; then
+        rm -rf "${KERNEL_CACHE}"; mkdir -p "${KERNEL_CACHE}"
+        dpkg-deb -x "${KERNEL_DEB}" "${KERNEL_CACHE}"
+        for vpath in \
+            "${KERNEL_CACHE}/boot/vmlinuz-${HOST_KVER}" \
+            "${KERNEL_CACHE}/boot/vmlinux-${HOST_KVER}"; do
+            if [ -f "${vpath}" ]; then
+                cp "${vpath}" "${KERNEL_EXTRACTED}"
+                echo "  extracted: vmlinuz-${HOST_KVER} ($(du -sh "${KERNEL_EXTRACTED}" | awk '{print $1}'))"
+                break
+            fi
+        done
+        # Build module dependency database so modprobe -b works.
+        if [ -d "${KERNEL_CACHE}/lib/modules/${HOST_KVER}" ]; then
+            depmod -b "${KERNEL_CACHE}" "${HOST_KVER}" 2>/dev/null \
+                && echo "  depmod: module dependencies built for ${HOST_KVER}" \
+                || echo "  WARN: depmod failed — falling back to host module paths" >&2
+        fi
+    else
+        echo "  WARN: kernel deb not found for ${HOST_KVER} — falling back to host kernel" >&2
+    fi
+fi
+
+# Prefer extracted deb kernel; fall back to legacy paths.
 if [ -z "${KERNEL}" ]; then
-    if [ -f "${BUILD_DIR}/vmlinuz" ]; then
+    if [ -f "${KERNEL_EXTRACTED}" ]; then
+        KERNEL="${KERNEL_EXTRACTED}"
+    elif [ -f "${BUILD_DIR}/vmlinuz" ]; then
         KERNEL="${BUILD_DIR}/vmlinuz"
     elif [ -f "/tmp/ironkata-vmlinuz" ]; then
         KERNEL="/tmp/ironkata-vmlinuz"
     else
-        HOST_KERNEL="/boot/vmlinuz-$(uname -r)"
+        HOST_KERNEL="/boot/vmlinuz-${HOST_KVER}"
         if [ -f "${HOST_KERNEL}" ]; then
             echo "WARN: Using host kernel ${HOST_KERNEL} for testing" >&2
             if [ ! -r "${HOST_KERNEL}" ]; then
@@ -84,7 +148,7 @@ if [ -z "${KERNEL}" ]; then
         fi
     fi
 fi
-echo "==> Kernel: ${KERNEL}"
+echo "==> Kernel: ${KERNEL} (${HOST_KVER})"
 
 # ── Step B: Verify IronKata binaries ─────────────────────────────────────────
 
@@ -358,12 +422,23 @@ RTEOF
 # Kernel modules — bundle into rootfs /lib/modules/<kver>/.
 # The mini-initrd loads loop+squashfs itself; everything else (vxlan, kvm, …)
 # is loaded from the rootfs after switch_root, by ironkata-init.
-HOST_KVER="$(uname -r)"
+#
+# If the kernel was extracted from a deb (KERNEL_CACHE), use `modprobe -b` so
+# module resolution uses the extracted modules dir instead of the host's
+# /lib/modules.  This makes the module set self-consistent with the ISO kernel.
 KMOD_DIR="${ROOTFS_DIR}/lib/modules/${HOST_KVER}"
 mkdir -p "${KMOD_DIR}"
+
+# Decide modprobe invocation.
+if [ -f "${KERNEL_CACHE}/lib/modules/${HOST_KVER}/modules.dep" ]; then
+    MODPROBE_CMD="modprobe -b ${KERNEL_CACHE} -S ${HOST_KVER}"
+else
+    MODPROBE_CMD="modprobe -S ${HOST_KVER}"
+fi
+
 KMODS="loop squashfs isofs overlay udp_tunnel ip6_udp_tunnel vxlan kvm kvm_intel kvm_amd irqbypass"
 for mod in ${KMODS}; do
-    dep_paths="$(modprobe --show-depends "${mod}" 2>/dev/null | grep "^insmod" | awk '{print $2}')" || true
+    dep_paths="$(${MODPROBE_CMD} --show-depends "${mod}" 2>/dev/null | grep "^insmod" | awk '{print $2}')" || true
     if [ -n "${dep_paths}" ]; then
         echo "${dep_paths}" | while read dep_path; do
             if [ -f "${dep_path}" ]; then
@@ -493,7 +568,7 @@ done
 
 # dm-crypt, dm-snapshot, dm-bufio kernel modules (required for LUKS + COW snapshots).
 for dm_mod in dm-crypt dm-snapshot dm-bufio; do
-    dep_paths="$(modprobe --show-depends "${dm_mod}" 2>/dev/null | grep "^insmod" | awk '{print $2}')" || true
+    dep_paths="$(${MODPROBE_CMD} --show-depends "${dm_mod}" 2>/dev/null | grep "^insmod" | awk '{print $2}')" || true
     if [ -n "${dep_paths}" ]; then
         echo "${dep_paths}" | while read dep_path; do
             [ -f "${dep_path}" ] || continue
@@ -593,7 +668,7 @@ mkdir -p \
 if [ -n "${BUSYBOX}" ]; then
     cp "${BUSYBOX}" "${MINI_INITRD_DIR}/bin/busybox"
     for tool in sh mount umount switch_root insmod modprobe blkid grep awk \
-                find cat echo ls mkdir mknod sleep uname; do
+                find cat echo ls mkdir mknod sleep uname ip udhcpc; do
         ln -sf busybox "${MINI_INITRD_DIR}/bin/${tool}"
     done
 else
@@ -747,15 +822,43 @@ fi
 
 # Bring up loopback.
 /bin/ip link set lo up 2>/dev/null || true
-# Configure eth0 for QEMU SLIRP NAT.
-/bin/ip link set eth0 up 2>/dev/null || true
-/bin/ip addr add 10.0.2.15/24 dev eth0 2>/dev/null || true
-/bin/ip route add default via 10.0.2.2 2>/dev/null || true
+
+# Configure network via DHCP — tries all common ethernet interface names.
+# Works on physical hardware (enp3s0, ens3, …) and QEMU (eth0, virtio-net).
+_net_up=0
+for _iface in eth0 ens3 ens4 ens5 enp0s3 enp1s0 enp2s0 enp3s0 enp4s0; do
+    /bin/ip link show "${_iface}" >/dev/null 2>&1 || continue
+    /bin/ip link set "${_iface}" up 2>/dev/null || continue
+    log "DHCP: trying ${_iface}..."
+    if /bin/udhcpc -i "${_iface}" -s /etc/udhcpc/default.script -q -t 5 2>/dev/null; then
+        log "DHCP on ${_iface}: ok"
+        _net_up=1
+        break
+    fi
+done
+[ "${_net_up}" -eq 0 ] && log "WARN: DHCP failed on all interfaces — network unavailable"
 
 log "switch_root -> /mnt/root /usr/local/bin/ironkata-init"
 exec switch_root /mnt/root /usr/local/bin/ironkata-init
 MINI_INIT_EOF
 chmod +x "${MINI_INITRD_DIR}/init"
+
+# udhcpc script needed inside mini-initrd for DHCP to configure the interface.
+mkdir -p "${MINI_INITRD_DIR}/etc/udhcpc"
+cat > "${MINI_INITRD_DIR}/etc/udhcpc/default.script" << 'MINI_UDHCPC_EOF'
+#!/bin/sh
+case "$1" in
+    bound|renew)
+        ip addr flush dev "$interface" 2>/dev/null
+        ip addr add "${ip}/${mask}" dev "$interface"
+        [ -n "$router" ] && ip route add default via "$router" dev "$interface"
+        ;;
+    deconfig)
+        ip addr flush dev "$interface" 2>/dev/null
+        ;;
+esac
+MINI_UDHCPC_EOF
+chmod +x "${MINI_INITRD_DIR}/etc/udhcpc/default.script"
 
 # Pack mini-initrd as cpio.gz.
 echo "==> Packing mini-initrd..."
