@@ -19,21 +19,21 @@
 # Environment:
 #   IRONKATA_NODE         — external TCP endpoint for mTLS tests (default: https://[::1]:50051)
 #   IRONKATA_INTERNAL_SOCK — path to internal Unix socket (default: /run/ironkata/internal.sock)
-#   IKATA_BIN             — path to ikata binary (default: auto-detect)
+#   KATACTL_BIN           — path to katactl binary (default: auto-detect)
 
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 
-# Auto-detect ikata binary.
-if [ -n "${IKATA_BIN:-}" ]; then
-    IKATA="${IKATA_BIN}"
-elif [ -f "$ROOT/target/x86_64-unknown-linux-musl/release/ikata" ]; then
-    IKATA="$ROOT/target/x86_64-unknown-linux-musl/release/ikata"
-elif [ -f "$ROOT/target/debug/ikata" ]; then
-    IKATA="$ROOT/target/debug/ikata"
+# Auto-detect katactl binary.
+if [ -n "${KATACTL_BIN:-}" ]; then
+    IKATA="${KATACTL_BIN}"
+elif [ -f "$ROOT/target/x86_64-unknown-linux-musl/release/katactl" ]; then
+    IKATA="$ROOT/target/x86_64-unknown-linux-musl/release/katactl"
+elif [ -f "$ROOT/target/debug/katactl" ]; then
+    IKATA="$ROOT/target/debug/katactl"
 else
-    echo "ERROR: ikata binary not found. Run: cargo build --workspace" >&2
+    echo "ERROR: katactl binary not found. Run: cargo build --workspace" >&2
     exit 1
 fi
 
@@ -65,10 +65,10 @@ echo "  Socket : $INTERNAL_SOCK"
 section "PREREQUISITES"
 
 if [ ! -f "$IKATA" ]; then
-    fail "ikata binary exists" "$IKATA not found"
+    fail "katactl binary exists" "$IKATA not found"
     exit 1
 fi
-pass "ikata binary found"
+pass "katactl binary found"
 
 HAVE_SOCKET=0
 if [ -S "${INTERNAL_SOCK}" ]; then
@@ -266,9 +266,9 @@ section "MTLS API ACCESS"
 # mTLS tests require:
 #   1. Issued client cert (from above)
 #   2. External node running in production mode (mTLS enabled)
-#   3. ikata ctx add / --cert --key --ca flags (or grpcurl)
+#   3. katactl ctx add / --cert --key --ca flags (or grpcurl)
 #
-# ikata currently requires --node for plain gRPC; mTLS context requires ctx add.
+# katactl currently requires --node for plain gRPC; mTLS context requires ctx add.
 # We test via grpcurl if available, otherwise skip.
 
 HAVE_GRPCURL=0

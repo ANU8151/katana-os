@@ -15,7 +15,7 @@ members = [
     "crates/ironkata-controller",
     "crates/ironkata-platform",
     "crates/ironkata-bootloader",
-    "crates/ikata",
+    "crates/katactl",
 ]
 
 [workspace.dependencies]

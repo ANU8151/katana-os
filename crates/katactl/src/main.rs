@@ -13,9 +13,9 @@ use commands::Command;
 use config::IkataConfig;
 use output::OutputFormat;
 
-/// ikata — CLI for the IronKata OS control plane.
+/// katactl — CLI for the IronKata OS control plane.
 #[derive(Parser)]
-#[command(name = "ikata", version, about = "IronKata CLI")]
+#[command(name = "katactl", version, about = "IronKata CLI")]
 struct Cli {
     /// Output format
     #[arg(long, short, default_value = "table", global = true)]

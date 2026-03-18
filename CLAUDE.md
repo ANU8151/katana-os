@@ -36,7 +36,7 @@ cargo fmt --check && cargo clippy --workspace -- -D warnings && cargo test --wor
 make -C build all
 ```
 
-**Binaries produced:** `ironkata-init` (PID 1), `ironkata-api` (gRPC server), `ironkata-gateway` (eBPF), `ikata` (CLI)
+**Binaries produced:** `ironkata-init` (PID 1), `ironkata-api` (gRPC server), `ironkata-gateway` (eBPF), `katactl` (CLI)
 
 **Proto compilation:** `crates/ironkata-proto/build.rs` compiles all 9 `.proto` files from `proto/` via `tonic_build`. Adding a new proto requires updating both `build.rs` (add to `protos` array) and `crates/ironkata-proto/src/lib.rs` (add `tonic::include_proto!` module).
 
@@ -47,7 +47,7 @@ IronKata is a Talos Linux-inspired immutable OS. Everything is API-driven — no
 ### Data Flow
 
 ```
-ikata CLI ──gRPC/mTLS──► ironkata-api ──► manager crates ──► Linux kernel
+katactl CLI ──gRPC/mTLS──► ironkata-api ──► manager crates ──► Linux kernel
                               │
                     ┌─────────┼─────────────┐
                     ▼         ▼             ▼
@@ -64,7 +64,7 @@ ironkata-proto  ◄── ironkata-api ──► ironkata-tenant
                          │          ironkata-gateway
                          │          ironkata-secrets
                          │
-ironkata-proto  ◄── ikata (CLI client)
+ironkata-proto  ◄── katactl (CLI client)
 
 ironkata-init (standalone PID 1, no gRPC dependency)
 ```
@@ -85,7 +85,7 @@ ironkata-init (standalone PID 1, no gRPC dependency)
 
 - **ironkata-init** — PID 1 process with ratatui TUI dashboard. Manages system mounts, service supervision with exponential backoff restart, SIGCHLD reaping, and graceful shutdown.
 
-- **ikata** — CLI with 12 subcommand groups. `IkataClient` aggregates all 9 gRPC service stubs. `--node http://[::1]:50051` bypasses mTLS for dev testing. Output supports table/json/yaml via the `Printable` trait.
+- **katactl** — CLI with 12 subcommand groups. `IkataClient` aggregates all 9 gRPC service stubs. `--node http://[::1]:50051` bypasses mTLS for dev testing. Output supports table/json/yaml via the `Printable` trait.
 
 ### Patterns & Conventions
 
@@ -112,9 +112,9 @@ ironkata-init (standalone PID 1, no gRPC dependency)
 ./target/debug/ironkata-api &
 
 # Test with CLI
-./target/debug/ikata --node http://[::1]:50051 machine version
-./target/debug/ikata --node http://[::1]:50051 secret list --tenant alpha
-./target/debug/ikata --node http://[::1]:50051 attestation policy list --tenant alpha
+./target/debug/katactl --node http://[::1]:50051 machine version
+./target/debug/katactl --node http://[::1]:50051 secret list --tenant alpha
+./target/debug/katactl --node http://[::1]:50051 attestation policy list --tenant alpha
 
 # WSL2 prerequisites (if cgroup is read-only)
 sudo mount -o remount,rw /sys/fs/cgroup
@@ -140,7 +140,7 @@ qemu-system-x86_64 -m 2G -smp 2 -enable-kvm -cpu host \
   -nographic -no-reboot
 
 # Test API (after ~30s boot, DEV MODE is default GRUB entry)
-./target/x86_64-unknown-linux-musl/release/ikata --node http://localhost:15054 machine version
+./target/x86_64-unknown-linux-musl/release/katactl --node http://localhost:15054 machine version
 ```
 
 **Runtime architecture:** `containerd → containerd-shim-kata-v2 (runtime-rs) → Dragonball VMM → Linux 6.12 guest`. Guest kernel and initrd are pre-built artifacts extracted from `build/_build/external/kata-static.tar.zst`. Kernel/initrd live at `/usr/lib/ironkata/kernel/` (not `/var/lib/` — STATE mount would hide them).

@@ -1,5 +1,5 @@
 # IronKata OS — Top-level build orchestration
-# Usage: make all | make kernel | make rootfs | make image | make ikata | make clean | make sign
+# Usage: make all | make kernel | make rootfs | make image | make katactl | make clean | make sign
 
 SHELL := /bin/sh
 
@@ -35,13 +35,13 @@ IMAGE           = $(OUTPUT_DIR)/ironkata.img
 # Binaries produced by the Rust workspace.
 IRONKATA_BINS = ironkata-init ironkata-api ironkata-gateway \
                 ironkata-scheduler ironkata-runtime ironkata-storage \
-                ironkata-tenant ikata
+                ironkata-tenant katactl
 
 CARGO_RELEASE = $(WORKSPACE_ROOT)/target/$(RUST_TARGET)/release
 
 # ── Phony targets ────────────────────────────────────────────────────────────
 
-.PHONY: all kernel rootfs image iso uki disk verity-info ikata clean sign check qemu-uefi
+.PHONY: all kernel rootfs image iso uki disk verity-info katactl clean sign check qemu-uefi
 
 all: kernel rootfs image
 	@echo "==> IronKata build complete. Image: $(IMAGE)"
@@ -67,11 +67,11 @@ FORCE:
 rust-binaries:
 	cd $(WORKSPACE_ROOT) && $(CARGO) build --release --target $(RUST_TARGET) --workspace
 
-ikata: rust-binaries
+katactl: rust-binaries
 	@mkdir -p $(OUTPUT_DIR)
-	cp $(CARGO_RELEASE)/ikata $(OUTPUT_DIR)/ikata
-	llvm-strip --strip-all $(OUTPUT_DIR)/ikata 2>/dev/null || strip $(OUTPUT_DIR)/ikata
-	@echo "==> CLI binary: $(OUTPUT_DIR)/ikata"
+	cp $(CARGO_RELEASE)/katactl $(OUTPUT_DIR)/katactl
+	llvm-strip --strip-all $(OUTPUT_DIR)/katactl 2>/dev/null || strip $(OUTPUT_DIR)/katactl
+	@echo "==> CLI binary: $(OUTPUT_DIR)/katactl"
 
 # ── Kernel ───────────────────────────────────────────────────────────────────
 

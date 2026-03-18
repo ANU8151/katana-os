@@ -20,6 +20,6 @@ pub fn handle(cmd: CompletionCmd, cli_cmd: &mut clap::Command) -> Result<()> {
         CompletionCmd::Fish => Shell::Fish,
     };
 
-    generate(shell, cli_cmd, "ikata", &mut std::io::stdout());
+    generate(shell, cli_cmd, "katactl", &mut std::io::stdout());
     Ok(())
 }

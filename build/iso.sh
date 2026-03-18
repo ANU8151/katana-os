@@ -231,7 +231,7 @@ for bin in ironkata-init ironkata-api ironkata-gateway; do
     cp "${CARGO_RELEASE}/${bin}" "${ROOTFS_DIR}/usr/local/bin/${bin}"
 done
 # Optional extras.
-for bin in ikata; do
+for bin in katactl; do
     if [ -f "${CARGO_RELEASE}/${bin}" ]; then
         cp "${CARGO_RELEASE}/${bin}" "${ROOTFS_DIR}/usr/local/bin/${bin}"
     fi
