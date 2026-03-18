@@ -192,13 +192,54 @@ const WRITABLE_BIND_MOUNTS: &[(&str, &str)] = &[
     ("containerd", "/var/lib/containerd"),
 ];
 
+/// Read the ext4 volume label from a block device's superblock (no udev required).
+///
+/// The ext4 superblock starts at byte 1024; `s_volume_name` is at offset 120
+/// within the superblock (absolute byte 1144), and is 16 null-padded bytes.
+fn read_ext4_label(device: &str) -> Option<String> {
+    let Ok(mut f) = fs::File::open(device) else {
+        return None;
+    };
+    if f.seek(SeekFrom::Start(1144)).is_err() {
+        return None;
+    }
+    let mut label = [0u8; 16];
+    if f.read_exact(&mut label).is_err() {
+        return None;
+    }
+    let label = std::str::from_utf8(&label).ok()?;
+    let label = label.trim_end_matches('\0');
+    if label.is_empty() {
+        None
+    } else {
+        Some(label.to_string())
+    }
+}
+
 /// Detect the STATE block device.
 ///
 /// Resolution order:
 ///   1. Kernel cmdline `ironkata.state=<dev>`
 ///   2. `/dev/disk/by-label/IRONKATA_STATE` symlink (if udev is running)
-///   3. `/dev/vdb` fallback (second virtio disk — standard QEMU layout)
+///   3. Label scan: reads ext4 superblock on all common block devices (virtio,
+///      SATA, NVMe) — works without udev on real hardware
+///   4. Virtio fallback for blank-disk QEMU bootstrap (no label yet)
 fn detect_state_device() -> Option<String> {
+    // All candidate block devices: virtio, SATA, NVMe (whole disks + common partitions).
+    const CANDIDATES: &[&str] = &[
+        "/dev/vda",
+        "/dev/vdb",
+        "/dev/vdc",
+        "/dev/sda",
+        "/dev/sdb",
+        "/dev/sdc",
+        "/dev/nvme0n1",
+        "/dev/nvme0n1p1",
+        "/dev/nvme0n1p2",
+        "/dev/nvme1n1",
+        "/dev/nvme1n1p1",
+    ];
+
     // 1. Kernel cmdline.
     if let Ok(cmdline) = fs::read_to_string("/proc/cmdline") {
         for token in cmdline.split_whitespace() {
@@ -222,12 +263,24 @@ fn detect_state_device() -> Option<String> {
         }
     }
 
-    // 3. Scan virtio block devices (/dev/vda, /dev/vdb, …).
-    // In a QEMU setup with a single virtio disk (no virtio boot disk), the STATE
-    // disk is /dev/vda. We probe each candidate and return the first ext4 one.
+    // 3. Scan all candidates by reading the ext4 label directly from the superblock.
+    // This works on real hardware (SATA, NVMe) without udev running.
+    for dev in CANDIDATES {
+        if !Path::new(dev).exists() {
+            continue;
+        }
+        if read_ext4_label(dev).as_deref() == Some("IRONKATA_STATE") {
+            info!(target: "mounts", device = %dev, "STATE device found by ext4 label scan");
+            return Some((*dev).to_string());
+        }
+    }
+
+    // 4. Virtio fallback for blank-disk QEMU bootstrap (disk not yet labeled).
+    // Only applies to virtio disks to avoid accidentally picking a SATA/NVMe
+    // system drive on real hardware.
     for dev in &["/dev/vda", "/dev/vdb", "/dev/vdc"] {
         if Path::new(dev).exists() {
-            info!(target: "mounts", device = %dev, "STATE device fallback (virtio scan)");
+            info!(target: "mounts", device = %dev, "STATE device fallback (blank virtio disk)");
             return Some((*dev).to_string());
         }
     }
