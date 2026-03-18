@@ -4,6 +4,7 @@ mod dashboard;
 mod event_log;
 mod health;
 mod kmsg;
+mod installer;
 mod mounts;
 mod pki;
 mod reaper;
@@ -81,10 +82,23 @@ async fn main() -> anyhow::Result<()> {
     }
 
     // ── 4. Mount STATE partition (/var/lib/ironkata) ─────────────────────────
-    if mounts::mount_state() {
-        info!("persistent STATE partition active");
+    // If no labeled STATE disk is found on first boot, run the interactive
+    // installer to let the operator select and format a disk.
+    if !mounts::mount_state() {
+        seq.transition(sequencer::Phase::Install);
+        if let Some(dev) = installer::run() {
+            // Retry mount after formatting.
+            if !mounts::mount_state() {
+                warn!(device = %dev, "STATE mount failed after formatting — running ephemeral");
+            } else {
+                info!(device = %dev, "STATE disk installed and mounted");
+            }
+        } else {
+            warn!("no STATE disk selected — running with ephemeral storage");
+        }
+        seq.transition(sequencer::Phase::Bootstrap);
     } else {
-        warn!("running with ephemeral storage — data will not survive reboot");
+        info!("persistent STATE partition active");
     }
 
     // ── 5. Create /dev/log syslog socket ────────────────────────────────────

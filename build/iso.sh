@@ -61,7 +61,22 @@ echo "    Version : ${VERSION} (${GIT_SHA})"
 # IRONKATA_KERNEL_VER pins the kernel to a specific version for reproducible
 # builds (e.g. IRONKATA_KERNEL_VER=6.8.0-57-generic for Ubuntu 24.04 LTS).
 # Defaults to the running kernel so dev builds work out of the box.
-HOST_KVER="${IRONKATA_KERNEL_VER:-$(uname -r)}"
+if [ -n "${IRONKATA_KERNEL_VER:-}" ]; then
+    HOST_KVER="${IRONKATA_KERNEL_VER}"
+else
+    # Resolve linux-image-generic metapackage → actual versioned kernel package.
+    # This gives a generic kernel with all common drivers (NIC, NVMe, SATA, USB)
+    # that works on real hardware, not just the build machine.
+    GENERIC_DEP=$(apt-cache depends linux-image-generic 2>/dev/null \
+        | awk '/Depends:/{print $2}' | grep '^linux-image-' | head -1)
+    if [ -n "${GENERIC_DEP}" ]; then
+        HOST_KVER="${GENERIC_DEP#linux-image-}"
+        echo "    Kernel  : ${HOST_KVER} (linux-image-generic)"
+    else
+        HOST_KVER="$(uname -r)"
+        echo "    Kernel  : ${HOST_KVER} (host fallback — linux-image-generic not resolvable)"
+    fi
+fi
 
 # ── Step A: Locate kernel (prefer pinned deb extract) ────────────────────────
 #
@@ -117,6 +132,21 @@ if [ ! -f "${KERNEL_EXTRACTED}" ]; then
     else
         echo "  WARN: kernel deb not found for ${HOST_KVER} — falling back to host kernel" >&2
     fi
+fi
+
+# Download linux-modules-extra for broader hardware driver coverage
+# (NVMe, less common NICs, USB storage, etc.).
+MODULES_EXTRA_DEB_GLOB="${BUILD_DIR}/external/linux-modules-extra-${HOST_KVER}_"*.deb
+if ! ls ${MODULES_EXTRA_DEB_GLOB} 2>/dev/null | head -1 | grep -q .; then
+    echo "==> Downloading linux-modules-extra-${HOST_KVER}..."
+    ( cd "${BUILD_DIR}/external" && \
+      apt-get download "linux-modules-extra-${HOST_KVER}" 2>/dev/null ) || \
+      echo "  WARN: linux-modules-extra not available for ${HOST_KVER}" >&2
+fi
+MODULES_EXTRA_DEB="$(ls ${MODULES_EXTRA_DEB_GLOB} 2>/dev/null | head -1)"
+if [ -f "${MODULES_EXTRA_DEB:-}" ] && [ -d "${KERNEL_CACHE}" ]; then
+    dpkg-deb -x "${MODULES_EXTRA_DEB}" "${KERNEL_CACHE}" 2>/dev/null && \
+        echo "  modules-extra merged into kernel cache" || true
 fi
 
 # Prefer extracted deb kernel; fall back to legacy paths.

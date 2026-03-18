@@ -199,7 +199,7 @@ const WRITABLE_BIND_MOUNTS: &[(&str, &str)] = &[
 /// sorted alphabetically within each group.
 ///
 /// Skips virtual/optical device types: loop, ram, sr, zram, fd, dm-*.
-fn enumerate_storage_devices() -> Vec<String> {
+pub fn enumerate_storage_devices() -> Vec<String> {
     let mut devices = Vec::new();
 
     let Ok(block_dir) = fs::read_dir("/sys/block") else {
