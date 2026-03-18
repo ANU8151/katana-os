@@ -192,6 +192,58 @@ const WRITABLE_BIND_MOUNTS: &[(&str, &str)] = &[
     ("containerd", "/var/lib/containerd"),
 ];
 
+/// Enumerate all storage block devices from `/sys/block/`.
+///
+/// Reads the kernel's sysfs block device tree directly — no udev, no static
+/// device lists. Returns whole-disk paths followed by their partition paths,
+/// sorted alphabetically within each group.
+///
+/// Skips virtual/optical device types: loop, ram, sr, zram, fd, dm-*.
+fn enumerate_storage_devices() -> Vec<String> {
+    let mut devices = Vec::new();
+
+    let Ok(block_dir) = fs::read_dir("/sys/block") else {
+        warn!(target: "mounts", "cannot read /sys/block");
+        return devices;
+    };
+
+    for disk_entry in block_dir.flatten() {
+        let disk_name = disk_entry.file_name().to_string_lossy().to_string();
+
+        // Skip non-storage device classes.
+        if disk_name.starts_with("loop")
+            || disk_name.starts_with("ram")
+            || disk_name.starts_with("sr")
+            || disk_name.starts_with("zram")
+            || disk_name.starts_with("fd")
+            || disk_name.starts_with("dm-")
+        {
+            continue;
+        }
+
+        // Whole disk.
+        devices.push(format!("/dev/{disk_name}"));
+
+        // Partitions: subdirs of /sys/block/<disk>/ whose name starts with the
+        // disk name (e.g. "sda" → "sda1"; "nvme0n1" → "nvme0n1p1").
+        if let Ok(sub_entries) = fs::read_dir(disk_entry.path()) {
+            let mut parts: Vec<String> = sub_entries
+                .flatten()
+                .filter(|e| {
+                    let n = e.file_name().to_string_lossy().to_string();
+                    n.starts_with(&disk_name) && e.path().is_dir()
+                })
+                .map(|e| format!("/dev/{}", e.file_name().to_string_lossy()))
+                .collect();
+            parts.sort();
+            devices.extend(parts);
+        }
+    }
+
+    devices.sort();
+    devices
+}
+
 /// Read the ext4 volume label from a block device's superblock (no udev required).
 ///
 /// The ext4 superblock starts at byte 1024; `s_volume_name` is at offset 120
@@ -216,30 +268,102 @@ fn read_ext4_label(device: &str) -> Option<String> {
     }
 }
 
+/// Search a GPT disk's partition table for a partition named `target_name`.
+///
+/// Reads the GPT header and partition entries directly from the block device
+/// (pure Rust, no external tools). Returns the kernel device path for the
+/// matching partition (e.g. `/dev/sda1`, `/dev/nvme0n1p2`), or `None` if the
+/// disk has no GPT or no matching partition.
+///
+/// GPT layout (UEFI spec §5.3):
+///   - LBA 0 : Protective MBR
+///   - LBA 1 : GPT header — signature "EFI PART" at offset 0
+///   - LBA 2+: Partition entry array (128 bytes per entry by default)
+///     - bytes 0–15  : partition type GUID
+///     - bytes 56–127: partition name, UTF-16LE, null-padded
+fn find_gpt_partition_named(disk_dev: &str, target_name: &str) -> Option<String> {
+    let Ok(mut f) = fs::File::open(disk_dev) else {
+        return None;
+    };
+
+    // GPT header at LBA 1 = byte 512.
+    f.seek(SeekFrom::Start(512)).ok()?;
+    let mut hdr = [0u8; 92];
+    f.read_exact(&mut hdr).ok()?;
+
+    if &hdr[0..8] != b"EFI PART" {
+        return None; // Not a GPT disk.
+    }
+
+    let entry_lba = u64::from_le_bytes(hdr[72..80].try_into().ok()?);
+    let num_entries = u32::from_le_bytes(hdr[80..84].try_into().ok()?);
+    let entry_size = u32::from_le_bytes(hdr[84..88].try_into().ok()?) as u64;
+
+    if entry_size < 128 || num_entries > 128 {
+        return None; // Sanity check.
+    }
+
+    // GPT partition numbering starts at 1 and counts only non-empty entries.
+    let mut part_number: u32 = 0;
+    for i in 0..num_entries {
+        let offset = entry_lba * 512 + i as u64 * entry_size;
+        f.seek(SeekFrom::Start(offset)).ok()?;
+        let mut entry = vec![0u8; entry_size as usize];
+        f.read_exact(&mut entry).ok()?;
+
+        // Empty entry: type GUID all zeros.
+        if entry[0..16].iter().all(|&b| b == 0) {
+            continue;
+        }
+        part_number += 1;
+
+        // Partition name: bytes 56–127, UTF-16LE, null-terminated.
+        let name_u16: Vec<u16> = entry[56..128]
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        let part_name: String = char::decode_utf16(name_u16.iter().copied())
+            .map(|r| r.unwrap_or(char::REPLACEMENT_CHARACTER))
+            .take_while(|&c| c != '\0')
+            .collect();
+
+        if part_name != target_name {
+            continue;
+        }
+
+        // Construct partition device path.
+        // NVMe and MMC use a "p" separator: nvme0n1 → nvme0n1p1.
+        let disk_base = disk_dev.trim_start_matches("/dev/");
+        let part_dev =
+            if disk_base.contains("nvme") || disk_base.contains("mmcblk") {
+                format!("/dev/{}p{part_number}", disk_base)
+            } else {
+                format!("/dev/{}{part_number}", disk_base)
+            };
+
+        info!(
+            target: "mounts",
+            disk = %disk_dev,
+            partition = %part_dev,
+            name = %part_name,
+            "GPT partition match"
+        );
+        return Some(part_dev);
+    }
+
+    None
+}
+
 /// Detect the STATE block device.
 ///
-/// Resolution order:
-///   1. Kernel cmdline `ironkata.state=<dev>`
-///   2. `/dev/disk/by-label/IRONKATA_STATE` symlink (if udev is running)
-///   3. Label scan: reads ext4 superblock on all common block devices (virtio,
-///      SATA, NVMe) — works without udev on real hardware
-///   4. Virtio fallback for blank-disk QEMU bootstrap (no label yet)
+/// Resolution order (mirrors Talos Linux's block device resolution):
+///   1. Kernel cmdline `ironkata.state=<dev>` — explicit override
+///   2. `/dev/disk/by-label/IRONKATA_STATE` symlink — if udev is running
+///   3. `/sys/block/` enumeration (hardware-agnostic, no udev):
+///      a. ext4 label "IRONKATA_STATE" read directly from superblock
+///      b. GPT partition named "IRONKATA_STATE" on any disk
+///   4. Virtio blank-disk fallback — QEMU bootstrap with unformatted disk
 fn detect_state_device() -> Option<String> {
-    // All candidate block devices: virtio, SATA, NVMe (whole disks + common partitions).
-    const CANDIDATES: &[&str] = &[
-        "/dev/vda",
-        "/dev/vdb",
-        "/dev/vdc",
-        "/dev/sda",
-        "/dev/sdb",
-        "/dev/sdc",
-        "/dev/nvme0n1",
-        "/dev/nvme0n1p1",
-        "/dev/nvme0n1p2",
-        "/dev/nvme1n1",
-        "/dev/nvme1n1p1",
-    ];
-
     // 1. Kernel cmdline.
     if let Ok(cmdline) = fs::read_to_string("/proc/cmdline") {
         for token in cmdline.split_whitespace() {
@@ -263,26 +387,49 @@ fn detect_state_device() -> Option<String> {
         }
     }
 
-    // 3. Scan all candidates by reading the ext4 label directly from the superblock.
-    // This works on real hardware (SATA, NVMe) without udev running.
-    for dev in CANDIDATES {
+    // 3. Enumerate /sys/block/ — hardware-agnostic, no udev, no hardcoded paths.
+    let candidates = enumerate_storage_devices();
+    let mut virtio_fallback: Option<String> = None;
+
+    for dev in &candidates {
         if !Path::new(dev).exists() {
             continue;
         }
+
+        // 3a. ext4 label scan (works on whole disks and pre-formatted partitions).
         if read_ext4_label(dev).as_deref() == Some("IRONKATA_STATE") {
-            info!(target: "mounts", device = %dev, "STATE device found by ext4 label scan");
-            return Some((*dev).to_string());
+            info!(target: "mounts", device = %dev, "STATE device found by ext4 label");
+            return Some(dev.clone());
+        }
+
+        // 3b. GPT partition name scan (works before formatting; whole disks only).
+        // Partitions are reported separately in `candidates`; skip them here to
+        // avoid reading GPT from a partition device.
+        let is_whole_disk = !dev.chars().next_back().is_some_and(|c| c.is_ascii_digit());
+        if is_whole_disk {
+            if let Some(part_dev) = find_gpt_partition_named(dev, "IRONKATA_STATE") {
+                if Path::new(&part_dev).exists() {
+                    info!(target: "mounts", device = %part_dev, "STATE device found by GPT name");
+                    return Some(part_dev);
+                }
+            }
+        }
+
+        // Track the first existing virtio whole disk for the blank-disk fallback.
+        if virtio_fallback.is_none()
+            && dev.starts_with("/dev/vd")
+            && is_whole_disk
+        {
+            virtio_fallback = Some(dev.clone());
         }
     }
 
-    // 4. Virtio fallback for blank-disk QEMU bootstrap (disk not yet labeled).
-    // Only applies to virtio disks to avoid accidentally picking a SATA/NVMe
-    // system drive on real hardware.
-    for dev in &["/dev/vda", "/dev/vdb", "/dev/vdc"] {
-        if Path::new(dev).exists() {
-            info!(target: "mounts", device = %dev, "STATE device fallback (blank virtio disk)");
-            return Some((*dev).to_string());
-        }
+    // 4. Virtio blank-disk fallback for QEMU bootstrap (no label/GPT yet).
+    // Restricted to virtio to avoid accidentally claiming a SATA/NVMe drive
+    // on real hardware.
+    if let Some(dev) = virtio_fallback {
+        info!(target: "mounts", device = %dev, "STATE device fallback (blank virtio disk)");
+        return Some(dev);
     }
 
     None
