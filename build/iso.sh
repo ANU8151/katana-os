@@ -143,7 +143,7 @@ if ! ls ${MODULES_EXTRA_DEB_GLOB} 2>/dev/null | head -1 | grep -q .; then
       apt-get download "linux-modules-extra-${HOST_KVER}" 2>/dev/null ) || \
       echo "  WARN: linux-modules-extra not available for ${HOST_KVER}" >&2
 fi
-MODULES_EXTRA_DEB="$(ls ${MODULES_EXTRA_DEB_GLOB} 2>/dev/null | head -1)"
+MODULES_EXTRA_DEB="$(ls ${MODULES_EXTRA_DEB_GLOB} 2>/dev/null | head -1 || true)"
 if [ -f "${MODULES_EXTRA_DEB:-}" ] && [ -d "${KERNEL_CACHE}" ]; then
     dpkg-deb -x "${MODULES_EXTRA_DEB}" "${KERNEL_CACHE}" 2>/dev/null && \
         echo "  modules-extra merged into kernel cache" || true
@@ -199,6 +199,7 @@ done
 
 echo "==> Building squashfs rootfs..."
 
+chmod -R u+w "${ROOTFS_DIR}" 2>/dev/null || true
 rm -rf "${ROOTFS_DIR}"
 mkdir -p \
     "${ROOTFS_DIR}/usr/local/bin" \
