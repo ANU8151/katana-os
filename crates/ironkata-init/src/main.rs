@@ -203,6 +203,10 @@ async fn main() -> anyhow::Result<()> {
         }
         info!("PCI modalias scan complete — NIC/storage modules loaded");
     }
+    // KVM is CPU-based (no PCI modalias) — load explicitly for kata containers.
+    for kmod in &["kvm", "kvm_intel", "kvm_amd"] {
+        let _ = std::process::Command::new("modprobe").arg(kmod).output();
+    }
 
     // ── 5d. Detect platform and configure network ─────────────────────────────
     // Identifies the environment (QEMU, AWS, Azure, bare-metal) from DMI sysfs,

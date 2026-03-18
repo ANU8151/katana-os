@@ -22,52 +22,63 @@ impl Platform for QemuPlatform {
     }
 }
 
-/// Bring up the first non-loopback Ethernet interface via busybox udhcpc.
+/// Bring up all non-loopback Ethernet interfaces via busybox udhcpc.
 ///
-/// Mirrors the logic previously in `ironkata-init::setup_network()`.
+/// Tries every interface until one obtains a DHCP lease. On real hardware
+/// there may be multiple NICs; we must not stop after the first attempt.
 pub(crate) fn configure_dhcp() -> Result<(), PlatformError> {
     let entries = std::fs::read_dir("/sys/class/net").map_err(|e| {
         PlatformError::Network(format!("cannot read /sys/class/net: {e}"))
     })?;
 
-    for entry in entries.flatten() {
-        let iface = entry.file_name().to_string_lossy().into_owned();
-        if iface == "lo" {
-            continue;
-        }
+    let mut ifaces: Vec<String> = entries
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|name| name != "lo")
+        .filter(|name| {
+            // Only real Ethernet / virtio NICs (ARPHRD_ETHER = 1).
+            std::fs::read_to_string(format!("/sys/class/net/{name}/type"))
+                .map(|t| t.trim() == "1")
+                .unwrap_or(false)
+        })
+        .collect();
 
-        // Only handle real Ethernet / virtio NICs (ARPHRD_ETHER = 1).
-        let dev_type_path = entry.path().join("type");
-        if let Ok(dev_type) = std::fs::read_to_string(&dev_type_path) {
-            if dev_type.trim() != "1" {
-                continue;
-            }
-        }
+    ifaces.sort(); // deterministic order
 
+    for iface in &ifaces {
         // Bring interface up.
-        let up = std::process::Command::new("/bin/ip")
-            .args(["link", "set", &iface, "up"])
+        let _ = std::process::Command::new("/bin/ip")
+            .args(["link", "set", iface.as_str(), "up"])
             .status();
-        match up {
-            Ok(s) if s.success() => tracing::info!(iface, "network interface up"),
-            Ok(s) => tracing::warn!(iface, code = %s, "ip link set up returned non-zero"),
-            Err(e) => tracing::warn!(iface, error = %e, "ip link set up failed"),
-        }
 
-        // Request DHCP lease (-n = fail if no lease, -q = quit after lease).
-        match std::process::Command::new("/bin/busybox")
-            .args(["udhcpc", "-n", "-q", "-i", &iface])
-            .status()
-        {
-            Ok(s) if s.success() => tracing::info!(iface, "DHCP lease obtained"),
-            Ok(s) => tracing::warn!(iface, code = %s, "udhcpc returned non-zero"),
-            Err(e) => tracing::warn!(iface, error = %e, "udhcpc failed"),
-        }
+        // Request DHCP lease.
+        // -n : exit if no lease obtained
+        // -q : quit after lease
+        // -s : script to configure IP/route (must be explicit — busybox
+        //      compiled-in path may differ from what the rootfs provides)
+        let status = std::process::Command::new("/bin/busybox")
+            .args([
+                "udhcpc",
+                "-n",
+                "-q",
+                "-i",
+                iface.as_str(),
+                "-s",
+                "/etc/udhcpc/default.script",
+            ])
+            .status();
 
-        return Ok(());
+        match status {
+            Ok(s) if s.success() => {
+                tracing::info!(iface, "DHCP lease obtained");
+                return Ok(());
+            }
+            Ok(s) => tracing::warn!(iface, code = %s, "udhcpc: no lease on this interface"),
+            Err(e) => tracing::warn!(iface, error = %e, "udhcpc failed to run"),
+        }
     }
 
-    tracing::warn!("no suitable Ethernet interface found for DHCP");
+    tracing::warn!("no suitable Ethernet interface obtained a DHCP lease");
     Ok(()) // Not fatal — boot continues in headless/offline mode.
 }
 
