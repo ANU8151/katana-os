@@ -925,7 +925,7 @@ VERITY_PARAM=""
 if [ -n "${VERITY_ROOT_HASH}" ]; then
     VERITY_PARAM=" ironkata.verity_root=${VERITY_ROOT_HASH}"
 fi
-BASE_OPTS="console=tty0 console=ttyS0,115200 ironkata.squashfs=/dev/sr0${VERITY_PARAM} IRONKATA_CGROUP_DIR=/sys/fs/cgroup/ironkata panic=10 loglevel=7"
+BASE_OPTS="console=ttyS0,115200 console=tty0 ironkata.squashfs=/dev/sr0${VERITY_PARAM} IRONKATA_CGROUP_DIR=/sys/fs/cgroup/ironkata panic=10 loglevel=7"
 
 # Locate systemd-boot EFI binary.
 SDBOOT_EFI=""
@@ -1002,7 +1002,7 @@ if [ -f "${SQUASHFS}.verity" ]; then
 fi
 
 # GRUB config — used for the BIOS El Torito path and grub-mkrescue fallback.
-BASE_CMDLINE="console=tty0 console=ttyS0,115200 ironkata.squashfs=/dev/sr0"
+BASE_CMDLINE="console=ttyS0,115200 console=tty0 ironkata.squashfs=/dev/sr0"
 if [ -n "${VERITY_ROOT_HASH}" ]; then
     BASE_CMDLINE="${BASE_CMDLINE} ironkata.verity_root=${VERITY_ROOT_HASH}"
 fi

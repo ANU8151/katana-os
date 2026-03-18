@@ -234,11 +234,26 @@ async fn main() -> anyhow::Result<()> {
 
     // ── 9. Race supervision loop, dashboard, and shutdown signal ─────────────
     //
-    // Show TUI on any terminal EXCEPT serial consoles (ttyS*, ttyUSB*, ttyAMA*).
-    // Serial consoles are used with -nographic QEMU or physical serial lines where
-    // crossterm raw mode would corrupt the output stream.
-    // Real hardware (VGA), QEMU -display gtk, and dev terminals all get the TUI.
-    let is_interactive_tty = {
+    // TUI detection — Talos-style: prefer /dev/tty0 (VGA) over /dev/console.
+    //
+    // On real hardware the kernel cmdline has `console=ttyS0,115200 console=tty0`
+    // so /dev/console = tty0 (VGA) and the TUI shows on the monitor.  On headless
+    // QEMU (-nographic) /dev/console = ttyS0 and /dev/tty0 does not exist →
+    // headless mode.  On a developer terminal /proc/self/fd/1 resolves to a pts
+    // device → TUI enabled.
+    //
+    // Priority:
+    //   1. /dev/tty0 exists and is writable  → VGA display present → show TUI
+    //   2. stdout is a non-serial TTY         → dev terminal        → show TUI
+    //   3. otherwise                          → headless            → no TUI
+    let is_interactive_tty = if std::fs::OpenOptions::new()
+        .write(true)
+        .open("/dev/tty0")
+        .is_ok()
+    {
+        info!("VGA console detected (/dev/tty0) — TUI enabled");
+        true
+    } else {
         let is_tty = unsafe { libc::isatty(libc::STDOUT_FILENO) } == 1;
         if is_tty {
             let dev_path = std::fs::read_link("/proc/self/fd/1")
