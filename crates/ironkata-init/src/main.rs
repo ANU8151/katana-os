@@ -187,7 +187,24 @@ async fn main() -> anyhow::Result<()> {
         }
     }
 
-    // ── 5c. Detect platform and configure network ─────────────────────────────
+    // ── 5c. Load PCI hardware modules (NIC, storage) ─────────────────────────
+    // Scan /sys/bus/pci/devices/*/modalias and call modprobe for each alias.
+    // This is deterministic and does not require a hotplug daemon (udevd/mdev).
+    // Runs before platform network so NIC interfaces appear before DHCP.
+    if let Ok(pci_devs) = std::fs::read_dir("/sys/bus/pci/devices") {
+        for dev_entry in pci_devs.flatten() {
+            let modalias_path = dev_entry.path().join("modalias");
+            if let Ok(alias) = std::fs::read_to_string(&modalias_path) {
+                let alias = alias.trim();
+                if !alias.is_empty() {
+                    let _ = std::process::Command::new("modprobe").arg(alias).output();
+                }
+            }
+        }
+        info!("PCI modalias scan complete — NIC/storage modules loaded");
+    }
+
+    // ── 5d. Detect platform and configure network ─────────────────────────────
     // Identifies the environment (QEMU, AWS, Azure, bare-metal) from DMI sysfs,
     // then runs the platform-appropriate network configuration (DHCP for all).
     {

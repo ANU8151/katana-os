@@ -632,6 +632,18 @@ for dm_mod in dm-crypt dm-snapshot dm-bufio; do
     fi
 done
 
+# Generate modules.dep + modules.alias for the rootfs module subset.
+# Required for kernel hotplug (call_usermodehelper → modprobe <alias>) to
+# resolve PCI MODALIAS strings to the correct .ko (e.g. e1000e, r8169).
+depmod -b "${ROOTFS_DIR}" "${HOST_KVER}" 2>/dev/null \
+    && echo "  depmod: module database built for rootfs ($(ls ${KMOD_DIR}/**/*.ko 2>/dev/null | wc -l) modules)" \
+    || echo "  WARN: depmod failed — NIC auto-load may not work on real hardware" >&2
+
+# /sbin/modprobe — kernel calls this path (call_usermodehelper) for hotplug.
+# busybox is in /bin; add /sbin symlink so the kernel can find modprobe.
+mkdir -p "${ROOTFS_DIR}/sbin"
+ln -sf /bin/modprobe "${ROOTFS_DIR}/sbin/modprobe" 2>/dev/null || true
+
 # Strip ELF binaries in rootfs (service binaries + production tools).
 echo "==> Stripping rootfs binaries..."
 for f in "${ROOTFS_DIR}/usr/local/bin"/* "${ROOTFS_DIR}/usr/sbin"/*; do
