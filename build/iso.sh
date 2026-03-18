@@ -466,7 +466,16 @@ else
     MODPROBE_CMD="modprobe -S ${HOST_KVER}"
 fi
 
-KMODS="loop squashfs isofs overlay udp_tunnel ip6_udp_tunnel vxlan kvm kvm_intel kvm_amd irqbypass"
+# Kernel modules to bundle in the squashfs rootfs.
+# Each entry is resolved with modprobe --show-depends so all transitive
+# dependencies are pulled in automatically.
+#
+# NIC drivers: covers Intel (e1000e/igb/ixgbe/i40e), Realtek (r8169),
+#   Broadcom (tg3/bnxt_en), VMware (vmxnet3), AWS (ena), Mellanox (mlx4/mlx5),
+#   plus virtio for QEMU/KVM guests.
+# Storage: ahci (SATA), nvme, virtio-blk/scsi, sd_mod (SCSI disk).
+# USB: xhci for USB3 keyboards/storage at boot.
+KMODS="loop squashfs isofs overlay udp_tunnel ip6_udp_tunnel vxlan kvm kvm_intel kvm_amd irqbypass virtio virtio_pci virtio_ring virtio_net virtio_blk virtio_scsi e1000 e1000e igb igbvf ixgbe ixgbevf i40e r8169 tg3 bnxt_en bnx2 vmxnet3 vmw_pvscsi ena mlx4_core mlx4_en mlx5_core be2net ahci libahci nvme nvme_core nvme_pci sd_mod xhci_hcd xhci_pci"
 for mod in ${KMODS}; do
     dep_paths="$(${MODPROBE_CMD} --show-depends "${mod}" 2>/dev/null | grep "^insmod" | awk '{print $2}')" || true
     if [ -n "${dep_paths}" ]; then
