@@ -22,6 +22,14 @@ impl Controller for TenantController {
         "tenant"
     }
 
+    fn inputs(&self) -> &'static [&'static str] {
+        &["tenant-config"]
+    }
+
+    fn outputs(&self) -> &'static [&'static str] {
+        &["tenant", "netns", "vxlan"]
+    }
+
     async fn reconcile(
         &self,
         trigger: ReconcileTrigger,

@@ -154,6 +154,13 @@ iso: rust-binaries
 	./iso.sh $(WORKSPACE_ROOT) $(RUST_TARGET) $(BUILD_DIR) $(OUTPUT_DIR) $(if $(wildcard $(BUILD_DIR)/vmlinuz),$(BUILD_DIR)/vmlinuz,)
 	@echo "==> ISO: $(ISO)"
 
+# Development ISO — GRUB defaults to DEV MODE (no mTLS, plain gRPC).
+# Usage: make dev-iso
+dev-iso: rust-binaries
+	chmod +x iso.sh
+	IK_DEV_ISO=1 ./iso.sh $(WORKSPACE_ROOT) $(RUST_TARGET) $(BUILD_DIR) $(OUTPUT_DIR) $(if $(wildcard $(BUILD_DIR)/vmlinuz),$(BUILD_DIR)/vmlinuz,)
+	@echo "==> DEV ISO: $(ISO)"
+
 # ── systemd-boot ESP info ─────────────────────────────────────────────────────
 #
 # iso.sh builds a FAT32 ESP image (boot/esp.img inside the ISO) containing

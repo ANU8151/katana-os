@@ -5,6 +5,7 @@ pub mod crypt;
 pub mod error;
 pub mod nas;
 pub mod snapshot;
+pub mod state_lock;
 pub mod storage;
 pub mod tpm;
 pub mod virtiofsd;

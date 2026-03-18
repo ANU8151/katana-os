@@ -3,6 +3,7 @@ pub mod completion;
 pub mod ctx;
 pub mod gateway;
 pub mod get;
+pub mod inspect;
 pub mod logs;
 pub mod machine;
 pub mod network;
@@ -16,7 +17,7 @@ use clap::Subcommand;
 
 #[derive(Subcommand)]
 pub enum Command {
-    /// Machine management (version, config, reboot, shutdown, logs, stats)
+    /// Machine management (version, config, reboot, shutdown, logs, stats, events)
     #[command(subcommand)]
     Machine(machine::MachineCmd),
 
@@ -66,4 +67,8 @@ pub enum Command {
 
     /// Get resources by type (Workload, Tenant, Volume)
     Get(get::GetArgs),
+
+    /// Inspect internal system structure (controller dependency graph, etc.)
+    #[command(subcommand)]
+    Inspect(inspect::InspectCmd),
 }

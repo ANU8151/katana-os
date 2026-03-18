@@ -3,7 +3,7 @@ use tokio::sync::broadcast;
 use tokio::time::Duration;
 use tracing::{info, warn};
 
-use crate::{Controller, ReconcileResult, ReconcileTrigger};
+use crate::{Controller, DependencyEdge, ReconcileResult, ReconcileTrigger};
 
 pub struct ControllerRuntime {
     controllers: Vec<Arc<dyn Controller>>,
@@ -25,6 +25,29 @@ impl ControllerRuntime {
 
     pub fn trigger(&self, t: ReconcileTrigger) {
         let _ = self.tx.send(t);
+    }
+
+    /// Collect the full controller-resource dependency graph.
+    /// Returns one edge per (controller, kind, resource_type) triple.
+    pub fn dependency_graph(&self) -> Vec<DependencyEdge> {
+        let mut edges = Vec::new();
+        for c in &self.controllers {
+            for &rt in c.inputs() {
+                edges.push(DependencyEdge {
+                    controller: c.name().to_string(),
+                    kind: "input".to_string(),
+                    resource_type: rt.to_string(),
+                });
+            }
+            for &rt in c.outputs() {
+                edges.push(DependencyEdge {
+                    controller: c.name().to_string(),
+                    kind: "output".to_string(),
+                    resource_type: rt.to_string(),
+                });
+            }
+        }
+        edges
     }
 
     pub async fn run(self) {

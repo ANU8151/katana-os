@@ -1,18 +1,26 @@
 use tonic::{Request, Status};
 use tracing::warn;
 
+use crate::rbac::Role;
+
 /// Identity extracted from the client's mTLS certificate.
 #[derive(Debug, Clone)]
-#[allow(dead_code)]
 pub struct CallerIdentity {
+    #[allow(dead_code)]
     pub common_name: String,
+    /// Role parsed from the cert Subject Organization (O) field, injected by the
+    /// TLS layer as `x-client-cert-org`. `None` means no role was presented.
+    pub role: Option<Role>,
 }
 
-/// Auth interceptor that extracts client cert CN and enforces access control.
+/// Auth interceptor that extracts client identity from mTLS metadata headers.
 ///
-/// The CN is passed via the `x-client-cert-cn` metadata header, which is set by
-/// the mTLS termination layer. If `allowed_cns` is non-empty, only listed CNs
-/// are accepted.
+/// Two headers are consumed:
+///   `x-client-cert-cn`  — Subject Common Name (set by TLS layer)
+///   `x-client-cert-org` — Subject Organization (set by TLS layer; maps to Role)
+///
+/// In dev mode (no mTLS), both headers are absent and we auto-inject an
+/// `os:admin` CallerIdentity so all RPCs succeed without authentication.
 #[allow(clippy::result_large_err)]
 pub fn make_auth_interceptor(
     allowed_cns: Vec<String>,
@@ -28,9 +36,10 @@ pub fn make_auth_interceptor(
 
         if cn.is_empty() {
             if dev_mode {
-                // In dev mode (no TLS), allow unauthenticated access.
+                // Dev mode: no TLS — grant full admin access automatically.
                 req.extensions_mut().insert(CallerIdentity {
                     common_name: "dev-client".to_string(),
+                    role: Some(Role::Admin),
                 });
                 return Ok(req);
             }
@@ -47,8 +56,17 @@ pub fn make_auth_interceptor(
             )));
         }
 
-        req.extensions_mut()
-            .insert(CallerIdentity { common_name: cn });
+        // Parse role from the Organization header injected by the TLS layer.
+        let role = req
+            .metadata()
+            .get("x-client-cert-org")
+            .and_then(|v| v.to_str().ok())
+            .and_then(Role::from_org);
+
+        req.extensions_mut().insert(CallerIdentity {
+            common_name: cn,
+            role,
+        });
 
         Ok(req)
     }

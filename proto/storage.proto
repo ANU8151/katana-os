@@ -40,6 +40,8 @@ message CreateVolumeRequest {
     uint64 size_gib = 3;
     VolumeType type = 4;
     bool encrypted = 5;
+    // Bind LUKS key to the STATE partition UUID (wipe STATE = crypto-wipe all volumes).
+    bool lock_to_state = 6;
 }
 
 message CreateVolumeResponse {

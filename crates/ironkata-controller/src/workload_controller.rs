@@ -22,6 +22,14 @@ impl Controller for WorkloadController {
         "workload"
     }
 
+    fn inputs(&self) -> &'static [&'static str] {
+        &["workload-config", "tenant"]
+    }
+
+    fn outputs(&self) -> &'static [&'static str] {
+        &["workload", "container", "netns"]
+    }
+
     async fn reconcile(
         &self,
         trigger: ReconcileTrigger,

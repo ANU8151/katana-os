@@ -72,6 +72,9 @@ pub enum StorageError {
 
     #[error("NAS unmount failed: {0}")]
     NasUnmountFailed(String),
+
+    #[error("STATE partition UUID unavailable — cannot derive state-locked key")]
+    StateLockUnavailable,
 }
 
 impl From<std::io::Error> for StorageError {

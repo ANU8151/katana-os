@@ -32,6 +32,10 @@ BUILD_DIR="${3:?}"
 OUTPUT_DIR="${4:?}"
 KERNEL="${5:-}"
 
+# IK_DEV_ISO=1 → GRUB defaults to DEV MODE (no mTLS, for testing).
+# Production ISOs always boot Slot-A by default.
+IK_DEV_ISO="${IK_DEV_ISO:-0}"
+
 # Resolve relative paths to absolute so subshell cd doesn't break them.
 mkdir -p "${BUILD_DIR}" "${OUTPUT_DIR}"
 BUILD_DIR="$(cd "${BUILD_DIR}" && pwd)"
@@ -398,10 +402,125 @@ else
     echo "  WARN: glibc not found — containerd/shim may fail to exec" >&2
 fi
 
-# Strip ELF binaries in rootfs.
+# ── Step C2: Production system tools ─────────────────────────────────────────
+#
+# Bundles binaries required for storage operations (dm-crypt, snapshots, NAS)
+# plus all shared libraries they depend on.  Skips gracefully if not found.
+
+# Helper: copy ELF binary to $2 (default /usr/sbin) + all shared libraries.
+copy_elf() {
+    local src="$1" dst_sbin="${ROOTFS_DIR}/usr/sbin"
+    local lib_dir="${ROOTFS_DIR}/lib/x86_64-linux-gnu"
+    [ -f "${src}" ] || { echo "  WARN: ${src} not found — skipping" >&2; return 0; }
+    cp "${src}" "${dst_sbin}/"
+    ldd "${src}" 2>/dev/null | grep -oE '/[^ ]+\.so[^ ]*' | while read -r lib; do
+        [ -f "${lib}" ] || continue
+        local dest="${lib_dir}/$(basename "${lib}")"
+        [ -f "${dest}" ] || cp "${lib}" "${dest}"
+    done
+    echo "  bundled: $(basename "${src}")"
+}
+
+mkdir -p "${ROOTFS_DIR}/usr/sbin"
+
+# cryptsetup — LUKS2 encrypted volume management.
+# Prefer pre-extracted binary from build cache; fall back to apt-get download.
+CRYPTSETUP_BIN=""
+for candidate in \
+    "${BUILD_DIR}/external/cryptsetup" \
+    /usr/sbin/cryptsetup \
+    /usr/bin/cryptsetup; do
+    if [ -f "${candidate}" ]; then
+        CRYPTSETUP_BIN="${candidate}"; break
+    fi
+done
+if [ -z "${CRYPTSETUP_BIN}" ]; then
+    # Download and extract cryptsetup-bin .deb on demand.
+    CRYPT_DEB="${BUILD_DIR}/cryptsetup-bin.deb"
+    if [ ! -f "${CRYPT_DEB}" ]; then
+        echo "  downloading cryptsetup-bin..."
+        apt-get download cryptsetup-bin -o Dir::Cache::Archives="${BUILD_DIR}" 2>/dev/null \
+            && mv "${BUILD_DIR}"/cryptsetup-bin*.deb "${CRYPT_DEB}" 2>/dev/null \
+            || true
+    fi
+    if [ -f "${CRYPT_DEB}" ]; then
+        CRYPT_EXTRACT="${BUILD_DIR}/cryptsetup-extract"
+        rm -rf "${CRYPT_EXTRACT}"
+        mkdir -p "${CRYPT_EXTRACT}"
+        dpkg-deb -x "${CRYPT_DEB}" "${CRYPT_EXTRACT}" 2>/dev/null || true
+        for candidate in "${CRYPT_EXTRACT}"/usr/sbin/cryptsetup; do
+            [ -f "${candidate}" ] && CRYPTSETUP_BIN="${candidate}" && break
+        done
+        # Cache for future builds.
+        [ -n "${CRYPTSETUP_BIN}" ] && cp "${CRYPTSETUP_BIN}" "${BUILD_DIR}/external/cryptsetup" 2>/dev/null || true
+        for bin in veritysetup cryptsetup-reencrypt; do
+            [ -f "${CRYPT_EXTRACT}/usr/sbin/${bin}" ] && \
+                cp "${CRYPT_EXTRACT}/usr/sbin/${bin}" "${BUILD_DIR}/external/${bin}" 2>/dev/null || true
+        done
+    fi
+fi
+if [ -n "${CRYPTSETUP_BIN}" ]; then
+    copy_elf "${CRYPTSETUP_BIN}"
+    # veritysetup: dm-verity hash verification (same package).
+    for veritybin in \
+        "${BUILD_DIR}/external/veritysetup" \
+        "$(dirname "${CRYPTSETUP_BIN}")/veritysetup" \
+        /usr/sbin/veritysetup; do
+        if [ -f "${veritybin}" ]; then
+            copy_elf "${veritybin}"; break
+        fi
+    done
+else
+    echo "  WARN: cryptsetup not found — encrypted volumes unavailable" >&2
+fi
+
+# dmsetup — device-mapper control (dm-crypt, dm-snapshot).
+copy_elf /usr/sbin/dmsetup
+
+# e2fsprogs — filesystem creation for encrypted volumes.
+for e2bin in mkfs.ext4 mke2fs e2fsck tune2fs; do
+    copy_elf "/usr/sbin/${e2bin}" 2>/dev/null \
+        || copy_elf "/sbin/${e2bin}" 2>/dev/null \
+        || true
+done
+
+# util-linux tools — loop devices (losetup), block device ioctl (blockdev).
+for ubin in losetup blockdev; do
+    copy_elf "/usr/sbin/${ubin}" 2>/dev/null \
+        || copy_elf "/sbin/${ubin}" 2>/dev/null \
+        || true
+done
+
+# dm-crypt, dm-snapshot, dm-bufio kernel modules (required for LUKS + COW snapshots).
+for dm_mod in dm-crypt dm-snapshot dm-bufio; do
+    dep_paths="$(modprobe --show-depends "${dm_mod}" 2>/dev/null | grep "^insmod" | awk '{print $2}')" || true
+    if [ -n "${dep_paths}" ]; then
+        echo "${dep_paths}" | while read dep_path; do
+            [ -f "${dep_path}" ] || continue
+            dep_rel="${dep_path#/lib/modules/${HOST_KVER}/}"
+            dep_basename="$(basename "${dep_rel}")"
+            dep_dir="$(dirname "${dep_rel}")"
+            dep_ko="${dep_basename%.zst}"; dep_ko="${dep_ko%.xz}"; dep_ko="${dep_ko%.gz}"
+            mkdir -p "${KMOD_DIR}/${dep_dir}"
+            dest="${KMOD_DIR}/${dep_dir}/${dep_ko}"
+            [ -f "${dest}" ] && continue
+            case "${dep_path}" in
+                *.zst) zstd -d -q "${dep_path}" -o "${dest}" 2>/dev/null || cp "${dep_path}" "${KMOD_DIR}/${dep_rel}" ;;
+                *.xz)  xz -d -k "${dep_path}" -c > "${dest}" 2>/dev/null || cp "${dep_path}" "${KMOD_DIR}/${dep_rel}" ;;
+                *.gz)  gunzip -c "${dep_path}" > "${dest}" 2>/dev/null || cp "${dep_path}" "${KMOD_DIR}/${dep_rel}" ;;
+                *)     cp "${dep_path}" "${dest}" ;;
+            esac
+        done
+        echo "  bundled module: ${dm_mod} (dm-crypt/snapshot)"
+    else
+        echo "  WARN: kernel module not found: ${dm_mod}" >&2
+    fi
+done
+
+# Strip ELF binaries in rootfs (service binaries + production tools).
 echo "==> Stripping rootfs binaries..."
-for f in "${ROOTFS_DIR}/usr/local/bin"/*; do
-    if [ -s "${f}" ] && file "${f}" | grep -q "ELF"; then
+for f in "${ROOTFS_DIR}/usr/local/bin"/* "${ROOTFS_DIR}/usr/sbin"/*; do
+    if [ -s "${f}" ] && file "${f}" 2>/dev/null | grep -q "ELF"; then
         llvm-strip --strip-all "${f}" 2>/dev/null \
             || strip "${f}" 2>/dev/null \
             || true
@@ -427,12 +546,17 @@ echo "==> Squashfs size: $(du -sh "${SQUASHFS}" | awk '{print $1}')"
 # Gracefully skipped if veritysetup is not installed.
 
 VERITY_ROOT_HASH=""
-if command -v veritysetup >/dev/null 2>&1; then
+# Find veritysetup: prefer cached extracted binary, then system PATH.
+VERITY_CMD=""
+for vcand in "${BUILD_DIR}/external/veritysetup" "$(command -v veritysetup 2>/dev/null)"; do
+    [ -n "${vcand}" ] && [ -x "${vcand}" ] && VERITY_CMD="${vcand}" && break
+done
+if [ -n "${VERITY_CMD}" ]; then
     echo "==> Generating dm-verity hash tree..."
     VERITY_IMG="${SQUASHFS}.verity"
     VERITY_INFO="${SQUASHFS}.verity.info"
     rm -f "${VERITY_IMG}" "${VERITY_INFO}"
-    veritysetup format "${SQUASHFS}" "${VERITY_IMG}" > "${VERITY_INFO}" 2>&1 || true
+    "${VERITY_CMD}" format "${SQUASHFS}" "${VERITY_IMG}" > "${VERITY_INFO}" 2>&1 || true
     if [ -f "${VERITY_INFO}" ]; then
         VERITY_ROOT_HASH="$(grep "Root hash:" "${VERITY_INFO}" | awk '{print $NF}')"
         if [ -n "${VERITY_ROOT_HASH}" ]; then
@@ -740,13 +864,23 @@ if [ -n "${VERITY_ROOT_HASH}" ]; then
     BASE_CMDLINE="${BASE_CMDLINE} ironkata.verity_root=${VERITY_ROOT_HASH}"
 fi
 
+# Production ISO boots Slot-A by default.  IK_DEV_ISO=1 switches to DEV MODE.
+if [ "${IK_DEV_ISO}" = "1" ]; then
+    GRUB_DEFAULT=2   # DEV MODE entry index (0-based)
+    GRUB_TIMEOUT=10
+    echo "  WARN: IK_DEV_ISO=1 — GRUB will default to DEV MODE (no mTLS)" >&2
+else
+    GRUB_DEFAULT=0   # Slot-A (production)
+    GRUB_TIMEOUT=5
+fi
+
 cat > "${ISO_ROOT}/boot/grub/grub.cfg" << GRUBCFG
 # IronKata ${VERSION} (${GIT_SHA}) — GRUB BIOS boot menu
 serial --speed=115200 --unit=0 --word=8 --parity=no --stop=1
 terminal_input  serial console
 terminal_output serial console
-set default=0
-set timeout=3
+set default=${GRUB_DEFAULT}
+set timeout=${GRUB_TIMEOUT}
 
 menuentry "IronKata ${VERSION} [slot-a] (${GIT_SHA})" {
     linux  /boot/vmlinuz ${BASE_CMDLINE} IRONKATA_CGROUP_DIR=/sys/fs/cgroup/ironkata ironkata.slot=a panic=10 loglevel=7

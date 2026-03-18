@@ -15,5 +15,15 @@ build/squashfs-root/
 # Downloaded packages
 *.deb
 
-# Test logs (generated at runtime)
+# Test logs and runtime files (generated at runtime)
 test/*.log
+test/qemu.log
+test/qemu-serial.log
+
+# Temporary cert/state dirs created by test-prod.sh
+/tmp/ironkata-prod-test-certs/
+/tmp/ironkata-test/
+
+# Editor / OS
+*.orig
+*~

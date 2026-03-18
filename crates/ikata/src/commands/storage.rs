@@ -47,6 +47,10 @@ pub enum VolumeCmd {
         /// Enable encryption
         #[arg(long)]
         encrypted: bool,
+
+        /// Bind LUKS key to STATE partition UUID (destroying STATE wipes all such volumes)
+        #[arg(long)]
+        lock_to_state: bool,
     },
 
     /// List volumes
@@ -318,6 +322,7 @@ async fn handle_volume(cmd: VolumeCmd, client: &mut IkataClient, fmt: OutputForm
             r#type,
             size,
             encrypted,
+            lock_to_state,
         } => {
             let vol_type = if r#type == "file" { 1 } else { 0 };
 
@@ -329,6 +334,7 @@ async fn handle_volume(cmd: VolumeCmd, client: &mut IkataClient, fmt: OutputForm
                     size_gib: size,
                     r#type: vol_type,
                     encrypted,
+                    lock_to_state,
                 })
                 .await
                 .map_err(IkataError::from)?

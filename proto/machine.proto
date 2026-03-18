@@ -15,6 +15,13 @@ service MachineService {
     rpc EnterMaintenance (MaintenanceRequest) returns (MaintenanceResponse);
     rpc ExitMaintenance (MaintenanceRequest) returns (MaintenanceResponse);
     rpc GetMaintenanceStatus (MaintenanceStatusRequest) returns (MaintenanceStatusResponse);
+    // Typed real-time event stream (boot phases, service state changes, tasks).
+    rpc Events (EventsRequest) returns (stream MachineEvent);
+    // Zero-downtime CA rotation via dual-trust-store phase protocol.
+    rpc RotateCA (RotateCaRequest) returns (stream RotateCaEvent);
+    // Issue a client certificate signed by this node's CA.
+    // Only accessible via the internal Unix socket (no mTLS required).
+    rpc IssueCertificate (IssueCertificateRequest) returns (IssueCertificateResponse);
 }
 
 // ── Version ──────────────────────────────────────────────────────────────────
@@ -41,6 +48,7 @@ enum ApplyMode {
     REBOOT = 0;
     NO_REBOOT = 1;
     STAGED = 2;
+    DRY_RUN = 3;
 }
 
 message ApplyConfigRequest {
@@ -51,6 +59,8 @@ message ApplyConfigRequest {
 message ApplyConfigResponse {
     bool accepted = 1;
     string message = 2;
+    // Non-fatal warnings returned even on accepted = true.
+    repeated string warnings = 3;
 }
 
 // ── Reboot / Shutdown ────────────────────────────────────────────────────────
@@ -118,6 +128,9 @@ message BootPhaseResponse {
 message UpgradeRequest {
     string image = 1;
     bool preserve = 2;
+    // If true, write upgrade record to STATE and execute on next boot instead of
+    // performing the upgrade immediately. Useful when the OS filesystems are busy.
+    bool staged = 3;
 }
 
 message UpgradeEvent {
@@ -142,4 +155,90 @@ message MaintenanceStatusRequest {}
 message MaintenanceStatusResponse {
     bool active = 1;
     string reason = 2;
+}
+
+// ── Events (Talos-inspired boot/service observability) ────────────────────
+
+message EventsRequest {
+    // Stream indefinitely if true; return buffered events and close if false.
+    bool follow = 1;
+}
+
+message PhaseEvent {
+    string phase = 1;
+    // "entered" or "exited"
+    string transition = 2;
+    uint64 timestamp_ns = 3;
+}
+
+message TaskEvent {
+    string task = 1;
+    // "started" or "completed" or "failed"
+    string state = 2;
+    string message = 3;
+    uint64 timestamp_ns = 4;
+}
+
+message ServiceStateEvent {
+    string service = 1;
+    // "starting", "running", "stopped", "failed"
+    string state = 2;
+    string message = 3;
+    uint64 timestamp_ns = 4;
+}
+
+message MachineStatusEvent {
+    string status = 1;
+    string message = 2;
+    uint64 timestamp_ns = 3;
+}
+
+message MachineEvent {
+    oneof event {
+        PhaseEvent phase_event = 1;
+        TaskEvent task_event = 2;
+        ServiceStateEvent service_state_event = 3;
+        MachineStatusEvent machine_status_event = 4;
+    }
+}
+
+// ── CA Rotation ───────────────────────────────────────────────────────────
+
+message RotateCaRequest {
+    // PEM-encoded new CA certificate.
+    string new_ca_pem = 1;
+    // PEM-encoded new CA private key (for issuing new leaf certs).
+    string new_ca_key_pem = 2;
+}
+
+message RotateCaEvent {
+    // One of: "Phase1AddNewCA", "Phase2ReissueLeaf", "Phase3SwapPrimary",
+    // "Phase4RemoveOld", "Done"
+    string phase = 1;
+    string message = 2;
+    bool error = 3;
+}
+
+// ── Certificate Issuance ───────────────────────────────────────────────────
+
+message IssueCertificateRequest {
+    // Identifier for the certificate subject (e.g., "alice", "ops-team").
+    string client_id = 1;
+    // Role granted to this certificate: "os:admin" | "os:operator" | "os:reader"
+    string role = 2;
+    // Certificate validity in days (default: 365).
+    uint32 validity_days = 3;
+}
+
+message IssueCertificateResponse {
+    // PEM-encoded client certificate.
+    string client_cert_pem = 1;
+    // PEM-encoded client private key.
+    string client_key_pem = 2;
+    // PEM-encoded node CA certificate (needed by the client to verify the server).
+    string ca_cert_pem = 3;
+    // Echo of the requested client_id.
+    string client_id = 4;
+    // Echo of the granted role.
+    string role = 5;
 }

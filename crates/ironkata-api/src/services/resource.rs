@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use tonic::{Request, Response, Status};
 
+use ironkata_controller::DependencyEdge;
 use ironkata_proto::resource::resource_service_server::ResourceService;
 use ironkata_proto::resource::*;
 use ironkata_runtime::RuntimeManager;
@@ -14,6 +15,8 @@ pub struct ResourceServiceImpl {
     runtime: Arc<RuntimeManager>,
     tenant: Arc<TenantManager>,
     storage: Arc<StorageManager>,
+    /// Snapshot of the controller dependency graph collected at startup.
+    dep_graph: Vec<DependencyEdge>,
 }
 
 impl ResourceServiceImpl {
@@ -28,7 +31,13 @@ impl ResourceServiceImpl {
             runtime,
             tenant,
             storage,
+            dep_graph: Vec::new(),
         }
+    }
+
+    pub fn with_dep_graph(mut self, edges: Vec<DependencyEdge>) -> Self {
+        self.dep_graph = edges;
+        self
     }
 }
 
@@ -208,6 +217,22 @@ impl ResourceService for ResourceServiceImpl {
             }
         };
         Ok(Response::new(GetResourceResponse { resources }))
+    }
+
+    async fn inspect_dependencies(
+        &self,
+        _req: Request<InspectDepsRequest>,
+    ) -> Result<Response<InspectDepsResponse>, Status> {
+        let edges = self
+            .dep_graph
+            .iter()
+            .map(|e| ironkata_proto::resource::DependencyEdge {
+                controller: e.controller.clone(),
+                kind: e.kind.clone(),
+                resource_type: e.resource_type.clone(),
+            })
+            .collect();
+        Ok(Response::new(InspectDepsResponse { edges }))
     }
 }
 

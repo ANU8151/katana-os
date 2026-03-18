@@ -54,6 +54,9 @@ pub struct VolumeRecord {
     pub volume_type: VolumeType,
     pub size_gib: u64,
     pub encrypted: bool,
+    /// Key is derived from STATE partition UUID rather than stored/TPM-sealed.
+    #[serde(default)]
+    pub lock_to_state: bool,
     pub state: VolumeState,
     pub dm_name: Option<String>,
     pub backing_path: PathBuf,

@@ -12,10 +12,42 @@ mod services;
 mod shutdown;
 mod tui;
 
+use serde::Deserialize;
 use tracing::{error, info, warn};
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::EnvFilter;
+
+/// Minimal staged-upgrade record (matches ironkata-api's StagedUpgrade struct).
+#[derive(Debug, Deserialize)]
+struct StagedUpgradeRecord {
+    image: String,
+    preserve: bool,
+}
+
+fn execute_staged_upgrade(record: &StagedUpgradeRecord) -> anyhow::Result<()> {
+    // Use the bootloader crate to set next-boot slot, then copy the image.
+    let slot = ironkata_bootloader::Slot::B;
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    rt.block_on(async {
+        let bl = ironkata_bootloader::detect();
+        if let Err(e) = bl.set_next_slot(slot).await {
+            warn!(error = %e, "bootloader set_next_slot failed during staged upgrade");
+        }
+    });
+    // Copy image to B slot directory.
+    let slot_dir = std::path::Path::new("/boot/ironkata-b");
+    std::fs::create_dir_all(slot_dir)?;
+    std::fs::copy(&record.image, slot_dir.join("ironkata.squashfs"))?;
+    info!(
+        image = %record.image,
+        preserve = record.preserve,
+        "staged upgrade applied — will boot from slot B"
+    );
+    Ok(())
+}
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -75,6 +107,50 @@ async fn main() -> anyhow::Result<()> {
                 });
             }
             Err(e) => warn!(error = %e, "failed to create /dev/log syslog socket"),
+        }
+    }
+
+    // ── 5a. Apply staged machine config ─────────────────────────────────────
+    // Written by `ikata machine config --staged`. Applied before PKI so that
+    // hostname and other early-boot settings take effect on this boot.
+    {
+        let staged = "/run/ironkata/staged-config.yaml";
+        if std::path::Path::new(staged).exists() {
+            let target = "/etc/ironkata/config.yaml";
+            match std::fs::copy(staged, target) {
+                Ok(_) => {
+                    info!(src = staged, dst = target, "applied staged machine config");
+                    let _ = std::fs::remove_file(staged);
+                }
+                Err(e) => warn!(error = %e, "failed to apply staged config — skipping"),
+            }
+        }
+    }
+
+    // ── 5a2. Execute staged upgrade ──────────────────────────────────────────
+    // Written by `ikata machine upgrade --stage`. Executed here so the OS image
+    // is fresh before any services start.
+    {
+        let staged_path = "/var/lib/ironkata/staged-upgrade.json";
+        if std::path::Path::new(staged_path).exists() {
+            info!("staged upgrade detected — executing before service startup");
+            seq.transition(sequencer::Phase::Upgrade);
+            match std::fs::read_to_string(staged_path) {
+                Ok(json) => match serde_json::from_str::<StagedUpgradeRecord>(&json) {
+                    Ok(record) => {
+                        if let Err(e) = execute_staged_upgrade(&record) {
+                            warn!(error = %e, "staged upgrade failed — continuing boot");
+                        }
+                        let _ = std::fs::remove_file(staged_path);
+                    }
+                    Err(e) => {
+                        warn!(error = %e, "invalid staged upgrade record — skipping");
+                        let _ = std::fs::remove_file(staged_path);
+                    }
+                },
+                Err(e) => warn!(error = %e, "failed to read staged upgrade record"),
+            }
+            seq.transition(sequencer::Phase::Bootstrap);
         }
     }
 

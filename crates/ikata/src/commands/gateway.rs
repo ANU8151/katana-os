@@ -58,6 +58,7 @@ pub enum BpfCmd {
 
 #[derive(Debug, Serialize)]
 pub struct RuleListEntry {
+    pub id: String,
     pub tenant: String,
     pub direction: String,
     pub action: String,
@@ -80,6 +81,7 @@ impl Printable for RuleList {
             "DST CIDR",
             "PROTO",
             "PORTS",
+            "ID",
         ]);
         for r in &self.0 {
             table.add_row(vec![
@@ -90,6 +92,7 @@ impl Printable for RuleList {
                 output::ip_cell(&r.dst_cidr),
                 comfy_table::Cell::new(&r.proto),
                 comfy_table::Cell::new(&r.ports),
+                comfy_table::Cell::new(&r.id),
             ]);
         }
         println!("{table}");
@@ -156,6 +159,7 @@ async fn handle_rules(cmd: RulesCmd, client: &mut IkataClient, fmt: OutputFormat
                         _ => "ALLOW",
                     };
                     RuleListEntry {
+                        id: r.rule_id.clone(),
                         tenant: r.tenant.clone(),
                         direction: dir_str.to_string(),
                         action: action_str.to_string(),

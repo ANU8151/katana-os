@@ -1,7 +1,45 @@
-use serde::{Deserialize, Serialize};
 /// A/B slot upgrade logic for the API server.
 use std::path::PathBuf;
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
 use tracing::info;
+
+// ── Staged upgrade ────────────────────────────────────────────────────────────
+
+const STAGED_UPGRADE_PATH: &str = "/var/lib/ironkata/staged-upgrade.json";
+
+/// Record written to STATE when `upgrade --stage` is requested.
+/// ironkata-init reads this on next boot and executes the upgrade before
+/// starting services.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StagedUpgrade {
+    pub image: String,
+    pub preserve: bool,
+    pub staged_at: DateTime<Utc>,
+}
+
+pub fn write_staged_upgrade(record: &StagedUpgrade) -> anyhow::Result<()> {
+    let dir = PathBuf::from(STAGED_UPGRADE_PATH)
+        .parent()
+        .unwrap_or_else(|| std::path::Path::new("."))
+        .to_path_buf();
+    std::fs::create_dir_all(&dir)?;
+    let json = serde_json::to_string_pretty(record)?;
+    std::fs::write(STAGED_UPGRADE_PATH, json)?;
+    Ok(())
+}
+
+#[allow(dead_code)]
+pub fn read_staged_upgrade() -> Option<StagedUpgrade> {
+    let data = std::fs::read_to_string(STAGED_UPGRADE_PATH).ok()?;
+    serde_json::from_str(&data).ok()
+}
+
+#[allow(dead_code)]
+pub fn clear_staged_upgrade() {
+    let _ = std::fs::remove_file(STAGED_UPGRADE_PATH);
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Slot {

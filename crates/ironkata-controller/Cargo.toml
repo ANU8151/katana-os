@@ -12,3 +12,4 @@ tracing = { workspace = true }
 anyhow = { workspace = true }
 thiserror = { workspace = true }
 async-trait = "0.1"
+serde = { workspace = true }

@@ -71,7 +71,9 @@ impl ApiConfig {
         let path = path.as_ref();
         if !path.exists() {
             tracing::warn!(?path, "config file not found, using defaults");
-            return Ok(Self::default());
+            let mut cfg = Self::default();
+            cfg.apply_env_overrides();
+            return Ok(cfg);
         }
 
         let content = std::fs::read_to_string(path).map_err(|e| ConfigError::ReadFile {
@@ -79,7 +81,23 @@ impl ApiConfig {
             source: e,
         })?;
 
-        let config: Self = serde_yaml::from_str(&content)?;
+        let mut config: Self = serde_yaml::from_str(&content)?;
+        config.apply_env_overrides();
         Ok(config)
+    }
+}
+
+impl ApiConfig {
+    /// Apply environment variable overrides after loading from file.
+    ///
+    /// | Env var          | Field       | Example value       |
+    /// |------------------|-------------|---------------------|
+    /// | `IRONKATA_BIND`  | bind_addr   | `[::]:50052`        |
+    pub fn apply_env_overrides(&mut self) {
+        if let Ok(v) = std::env::var("IRONKATA_BIND") {
+            if let Ok(addr) = v.parse() {
+                self.bind_addr = addr;
+            }
+        }
     }
 }

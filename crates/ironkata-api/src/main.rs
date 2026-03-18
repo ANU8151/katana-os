@@ -1,7 +1,10 @@
 #![deny(unsafe_code)]
 
+mod ca_rotation;
 mod config;
+mod events;
 mod interceptor;
+mod rbac;
 mod services;
 mod tls_watch;
 mod upgrade;
@@ -105,7 +108,7 @@ async fn main() -> anyhow::Result<()> {
     runtime_manager.register_arc();
 
     // ── Start controller runtime ──────────────────────────────────────────────
-    {
+    let dep_graph = {
         let mut ctrl_runtime = ironkata_controller::runtime::ControllerRuntime::new();
         ctrl_runtime.register(
             ironkata_controller::workload_controller::WorkloadController::new(Arc::clone(
@@ -122,8 +125,10 @@ async fn main() -> anyhow::Result<()> {
                 &storage_manager,
             )),
         );
+        let graph = ctrl_runtime.dependency_graph();
         tokio::spawn(ctrl_runtime.run());
-    }
+        graph
+    };
 
     // ── Initialize gateway rule engine ─────────────────────────────────
     let gateway_rule_engine = Arc::new(ironkata_gateway::RuleEngine::standalone());
@@ -169,7 +174,9 @@ async fn main() -> anyhow::Result<()> {
 
     // ── Build shared service impls ────────────────────────────────────────
     // Each impl wraps Arc<Manager>, so cloning is cheap.
-    let machine_impl = services::machine::MachineServiceImpl::new();
+    let event_bus = Arc::new(events::EventBus::new());
+    event_bus.publish_phase("Running", "entered");
+    let machine_impl = services::machine::MachineServiceImpl::new(Arc::clone(&event_bus), data_root.join("pki"));
     let network_impl = services::network::NetworkServiceImpl;
     let workload_impl = services::workload::WorkloadServiceImpl::new(
         Arc::clone(&runtime_manager),
@@ -184,7 +191,8 @@ async fn main() -> anyhow::Result<()> {
         Arc::clone(&runtime_manager),
         Arc::clone(&tenant_manager),
         Arc::clone(&storage_manager),
-    );
+    )
+    .with_dep_graph(dep_graph.clone());
     let storage_impl = services::storage::StorageServiceImpl::new(Arc::clone(&storage_manager));
     let gateway_impl = services::gateway::GatewayServiceImpl::new(Arc::clone(&gateway_rule_engine));
     let attestation_impl = services::attestation::AttestationServiceImpl::new(
@@ -233,7 +241,7 @@ async fn main() -> anyhow::Result<()> {
 
         Server::builder()
             .add_service(MachineServiceServer::new(
-                services::machine::MachineServiceImpl::new(),
+                services::machine::MachineServiceImpl::new(Arc::clone(&event_bus), data_root.join("pki")),
             ))
             .add_service(NetworkServiceServer::new(
                 services::network::NetworkServiceImpl,
@@ -256,7 +264,8 @@ async fn main() -> anyhow::Result<()> {
                     Arc::clone(&runtime_manager),
                     Arc::clone(&tenant_manager),
                     Arc::clone(&storage_manager),
-                ),
+                )
+                .with_dep_graph(dep_graph.clone()),
             ))
             .add_service(StorageServiceServer::new(
                 services::storage::StorageServiceImpl::new(Arc::clone(&storage_manager)),

@@ -18,47 +18,41 @@ pub enum MachineCmd {
         #[arg(short, long)]
         file: String,
 
-        /// Dry run — validate only, do not apply
-        #[arg(long)]
+        /// Dry-run: validate config without applying (overrides --mode)
+        #[arg(long, conflicts_with = "mode")]
         dry_run: bool,
 
-        /// Apply mode
+        /// Apply mode: reboot | no-reboot | staged
         #[arg(long, default_value = "no-reboot", value_parser = ["reboot", "no-reboot", "staged"])]
         mode: String,
     },
 
     /// Reboot the node
     Reboot {
-        /// Skip confirmation prompt
         #[arg(long)]
         force: bool,
     },
 
     /// Shut down the node
     Shutdown {
-        /// Skip confirmation prompt
         #[arg(long)]
         force: bool,
     },
 
     /// Stream node logs
     Logs {
-        /// Filter by service name
         #[arg(long)]
         service: Option<String>,
 
-        /// Follow (stream) logs
         #[arg(long, short)]
         follow: bool,
 
-        /// Number of recent lines to show
         #[arg(long, default_value = "100")]
         tail: i32,
     },
 
     /// Stream live machine stats
     Stats {
-        /// Update interval in seconds
         #[arg(long, default_value = "2")]
         interval: u32,
     },
@@ -66,18 +60,15 @@ pub enum MachineCmd {
     /// Show current boot phase
     Phase,
 
-    /// Enter maintenance mode (blocks all non-Machine API calls)
+    /// Enter / exit / show maintenance mode
     #[command(name = "maintenance")]
     Maintenance {
-        /// Enter maintenance mode
         #[arg(long, conflicts_with = "exit")]
         enter: bool,
 
-        /// Exit maintenance mode
         #[arg(long, conflicts_with = "enter")]
         exit: bool,
 
-        /// Reason (only used with --enter)
         #[arg(long, default_value = "requested via CLI")]
         reason: String,
     },
@@ -90,6 +81,47 @@ pub enum MachineCmd {
         /// Preserve existing state across upgrade
         #[arg(long)]
         preserve: bool,
+
+        /// Stage upgrade: write record to STATE and execute on next boot
+        #[arg(long)]
+        stage: bool,
+    },
+
+    /// Stream typed machine events (boot phases, service state, tasks)
+    Events {
+        /// Keep streaming after history replay (follow mode)
+        #[arg(long, short)]
+        follow: bool,
+    },
+
+    /// Rotate the API CA certificate (zero-downtime dual-trust-store protocol)
+    RotateCa {
+        /// Path to the new CA certificate PEM file
+        #[arg(long)]
+        ca_cert: String,
+
+        /// Path to the new CA private key PEM file
+        #[arg(long)]
+        ca_key: String,
+    },
+
+    /// Issue a client certificate for mTLS access (requires --internal, no mTLS needed)
+    IssueCert {
+        /// Certificate subject identifier (e.g., "alice", "ops-laptop")
+        #[arg(long)]
+        client_id: String,
+
+        /// Role: os:admin | os:operator | os:reader
+        #[arg(long, default_value = "os:operator")]
+        role: String,
+
+        /// Validity in days
+        #[arg(long, default_value = "365")]
+        days: u32,
+
+        /// Directory to write client.crt, client.key, ca.crt (default: ~/.ikata/<client-id>/)
+        #[arg(long)]
+        out_dir: Option<String>,
     },
 }
 
@@ -184,15 +216,16 @@ pub async fn handle(cmd: MachineCmd, client: &mut IkataClient, fmt: OutputFormat
                 .await
                 .map_err(IkataError::from)?
                 .into_inner();
-
-            let info = VersionInfo {
-                version: resp.version,
-                git_sha: resp.build_hash,
-                build_date: String::new(),
-                kernel: resp.kernel_version,
-                arch: resp.arch,
-            };
-            output::print(&info, fmt);
+            output::print(
+                &VersionInfo {
+                    version: resp.version,
+                    git_sha: resp.build_hash,
+                    build_date: String::new(),
+                    kernel: resp.kernel_version,
+                    arch: resp.arch,
+                },
+                fmt,
+            );
         }
 
         MachineCmd::ConfigApply {
@@ -205,11 +238,16 @@ pub async fn handle(cmd: MachineCmd, client: &mut IkataClient, fmt: OutputFormat
                 reason: e.to_string(),
             })?;
 
-            let apply_mode = match mode.as_str() {
-                "reboot" => 0,
-                "no-reboot" => 1,
-                "staged" => 2,
-                _ => 1,
+            // DRY_RUN=3 overrides --mode; otherwise map mode string → proto enum.
+            let apply_mode: i32 = if dry_run {
+                3
+            } else {
+                match mode.as_str() {
+                    "reboot" => 0,
+                    "no-reboot" => 1,
+                    "staged" => 2,
+                    _ => 1,
+                }
             };
 
             let resp = client
@@ -222,15 +260,13 @@ pub async fn handle(cmd: MachineCmd, client: &mut IkataClient, fmt: OutputFormat
                 .map_err(IkataError::from)?
                 .into_inner();
 
-            if dry_run {
-                println!("Dry run: config is valid");
-            } else if resp.accepted {
-                println!("Config applied successfully");
+            if resp.accepted {
+                println!("{}", resp.message);
             } else {
                 eprintln!("Config rejected: {}", resp.message);
             }
-            if !resp.message.is_empty() && resp.accepted {
-                eprintln!("  note: {}", resp.message);
+            for w in &resp.warnings {
+                eprintln!("  warning: {w}");
             }
         }
 
@@ -239,7 +275,6 @@ pub async fn handle(cmd: MachineCmd, client: &mut IkataClient, fmt: OutputFormat
                 println!("Aborted.");
                 return Ok(());
             }
-
             client
                 .machine
                 .reboot(ironkata_proto::machine::RebootRequest {
@@ -247,7 +282,6 @@ pub async fn handle(cmd: MachineCmd, client: &mut IkataClient, fmt: OutputFormat
                 })
                 .await
                 .map_err(IkataError::from)?;
-
             println!("Reboot initiated.");
         }
 
@@ -256,7 +290,6 @@ pub async fn handle(cmd: MachineCmd, client: &mut IkataClient, fmt: OutputFormat
                 println!("Aborted.");
                 return Ok(());
             }
-
             client
                 .machine
                 .shutdown(ironkata_proto::machine::ShutdownRequest {
@@ -264,7 +297,6 @@ pub async fn handle(cmd: MachineCmd, client: &mut IkataClient, fmt: OutputFormat
                 })
                 .await
                 .map_err(IkataError::from)?;
-
             println!("Shutdown initiated.");
         }
 
@@ -293,11 +325,8 @@ pub async fn handle(cmd: MachineCmd, client: &mut IkataClient, fmt: OutputFormat
                         match msg {
                             Ok(Some(event)) => {
                                 let level_str = match event.level {
-                                    4 => "ERROR",
-                                    3 => "WARN",
-                                    2 => "INFO",
-                                    1 => "DEBUG",
-                                    _ => "TRACE",
+                                    4 => "ERROR", 3 => "WARN", 2 => "INFO",
+                                    1 => "DEBUG", _ => "TRACE",
                                 };
                                 println!(
                                     "{}  {}  {}  {}",
@@ -305,15 +334,10 @@ pub async fn handle(cmd: MachineCmd, client: &mut IkataClient, fmt: OutputFormat
                                 );
                             }
                             Ok(None) => break,
-                            Err(e) => {
-                                eprintln!("Stream error: {e}");
-                                break;
-                            }
+                            Err(e) => { eprintln!("Stream error: {e}"); break; }
                         }
                     }
-                    _ = &mut ctrl_c => {
-                        break;
-                    }
+                    _ = &mut ctrl_c => break,
                 }
             }
         }
@@ -358,7 +382,6 @@ pub async fn handle(cmd: MachineCmd, client: &mut IkataClient, fmt: OutputFormat
                     resp.message
                 );
             } else {
-                // Default: show status
                 let resp = client
                     .machine
                     .get_maintenance_status(ironkata_proto::machine::MaintenanceStatusRequest {})
@@ -373,13 +396,19 @@ pub async fn handle(cmd: MachineCmd, client: &mut IkataClient, fmt: OutputFormat
             }
         }
 
-        MachineCmd::Upgrade { image, preserve } => {
-            println!("Initiating upgrade from: {image}");
+        MachineCmd::Upgrade {
+            image,
+            preserve,
+            stage,
+        } => {
+            println!("{} upgrade from: {image}", if stage { "Staging" } else { "Initiating" });
+
             let mut stream = client
                 .machine
                 .upgrade(ironkata_proto::machine::UpgradeRequest {
                     image: image.clone(),
                     preserve,
+                    staged: stage,
                 })
                 .await
                 .map_err(IkataError::from)?
@@ -394,20 +423,13 @@ pub async fn handle(cmd: MachineCmd, client: &mut IkataClient, fmt: OutputFormat
                         match msg {
                             Ok(Some(event)) => {
                                 println!("[{}%] {} — {}", event.progress_pct, event.phase, event.message);
-                                if event.progress_pct >= 100 {
-                                    break;
-                                }
+                                if event.progress_pct >= 100 { break; }
                             }
                             Ok(None) => break,
-                            Err(e) => {
-                                eprintln!("Stream error: {e}");
-                                break;
-                            }
+                            Err(e) => { eprintln!("Stream error: {e}"); break; }
                         }
                     }
-                    _ = &mut ctrl_c => {
-                        break;
-                    }
+                    _ = &mut ctrl_c => break,
                 }
             }
         }
@@ -430,40 +452,210 @@ pub async fn handle(cmd: MachineCmd, client: &mut IkataClient, fmt: OutputFormat
                     msg = stream.message() => {
                         match msg {
                             Ok(Some(event)) => {
-                                let ram_used = event.ram_used_gib;
-                                let ram_total = event.ram_total_gib;
-
-                                let uptime_secs = event.uptime_secs;
-                                let days = uptime_secs / 86400;
-                                let hours = (uptime_secs % 86400) / 3600;
-                                let mins = (uptime_secs % 3600) / 60;
-
+                                let u = event.uptime_secs;
                                 eprint!(
                                     "\rCPU {:.1}%  RAM {:.1}/{:.1} GiB  PROCS {}  UPTIME {}d {}h {}m   ",
-                                    event.cpu_usage_pct,
-                                    ram_used,
-                                    ram_total,
-                                    event.process_count,
-                                    days,
-                                    hours,
-                                    mins,
+                                    event.cpu_usage_pct, event.ram_used_gib, event.ram_total_gib,
+                                    event.process_count, u/86400, (u%86400)/3600, (u%3600)/60,
                                 );
                             }
                             Ok(None) => break,
-                            Err(e) => {
-                                eprintln!("\nStream error: {e}");
-                                break;
-                            }
+                            Err(e) => { eprintln!("\nStream error: {e}"); break; }
                         }
                     }
-                    _ = &mut ctrl_c => {
-                        eprintln!();
-                        break;
+                    _ = &mut ctrl_c => { eprintln!(); break; }
+                }
+            }
+        }
+
+        // ── Events ────────────────────────────────────────────────────────────
+
+        MachineCmd::Events { follow } => {
+            let mut stream = client
+                .machine
+                .events(ironkata_proto::machine::EventsRequest { follow })
+                .await
+                .map_err(IkataError::from)?
+                .into_inner();
+
+            let ctrl_c = tokio::signal::ctrl_c();
+            tokio::pin!(ctrl_c);
+
+            println!("{:<12}  {:<22}  DETAIL", "TIME(s)", "TYPE");
+            println!("{}", "─".repeat(72));
+
+            loop {
+                tokio::select! {
+                    msg = stream.message() => {
+                        match msg {
+                            Ok(Some(event)) => print_machine_event(&event),
+                            Ok(None) => break,
+                            Err(e) => { eprintln!("Stream error: {e}"); break; }
+                        }
                     }
+                    _ = &mut ctrl_c => break,
+                }
+            }
+        }
+
+        // ── IssueCert ─────────────────────────────────────────────────────────
+
+        MachineCmd::IssueCert { client_id, role, days, out_dir } => {
+            let resp = client
+                .machine
+                .issue_certificate(ironkata_proto::machine::IssueCertificateRequest {
+                    client_id: client_id.clone(),
+                    role: role.clone(),
+                    validity_days: days,
+                })
+                .await
+                .map_err(IkataError::from)?
+                .into_inner();
+
+            let out = match out_dir {
+                Some(ref d) => std::path::PathBuf::from(d),
+                None => {
+                    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
+                    std::path::PathBuf::from(home).join(".ikata").join(&client_id)
+                }
+            };
+            std::fs::create_dir_all(&out).map_err(|e| IkataError::InvalidFile {
+                path: out.clone(),
+                reason: e.to_string(),
+            })?;
+
+            let cert_path = out.join("client.crt");
+            let key_path  = out.join("client.key");
+            let ca_path   = out.join("ca.crt");
+
+            std::fs::write(&cert_path, &resp.client_cert_pem).map_err(|e| IkataError::InvalidFile {
+                path: cert_path.clone(),
+                reason: e.to_string(),
+            })?;
+            std::fs::write(&key_path, &resp.client_key_pem).map_err(|e| IkataError::InvalidFile {
+                path: key_path.clone(),
+                reason: e.to_string(),
+            })?;
+            std::fs::write(&ca_path, &resp.ca_cert_pem).map_err(|e| IkataError::InvalidFile {
+                path: ca_path.clone(),
+                reason: e.to_string(),
+            })?;
+
+            // Restrict private key permissions on Unix.
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600));
+            }
+
+            println!("Certificate issued for '{}' (role: {}, valid: {}d)", resp.client_id, resp.role, days);
+            println!("  cert: {}", cert_path.display());
+            println!("  key:  {}", key_path.display());
+            println!("  ca:   {}", ca_path.display());
+            println!();
+            println!("Add to ikata context:");
+            println!("  ikata ctx add {} <node-url> \\", resp.client_id);
+            println!("    --cert {} \\", cert_path.display());
+            println!("    --key {} \\", key_path.display());
+            println!("    --ca {}", ca_path.display());
+        }
+
+        // ── RotateCA ──────────────────────────────────────────────────────────
+
+        MachineCmd::RotateCa { ca_cert, ca_key } => {
+            let new_ca_pem =
+                std::fs::read_to_string(&ca_cert).map_err(|e| IkataError::InvalidFile {
+                    path: ca_cert.clone().into(),
+                    reason: e.to_string(),
+                })?;
+            let new_ca_key_pem =
+                std::fs::read_to_string(&ca_key).map_err(|e| IkataError::InvalidFile {
+                    path: ca_key.clone().into(),
+                    reason: e.to_string(),
+                })?;
+
+            println!("Starting CA rotation...");
+
+            let mut stream = client
+                .machine
+                .rotate_ca(ironkata_proto::machine::RotateCaRequest {
+                    new_ca_pem,
+                    new_ca_key_pem,
+                })
+                .await
+                .map_err(IkataError::from)?
+                .into_inner();
+
+            let ctrl_c = tokio::signal::ctrl_c();
+            tokio::pin!(ctrl_c);
+
+            loop {
+                tokio::select! {
+                    msg = stream.message() => {
+                        match msg {
+                            Ok(Some(event)) => {
+                                if event.error {
+                                    eprintln!("  ERROR [{}]: {}", event.phase, event.message);
+                                } else {
+                                    println!("  [{}] {}", event.phase, event.message);
+                                }
+                                if event.phase == "Done" || event.error { break; }
+                            }
+                            Ok(None) => break,
+                            Err(e) => { eprintln!("Stream error: {e}"); break; }
+                        }
+                    }
+                    _ = &mut ctrl_c => break,
                 }
             }
         }
     }
 
     Ok(())
+}
+
+fn print_machine_event(event: &ironkata_proto::machine::MachineEvent) {
+    use ironkata_proto::machine::machine_event::Event;
+
+    match &event.event {
+        Some(Event::PhaseEvent(e)) => {
+            println!(
+                "{:<12}  {:<22}  phase={} ({})",
+                e.timestamp_ns / 1_000_000_000,
+                "PhaseEvent",
+                e.phase,
+                e.transition,
+            );
+        }
+        Some(Event::TaskEvent(e)) => {
+            println!(
+                "{:<12}  {:<22}  task={} state={} {}",
+                e.timestamp_ns / 1_000_000_000,
+                "TaskEvent",
+                e.task,
+                e.state,
+                e.message,
+            );
+        }
+        Some(Event::ServiceStateEvent(e)) => {
+            println!(
+                "{:<12}  {:<22}  service={} state={} {}",
+                e.timestamp_ns / 1_000_000_000,
+                "ServiceStateEvent",
+                e.service,
+                e.state,
+                e.message,
+            );
+        }
+        Some(Event::MachineStatusEvent(e)) => {
+            println!(
+                "{:<12}  {:<22}  {} {}",
+                e.timestamp_ns / 1_000_000_000,
+                "MachineStatusEvent",
+                e.status,
+                e.message,
+            );
+        }
+        None => {}
+    }
 }

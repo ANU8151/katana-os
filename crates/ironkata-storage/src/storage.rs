@@ -15,6 +15,7 @@ use crate::error::{Result, StorageError};
 use crate::nas::record::NasRecord;
 use crate::nas::{self, NasManager};
 use crate::snapshot as dm_snapshot;
+use crate::state_lock;
 use crate::tpm;
 use crate::virtiofsd::VirtiofsdHandle;
 use crate::volume::{SnapshotRecord, VolumeRecord, VolumeState, VolumeStore, VolumeType};
@@ -99,6 +100,7 @@ impl StorageManager {
         size_gib: u64,
         volume_type: VolumeType,
         encrypted: bool,
+        lock_to_state: bool,
     ) -> Result<String> {
         let volume_id = Uuid::new_v4().to_string();
         let dm_name = format!("{}{}", self.config.dm_device_prefix, &volume_id[..8]);
@@ -114,17 +116,29 @@ impl StorageManager {
 
         if encrypted {
             let key_size_bytes = (self.config.luks_key_bits / 8) as usize;
-            let guard = KeyGuard::new(crypt::generate_key(key_size_bytes)?);
+
+            // For state-locked volumes derive the key from the STATE UUID.
+            // The key is never stored — it is re-derived on each open.
+            let guard = if lock_to_state {
+                let raw = state_lock::derive_state_locked_key(&volume_id)?;
+                KeyGuard::new(raw.to_vec())
+            } else {
+                KeyGuard::new(crypt::generate_key(key_size_bytes)?)
+            };
 
             // Format with LUKS2.
             crypt::luks_format(&backing_path, &guard.key, &self.config)?;
 
-            // Seal key to TPM if available.
-            if self.config.tpm_enabled && tpm::is_tpm_available() {
+            // Seal key to TPM if not state-locked and TPM is available.
+            if !lock_to_state && self.config.tpm_enabled && tpm::is_tpm_available() {
                 let handle = self.next_tpm_handle().await;
                 tpm::seal_key(&guard.key, handle)?;
                 tpm_handle = Some(handle);
                 info!(volume_id = %volume_id, handle, "key sealed to TPM2");
+            }
+
+            if lock_to_state {
+                info!(volume_id = %volume_id, "key derived from STATE UUID (lock_to_state=true)");
             }
 
             // Open the LUKS volume.
@@ -145,6 +159,7 @@ impl StorageManager {
             volume_type,
             size_gib,
             encrypted,
+            lock_to_state,
             state: if encrypted {
                 VolumeState::Opened
             } else {
@@ -168,6 +183,7 @@ impl StorageManager {
             name,
             size_gib,
             encrypted,
+            lock_to_state,
             "volume created"
         );
 

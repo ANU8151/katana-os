@@ -7,6 +7,8 @@ edition = "2021"
 ironkata-common = { workspace = true }
 ironkata-crypto = { workspace = true }
 ironkata-platform = { path = "../ironkata-platform" }
+ironkata-bootloader = { path = "../ironkata-bootloader" }
+serde = { workspace = true }
 serde_json = { workspace = true }
 libc = "0.2"
 tokio = { workspace = true }

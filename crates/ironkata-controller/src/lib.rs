@@ -32,8 +32,28 @@ pub enum ControllerError {
 #[async_trait]
 pub trait Controller: Send + Sync + 'static {
     fn name(&self) -> &'static str;
+
+    /// Resource types this controller reads / watches (inputs).
+    fn inputs(&self) -> &'static [&'static str] {
+        &[]
+    }
+
+    /// Resource types this controller creates / mutates (outputs).
+    fn outputs(&self) -> &'static [&'static str] {
+        &[]
+    }
+
     async fn reconcile(
         &self,
         trigger: ReconcileTrigger,
     ) -> Result<ReconcileResult, ControllerError>;
+}
+
+/// A recorded edge in the controller → resource dependency graph.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct DependencyEdge {
+    pub controller: String,
+    /// "input" or "output"
+    pub kind: String,
+    pub resource_type: String,
 }

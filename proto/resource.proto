@@ -9,6 +9,8 @@ service ResourceService {
     rpc GetWorkloadUsage (WorkloadUsageRequest) returns (WorkloadUsageResponse);
     rpc ListResourcePressure (ResourcePressureRequest) returns (ResourcePressureResponse);
     rpc GetResource (GetResourceRequest) returns (GetResourceResponse);
+    // Controller dependency graph — analogous to `talosctl inspect dependencies`.
+    rpc InspectDependencies (InspectDepsRequest) returns (InspectDepsResponse);
 }
 
 // ── Node resources ───────────────────────────────────────────────────────────
@@ -102,4 +104,19 @@ message Resource {
     string name = 3;
     string phase = 4;
     string spec_json = 5;
+}
+
+// ── Controller dependency graph ───────────────────────────────────────────
+
+message InspectDepsRequest {}
+
+message DependencyEdge {
+    string controller = 1;
+    // "input" or "output"
+    string kind = 2;
+    string resource_type = 3;
+}
+
+message InspectDepsResponse {
+    repeated DependencyEdge edges = 1;
 }

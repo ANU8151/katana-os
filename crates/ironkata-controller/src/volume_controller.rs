@@ -34,6 +34,14 @@ impl Controller for VolumeController {
         "volume"
     }
 
+    fn inputs(&self) -> &'static [&'static str] {
+        &["volume-config", "tenant"]
+    }
+
+    fn outputs(&self) -> &'static [&'static str] {
+        &["volume", "dm-crypt-device", "mount"]
+    }
+
     async fn reconcile(
         &self,
         trigger: ReconcileTrigger,

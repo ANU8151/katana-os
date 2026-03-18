@@ -1,3 +1,4 @@
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -10,36 +11,52 @@ use tracing::{info, warn};
 use ironkata_proto::machine::machine_service_server::MachineService;
 use ironkata_proto::machine::*;
 
+use crate::ca_rotation::AcceptedCAs;
+use crate::events::EventBus;
+use crate::rbac::{require_role, Role};
+
 type LogsStream = Pin<Box<dyn Stream<Item = Result<LogEvent, Status>> + Send>>;
 type StatsStream = Pin<Box<dyn Stream<Item = Result<StatsEvent, Status>> + Send>>;
 type UpgradeStream = Pin<Box<dyn Stream<Item = Result<UpgradeEvent, Status>> + Send>>;
+type EventsStream = Pin<Box<dyn Stream<Item = Result<MachineEvent, Status>> + Send>>;
+type RotateCAStream = Pin<Box<dyn Stream<Item = Result<RotateCaEvent, Status>> + Send>>;
+
+use rcgen::{CertificateParams, DistinguishedName, DnType, IsCa, KeyPair, KeyUsagePurpose};
+use time::OffsetDateTime;
 
 pub struct MachineServiceImpl {
-    /// Runtime maintenance flag. Toggled by EnterMaintenance / ExitMaintenance RPCs.
-    /// Also persisted to /run/ironkata/maintenance for ironkata-init to read.
     pub maintenance: Arc<AtomicBool>,
+    pub event_bus: Arc<EventBus>,
+    pub accepted_cas: AcceptedCAs,
+    pub pki_dir: PathBuf,
 }
 
 impl MachineServiceImpl {
-    /// Create a new MachineServiceImpl.
-    ///
-    /// The initial maintenance state is read from `/run/ironkata/maintenance` if that
-    /// file exists (written by ironkata-init when booted with `ironkata.maintenance=1`).
-    pub fn new() -> Self {
+    pub fn new(event_bus: Arc<EventBus>, pki_dir: PathBuf) -> Self {
         let active = std::path::Path::new("/run/ironkata/maintenance").exists();
         if active {
             warn!("maintenance mode active (detected /run/ironkata/maintenance)");
         }
         Self {
             maintenance: Arc::new(AtomicBool::new(active)),
+            event_bus,
+            accepted_cas: AcceptedCAs::load_from_disk(),
+            pki_dir,
         }
     }
 }
 
 impl Default for MachineServiceImpl {
     fn default() -> Self {
-        Self::new()
+        Self::new(Arc::new(EventBus::new()), PathBuf::from("/var/lib/ironkata/pki"))
     }
+}
+
+/// Extract the caller's role from the request extension set by the interceptor.
+fn caller_role<T>(req: &Request<T>) -> Option<Role> {
+    req.extensions()
+        .get::<crate::interceptor::CallerIdentity>()
+        .and_then(|id| id.role)
 }
 
 #[tonic::async_trait]
@@ -71,47 +88,166 @@ impl MachineService for MachineServiceImpl {
         }))
     }
 
+    /// Apply machine configuration.
+    ///
+    /// Modes:
+    ///   REBOOT   (0) — write config and flag reboot
+    ///   NO_REBOOT(1) — write config and apply live changes (hostname etc.)
+    ///   STAGED   (2) — write to /run/ironkata/staged-config.yaml, apply at next boot
+    ///   DRY_RUN  (3) — validate only, no disk writes
     async fn apply_config(
         &self,
-        _req: Request<ApplyConfigRequest>,
+        req: Request<ApplyConfigRequest>,
     ) -> Result<Response<ApplyConfigResponse>, Status> {
-        Err(Status::unimplemented("apply_config coming in part 10"))
+        require_role(caller_role(&req), Role::Admin)?;
+
+        let params = req.into_inner();
+        let mode = params.mode;
+
+        let config = ironkata_common::machine_config::parse_machine_config(&params.config_yaml)
+            .map_err(|e| Status::invalid_argument(format!("config parse error: {e}")))?;
+
+        let warnings = ironkata_common::machine_config::validate(&config)
+            .map_err(|e| Status::invalid_argument(format!("config validation error: {e}")))?;
+
+        // DRY_RUN = 3
+        if mode == 3 {
+            info!("apply_config dry-run: config valid");
+            return Ok(Response::new(ApplyConfigResponse {
+                accepted: true,
+                message: "dry-run: config is valid".to_string(),
+                warnings,
+            }));
+        }
+
+        // STAGED = 2
+        if mode == 2 {
+            let staged_path = "/run/ironkata/staged-config.yaml";
+            tokio::fs::create_dir_all("/run/ironkata").await.ok();
+            tokio::fs::write(staged_path, &params.config_yaml)
+                .await
+                .map_err(|e| Status::internal(format!("failed to write staged config: {e}")))?;
+            info!(path = staged_path, "apply_config staged: config queued for next boot");
+            self.event_bus
+                .publish_task("apply-config", "staged", "config staged for next boot");
+            return Ok(Response::new(ApplyConfigResponse {
+                accepted: true,
+                message: "config staged — will be applied on next boot".to_string(),
+                warnings,
+            }));
+        }
+
+        // REBOOT (0) or NO_REBOOT (1) — write immediately.
+        let config_path = "/etc/ironkata/config.yaml";
+        tokio::fs::create_dir_all("/etc/ironkata").await.ok();
+        tokio::fs::write(config_path, &params.config_yaml)
+            .await
+            .map_err(|e| Status::internal(format!("failed to write config: {e}")))?;
+        info!(mode, "apply_config: config written");
+
+        if let Some(hostname) = &config.machine.hostname {
+            if let Err(e) = apply_hostname(hostname).await {
+                warn!(error = %e, "failed to apply hostname live");
+            }
+        }
+
+        self.event_bus
+            .publish_task("apply-config", "completed", "config applied");
+
+        if mode == 0 {
+            let _ = tokio::fs::write("/run/ironkata/reboot-requested", "1").await;
+            info!("apply_config: reboot requested");
+        }
+
+        Ok(Response::new(ApplyConfigResponse {
+            accepted: true,
+            message: if mode == 0 {
+                "config applied — rebooting".to_string()
+            } else {
+                "config applied (no reboot)".to_string()
+            },
+            warnings,
+        }))
     }
 
     async fn reboot(
         &self,
         req: Request<RebootRequest>,
     ) -> Result<Response<RebootResponse>, Status> {
+        require_role(caller_role(&req), Role::Operator)?;
         let reason = &req.get_ref().reason;
         info!(reason, "reboot requested via API");
-        Err(Status::unimplemented(
-            "reboot coming in part 10 (requires init coordination)",
-        ))
+        let _ = tokio::fs::write("/run/ironkata/reboot-requested", "1").await;
+        self.event_bus
+            .publish_status("Rebooting", &format!("reboot requested: {reason}"));
+        Ok(Response::new(RebootResponse {}))
     }
 
     async fn shutdown(
         &self,
         req: Request<ShutdownRequest>,
     ) -> Result<Response<ShutdownResponse>, Status> {
+        require_role(caller_role(&req), Role::Operator)?;
         let reason = &req.get_ref().reason;
         info!(reason, "shutdown requested via API");
-        Err(Status::unimplemented(
-            "shutdown coming in part 10 (requires init coordination)",
-        ))
+        let _ = tokio::fs::write("/run/ironkata/shutdown-requested", "1").await;
+        self.event_bus
+            .publish_status("ShuttingDown", &format!("shutdown requested: {reason}"));
+        Ok(Response::new(ShutdownResponse {}))
     }
 
     type LogsStream = LogsStream;
 
     async fn logs(&self, req: Request<LogsRequest>) -> Result<Response<Self::LogsStream>, Status> {
         let params = req.into_inner();
-        info!(
-            service = %params.service,
-            tail = params.tail,
-            follow = params.follow,
-            "logs stream requested"
-        );
+        let tail = params.tail.max(1) as usize;
+        let service_filter = params.service.clone();
+        let follow = params.follow;
 
-        Err(Status::unimplemented("logs streaming coming in part 10"))
+        let log_data = tokio::fs::read_to_string("/run/ironkata/api.log")
+            .await
+            .unwrap_or_default();
+
+        let lines: Vec<String> = log_data
+            .lines()
+            .rev()
+            .take(tail)
+            .map(|s| s.to_string())
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+
+        let now_ns = now_ns();
+
+        let stream = async_stream::stream! {
+            for line in &lines {
+                if !service_filter.is_empty() && !line.contains(&service_filter) {
+                    continue;
+                }
+                let level = parse_log_level(line);
+                yield Ok(LogEvent {
+                    service: if service_filter.is_empty() {
+                        "ironkata-api".into()
+                    } else {
+                        service_filter.clone()
+                    },
+                    level,
+                    message: line.clone(),
+                    timestamp_ns: now_ns,
+                });
+            }
+            if follow {
+                // In a full implementation: tail the log file using inotify.
+                // Placeholder: just hold the stream open until cancelled.
+                let mut interval = tokio::time::interval(Duration::from_secs(60));
+                loop {
+                    interval.tick().await;
+                }
+            }
+        };
+
+        Ok(Response::new(Box::pin(stream) as Self::LogsStream))
     }
 
     async fn get_boot_phase(
@@ -128,22 +264,59 @@ impl MachineService for MachineServiceImpl {
 
     type UpgradeStream = UpgradeStream;
 
+    /// Upgrade the OS image.
+    ///
+    /// If `staged = true`, write a `StagedUpgrade` record to STATE and return.
+    /// ironkata-init will execute the upgrade on next boot before starting services.
     async fn upgrade(
         &self,
         req: Request<UpgradeRequest>,
     ) -> Result<Response<Self::UpgradeStream>, Status> {
+        require_role(caller_role(&req), Role::Admin)?;
+
         let params = req.into_inner();
-        info!(image = %params.image, preserve = params.preserve, "upgrade requested");
+        info!(image = %params.image, preserve = params.preserve, staged = params.staged, "upgrade requested");
+
+        if params.staged {
+            let record = crate::upgrade::StagedUpgrade {
+                image: params.image.clone(),
+                preserve: params.preserve,
+                staged_at: chrono::Utc::now(),
+            };
+            if let Err(e) = crate::upgrade::write_staged_upgrade(&record) {
+                let msg = format!("failed to write staged upgrade: {e}");
+                let stream = async_stream::stream! {
+                    yield Ok(UpgradeEvent {
+                        phase: "Error".into(),
+                        progress_pct: 0,
+                        message: msg,
+                    });
+                };
+                return Ok(Response::new(Box::pin(stream) as Self::UpgradeStream));
+            }
+            info!(image = %params.image, "upgrade staged for next boot");
+            self.event_bus
+                .publish_task("upgrade", "staged", &format!("upgrade staged: {}", params.image));
+            let stream = async_stream::stream! {
+                yield Ok(UpgradeEvent {
+                    phase: "Staged".into(),
+                    progress_pct: 100,
+                    message: "upgrade staged — will execute on next boot".into(),
+                });
+            };
+            return Ok(Response::new(Box::pin(stream) as Self::UpgradeStream));
+        }
 
         let (tx, mut rx) = tokio::sync::mpsc::channel::<(u32, String)>(16);
-
-        // Spawn the upgrade task
         let image = params.image.clone();
+        let bus = self.event_bus.clone();
+
         tokio::spawn(async move {
-            let slot = crate::upgrade::Slot::B; // always upgrade to B slot
+            let slot = crate::upgrade::Slot::B;
             if let Err(e) = crate::upgrade::perform_upgrade(&image, slot, tx.clone()).await {
                 let _ = tx.send((0, format!("Error: {e}"))).await;
             }
+            bus.publish_task("upgrade", "completed", &format!("upgrade finished: {image}"));
         });
 
         let stream = async_stream::stream! {
@@ -164,12 +337,14 @@ impl MachineService for MachineServiceImpl {
         &self,
         req: Request<MaintenanceRequest>,
     ) -> Result<Response<MaintenanceResponse>, Status> {
+        require_role(caller_role(&req), Role::Operator)?;
         let reason = req.into_inner().reason;
         info!(reason, "entering maintenance mode");
         self.maintenance.store(true, Ordering::Relaxed);
         let _ = std::fs::create_dir_all("/run/ironkata");
         let _ = std::fs::write("/run/ironkata/maintenance", "1");
         let _ = std::fs::write("/run/ironkata/boot-phase", "Maintenance");
+        self.event_bus.publish_phase("Maintenance", "entered");
         Ok(Response::new(MaintenanceResponse {
             active: true,
             message: format!("maintenance mode enabled: {reason}"),
@@ -178,12 +353,14 @@ impl MachineService for MachineServiceImpl {
 
     async fn exit_maintenance(
         &self,
-        _req: Request<MaintenanceRequest>,
+        req: Request<MaintenanceRequest>,
     ) -> Result<Response<MaintenanceResponse>, Status> {
+        require_role(caller_role(&req), Role::Operator)?;
         info!("exiting maintenance mode");
         self.maintenance.store(false, Ordering::Relaxed);
         let _ = std::fs::remove_file("/run/ironkata/maintenance");
         let _ = std::fs::write("/run/ironkata/boot-phase", "Running");
+        self.event_bus.publish_phase("Maintenance", "exited");
         Ok(Response::new(MaintenanceResponse {
             active: false,
             message: "maintenance mode disabled".to_string(),
@@ -226,7 +403,7 @@ impl MachineService for MachineServiceImpl {
                     .as_nanos() as u64;
 
                 yield Ok(StatsEvent {
-                    cpu_usage_pct: 0.0, // real CPU delta in part 10
+                    cpu_usage_pct: 0.0,
                     ram_used_gib: used_gib,
                     ram_total_gib: total_gib,
                     uptime_secs: uptime,
@@ -237,6 +414,151 @@ impl MachineService for MachineServiceImpl {
         };
 
         Ok(Response::new(Box::pin(stream) as Self::StatsStream))
+    }
+
+    // ── Events ────────────────────────────────────────────────────────────────
+
+    type EventsStream = EventsStream;
+
+    async fn events(
+        &self,
+        req: Request<EventsRequest>,
+    ) -> Result<Response<Self::EventsStream>, Status> {
+        let follow = req.into_inner().follow;
+        let (snapshot, mut rx) = self.event_bus.subscribe();
+
+        let stream = async_stream::stream! {
+            for event in snapshot {
+                yield Ok(event);
+            }
+
+            if !follow {
+                return;
+            }
+
+            loop {
+                match rx.recv().await {
+                    Ok(event) => yield Ok(event),
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                        yield Ok(MachineEvent {
+                            event: Some(machine_event::Event::MachineStatusEvent(
+                                MachineStatusEvent {
+                                    status: "EventsLagged".into(),
+                                    message: format!("skipped {n} events"),
+                                    timestamp_ns: now_ns(),
+                                },
+                            )),
+                        });
+                    }
+                }
+            }
+        };
+
+        Ok(Response::new(Box::pin(stream) as Self::EventsStream))
+    }
+
+    // ── CA Rotation ───────────────────────────────────────────────────────────
+
+    type RotateCAStream = RotateCAStream;
+
+    async fn rotate_ca(
+        &self,
+        req: Request<RotateCaRequest>,
+    ) -> Result<Response<Self::RotateCAStream>, Status> {
+        require_role(caller_role(&req), Role::Admin)?;
+
+        let params = req.into_inner();
+        let accepted_cas = self.accepted_cas.clone();
+        let bus = self.event_bus.clone();
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<RotateCaEvent>(16);
+
+        tokio::spawn(async move {
+            let tx2 = tx.clone();
+            let progress: crate::ca_rotation::ProgressFn = Box::new(move |phase, message, error| {
+                let _ = tx2.try_send(RotateCaEvent {
+                    phase: phase.to_string(),
+                    message: message.to_string(),
+                    error,
+                });
+            });
+
+            if let Err(e) = crate::ca_rotation::rotate_ca(
+                params.new_ca_pem,
+                params.new_ca_key_pem,
+                accepted_cas,
+                progress,
+            )
+            .await
+            {
+                let _ = tx.try_send(RotateCaEvent {
+                    phase: "Error".into(),
+                    message: e.clone(),
+                    error: true,
+                });
+                bus.publish_status("CARotationFailed", &e);
+            } else {
+                bus.publish_status("CARotationDone", "CA rotation complete");
+            }
+        });
+
+        let stream = async_stream::stream! {
+            while let Some(event) = rx.recv().await {
+                let done = event.phase == "Done" || event.error;
+                yield Ok(event);
+                if done { break; }
+            }
+        };
+
+        Ok(Response::new(Box::pin(stream) as Self::RotateCAStream))
+    }
+
+    // ── IssueCertificate ──────────────────────────────────────────────────
+
+    async fn issue_certificate(
+        &self,
+        req: Request<IssueCertificateRequest>,
+    ) -> Result<Response<IssueCertificateResponse>, Status> {
+        let params = req.into_inner();
+
+        let client_id = params.client_id.trim().to_string();
+        if client_id.is_empty() {
+            return Err(Status::invalid_argument("client_id must not be empty"));
+        }
+
+        let role = match params.role.as_str() {
+            "os:admin" | "os:operator" | "os:reader" => params.role.clone(),
+            other => return Err(Status::invalid_argument(format!(
+                "invalid role '{other}': must be os:admin, os:operator, or os:reader"
+            ))),
+        };
+
+        let validity_days = if params.validity_days == 0 { 365 } else { params.validity_days };
+
+        let ca_cert_path = self.pki_dir.join("ca.crt");
+        let ca_key_path = self.pki_dir.join("ca.key");
+
+        let ca_cert_pem = tokio::fs::read_to_string(&ca_cert_path).await.map_err(|e| {
+            Status::unavailable(format!("CA cert not found at {}: {e}", ca_cert_path.display()))
+        })?;
+        let ca_key_pem = tokio::fs::read_to_string(&ca_key_path).await.map_err(|e| {
+            Status::unavailable(format!("CA key not found at {}: {e}", ca_key_path.display()))
+        })?;
+
+        let (client_cert_pem, client_key_pem) =
+            issue_client_cert(&ca_key_pem, &ca_cert_pem, &client_id, &role, validity_days)
+                .map_err(|e| Status::internal(format!("cert issuance failed: {e}")))?;
+
+        info!(client_id, role, validity_days, "issued client certificate");
+
+        Ok(Response::new(IssueCertificateResponse {
+            client_cert_pem,
+            client_key_pem,
+            ca_cert_pem,
+            client_id,
+            role,
+        }))
     }
 }
 
@@ -253,6 +575,10 @@ fn hostname_or_unknown() -> String {
     std::fs::read_to_string("/proc/sys/kernel/hostname")
         .map(|s| s.trim().to_string())
         .unwrap_or_else(|_| "unknown".into())
+}
+
+async fn apply_hostname(hostname: &str) -> std::io::Result<()> {
+    tokio::fs::write("/proc/sys/kernel/hostname", hostname).await
 }
 
 async fn read_uptime_secs() -> u64 {
@@ -309,4 +635,71 @@ async fn count_processes() -> u32 {
         }
     }
     count
+}
+
+fn parse_log_level(line: &str) -> i32 {
+    let l = line.to_ascii_uppercase();
+    if l.contains("ERROR") {
+        4
+    } else if l.contains("WARN") {
+        3
+    } else if l.contains("DEBUG") {
+        1
+    } else {
+        2
+    }
+}
+
+fn now_ns() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos() as u64
+}
+
+/// Generate an Ed25519 client certificate signed by the node CA.
+///
+/// Returns (client_cert_pem, client_key_pem).
+fn issue_client_cert(
+    ca_key_pem: &str,
+    ca_cert_pem: &str,
+    client_id: &str,
+    role: &str,
+    validity_days: u32,
+) -> Result<(String, String), String> {
+    // Load CA key pair and reconstruct the CA certificate for signing.
+    let ca_key = KeyPair::from_pem(ca_key_pem).map_err(|e| format!("parse CA key: {e}"))?;
+
+    let ca_params = CertificateParams::from_ca_cert_pem(ca_cert_pem)
+        .map_err(|e| format!("parse CA cert: {e}"))?;
+    let ca_cert = ca_params
+        .self_signed(&ca_key)
+        .map_err(|e| format!("reconstruct CA cert: {e}"))?;
+
+    // Build client certificate parameters.
+    let client_key =
+        KeyPair::generate_for(&rcgen::PKCS_ED25519).map_err(|e| format!("gen client key: {e}"))?;
+
+    let mut dn = DistinguishedName::new();
+    dn.push(DnType::CommonName, client_id);
+    dn.push(DnType::OrganizationName, role);
+
+    let now = OffsetDateTime::now_utc();
+    let not_after = now + time::Duration::days(validity_days as i64);
+
+    let mut params = CertificateParams::default();
+    params.distinguished_name = dn;
+    params.is_ca = IsCa::NoCa;
+    params.not_before = now;
+    params.not_after = not_after;
+    params.key_usages = vec![
+        KeyUsagePurpose::DigitalSignature,
+    ];
+    params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ClientAuth];
+
+    let client_cert = params
+        .signed_by(&client_key, &ca_cert, &ca_key)
+        .map_err(|e| format!("sign client cert: {e}"))?;
+
+    Ok((client_cert.pem(), client_key.serialize_pem()))
 }

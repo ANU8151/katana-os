@@ -80,7 +80,9 @@ async fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
 
     // For all other commands, build a gRPC client.
     let mut ikc = if cli.internal {
-        client::IkataClient::from_unix_socket("/run/ironkata/internal.sock").await?
+        let sock = std::env::var("IRONKATA_INTERNAL_SOCK")
+            .unwrap_or_else(|_| "/run/ironkata/internal.sock".to_string());
+        client::IkataClient::from_unix_socket(&sock).await?
     } else if let Some(ref nodes) = cli.nodes {
         // Single node in --nodes, treat same as --node
         let endpoint = nodes
@@ -114,6 +116,7 @@ async fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
         Command::Attestation(cmd) => commands::attestation::handle(cmd, &mut ikc, fmt).await?,
         Command::Secret(cmd) => commands::secret::handle(cmd, &mut ikc, fmt).await?,
         Command::Get(args) => commands::get::handle(args, &mut ikc, fmt).await?,
+        Command::Inspect(cmd) => commands::inspect::handle(cmd, &mut ikc, fmt).await?,
         // Already handled above.
         Command::Ctx(_) | Command::Completion(_) => unreachable!(),
     }
