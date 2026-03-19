@@ -88,6 +88,71 @@ fn prompt(msg: &str) -> String {
     line.trim().to_string()
 }
 
+/// Run the unattended installer using the disk specified in the kernel cmdline.
+///
+/// Called when `ironkata.install.disk=<dev>` is present. No prompts — formats
+/// immediately. Returns the device path on success.
+#[allow(dead_code)]
+pub fn run_unattended(disk: &str) -> Option<String> {
+    if !std::path::Path::new(disk).exists() {
+        warn!(device = %disk, "unattended install: device not found");
+        return None;
+    }
+    let info = probe_disk(disk);
+    info!(
+        device = %disk,
+        size_gib = info.size_gib,
+        kind = %info.kind,
+        "unattended install: formatting disk (no prompts)"
+    );
+    if !format_state_disk(disk) {
+        warn!(device = %disk, "unattended install: format failed");
+        return None;
+    }
+    info!(device = %disk, "unattended install complete");
+    Some(disk.to_string())
+}
+
+/// Run the auto-select installer: picks the first available disk with a 10s
+/// countdown warning, then formats it.
+///
+/// Called when `ironkata.install.unattended=1` is present in the kernel cmdline.
+/// Returns the device path on success.
+#[allow(dead_code)]
+pub fn run_autoselect() -> Option<String> {
+    let disks: Vec<DiskInfo> = crate::mounts::enumerate_storage_devices()
+        .into_iter()
+        .filter(|dev| !dev.chars().next_back().is_some_and(|c| c.is_ascii_digit()))
+        .map(|dev| probe_disk(&dev))
+        .filter(|d| d.size_gib > 0.1)
+        .collect();
+
+    let first = disks.into_iter().next()?;
+
+    println!(
+        "\n\x1b[1;33mWARNING: Unattended install — {} ({:.1} GiB, {}) will be ERASED in 10 seconds.\x1b[0m",
+        first.dev, first.size_gib, first.kind
+    );
+    println!("  Set ironkata.install.unattended=0 to cancel.");
+
+    for remaining in (0..10).rev() {
+        println!("  Formatting in {}s...", remaining + 1);
+        std::thread::sleep(std::time::Duration::from_secs(1));
+    }
+
+    info!(
+        device = %first.dev,
+        size_gib = first.size_gib,
+        "auto-select install: formatting"
+    );
+    if !format_state_disk(&first.dev) {
+        warn!(device = %first.dev, "auto-select install: format failed");
+        return None;
+    }
+    info!(device = %first.dev, "auto-select install complete");
+    Some(first.dev)
+}
+
 /// Run the interactive STATE disk installer.
 ///
 /// Enumerates storage block devices, prompts the user to select one,

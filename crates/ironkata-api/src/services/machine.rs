@@ -24,6 +24,7 @@ type RotateCAStream = Pin<Box<dyn Stream<Item = Result<RotateCaEvent, Status>> +
 // Stream type aliases for diagnostics — defined after proto is extended.
 type DmesgStream = Pin<Box<dyn Stream<Item = Result<DmesgEvent, Status>> + Send>>;
 type DiskUsageStream = Pin<Box<dyn Stream<Item = Result<DiskUsageEntry, Status>> + Send>>;
+#[allow(dead_code)]
 type ServiceListStream = Pin<Box<dyn Stream<Item = Result<ServiceEntry, Status>> + Send>>;
 
 use rcgen::{CertificateParams, DistinguishedName, DnType, IsCa, KeyPair, KeyUsagePurpose};

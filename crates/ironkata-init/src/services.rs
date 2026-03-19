@@ -174,6 +174,9 @@ pub struct ServiceManager {
     stop_requested: bool,
     /// Shared health state updated by background health-watcher tasks.
     health_state: Arc<RwLock<HashMap<&'static str, bool>>>,
+    /// Overall boot deadline — services that fail to start before this instant
+    /// log an error but do not block the boot sequence.
+    pub boot_deadline: Option<tokio::time::Instant>,
 }
 
 impl ServiceManager {
@@ -198,6 +201,9 @@ impl ServiceManager {
             reaper_rx,
             stop_requested: false,
             health_state: Arc::new(RwLock::new(HashMap::new())),
+            boot_deadline: Some(
+                tokio::time::Instant::now() + Duration::from_secs(300),
+            ),
         }
     }
 
@@ -353,6 +359,18 @@ impl ServiceManager {
             let deps = self.services[i].entry.depends_on;
             let name = self.services[i].entry.name;
 
+            // Check if the global boot deadline has passed before spawning.
+            if let Some(deadline) = self.boot_deadline {
+                if tokio::time::Instant::now() >= deadline {
+                    error!(
+                        service = name,
+                        "boot deadline exceeded (5 min) — service will not be started in \
+                         initial launch; supervisor will retry via restart policy"
+                    );
+                    continue;
+                }
+            }
+
             if !deps.is_empty() {
                 info!(service = name, deps = ?deps, "waiting for dependencies to become healthy");
                 self.wait_for_deps(deps).await;
@@ -368,9 +386,18 @@ impl ServiceManager {
         }
     }
 
-    /// Block until all named dependencies report healthy (or 60 s timeout).
+    /// Block until all named dependencies report healthy (or `timeout_secs` seconds).
+    ///
+    /// If the global boot deadline is set, the effective timeout is the earlier of
+    /// `timeout_secs` and the remaining time until the deadline.
     async fn wait_for_deps(&self, deps: &[&'static str]) {
-        let timeout = Duration::from_secs(60);
+        let mut timeout = Duration::from_secs(60);
+        if let Some(deadline) = self.boot_deadline {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining < timeout {
+                timeout = remaining;
+            }
+        }
         let start = tokio::time::Instant::now();
 
         loop {

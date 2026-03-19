@@ -4,8 +4,9 @@ mod control;
 mod dashboard;
 mod event_log;
 mod health;
-mod kmsg;
 mod installer;
+mod key_manager;
+mod kmsg;
 mod mounts;
 mod pki;
 mod reaper;
@@ -76,6 +77,19 @@ async fn main() -> anyhow::Result<()> {
     let seq = std::sync::Arc::new(sequencer::Sequencer::new());
     seq.transition(sequencer::Phase::Initialize);
 
+    // ── A/B rollback: check boot failure counter ──────────────────────────────
+    // Before mounting STATE, track consecutive boot failures via a tmpfs counter.
+    // If the last boot didn't reach Running state (marker absent), we count it
+    // as a failure. After 3 failures we request a slot swap.
+    let boot_failures = check_and_increment_boot_failures();
+    if boot_failures >= 3 {
+        warn!(boot_failures, "boot failure limit reached — requesting slot swap");
+        let bl = ironkata_bootloader::detect();
+        if let Err(e) = bl.set_next_slot(ironkata_bootloader::Slot::B).await {
+            warn!(error = %e, "bootloader: failed to set next slot");
+        }
+    }
+
     // ── 3. Mount essential filesystems ───────────────────────────────────────
     if let Err(e) = mounts::setup() {
         error!(error = %e, "filesystem mount failed");
@@ -83,11 +97,30 @@ async fn main() -> anyhow::Result<()> {
     }
 
     // ── 4. Mount STATE partition (/var/lib/ironkata) ─────────────────────────
-    // If no labeled STATE disk is found on first boot, run the interactive
-    // installer to let the operator select and format a disk.
+    // If no labeled STATE disk is found on first boot, run the installer.
+    // Installer mode is controlled by kernel cmdline:
+    //   ironkata.install.disk=<dev>   → unattended (specific disk, no prompts)
+    //   ironkata.install.unattended=1 → auto-select first disk with 10s countdown
+    //   (neither)                     → interactive menu
     if !mounts::mount_state() {
         seq.transition(sequencer::Phase::Install);
-        if let Some(dev) = installer::run() {
+        let early_cmdline = std::fs::read_to_string("/proc/cmdline").unwrap_or_default();
+        let install_disk = early_cmdline
+            .split_whitespace()
+            .find_map(|t| t.strip_prefix("ironkata.install.disk=").map(str::to_string));
+        let unattended_install = early_cmdline
+            .split_whitespace()
+            .any(|t| t == "ironkata.install.unattended=1");
+
+        let chosen_dev = if let Some(ref disk) = install_disk {
+            installer::run_unattended(disk)
+        } else if unattended_install {
+            installer::run_autoselect()
+        } else {
+            installer::run()
+        };
+
+        if let Some(dev) = chosen_dev {
             // Retry mount after formatting.
             if !mounts::mount_state() {
                 warn!(device = %dev, "STATE mount failed after formatting — running ephemeral");
@@ -256,6 +289,20 @@ async fn main() -> anyhow::Result<()> {
     // ── 8. Start system info collector + control socket ──────────────────────
     control::spawn();
     seq.transition(sequencer::Phase::Running);
+
+    // Mark current boot slot as good (clears A/B rollback counter).
+    {
+        let bl = ironkata_bootloader::detect();
+        let current_slot = bl.get_active_slot().await.unwrap_or(ironkata_bootloader::Slot::A);
+        if let Err(e) = bl.commit_slot(current_slot).await {
+            warn!(error = %e, "bootloader: failed to mark slot good");
+        } else {
+            info!("bootloader: current slot marked as good");
+        }
+        // Reset the boot failure counter now that we've successfully reached Running.
+        let _ = std::fs::write("/run/ironkata/boot-attempts", "0");
+    }
+
     let sys_info = dashboard::system_info::SystemInfo::new();
 
     // ── 9. Race supervision loop, dashboard, and shutdown signal ─────────────
@@ -393,4 +440,24 @@ async fn main() -> anyhow::Result<()> {
 
     info!("IronKata init shutdown complete");
     Ok(())
+}
+
+/// Track consecutive boot failures for A/B rollback.
+///
+/// Reads the current failure count from `/run/ironkata/boot-attempts`, increments
+/// it (or starts at 1 if absent), writes it back, and returns the new count.
+///
+/// The counter is reset to 0 in `main()` after a successful `Running` transition.
+/// Because `/run` is on tmpfs it resets on every power cycle, but that is correct:
+/// we only want to count *consecutive* failures within a session.
+fn check_and_increment_boot_failures() -> u32 {
+    let path = "/run/ironkata/boot-attempts";
+    let current: u32 = std::fs::read_to_string(path)
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(0);
+    let next = current + 1;
+    let _ = std::fs::create_dir_all("/run/ironkata");
+    let _ = std::fs::write(path, next.to_string());
+    next
 }

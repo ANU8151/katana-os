@@ -480,7 +480,7 @@ fi
 #   plus virtio for QEMU/KVM guests.
 # Storage: ahci (SATA), nvme, virtio-blk/scsi, sd_mod (SCSI disk).
 # USB: xhci for USB3 keyboards/storage at boot.
-KMODS="loop squashfs isofs overlay udp_tunnel ip6_udp_tunnel vxlan kvm kvm_intel kvm_amd irqbypass virtio virtio_pci virtio_ring virtio_net virtio_blk virtio_scsi e1000 e1000e igb igbvf ixgbe ixgbevf i40e r8169 tg3 bnxt_en bnx2 vmxnet3 vmw_pvscsi ena mlx4_core mlx4_en mlx5_core be2net ahci libahci nvme nvme_core nvme_pci sd_mod xhci_hcd xhci_pci"
+KMODS="loop squashfs isofs overlay udp_tunnel ip6_udp_tunnel vxlan kvm kvm_intel kvm_amd irqbypass virtio virtio_pci virtio_ring virtio_net virtio_blk virtio_scsi e1000 e1000e igb igbvf ixgbe ixgbevf i40e r8169 tg3 bnxt_en bnx2 vmxnet3 vmw_pvscsi ena mlx4_core mlx4_en mlx5_core be2net ahci libahci nvme nvme_core nvme_pci sd_mod xhci_hcd xhci_pci efivarfs thermal fan button acpi_power_meter"
 for mod in ${KMODS}; do
     dep_paths="$(${MODPROBE_CMD} --show-depends "${mod}" 2>/dev/null | grep "^insmod" | awk '{print $2}')" || true
     if [ -n "${dep_paths}" ]; then
@@ -669,6 +669,112 @@ mksquashfs "${ROOTFS_DIR}" "${SQUASHFS}" \
 mksquashfs "${ROOTFS_DIR}" "${SQUASHFS}" \
     -comp xz -noappend -quiet -no-progress
 echo "==> Squashfs size: $(du -sh "${SQUASHFS}" | awk '{print $1}')"
+
+# ── Step C3: SecureBoot SHIM preparation (optional) ──────────────────────────
+#
+# If shim-signed and sbsigntool are available, set up SecureBoot infrastructure:
+#   - Copy shimx64.efi + mmx64.efi to a staging directory
+#   - Generate a Machine Owner Key (MOK) if one doesn't exist
+#   - Sign the GRUB EFI binary with the MOK
+#   - Place the MOK public cert in /etc/secureboot/ for out-of-band enrollment
+#
+# This section is fully optional — missing tools → warning + skip.
+
+SECUREBOOT_DIR="${ROOTFS_DIR}/etc/secureboot"
+SECUREBOOT_MOK_DIR="${BUILD_DIR}/secureboot"
+mkdir -p "${SECUREBOOT_MOK_DIR}"
+
+echo "==> Checking SecureBoot tooling..."
+
+SHIM_EFI=""
+for candidate in \
+    /usr/lib/shim/shimx64.efi \
+    /usr/lib/shim/shimx64.efi.signed \
+    /boot/efi/EFI/ubuntu/shimx64.efi; do
+    [ -f "${candidate}" ] && SHIM_EFI="${candidate}" && break
+done
+
+SBSIGN_BIN="$(command -v sbsign 2>/dev/null || true)"
+OPENSSL_BIN="$(command -v openssl 2>/dev/null || true)"
+
+if [ -n "${SHIM_EFI}" ] && [ -n "${SBSIGN_BIN}" ] && [ -n "${OPENSSL_BIN}" ]; then
+    echo "  SecureBoot: shim + sbsigntool found — generating MOK and signing GRUB"
+
+    MOK_KEY="${SECUREBOOT_MOK_DIR}/mok.key"
+    MOK_CRT="${SECUREBOOT_MOK_DIR}/mok.crt"
+    MOK_DER="${SECUREBOOT_MOK_DIR}/mok.der"
+
+    # Generate MOK if not already present (allows incremental rebuilds).
+    if [ ! -f "${MOK_KEY}" ] || [ ! -f "${MOK_CRT}" ]; then
+        echo "  SecureBoot: generating Machine Owner Key (RSA-2048, 10-year validity)..."
+        "${OPENSSL_BIN}" req -new -x509 \
+            -newkey rsa:2048 \
+            -keyout "${MOK_KEY}" \
+            -out "${MOK_CRT}" \
+            -days 3650 \
+            -nodes \
+            -subj "/CN=IronKata Machine Owner Key/O=IronKata/OU=SecureBoot" \
+            2>/dev/null && echo "  MOK generated: ${MOK_CRT}" \
+            || { echo "  WARN: MOK key generation failed — SecureBoot signing skipped" >&2; SBSIGN_BIN=""; }
+        # Convert to DER for MOK enrollment.
+        if [ -n "${SBSIGN_BIN}" ] && [ -f "${MOK_CRT}" ]; then
+            "${OPENSSL_BIN}" x509 -outform DER -in "${MOK_CRT}" -out "${MOK_DER}" 2>/dev/null \
+                && echo "  MOK DER: ${MOK_DER}" || true
+        fi
+    else
+        echo "  SecureBoot: using existing MOK from ${MOK_KEY}"
+    fi
+
+    if [ -n "${SBSIGN_BIN}" ] && [ -f "${MOK_KEY}" ] && [ -f "${MOK_CRT}" ]; then
+        # Copy shim + MOK manager to ESP staging.
+        SHIM_STAGE="${BUILD_DIR}/secureboot/efi"
+        mkdir -p "${SHIM_STAGE}/EFI/BOOT"
+        cp "${SHIM_EFI}" "${SHIM_STAGE}/EFI/BOOT/shimx64.efi" 2>/dev/null || true
+        # mmx64.efi (MOK manager) — locate alongside shim.
+        MMX_EFI="$(dirname "${SHIM_EFI}")/mmx64.efi"
+        [ -f "${MMX_EFI}" ] && cp "${MMX_EFI}" "${SHIM_STAGE}/EFI/BOOT/mmx64.efi" 2>/dev/null || true
+
+        # Sign the systemd-boot EFI binary with the MOK if available.
+        if [ -n "${SDBOOT_EFI:-}" ] && [ -f "${SDBOOT_EFI}" ]; then
+            SIGNED_SDBOOT="${BUILD_DIR}/secureboot/systemd-bootx64-signed.efi"
+            "${SBSIGN_BIN}" \
+                --key "${MOK_KEY}" \
+                --cert "${MOK_CRT}" \
+                --output "${SIGNED_SDBOOT}" \
+                "${SDBOOT_EFI}" 2>/dev/null \
+                && echo "  signed: systemd-bootx64.efi with MOK" \
+                || echo "  WARN: sbsign failed for systemd-bootx64.efi" >&2
+        fi
+
+        # Install MOK public key into rootfs for operator enrollment.
+        mkdir -p "${SECUREBOOT_DIR}"
+        cp "${MOK_CRT}" "${SECUREBOOT_DIR}/mok.crt" 2>/dev/null || true
+        [ -f "${MOK_DER}" ] && cp "${MOK_DER}" "${SECUREBOOT_DIR}/mok.der" 2>/dev/null || true
+        cat > "${SECUREBOOT_DIR}/README" << 'MOKEOF'
+IronKata Machine Owner Key (MOK)
+---------------------------------
+Enroll mok.der in UEFI MOK Manager (run 'mokutil --import mok.der') to allow
+SecureBoot-signed IronKata binaries to run without disabling SecureBoot.
+
+  mokutil --import /etc/secureboot/mok.der
+  reboot   # MokManager will prompt for enrollment at next boot
+
+After enrollment all IronKata EFI binaries signed with this key will boot
+under SecureBoot without any warnings.
+MOKEOF
+        echo "  SecureBoot: MOK public key in ${SECUREBOOT_DIR}"
+    fi
+else
+    if [ -z "${SHIM_EFI}" ]; then
+        echo "  INFO: shim-signed not found — SecureBoot shimx64.efi not included" >&2
+        echo "        (install: apt install shim-signed)" >&2
+    fi
+    if [ -z "${SBSIGN_BIN}" ]; then
+        echo "  INFO: sbsigntool not found — SecureBoot signing skipped" >&2
+        echo "        (install: apt install sbsigntool)" >&2
+    fi
+    echo "  SecureBoot: optional tools missing — production ISOs will work with SecureBoot disabled"
+fi
 
 # ── Step D: Generate dm-verity hash ──────────────────────────────────────────
 #

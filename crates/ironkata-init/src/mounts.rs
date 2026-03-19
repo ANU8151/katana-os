@@ -453,6 +453,144 @@ fn is_ext4(device: &str) -> bool {
     magic == [0x53, 0xEF]
 }
 
+// ── LUKS2 encryption helpers ──────────────────────────────────────────────────
+
+/// Check if `device` has a LUKS2 header (by running `cryptsetup isLuks`).
+pub fn is_luks2(device: &str) -> bool {
+    match std::process::Command::new("cryptsetup")
+        .args(["isLuks", "--verbose", device])
+        .status()
+    {
+        Ok(s) => s.success(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            warn!(target: "mounts", "cryptsetup not found — cannot check LUKS2 header");
+            false
+        }
+        Err(e) => {
+            warn!(target: "mounts", device = %device, error = %e, "cryptsetup isLuks error");
+            false
+        }
+    }
+}
+
+/// Format `device` as LUKS2 + ext4.
+///
+/// `key_file` must be a path to a file containing the raw encryption key.
+/// Returns `true` on success.
+pub fn format_luks2_state(device: &str, key_file: &str) -> bool {
+    // luksFormat
+    let fmt = std::process::Command::new("cryptsetup")
+        .args([
+            "luksFormat",
+            "--type", "luks2",
+            "--batch-mode",
+            "--key-file", key_file,
+            device,
+        ])
+        .output();
+    match fmt {
+        Ok(out) if out.status.success() => {
+            info!(target: "mounts", device = %device, "LUKS2 header created");
+        }
+        Ok(out) => {
+            warn!(
+                target: "mounts",
+                device = %device,
+                "cryptsetup luksFormat failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+            return false;
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            warn!(target: "mounts", "cryptsetup not found — cannot create LUKS2 volume");
+            return false;
+        }
+        Err(e) => {
+            warn!(target: "mounts", error = %e, "luksFormat command error");
+            return false;
+        }
+    }
+
+    // luksOpen → /dev/mapper/ironkata-state
+    let open = std::process::Command::new("cryptsetup")
+        .args([
+            "luksOpen",
+            "--key-file", key_file,
+            device,
+            "ironkata-state",
+        ])
+        .status();
+    match open {
+        Ok(s) if s.success() => info!(target: "mounts", "LUKS2 device opened as ironkata-state"),
+        Ok(s) => {
+            warn!(target: "mounts", code = %s, "cryptsetup luksOpen failed after format");
+            return false;
+        }
+        Err(e) => {
+            warn!(target: "mounts", error = %e, "luksOpen command error");
+            return false;
+        }
+    }
+
+    // mkfs.ext4 on the mapper device.
+    let formatted = format_ext4("/dev/mapper/ironkata-state");
+    if !formatted {
+        warn!(target: "mounts", "ext4 format on LUKS2 mapper failed");
+        let _ = std::process::Command::new("cryptsetup")
+            .args(["luksClose", "ironkata-state"])
+            .status();
+        return false;
+    }
+
+    // Close — caller will re-open before mounting.
+    let _ = std::process::Command::new("cryptsetup")
+        .args(["luksClose", "ironkata-state"])
+        .status();
+
+    true
+}
+
+/// Open an existing LUKS2 device and map to `/dev/mapper/ironkata-state`.
+///
+/// Returns the mapper device path (`/dev/mapper/ironkata-state`) on success.
+pub fn open_luks_state(device: &str, key_file: &str) -> Option<String> {
+    let mapper = "/dev/mapper/ironkata-state";
+
+    // Already open?
+    if Path::new(mapper).exists() {
+        info!(target: "mounts", mapper = %mapper, "LUKS2 device already open");
+        return Some(mapper.to_string());
+    }
+
+    let status = std::process::Command::new("cryptsetup")
+        .args([
+            "luksOpen",
+            "--key-file", key_file,
+            device,
+            "ironkata-state",
+        ])
+        .status();
+
+    match status {
+        Ok(s) if s.success() => {
+            info!(target: "mounts", device = %device, mapper = %mapper, "LUKS2 device opened");
+            Some(mapper.to_string())
+        }
+        Ok(s) => {
+            warn!(target: "mounts", device = %device, code = %s, "cryptsetup luksOpen failed");
+            None
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            warn!(target: "mounts", "cryptsetup not found — cannot open LUKS2 device");
+            None
+        }
+        Err(e) => {
+            warn!(target: "mounts", error = %e, "luksOpen command error");
+            None
+        }
+    }
+}
+
 /// Format `device` as ext4 with label IRONKATA_STATE.
 ///
 /// Tries `mkfs.ext4` then `mke2fs`. Returns true on success.
@@ -489,10 +627,14 @@ fn format_ext4(device: &str) -> bool {
 
 /// Mount the STATE partition at `/var/lib/ironkata`.
 ///
+/// If encryption is enabled (`ironkata.state.encrypt=0` absent from cmdline),
+/// attempts to open the LUKS2 container (or create one on blank devices).
+/// Falls back to plain ext4 if the device is already formatted without LUKS.
+///
 /// Returns `true` if the partition was successfully mounted, `false` if no
 /// device was found or mounting failed (boot continues in ephemeral mode).
 pub fn mount_state() -> bool {
-    let Some(device) = detect_state_device() else {
+    let Some(raw_device) = detect_state_device() else {
         warn!(
             target: "mounts",
             "no STATE partition found — /var/lib/ironkata is ephemeral \
@@ -511,27 +653,88 @@ pub fn mount_state() -> bool {
         return false;
     }
 
-    // Format if the device is blank.
-    if !is_ext4(&device) {
-        warn!(target: "mounts", device = %device, "STATE device is not ext4, attempting format");
-        if !format_ext4(&device) {
-            warn!(target: "mounts", "STATE partition unusable — continuing in ephemeral mode");
-            return false;
+    // ── LUKS2 encryption path ─────────────────────────────────────────────────
+    let mount_device: String = if crate::key_manager::is_encryption_enabled() {
+        let key = crate::key_manager::load_or_generate_key();
+        crate::key_manager::write_key_to_tmpfs(&key);
+        let key_file = "/run/ironkata/state.key";
+
+        if is_luks2(&raw_device) {
+            // Existing LUKS2 volume — just open it.
+            match open_luks_state(&raw_device, key_file) {
+                Some(mapper) => mapper,
+                None => {
+                    warn!(
+                        target: "mounts",
+                        device = %raw_device,
+                        "failed to open LUKS2 device — \
+                         check that the correct key is supplied via ironkata.state.key="
+                    );
+                    return false;
+                }
+            }
+        } else if !is_ext4(&raw_device) {
+            // Blank device — format as LUKS2 + ext4.
+            warn!(
+                target: "mounts",
+                device = %raw_device,
+                "blank device: creating LUKS2 encrypted STATE partition"
+            );
+            if !format_luks2_state(&raw_device, key_file) {
+                warn!(target: "mounts", "LUKS2 format failed — continuing in ephemeral mode");
+                return false;
+            }
+            match open_luks_state(&raw_device, key_file) {
+                Some(mapper) => mapper,
+                None => {
+                    warn!(target: "mounts", "failed to open LUKS2 device after format");
+                    return false;
+                }
+            }
+        } else {
+            // Device already has a plain ext4 filesystem — migration path.
+            // Mount as-is and warn the operator.
+            warn!(
+                target: "mounts",
+                device = %raw_device,
+                "STATE device has unencrypted ext4 — mounting as plain ext4 \
+                 (migration: backup, wipe, and let IronKata re-format as LUKS2)"
+            );
+            raw_device.clone()
         }
-    }
+    } else {
+        // Encryption disabled via cmdline.
+        info!(target: "mounts", "STATE encryption disabled (ironkata.state.encrypt=0)");
+
+        // Format plain ext4 if blank.
+        if !is_ext4(&raw_device) {
+            warn!(target: "mounts", device = %raw_device, "STATE device is not ext4, attempting format");
+            if !format_ext4(&raw_device) {
+                warn!(target: "mounts", "STATE partition unusable — continuing in ephemeral mode");
+                return false;
+            }
+        }
+        raw_device.clone()
+    };
 
     match mount(
-        Some(device.as_str()),
+        Some(mount_device.as_str()),
         STATE_MOUNT,
         Some("ext4"),
         MsFlags::MS_RELATIME,
         None::<&str>,
     ) {
         Ok(()) => {
-            info!(target: "mounts", device = %device, mount = STATE_MOUNT, "STATE partition mounted");
+            info!(
+                target: "mounts",
+                device = %mount_device,
+                raw = %raw_device,
+                mount = STATE_MOUNT,
+                "STATE partition mounted"
+            );
         }
         Err(e) => {
-            warn!(target: "mounts", device = %device, error = %e, "STATE mount failed — continuing in ephemeral mode");
+            warn!(target: "mounts", device = %mount_device, error = %e, "STATE mount failed — continuing in ephemeral mode");
             return false;
         }
     }

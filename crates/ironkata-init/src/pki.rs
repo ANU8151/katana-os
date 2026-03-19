@@ -64,10 +64,22 @@ pub fn bootstrap() -> Result<bool, PkiError> {
         info!(target: "pki", pki_dir = PKI_DIR, "PKI bootstrap complete");
     } else {
         // CA stays — only regenerate leaf certs so the SAN reflects the current IP.
+        // Also check if existing certs are expiring within 30 days.
+        let server_cert_pem =
+            fs::read_to_string(pki_dir.join("server.crt")).unwrap_or_default();
+        let days_left = ironkata_crypto::pki::cert_expiry_days(&server_cert_pem).unwrap_or(0);
+        if days_left < 30 {
+            info!(
+                target: "pki",
+                days_left,
+                "leaf cert expires soon — refreshing"
+            );
+        }
         info!(
             target: "pki",
             hostname = %hostname,
             ip_count = node_ips.len(),
+            days_left,
             "refreshing leaf certs with current node IPs"
         );
         let ca_cert_pem = fs::read_to_string(pki_dir.join("ca.crt")).map_err(|e| PkiError::Write {

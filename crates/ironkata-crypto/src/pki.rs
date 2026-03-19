@@ -218,6 +218,17 @@ pub fn issue_client_cert(
     Ok((cert.pem(), key.serialize_pem()))
 }
 
+/// Return the number of days until the certificate expires.
+///
+/// Parses the `not_after` field from the PEM-encoded certificate using `rcgen`.
+/// Returns `None` if the PEM cannot be parsed (e.g. empty or corrupt file).
+pub fn cert_expiry_days(cert_pem: &str) -> Option<i64> {
+    let params = rcgen::CertificateParams::from_ca_cert_pem(cert_pem).ok()?;
+    let now = time::OffsetDateTime::now_utc();
+    let expires = params.not_after;
+    Some((expires - now).whole_days())
+}
+
 // ── Internal helpers ──────────────────────────────────────────────────────────
 
 /// Generate a server cert signed by `ca_cert`/`ca_key`.
@@ -235,7 +246,7 @@ fn signed_server_cert(
     params.distinguished_name.push(DnType::CommonName, cn);
     params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
     params.not_before = now;
-    params.not_after = now + Duration::days(365);
+    params.not_after = now + Duration::days(90);
 
     for name in dns_names {
         if let Ok(ia5) = rcgen::Ia5String::try_from(*name) {
