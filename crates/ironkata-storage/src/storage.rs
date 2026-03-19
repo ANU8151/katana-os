@@ -444,6 +444,16 @@ impl StorageManager {
         Ok(snapshot_id)
     }
 
+    /// List snapshots for a tenant.
+    pub async fn list_snapshots(&self, tenant_id: &str) -> Vec<crate::volume::SnapshotRecord> {
+        let store = self.store.read().await;
+        store
+            .list_snapshots_for_tenant(tenant_id)
+            .into_iter()
+            .cloned()
+            .collect()
+    }
+
     /// Restore a snapshot — merges it back into the origin volume.
     pub async fn restore_snapshot(
         &self,

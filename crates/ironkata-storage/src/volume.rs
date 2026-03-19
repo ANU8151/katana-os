@@ -206,6 +206,20 @@ impl VolumeStore {
             })
     }
 
+    /// List all snapshots, optionally filtered by tenant volumes.
+    pub fn list_snapshots_for_tenant(&self, tenant_id: &str) -> Vec<&SnapshotRecord> {
+        let tenant_volume_ids: std::collections::HashSet<&str> = self
+            .volumes
+            .values()
+            .filter(|v| v.tenant_id == tenant_id)
+            .map(|v| v.id.as_str())
+            .collect();
+        self.snapshots
+            .values()
+            .filter(|s| tenant_volume_ids.contains(s.volume_id.as_str()))
+            .collect()
+    }
+
     /// Remove a snapshot record.
     pub fn remove_snapshot(&mut self, snapshot_id: &str) -> Result<SnapshotRecord> {
         self.snapshots

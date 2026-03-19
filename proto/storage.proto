@@ -9,6 +9,7 @@ service StorageService {
     rpc DetachVolume (DetachVolumeRequest) returns (DetachVolumeResponse);
     rpc ListVolumes (ListVolumesRequest) returns (ListVolumesResponse);
     rpc CreateSnapshot (CreateSnapshotRequest) returns (CreateSnapshotResponse);
+    rpc ListSnapshots (ListSnapshotsRequest) returns (ListSnapshotsResponse);
     rpc RestoreSnapshot (RestoreSnapshotRequest) returns (RestoreSnapshotResponse);
     rpc GetVolumeStats (VolumeStatsRequest) returns (VolumeStatsResponse);
     rpc AttachNas (AttachNasRequest) returns (AttachNasResponse);
@@ -103,6 +104,21 @@ message CreateSnapshotRequest {
 
 message CreateSnapshotResponse {
     string snapshot_id = 1;
+}
+
+message ListSnapshotsRequest {
+    string tenant_id = 1;
+}
+
+message SnapshotInfo {
+    string snapshot_id = 1;
+    string volume_id = 2;
+    string name = 3;
+    string created_at = 4;
+}
+
+message ListSnapshotsResponse {
+    repeated SnapshotInfo snapshots = 1;
 }
 
 message RestoreSnapshotRequest {

@@ -135,6 +135,24 @@ impl StorageService for StorageServiceImpl {
         Ok(Response::new(CreateSnapshotResponse { snapshot_id }))
     }
 
+    async fn list_snapshots(
+        &self,
+        req: Request<ListSnapshotsRequest>,
+    ) -> Result<Response<ListSnapshotsResponse>, Status> {
+        let r = req.into_inner();
+        let records = self.manager.list_snapshots(&r.tenant_id).await;
+        let snapshots = records
+            .into_iter()
+            .map(|s| SnapshotInfo {
+                snapshot_id: s.id,
+                volume_id: s.volume_id,
+                name: s.name,
+                created_at: s.created_at.to_rfc3339(),
+            })
+            .collect();
+        Ok(Response::new(ListSnapshotsResponse { snapshots }))
+    }
+
     async fn restore_snapshot(
         &self,
         req: Request<RestoreSnapshotRequest>,

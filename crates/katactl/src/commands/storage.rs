@@ -248,6 +248,33 @@ impl Printable for VolumeList {
 }
 
 #[derive(Debug, Serialize)]
+pub struct SnapshotListEntry {
+    pub snapshot_id: String,
+    pub volume_id: String,
+    pub name: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SnapshotList(pub Vec<SnapshotListEntry>);
+
+impl Printable for SnapshotList {
+    fn print_table(&self) {
+        let mut table =
+            output::styled_table(&["SNAPSHOT ID", "VOLUME ID", "NAME", "CREATED AT"]);
+        for s in &self.0 {
+            table.add_row(vec![
+                comfy_table::Cell::new(&s.snapshot_id),
+                comfy_table::Cell::new(&s.volume_id),
+                comfy_table::Cell::new(&s.name),
+                comfy_table::Cell::new(&s.created_at),
+            ]);
+        }
+        println!("{table}");
+    }
+}
+
+#[derive(Debug, Serialize)]
 pub struct NasListEntry {
     pub name: String,
     pub tenant: String,
@@ -308,7 +335,7 @@ impl Printable for SecretList {
 pub async fn handle(cmd: StorageCmd, client: &mut IkataClient, fmt: OutputFormat) -> Result<()> {
     match cmd {
         StorageCmd::Volume(vol_cmd) => handle_volume(vol_cmd, client, fmt).await,
-        StorageCmd::Snapshot(snap_cmd) => handle_snapshot(snap_cmd, client).await,
+        StorageCmd::Snapshot(snap_cmd) => handle_snapshot(snap_cmd, client, fmt).await,
         StorageCmd::Nas(nas_cmd) => handle_nas(nas_cmd, client, fmt).await,
         StorageCmd::Secret(sec_cmd) => handle_secret(sec_cmd, client, fmt).await,
     }
@@ -424,7 +451,7 @@ async fn handle_volume(cmd: VolumeCmd, client: &mut IkataClient, fmt: OutputForm
     Ok(())
 }
 
-async fn handle_snapshot(cmd: SnapshotCmd, client: &mut IkataClient) -> Result<()> {
+async fn handle_snapshot(cmd: SnapshotCmd, client: &mut IkataClient, fmt: OutputFormat) -> Result<()> {
     match cmd {
         SnapshotCmd::Create {
             vol,
@@ -444,8 +471,27 @@ async fn handle_snapshot(cmd: SnapshotCmd, client: &mut IkataClient) -> Result<(
             println!("Snapshot created (id: {})", resp.snapshot_id);
         }
 
-        SnapshotCmd::List { tenant: _ } => {
-            println!("Snapshot listing not yet available in this API version.");
+        SnapshotCmd::List { tenant } => {
+            let resp = client
+                .storage
+                .list_snapshots(ironkata_proto::storage::ListSnapshotsRequest {
+                    tenant_id: tenant.unwrap_or_default(),
+                })
+                .await
+                .map_err(IkataError::from)?
+                .into_inner();
+
+            let entries: Vec<SnapshotListEntry> = resp
+                .snapshots
+                .into_iter()
+                .map(|s| SnapshotListEntry {
+                    snapshot_id: s.snapshot_id,
+                    volume_id: s.volume_id,
+                    name: s.name,
+                    created_at: s.created_at,
+                })
+                .collect();
+            output::print(&SnapshotList(entries), fmt);
         }
 
         SnapshotCmd::Restore {
