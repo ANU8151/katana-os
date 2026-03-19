@@ -53,6 +53,14 @@ UKI_OUT="${OUTPUT_DIR}/ironkata.efi"
 GIT_SHA="$(cd "${WORKSPACE_ROOT}" && git rev-parse --short HEAD 2>/dev/null || echo "dev")"
 VERSION="$(grep '^version' "${WORKSPACE_ROOT}/Cargo.toml" | head -1 | sed 's/.*"\(.*\)".*/\1/' 2>/dev/null || echo "0.1.0")"
 
+# Kata runtime log level: debug for dev-iso, warn for production.
+KATA_LOG_LEVEL="warn"
+KATA_ENABLE_DEBUG="false"
+if [ "${IK_DEV_ISO}" = "1" ]; then
+    KATA_LOG_LEVEL="debug"
+    KATA_ENABLE_DEBUG="true"
+fi
+
 echo "==> Building IronKata ISO (Talos-style squashfs+mini-initrd)..."
 echo "    Version : ${VERSION} (${GIT_SHA})"
 
@@ -252,6 +260,24 @@ for ext_bin in containerd virtiofsd; do
     fi
 done
 
+# Copy all glibc/shared-library dependencies of containerd into the rootfs.
+# Without these, containerd will SIGILL/SIGSEGV immediately on exec.
+if [ -f "${ROOTFS_DIR}/usr/local/bin/containerd" ]; then
+    echo "  Resolving containerd shared library dependencies..."
+    ldd "${ROOTFS_DIR}/usr/local/bin/containerd" 2>/dev/null \
+        | grep -oE '/[^ ]+\.so[^ ]*' \
+        | while read -r lib; do
+        [ -f "${lib}" ] || continue
+        libname="$(basename "${lib}")"
+        dest="${ROOTFS_DIR}/lib/x86_64-linux-gnu/${libname}"
+        if [ ! -f "${dest}" ]; then
+            cp "${lib}" "${dest}"
+            echo "    dep: ${libname}"
+        fi
+    done
+fi
+# virtiofsd is a static Rust binary — no shared lib deps needed.
+
 # runtime-rs shim — extract from kata-static.tar.zst (static-pie, no glibc needed).
 KATA_TAR="${BUILD_DIR}/external/kata-static.tar.zst"
 if [ -f "${KATA_TAR}" ]; then
@@ -285,7 +311,7 @@ if [ -f "${BUILD_DIR}/external/kata-initrd.img" ]; then
 fi
 
 # Kata runtime-rs configuration.
-cat > "${ROOTFS_DIR}/etc/kata-containers/runtime-rs/configuration.toml" << 'KATAEOF'
+cat > "${ROOTFS_DIR}/etc/kata-containers/runtime-rs/configuration.toml" << KATAEOF
 [hypervisor.dragonball]
 path = ""
 ctlpath = ""
@@ -304,8 +330,8 @@ default_bridges = 0
 default_memory = 512
 default_maxmemory = 0
 block_device_driver = "virtio-blk-pci"
-enable_debug = true
-log_level = "debug"
+enable_debug = ${KATA_ENABLE_DEBUG}
+log_level = "${KATA_LOG_LEVEL}"
 disable_nesting_checks = true
 disable_vhost_net = false
 guest_hook_path = ""
@@ -324,21 +350,22 @@ guest_swap_path = "/run/kata-containers/swap"
 
 [agent.kata]
 container_pipe_size = 1
-enable_debug = true
-log_level = "debug"
+enable_debug = ${KATA_ENABLE_DEBUG}
+log_level = "${KATA_LOG_LEVEL}"
 dial_timeout_ms = 1000
 reconnect_timeout_ms = 1200000
 create_container_timeout = 1800
 
 [runtime]
-enable_debug = true
-log_level = "debug"
+enable_debug = ${KATA_ENABLE_DEBUG}
+log_level = "${KATA_LOG_LEVEL}"
 internetworking_model = "none"
 name = "virt_container"
 hypervisor_name = "dragonball"
 agent_name = "kata"
 disable_guest_seccomp = true
 sandbox_cgroup_only = true
+use_passfd_io = true
 experimental = []
 KATAEOF
 
@@ -416,6 +443,47 @@ cat > "${ROOTFS_DIR}/etc/hosts" << 'HOSTSEOF'
 ::1       localhost
 HOSTSEOF
 
+# /etc/os-release — standard OS identification (read by containerd, systemd, etc.)
+cat > "${ROOTFS_DIR}/etc/os-release" << OSEOF
+NAME="IronKata OS"
+VERSION="${VERSION}"
+ID=ironkata
+VERSION_ID="${VERSION}"
+PRETTY_NAME="IronKata OS ${VERSION} (${GIT_SHA})"
+BUILD_ID="${GIT_SHA}"
+VARIANT_ID=production
+HOME_URL="https://github.com/ironkata/ironkata"
+OSEOF
+echo "  /etc/os-release: IronKata OS ${VERSION} (${GIT_SHA})"
+
+# /etc/passwd and /etc/group — required by containerd and glibc name resolution.
+cat > "${ROOTFS_DIR}/etc/passwd" << 'PWEOF'
+root:x:0:0:root:/root:/bin/sh
+nobody:x:65534:65534:nobody:/:/sbin/nologin
+PWEOF
+
+cat > "${ROOTFS_DIR}/etc/group" << 'GRPEOF'
+root:x:0:root
+nobody:x:65534:
+GRPEOF
+
+cat > "${ROOTFS_DIR}/etc/nsswitch.conf" << 'NSSEOF'
+passwd:   files
+group:    files
+shadow:   files
+hosts:    files dns
+networks: files
+NSSEOF
+echo "  /etc/passwd, /etc/group, /etc/nsswitch.conf: ok"
+
+# Timezone — UTC for all production nodes.
+echo "UTC" > "${ROOTFS_DIR}/etc/timezone"
+if [ -f "/usr/share/zoneinfo/UTC" ]; then
+    mkdir -p "${ROOTFS_DIR}/usr/share/zoneinfo"
+    cp "/usr/share/zoneinfo/UTC" "${ROOTFS_DIR}/usr/share/zoneinfo/UTC"
+    ln -sf "/usr/share/zoneinfo/UTC" "${ROOTFS_DIR}/etc/localtime"
+fi
+
 # Default API config.
 cat > "${ROOTFS_DIR}/etc/ironkata/api.yaml" << 'APIEOF'
 bind_addr: "[::]:50051"
@@ -453,6 +521,27 @@ vsock_cid_base: 100
 boot_timeout_ms: 60000
 agent_sock_timeout_ms: 60000
 RTEOF
+
+# Base nftables firewall rules — loaded by ironkata-gateway/firewall controller.
+mkdir -p "${ROOTFS_DIR}/etc/nftables"
+cat > "${ROOTFS_DIR}/etc/nftables/base.nft" << 'NFTEOF'
+#!/usr/sbin/nft -f
+# IronKata base firewall ruleset
+table inet ironkata {
+    chain input {
+        type filter hook input priority 0; policy accept;
+        ct state { established, related } accept
+        iifname "lo" accept
+    }
+    chain forward {
+        type filter hook forward priority 0; policy drop;
+    }
+    chain output {
+        type filter hook output priority 0; policy accept;
+    }
+}
+NFTEOF
+echo "  /etc/nftables/base.nft: default ruleset"
 
 # Kernel modules — bundle into rootfs /lib/modules/<kver>/.
 # The mini-initrd loads loop+squashfs itself; everything else (vxlan, kvm, …)
@@ -526,7 +615,7 @@ fi
 # Bundles binaries required for storage operations (dm-crypt, snapshots, NAS)
 # plus all shared libraries they depend on.  Skips gracefully if not found.
 
-# Helper: copy ELF binary to $2 (default /usr/sbin) + all shared libraries.
+# Helper: copy ELF binary to /usr/sbin + all shared libraries.
 copy_elf() {
     local src="$1" dst_sbin="${ROOTFS_DIR}/usr/sbin"
     local lib_dir="${ROOTFS_DIR}/lib/x86_64-linux-gnu"
@@ -540,7 +629,7 @@ copy_elf() {
     echo "  bundled: $(basename "${src}")"
 }
 
-mkdir -p "${ROOTFS_DIR}/usr/sbin"
+mkdir -p "${ROOTFS_DIR}/usr/sbin" "${ROOTFS_DIR}/usr/bin"
 
 # cryptsetup — LUKS2 encrypted volume management.
 # Prefer pre-extracted binary from build cache; fall back to apt-get download.
@@ -610,6 +699,65 @@ for ubin in losetup blockdev; do
         || true
 done
 
+# nftables — kernel firewall management for production deployments.
+for nft_candidate in /usr/sbin/nft /sbin/nft /usr/bin/nft; do
+    if [ -f "${nft_candidate}" ]; then
+        copy_elf "${nft_candidate}"
+        break
+    fi
+done
+
+# grub-editenv — needed by ironkata-bootloader for A/B slot management at runtime.
+# Without this binary in the rootfs, set_next_slot() and commit_slot() silently fail.
+GRUB_EDITENV_BIN=""
+for candidate in \
+    "${BUILD_DIR}/external/grub-editenv" \
+    "$(command -v grub-editenv 2>/dev/null || true)"; do
+    [ -n "${candidate}" ] && [ -x "${candidate}" ] && GRUB_EDITENV_BIN="${candidate}" && break
+done
+if [ -z "${GRUB_EDITENV_BIN}" ]; then
+    GRUB_COMMON_DEB="$(ls "${BUILD_DIR}"/grub-common_*.deb 2>/dev/null | head -1 || true)"
+    if [ -z "${GRUB_COMMON_DEB}" ]; then
+        echo "  Downloading grub-common for grub-editenv..."
+        ( cd "${BUILD_DIR}" && apt-get download grub-common 2>/dev/null ) || true
+        GRUB_COMMON_DEB="$(ls "${BUILD_DIR}"/grub-common_*.deb 2>/dev/null | head -1 || true)"
+    fi
+    if [ -n "${GRUB_COMMON_DEB}" ]; then
+        GRUB_COMMON_EXTRACT="${BUILD_DIR}/grub-common-extract"
+        rm -rf "${GRUB_COMMON_EXTRACT}"
+        mkdir -p "${GRUB_COMMON_EXTRACT}"
+        dpkg-deb -x "${GRUB_COMMON_DEB}" "${GRUB_COMMON_EXTRACT}" 2>/dev/null || true
+        GRUB_EDITENV_BIN="${GRUB_COMMON_EXTRACT}/usr/bin/grub-editenv"
+        [ -f "${GRUB_EDITENV_BIN}" ] && cp "${GRUB_EDITENV_BIN}" "${BUILD_DIR}/external/grub-editenv" 2>/dev/null || true
+    fi
+fi
+if [ -n "${GRUB_EDITENV_BIN}" ] && [ -f "${GRUB_EDITENV_BIN}" ]; then
+    cp "${GRUB_EDITENV_BIN}" "${ROOTFS_DIR}/usr/bin/grub-editenv"
+    chmod 0755 "${ROOTFS_DIR}/usr/bin/grub-editenv"
+    ldd "${GRUB_EDITENV_BIN}" 2>/dev/null | grep -oE '/[^ ]+\.so[^ ]*' | while read -r lib; do
+        [ -f "${lib}" ] || continue
+        dest="${ROOTFS_DIR}/lib/x86_64-linux-gnu/$(basename "${lib}")"
+        [ -f "${dest}" ] || cp "${lib}" "${dest}"
+    done
+    echo "  bundled: grub-editenv (A/B slot management)"
+else
+    echo "  WARN: grub-editenv not found — A/B slot management will fail at runtime" >&2
+    echo "        (install: apt install grub-common)" >&2
+fi
+
+# Copy all glibc/shared-library dependencies of containerd into the rootfs.
+if [ -f "${ROOTFS_DIR}/usr/local/bin/containerd" ]; then
+    echo "  Resolving containerd shared library dependencies..."
+    ldd "${ROOTFS_DIR}/usr/local/bin/containerd" 2>/dev/null \
+        | grep -oE '/[^ ]+\.so[^ ]*' \
+        | while read -r lib; do
+        [ -f "${lib}" ] || continue
+        libname="$(basename "${lib}")"
+        dest="${ROOTFS_DIR}/lib/x86_64-linux-gnu/${libname}"
+        [ -f "${dest}" ] || { cp "${lib}" "${dest}"; echo "    dep: ${libname}"; }
+    done
+fi
+
 # dm-crypt, dm-snapshot, dm-bufio kernel modules (required for LUKS + COW snapshots).
 for dm_mod in dm-crypt dm-snapshot dm-bufio; do
     dep_paths="$(${MODPROBE_CMD} --show-depends "${dm_mod}" 2>/dev/null | grep "^insmod" | awk '{print $2}')" || true
@@ -637,20 +785,17 @@ for dm_mod in dm-crypt dm-snapshot dm-bufio; do
 done
 
 # Generate modules.dep + modules.alias for the rootfs module subset.
-# Required for kernel hotplug (call_usermodehelper → modprobe <alias>) to
-# resolve PCI MODALIAS strings to the correct .ko (e.g. e1000e, r8169).
 depmod -b "${ROOTFS_DIR}" "${HOST_KVER}" 2>/dev/null \
-    && echo "  depmod: module database built for rootfs ($(ls ${KMOD_DIR}/**/*.ko 2>/dev/null | wc -l) modules)" \
+    && echo "  depmod: module database built for rootfs" \
     || echo "  WARN: depmod failed — NIC auto-load may not work on real hardware" >&2
 
 # /sbin/modprobe — kernel calls this path (call_usermodehelper) for hotplug.
-# busybox is in /bin; add /sbin symlink so the kernel can find modprobe.
 mkdir -p "${ROOTFS_DIR}/sbin"
 ln -sf /bin/modprobe "${ROOTFS_DIR}/sbin/modprobe" 2>/dev/null || true
 
 # Strip ELF binaries in rootfs (service binaries + production tools).
 echo "==> Stripping rootfs binaries..."
-for f in "${ROOTFS_DIR}/usr/local/bin"/* "${ROOTFS_DIR}/usr/sbin"/*; do
+for f in "${ROOTFS_DIR}/usr/local/bin"/* "${ROOTFS_DIR}/usr/sbin"/* "${ROOTFS_DIR}/usr/bin"/*; do
     if [ -s "${f}" ] && file "${f}" 2>/dev/null | grep -q "ELF"; then
         llvm-strip --strip-all "${f}" 2>/dev/null \
             || strip "${f}" 2>/dev/null \
