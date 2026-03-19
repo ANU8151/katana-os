@@ -569,7 +569,7 @@ fi
 #   plus virtio for QEMU/KVM guests.
 # Storage: ahci (SATA), nvme, virtio-blk/scsi, sd_mod (SCSI disk).
 # USB: xhci for USB3 keyboards/storage at boot.
-KMODS="loop squashfs isofs overlay udp_tunnel ip6_udp_tunnel vxlan kvm kvm_intel kvm_amd irqbypass virtio virtio_pci virtio_ring virtio_net virtio_blk virtio_scsi e1000 e1000e igb igbvf ixgbe ixgbevf i40e r8169 tg3 bnxt_en bnx2 vmxnet3 vmw_pvscsi ena mlx4_core mlx4_en mlx5_core be2net ahci libahci nvme nvme_core nvme_pci sd_mod xhci_hcd xhci_pci efivarfs thermal fan button acpi_power_meter"
+KMODS="loop squashfs isofs overlay udp_tunnel ip6_udp_tunnel vxlan irqbypass kvm kvm_intel kvm_amd virtio virtio_pci virtio_ring virtio_net virtio_blk virtio_scsi e1000 e1000e igb igbvf ixgbe ixgbevf i40e r8169 tg3 bnxt_en bnx2 vmxnet3 vmw_pvscsi ena mlx4_core mlx4_en mlx5_core be2net ahci libahci nvme nvme_core nvme_pci sd_mod xhci_hcd xhci_pci efivarfs thermal fan button acpi_power_meter"
 
 # Build a set of modules that are compiled into the kernel (not loadable).
 # These show up in modules.builtin — skip them without a WARN.
@@ -1139,7 +1139,8 @@ if [ ! -f "/mnt/root/usr/local/bin/ironkata-init" ]; then
 fi
 
 # Load additional modules from the rootfs before switch_root.
-for mod in overlay udp_tunnel ip6_udp_tunnel vxlan kvm kvm_intel kvm_amd irqbypass; do
+# irqbypass must be loaded before kvm (kvm depends on it).
+for mod in overlay udp_tunnel ip6_udp_tunnel vxlan irqbypass kvm; do
     modpath="$(find /mnt/root/lib/modules/${KVER} -name "${mod}.ko" 2>/dev/null | head -1)"
     if [ -n "${modpath}" ]; then
         insmod "${modpath}" 2>/dev/null \
@@ -1147,6 +1148,16 @@ for mod in overlay udp_tunnel ip6_udp_tunnel vxlan kvm kvm_intel kvm_amd irqbypa
             || log "insmod ${mod}: already loaded or skipped"
     fi
 done
+# Load CPU-specific KVM module (Intel or AMD only — skip the wrong one silently).
+if grep -q "^flags.*\bvmx\b" /proc/cpuinfo 2>/dev/null; then
+    modpath="$(find /mnt/root/lib/modules/${KVER} -name "kvm_intel.ko" 2>/dev/null | head -1)"
+    [ -n "${modpath}" ] && insmod "${modpath}" 2>/dev/null && log "insmod kvm_intel: ok" || true
+elif grep -q "^flags.*\bsvm\b" /proc/cpuinfo 2>/dev/null; then
+    modpath="$(find /mnt/root/lib/modules/${KVER} -name "kvm_amd.ko" 2>/dev/null | head -1)"
+    [ -n "${modpath}" ] && insmod "${modpath}" 2>/dev/null && log "insmod kvm_amd: ok" || true
+else
+    log "WARN: no VMX/SVM in CPU flags — KVM unavailable, using TCG"
+fi
 
 # KVM device node fallback.
 if [ ! -c /dev/kvm ]; then
@@ -1220,7 +1231,7 @@ VERITY_PARAM=""
 if [ -n "${VERITY_ROOT_HASH}" ]; then
     VERITY_PARAM=" ironkata.verity_root=${VERITY_ROOT_HASH}"
 fi
-BASE_OPTS="console=ttyS0,115200 console=tty0 ironkata.squashfs=/dev/sr0${VERITY_PARAM} IRONKATA_CGROUP_DIR=/sys/fs/cgroup/ironkata panic=10 loglevel=7"
+BASE_OPTS="console=tty0 console=ttyS0,115200 ironkata.squashfs=/dev/sr0${VERITY_PARAM} IRONKATA_CGROUP_DIR=/sys/fs/cgroup/ironkata panic=10 loglevel=7"
 
 # Locate systemd-boot EFI binary.
 SDBOOT_EFI=""
@@ -1297,7 +1308,7 @@ if [ -f "${SQUASHFS}.verity" ]; then
 fi
 
 # GRUB config — used for the BIOS El Torito path and grub-mkrescue fallback.
-BASE_CMDLINE="console=ttyS0,115200 console=tty0 ironkata.squashfs=/dev/sr0"
+BASE_CMDLINE="console=tty0 console=ttyS0,115200 ironkata.squashfs=/dev/sr0"
 if [ -n "${VERITY_ROOT_HASH}" ]; then
     BASE_CMDLINE="${BASE_CMDLINE} ironkata.verity_root=${VERITY_ROOT_HASH}"
 fi
