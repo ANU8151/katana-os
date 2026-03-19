@@ -85,6 +85,14 @@ const MOUNTS: &[MountSpec] = &[
         optional: false,
     },
     MountSpec {
+        source: "bpffs",
+        target: "/sys/fs/bpf",
+        fstype: "bpf",
+        flags: MsFlags::empty(),
+        data: None,
+        optional: true,
+    },
+    MountSpec {
         source: "debugfs",
         target: "/sys/kernel/debug",
         fstype: "debugfs",

@@ -106,7 +106,10 @@ impl GatewayService for GatewayServiceImpl {
         &self,
         _req: Request<GatewayStatusRequest>,
     ) -> Result<Response<GatewayStatusResponse>, Status> {
-        let ebpf_loaded = self.rule_engine.has_maps();
+        // has_maps() is true only if ironkata-api loaded eBPF itself.
+        // Also check the pinned map that ironkata-gateway creates on successful attach.
+        let ebpf_loaded = self.rule_engine.has_maps()
+            || std::path::Path::new("/sys/fs/bpf/ironkata/tenant_vni_map").exists();
         let active_rules = self.rule_engine.rule_count().await as u32;
         let uptime = self.started_at.elapsed().as_secs();
 
