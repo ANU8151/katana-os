@@ -168,24 +168,12 @@ async fn main() -> anyhow::Result<()> {
         }
     }
 
-    // ── 5b. Bootstrap PKI (first boot only) ─────────────────────────────────
-    // Skip PKI bootstrap when `ironkata.dev=1` is present in the kernel cmdline.
-    // This allows the API to start in plaintext dev mode for testing.
+    // ── 5b. Read kernel cmdline flags ─────────────────────────────────────────
     let cmdline = std::fs::read_to_string("/proc/cmdline").unwrap_or_default();
     let dev_mode = cmdline.split_whitespace().any(|t| t == "ironkata.dev=1");
     let maintenance_mode = cmdline.split_whitespace().any(|t| t == "ironkata.maintenance=1");
 
     seq.transition(sequencer::Phase::Bootstrap);
-
-    if dev_mode {
-        warn!("ironkata.dev=1 — skipping PKI bootstrap, services will run WITHOUT mTLS");
-    } else {
-        match pki::bootstrap() {
-            Ok(true) => info!("PKI bootstrapped — mTLS enabled for all services"),
-            Ok(false) => info!("PKI already present — mTLS active"),
-            Err(e) => warn!(error = %e, "PKI bootstrap failed — services will run in dev mode"),
-        }
-    }
 
     // ── 5c. Load PCI hardware modules (NIC, storage) ─────────────────────────
     // Scan /sys/bus/pci/devices/*/modalias and call modprobe for each alias.
@@ -209,8 +197,9 @@ async fn main() -> anyhow::Result<()> {
     }
 
     // ── 5d. Detect platform and configure network ─────────────────────────────
-    // Identifies the environment (QEMU, AWS, Azure, bare-metal) from DMI sysfs,
-    // then runs the platform-appropriate network configuration (DHCP for all).
+    // IMPORTANT: DHCP runs BEFORE PKI bootstrap so that the server cert SAN
+    // includes the real node IP assigned by DHCP (e.g. 192.168.1.10). Without
+    // this, remote `katactl` clients fail TLS verification when connecting by IP.
     {
         let platform = ironkata_platform::detect();
         info!(platform = platform.name(), "platform detected");
@@ -226,6 +215,20 @@ async fn main() -> anyhow::Result<()> {
                 }
                 Err(e) => warn!(error = %e, "failed to serialize platform info"),
             }
+        }
+    }
+
+    // ── 5e. Bootstrap PKI (first boot only) ─────────────────────────────────
+    // Runs AFTER DHCP so the real node IP is included in the server cert SAN.
+    // Skip PKI bootstrap when `ironkata.dev=1` is present in the kernel cmdline.
+    // This allows the API to start in plaintext dev mode for testing.
+    if dev_mode {
+        warn!("ironkata.dev=1 — skipping PKI bootstrap, services will run WITHOUT mTLS");
+    } else {
+        match pki::bootstrap() {
+            Ok(true) => info!("PKI bootstrapped — mTLS enabled for all services"),
+            Ok(false) => info!("PKI already present — mTLS active"),
+            Err(e) => warn!(error = %e, "PKI bootstrap failed — services will run in dev mode"),
         }
     }
 

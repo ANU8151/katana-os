@@ -213,7 +213,8 @@ async fn main() -> anyhow::Result<()> {
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let mut shutdown_rx1 = shutdown_rx.clone();
-    let mut shutdown_rx2 = shutdown_rx;
+    let mut shutdown_rx2 = shutdown_rx.clone();
+    let shutdown_rx3 = shutdown_rx;
 
     // SIGTERM listener
     let shutdown_tx2 = shutdown_tx.clone();
@@ -341,6 +342,19 @@ async fn main() -> anyhow::Result<()> {
             })
     };
 
+    // ── CA bootstrap HTTP endpoint (:9090) ───────────────────────────────
+    // Serves GET /ca.crt over plain HTTP so a remote operator can run:
+    //   katactl machine bootstrap --node <IP>
+    // to fetch and pin the node CA without prior mTLS credentials.
+    // The CA cert is public — the mTLS key material is NOT served here.
+    {
+        let ca_path = data_root.join("pki/ca.crt");
+        let mut ca_shutdown = shutdown_rx3.clone();
+        tokio::spawn(async move {
+            serve_ca_bootstrap(ca_path, async move { let _ = ca_shutdown.changed().await; }).await;
+        });
+    }
+
     // Run both servers concurrently.
     tokio::try_join!(
         async {
@@ -357,6 +371,68 @@ async fn main() -> anyhow::Result<()> {
 
     info!("ironkata-api stopped");
     Ok(())
+}
+
+/// Serve the node CA certificate over plain HTTP on port 9090.
+///
+/// `GET /ca.crt` returns the PEM-encoded CA cert so a remote operator can
+/// bootstrap trust without prior credentials:
+///
+/// ```sh
+/// curl http://<node-ip>:9090/ca.crt > node-ca.crt
+/// katactl ctx add --node https://<node-ip>:50051 --ca node-ca.crt
+/// ```
+///
+/// Only the public CA cert is served. Private key material is never exposed.
+async fn serve_ca_bootstrap(
+    ca_path: std::path::PathBuf,
+    shutdown: impl std::future::Future<Output = ()> + Send + 'static,
+) {
+    use tokio::io::AsyncWriteExt;
+
+    let addr: std::net::SocketAddr = "[::]:9090".parse().unwrap();
+    let listener = match tokio::net::TcpListener::bind(addr).await {
+        Ok(l) => l,
+        Err(e) => {
+            tracing::warn!(error = %e, "CA bootstrap HTTP listener failed to bind :9090");
+            return;
+        }
+    };
+    tracing::info!("CA bootstrap endpoint: http://[::]:9090/ca.crt");
+
+    let shutdown = std::pin::pin!(shutdown);
+    tokio::pin!(shutdown);
+
+    loop {
+        tokio::select! {
+            accept = listener.accept() => {
+                match accept {
+                    Ok((mut stream, _)) => {
+                        let ca_path = ca_path.clone();
+                        tokio::spawn(async move {
+                            let ca_pem = match tokio::fs::read_to_string(&ca_path).await {
+                                Ok(s) => s,
+                                Err(_) => {
+                                    let _ = stream.write_all(
+                                        b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n",
+                                    ).await;
+                                    return;
+                                }
+                            };
+                            let response = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/x-pem-file\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                ca_pem.len(),
+                                ca_pem
+                            );
+                            let _ = stream.write_all(response.as_bytes()).await;
+                        });
+                    }
+                    Err(e) => tracing::warn!(error = %e, "CA bootstrap accept error"),
+                }
+            }
+            _ = &mut shutdown => break,
+        }
+    }
 }
 
 /// Load TLS certificates and build ServerTlsConfig.

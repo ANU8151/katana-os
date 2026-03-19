@@ -21,8 +21,10 @@ pub struct NodePki {
 /// gateway cert — all ECDSA P-256.
 ///
 /// `hostname` is included as a SAN in the server cert so that clients can
-/// connect by node name as well as `localhost`.
-pub fn generate_node_pki(hostname: &str) -> anyhow::Result<NodePki> {
+/// connect by node name as well as `localhost`. `extra_ips` should contain
+/// all non-loopback interface addresses so that remote clients connecting by
+/// IP (e.g. `https://192.168.1.10:50051`) pass TLS verification.
+pub fn generate_node_pki(hostname: &str, extra_ips: &[IpAddr]) -> anyhow::Result<NodePki> {
     let now = time::OffsetDateTime::now_utc();
 
     // ── CA (10 years) ─────────────────────────────────────────────────────────
@@ -44,13 +46,19 @@ pub fn generate_node_pki(hostname: &str) -> anyhow::Result<NodePki> {
     info!(target: "pki", "CA generated (10-year validity)");
 
     // ── API server cert (1 year) ──────────────────────────────────────────────
+    let mut server_ips: Vec<IpAddr> = vec![
+        IpAddr::V4(Ipv4Addr::LOCALHOST),
+        IpAddr::V6(Ipv6Addr::LOCALHOST),
+    ];
+    for ip in extra_ips {
+        if !server_ips.contains(ip) {
+            server_ips.push(*ip);
+        }
+    }
     let (server_cert_pem, server_key_pem) = signed_server_cert(
         "ironkata-api",
         &[hostname, "localhost"],
-        &[
-            IpAddr::V4(Ipv4Addr::LOCALHOST),
-            IpAddr::V6(Ipv6Addr::LOCALHOST),
-        ],
+        &server_ips,
         now,
         &ca_cert,
         &ca_key,
@@ -79,6 +87,58 @@ pub fn generate_node_pki(hostname: &str) -> anyhow::Result<NodePki> {
         gateway_cert_pem,
         gateway_key_pem,
     })
+}
+
+/// Re-issue server and gateway leaf certs from an existing CA.
+///
+/// Used on every boot (after first boot) to refresh leaf cert SANs with the
+/// current DHCP-assigned IP without rotating the CA trust anchor.
+///
+/// Returns `(server_cert_pem, server_key_pem, gateway_cert_pem, gateway_key_pem)`.
+pub fn refresh_leaf_certs(
+    hostname: &str,
+    extra_ips: &[IpAddr],
+    ca_cert_pem: &str,
+    ca_key_pem: &str,
+) -> anyhow::Result<(String, String, String, String)> {
+    let now = time::OffsetDateTime::now_utc();
+
+    let ca_key = KeyPair::from_pem(ca_key_pem)?;
+    let ca_params = CertificateParams::from_ca_cert_pem(ca_cert_pem)?;
+    let ca_cert = ca_params.self_signed(&ca_key)?;
+
+    let mut server_ips: Vec<IpAddr> = vec![
+        IpAddr::V4(Ipv4Addr::LOCALHOST),
+        IpAddr::V6(Ipv6Addr::LOCALHOST),
+    ];
+    for ip in extra_ips {
+        if !server_ips.contains(ip) {
+            server_ips.push(*ip);
+        }
+    }
+
+    let (server_cert_pem, server_key_pem) = signed_server_cert(
+        "ironkata-api",
+        &[hostname, "localhost"],
+        &server_ips,
+        now,
+        &ca_cert,
+        &ca_key,
+    )?;
+
+    let (gateway_cert_pem, gateway_key_pem) = signed_server_cert(
+        "ironkata-gateway",
+        &["localhost"],
+        &[
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            IpAddr::V6(Ipv6Addr::LOCALHOST),
+        ],
+        now,
+        &ca_cert,
+        &ca_key,
+    )?;
+
+    Ok((server_cert_pem, server_key_pem, gateway_cert_pem, gateway_key_pem))
 }
 
 /// Per-tenant certificate authority for issuing mTLS certificates.
