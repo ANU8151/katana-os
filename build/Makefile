@@ -39,9 +39,15 @@ IRONKATA_BINS = ironkata-init ironkata-api ironkata-gateway \
 
 CARGO_RELEASE = $(WORKSPACE_ROOT)/target/$(RUST_TARGET)/release
 
+# ── External runtime binary versions (pinned for reproducible builds) ─────────
+
+CONTAINERD_VERSION ?= 1.7.22
+VIRTIOFSD_VERSION  ?= 1.11.0
+KATA_VERSION       ?= 3.10.0
+
 # ── Phony targets ────────────────────────────────────────────────────────────
 
-.PHONY: all kernel rootfs image iso ikata clean sign check
+.PHONY: all kernel rootfs image iso ikata clean sign check fetch-external
 
 all: kernel rootfs image
 	@echo "==> IronKata build complete. Image: $(IMAGE)"
@@ -146,6 +152,68 @@ state-disk:
 clean-state:
 	rm -f $(STATE_DISK)
 	@echo "==> STATE disk removed."
+
+# ── Fetch external runtime binaries ──────────────────────────────────────────
+#
+# Downloads containerd, virtiofsd, and kata-static.tar.zst from GitHub Releases
+# and caches them in $(BUILD_DIR)/external/.
+# These are required for workload runtime (microVM creation).
+# Run once before building the ISO: make fetch-external && make iso
+
+fetch-external:
+	@mkdir -p $(BUILD_DIR)/external
+	@echo "==> Fetching external runtime binaries..."
+	@# ── containerd ────────────────────────────────────────────────────────────
+	@if [ ! -f "$(BUILD_DIR)/external/containerd" ]; then \
+		echo "  Downloading containerd v$(CONTAINERD_VERSION)..."; \
+		curl -fSL \
+		  "https://github.com/containerd/containerd/releases/download/v$(CONTAINERD_VERSION)/containerd-$(CONTAINERD_VERSION)-linux-amd64.tar.gz" \
+		  -o "$(BUILD_DIR)/external/containerd.tar.gz"; \
+		tar -xzf "$(BUILD_DIR)/external/containerd.tar.gz" \
+		  -C "$(BUILD_DIR)/external/" \
+		  --strip-components=1 bin/containerd bin/ctr; \
+		echo "  containerd v$(CONTAINERD_VERSION): ok"; \
+	else \
+		echo "  containerd: already present ($(BUILD_DIR)/external/containerd)"; \
+	fi
+	@# ── virtiofsd ─────────────────────────────────────────────────────────────
+	@if [ ! -f "$(BUILD_DIR)/external/virtiofsd" ]; then \
+		echo "  Downloading virtiofsd v$(VIRTIOFSD_VERSION)..."; \
+		VFSD_URL="https://github.com/containers/virtiofsd/releases/download/v$(VIRTIOFSD_VERSION)/virtiofsd-v$(VIRTIOFSD_VERSION).zip"; \
+		curl -fSL "$$VFSD_URL" -o "$(BUILD_DIR)/external/virtiofsd.zip"; \
+		unzip -q "$(BUILD_DIR)/external/virtiofsd.zip" \
+		  -d "$(BUILD_DIR)/external/virtiofsd-unzip"; \
+		find "$(BUILD_DIR)/external/virtiofsd-unzip" -name "virtiofsd" -type f \
+		  | head -1 | xargs -I{} cp {} "$(BUILD_DIR)/external/virtiofsd"; \
+		chmod 0755 "$(BUILD_DIR)/external/virtiofsd"; \
+		rm -rf "$(BUILD_DIR)/external/virtiofsd-unzip" "$(BUILD_DIR)/external/virtiofsd.zip"; \
+		echo "  virtiofsd v$(VIRTIOFSD_VERSION): ok"; \
+	else \
+		echo "  virtiofsd: already present ($(BUILD_DIR)/external/virtiofsd)"; \
+	fi
+	@# ── kata-static (runtime-rs shim + guest kernel + initrd) ─────────────────
+	@if [ ! -f "$(BUILD_DIR)/external/kata-static.tar.zst" ]; then \
+		echo "  Downloading kata-containers v$(KATA_VERSION)..."; \
+		curl -fSL \
+		  "https://github.com/kata-containers/kata-containers/releases/download/$(KATA_VERSION)/kata-static-$(KATA_VERSION)-amd64.tar.zst" \
+		  -o "$(BUILD_DIR)/external/kata-static.tar.zst"; \
+		echo "  kata-static v$(KATA_VERSION): ok"; \
+		echo "  Extracting guest kernel + initrd..."; \
+		zstdcat "$(BUILD_DIR)/external/kata-static.tar.zst" | tar -x \
+		  -C "$(BUILD_DIR)/external/" \
+		  --strip-components=4 \
+		  ./opt/kata/share/kata-containers/vmlinux.container \
+		  ./opt/kata/share/kata-containers/kata-containers-initrd.img \
+		  2>/dev/null || true; \
+		[ -f "$(BUILD_DIR)/external/vmlinux.container" ] && \
+		  mv "$(BUILD_DIR)/external/vmlinux.container" "$(BUILD_DIR)/external/kata-vmlinux.bin" || true; \
+		[ -f "$(BUILD_DIR)/external/kata-containers-initrd.img" ] && \
+		  mv "$(BUILD_DIR)/external/kata-containers-initrd.img" "$(BUILD_DIR)/external/kata-initrd.img" || true; \
+	else \
+		echo "  kata-static: already present ($(BUILD_DIR)/external/kata-static.tar.zst)"; \
+	fi
+	@echo "==> fetch-external done. Contents of $(BUILD_DIR)/external/:"
+	@ls -lh "$(BUILD_DIR)/external/" 2>/dev/null | grep -v '^total'
 
 # ── ISO (test image — hybrid BIOS+EFI) ───────────────────────────────────────
 

@@ -33,6 +33,14 @@ ISO_OUT="${OUTPUT_DIR}/ironkata.iso"
 
 echo "==> Building IronKata ISO..."
 
+# Kata runtime log level: debug for dev-iso, warn for production.
+KATA_LOG_LEVEL="warn"
+KATA_ENABLE_DEBUG="false"
+if [ "${IK_DEV_ISO:-0}" = "1" ]; then
+    KATA_LOG_LEVEL="debug"
+    KATA_ENABLE_DEBUG="true"
+fi
+
 mkdir -p "${ISO_ROOT}" "${ISO_INITRD_DIR}"
 
 # ── Step A: Locate kernel ─────────────────────────────────────────────────────
@@ -125,6 +133,24 @@ for ext_bin in containerd virtiofsd; do
     fi
 done
 
+# Copy all glibc/shared-library dependencies of containerd into the rootfs.
+# Without these, containerd will SIGILL/SIGSEGV immediately on exec.
+if [ -f "${ISO_INITRD_DIR}/usr/local/bin/containerd" ]; then
+    echo "  Resolving containerd shared library dependencies..."
+    ldd "${ISO_INITRD_DIR}/usr/local/bin/containerd" 2>/dev/null \
+        | grep -oE '/[^ ]+\.so[^ ]*' \
+        | while read -r lib; do
+        [ -f "${lib}" ] || continue
+        libname="$(basename "${lib}")"
+        dest="${ISO_INITRD_DIR}/lib/x86_64-linux-gnu/${libname}"
+        if [ ! -f "${dest}" ]; then
+            cp "${lib}" "${dest}"
+            echo "    dep: ${libname}"
+        fi
+    done
+fi
+# virtiofsd is a static Rust binary — no shared lib deps needed.
+
 # runtime-rs shim — extract from kata-static.tar.zst (static-pie, no glibc needed).
 KATA_TAR="${BUILD_DIR}/external/kata-static.tar.zst"
 if [ -f "${KATA_TAR}" ]; then
@@ -164,7 +190,7 @@ fi
 # Kata runtime-rs configuration for Dragonball hypervisor.
 # runtime-rs looks for its config at /etc/kata-containers/runtime-rs/configuration.toml
 # Structure mirrors upstream configuration-dragonball.toml with local path overrides.
-cat > "${ISO_INITRD_DIR}/etc/kata-containers/runtime-rs/configuration.toml" << 'KATAEOF'
+cat > "${ISO_INITRD_DIR}/etc/kata-containers/runtime-rs/configuration.toml" << KATAEOF
 [hypervisor.dragonball]
 path = ""
 ctlpath = ""
@@ -183,8 +209,8 @@ default_bridges = 0
 default_memory = 512
 default_maxmemory = 0
 block_device_driver = "virtio-blk-pci"
-enable_debug = true
-log_level = "debug"
+enable_debug = ${KATA_ENABLE_DEBUG}
+log_level = "${KATA_LOG_LEVEL}"
 disable_nesting_checks = true
 disable_vhost_net = false
 guest_hook_path = ""
@@ -203,8 +229,8 @@ guest_swap_path = "/run/kata-containers/swap"
 
 [agent.kata]
 container_pipe_size = 1
-enable_debug = true
-log_level = "debug"
+enable_debug = ${KATA_ENABLE_DEBUG}
+log_level = "${KATA_LOG_LEVEL}"
 # dial_timeout_ms: per-attempt vsock connect timeout (10ms = default, fast retry).
 # reconnect_timeout_ms: total retry window in ms. Retry count = reconnect/dial.
 # With nested KVM, guest boot takes ~20-60s, so use a 3-minute window.
@@ -213,14 +239,15 @@ reconnect_timeout_ms = 1200000
 create_container_timeout = 1800
 
 [runtime]
-enable_debug = true
-log_level = "debug"
+enable_debug = ${KATA_ENABLE_DEBUG}
+log_level = "${KATA_LOG_LEVEL}"
 internetworking_model = "none"
 name = "virt_container"
 hypervisor_name = "dragonball"
 agent_name = "kata"
 disable_guest_seccomp = true
 sandbox_cgroup_only = true
+use_passfd_io = true
 experimental = []
 KATAEOF
 
@@ -281,6 +308,49 @@ cat > "${ISO_INITRD_DIR}/etc/hosts" << 'HOSTSEOF'
 ::1       localhost
 HOSTSEOF
 
+# /etc/os-release — standard OS identification (read by containerd, systemd, etc.)
+GIT_SHA_EARLY="$(cd "${WORKSPACE_ROOT}" && git rev-parse --short HEAD 2>/dev/null || echo "dev")"
+VERSION_EARLY="$(grep '^version' "${WORKSPACE_ROOT}/Cargo.toml" | head -1 | sed 's/.*"\(.*\)".*/\1/' 2>/dev/null || echo "0.1.0")"
+cat > "${ISO_INITRD_DIR}/etc/os-release" << OSEOF
+NAME="IronKata OS"
+VERSION="${VERSION_EARLY}"
+ID=ironkata
+VERSION_ID="${VERSION_EARLY}"
+PRETTY_NAME="IronKata OS ${VERSION_EARLY} (${GIT_SHA_EARLY})"
+BUILD_ID="${GIT_SHA_EARLY}"
+VARIANT_ID=production
+HOME_URL="https://github.com/ironkata/ironkata"
+OSEOF
+echo "  /etc/os-release: IronKata OS ${VERSION_EARLY} (${GIT_SHA_EARLY})"
+
+# /etc/passwd and /etc/group — required by containerd and glibc name resolution.
+cat > "${ISO_INITRD_DIR}/etc/passwd" << 'PWEOF'
+root:x:0:0:root:/root:/bin/sh
+nobody:x:65534:65534:nobody:/:/sbin/nologin
+PWEOF
+
+cat > "${ISO_INITRD_DIR}/etc/group" << 'GRPEOF'
+root:x:0:root
+nobody:x:65534:
+GRPEOF
+
+cat > "${ISO_INITRD_DIR}/etc/nsswitch.conf" << 'NSSEOF'
+passwd:   files
+group:    files
+shadow:   files
+hosts:    files dns
+networks: files
+NSSEOF
+echo "  /etc/passwd, /etc/group, /etc/nsswitch.conf: ok"
+
+# Timezone — UTC for all production nodes.
+echo "UTC" > "${ISO_INITRD_DIR}/etc/timezone"
+if [ -f "/usr/share/zoneinfo/UTC" ]; then
+    mkdir -p "${ISO_INITRD_DIR}/usr/share/zoneinfo"
+    cp "/usr/share/zoneinfo/UTC" "${ISO_INITRD_DIR}/usr/share/zoneinfo/UTC"
+    ln -sf "/usr/share/zoneinfo/UTC" "${ISO_INITRD_DIR}/etc/localtime"
+fi
+
 # Default API config.
 cat > "${ISO_INITRD_DIR}/etc/ironkata/api.yaml" << 'APIEOF'
 bind_addr: "[::]:50051"
@@ -318,6 +388,33 @@ vsock_cid_base: 100
 boot_timeout_ms: 60000
 agent_sock_timeout_ms: 60000
 RTEOF
+
+# Base nftables firewall rules — loaded by ironkata-gateway/firewall controller.
+# Default policy: accept all (operator applies real rules via MachineConfig).
+# This file prevents nftables from erroring on first load.
+mkdir -p "${ISO_INITRD_DIR}/etc/nftables"
+cat > "${ISO_INITRD_DIR}/etc/nftables/base.nft" << 'NFTEOF'
+#!/usr/sbin/nft -f
+# IronKata base firewall ruleset
+# Applied at boot by ironkata-init; refined by MachineConfig firewall settings.
+
+table inet ironkata {
+    chain input {
+        type filter hook input priority 0; policy accept;
+        # Management traffic allowed on all interfaces by default.
+        # Restrict via MachineConfig: firewall.allowed_management_cidrs
+        ct state { established, related } accept
+        iifname "lo" accept
+    }
+    chain forward {
+        type filter hook forward priority 0; policy drop;
+    }
+    chain output {
+        type filter hook output priority 0; policy accept;
+    }
+}
+NFTEOF
+echo "  /etc/nftables/base.nft: default ruleset"
 
 # Kernel modules needed at runtime (vxlan for tenant networking).
 # Bundle from the build host's running kernel — must match the ISO boot kernel.
@@ -455,6 +552,65 @@ if [ -f "${GLIBC_INTERP}" ] && [ -f "${GLIBC_LIBC}" ]; then
     echo "  bundled: glibc dynamic linker + libc (for containerd/shim)"
 else
     echo "  WARN: glibc not found — containerd/shim will fail to exec" >&2
+fi
+
+# nftables — kernel firewall management for production deployments.
+for nft_candidate in /usr/sbin/nft /sbin/nft /usr/bin/nft; do
+    if [ -f "${nft_candidate}" ]; then
+        mkdir -p "${ISO_INITRD_DIR}/usr/sbin"
+        cp "${nft_candidate}" "${ISO_INITRD_DIR}/usr/sbin/nft"
+        chmod 0755 "${ISO_INITRD_DIR}/usr/sbin/nft"
+        # Copy shared lib dependencies of nft.
+        ldd "${nft_candidate}" 2>/dev/null | grep -oE '/[^ ]+\.so[^ ]*' | while read -r lib; do
+            [ -f "${lib}" ] || continue
+            dest="${ISO_INITRD_DIR}/lib/x86_64-linux-gnu/$(basename "${lib}")"
+            [ -f "${dest}" ] || cp "${lib}" "${dest}"
+        done
+        echo "  bundled: nft (nftables firewall)"
+        break
+    fi
+done
+
+# grub-editenv — needed by ironkata-bootloader for A/B slot management at runtime.
+# Without this binary in the rootfs, set_next_slot() and commit_slot() silently fail.
+GRUB_EDITENV_BIN=""
+for candidate in \
+    "${BUILD_DIR}/external/grub-editenv" \
+    "$(command -v grub-editenv 2>/dev/null || true)"; do
+    [ -n "${candidate}" ] && [ -x "${candidate}" ] && GRUB_EDITENV_BIN="${candidate}" && break
+done
+if [ -z "${GRUB_EDITENV_BIN}" ]; then
+    # Download grub-common deb on demand and extract grub-editenv from it.
+    GRUB_COMMON_DEB="$(ls "${BUILD_DIR}"/grub-common_*.deb 2>/dev/null | head -1 || true)"
+    if [ -z "${GRUB_COMMON_DEB}" ]; then
+        echo "  Downloading grub-common for grub-editenv..."
+        ( cd "${BUILD_DIR}" && apt-get download grub-common 2>/dev/null ) || true
+        GRUB_COMMON_DEB="$(ls "${BUILD_DIR}"/grub-common_*.deb 2>/dev/null | head -1 || true)"
+    fi
+    if [ -n "${GRUB_COMMON_DEB}" ]; then
+        GRUB_COMMON_EXTRACT="${BUILD_DIR}/grub-common-extract"
+        rm -rf "${GRUB_COMMON_EXTRACT}"
+        mkdir -p "${GRUB_COMMON_EXTRACT}"
+        dpkg-deb -x "${GRUB_COMMON_DEB}" "${GRUB_COMMON_EXTRACT}" 2>/dev/null || true
+        GRUB_EDITENV_BIN="${GRUB_COMMON_EXTRACT}/usr/bin/grub-editenv"
+        # Cache for future builds.
+        [ -f "${GRUB_EDITENV_BIN}" ] && cp "${GRUB_EDITENV_BIN}" "${BUILD_DIR}/external/grub-editenv" 2>/dev/null || true
+    fi
+fi
+if [ -n "${GRUB_EDITENV_BIN}" ] && [ -f "${GRUB_EDITENV_BIN}" ]; then
+    mkdir -p "${ISO_INITRD_DIR}/usr/bin"
+    cp "${GRUB_EDITENV_BIN}" "${ISO_INITRD_DIR}/usr/bin/grub-editenv"
+    chmod 0755 "${ISO_INITRD_DIR}/usr/bin/grub-editenv"
+    # Copy shared lib dependencies.
+    ldd "${GRUB_EDITENV_BIN}" 2>/dev/null | grep -oE '/[^ ]+\.so[^ ]*' | while read -r lib; do
+        [ -f "${lib}" ] || continue
+        dest="${ISO_INITRD_DIR}/lib/x86_64-linux-gnu/$(basename "${lib}")"
+        [ -f "${dest}" ] || cp "${lib}" "${dest}"
+    done
+    echo "  bundled: grub-editenv (A/B slot management)"
+else
+    echo "  WARN: grub-editenv not found — A/B slot management will fail at runtime" >&2
+    echo "        (install: apt install grub-common)" >&2
 fi
 
 # Strip all ELF binaries to reduce initrd size.
