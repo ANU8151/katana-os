@@ -581,7 +581,8 @@ if [ -f "${_builtin_file}" ]; then
 fi
 
 _is_builtin() {
-    local mod_name="${1//-/_}"
+    local mod_name
+    mod_name="$(echo "$1" | tr '-' '_')"
     case " ${BUILTIN_MODS} " in *" ${mod_name} "*) return 0 ;; esac
     return 1
 }
