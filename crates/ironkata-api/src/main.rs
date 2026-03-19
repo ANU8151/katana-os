@@ -127,24 +127,34 @@ async fn main() -> anyhow::Result<()> {
         );
 
         // ── Register platform network controllers ─────────────────────────────
-        // Parse machine config (best-effort; missing file is non-fatal).
-        // Platform controllers run as long-lived reconcilers that continuously
-        // enforce DHCP leases, DNS, hostname, and host firewall rules.
-        let machine_spec = std::fs::read_to_string("/etc/ironkata/config.yaml")
+        // Get the store reference first so we can:
+        //  1. Pre-populate MachineConfig before controllers start.
+        //  2. Pass the store to platform controllers (they read config live).
+        let store = ctrl_runtime.store();
+
+        // Load current machine config and push into the store so controllers
+        // have config available on their first reconcile.
+        if let Some(machine_spec) = std::fs::read_to_string("/etc/ironkata/config.yaml")
             .ok()
             .and_then(|yaml| {
                 ironkata_common::machine_config::parse_machine_config(&yaml)
                     .ok()
                     .map(|c| c.machine)
             })
-            .unwrap_or_default();
+        {
+            if let Ok(spec_json) = serde_json::to_value(&machine_spec) {
+                store
+                    .put(ironkata_controller::ResourceKey::global("MachineConfig", "current"), "Ready", spec_json)
+                    .await;
+            }
+        }
+
         let platform = ironkata_platform::detect();
-        for c in platform.network_controllers(&machine_spec) {
+        for c in platform.network_controllers(Arc::clone(&store)) {
             ctrl_runtime.register_boxed(c);
         }
 
         let graph = ctrl_runtime.dependency_graph();
-        let store = ctrl_runtime.store();
         tokio::spawn(ctrl_runtime.run());
         (graph, store)
     };
@@ -216,7 +226,7 @@ async fn main() -> anyhow::Result<()> {
     // Each impl wraps Arc<Manager>, so cloning is cheap.
     let event_bus = Arc::new(events::EventBus::new());
     event_bus.publish_phase("Running", "entered");
-    let machine_impl = services::machine::MachineServiceImpl::new(Arc::clone(&event_bus), data_root.join("pki"));
+    let machine_impl = services::machine::MachineServiceImpl::new(Arc::clone(&event_bus), data_root.join("pki"), Arc::clone(&resource_store));
     let network_impl = services::network::NetworkServiceImpl;
     let workload_impl = services::workload::WorkloadServiceImpl::new(
         Arc::clone(&runtime_manager),
@@ -283,7 +293,7 @@ async fn main() -> anyhow::Result<()> {
 
         Server::builder()
             .add_service(MachineServiceServer::new(
-                services::machine::MachineServiceImpl::new(Arc::clone(&event_bus), data_root.join("pki")),
+                services::machine::MachineServiceImpl::new(Arc::clone(&event_bus), data_root.join("pki"), Arc::clone(&resource_store)),
             ))
             .add_service(NetworkServiceServer::new(
                 services::network::NetworkServiceImpl,

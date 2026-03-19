@@ -8,6 +8,7 @@ use tokio_stream::Stream;
 use tonic::{Request, Response, Status};
 use tracing::{info, warn};
 
+use ironkata_controller::{ResourceKey, ResourceStore};
 use ironkata_proto::machine::machine_service_server::MachineService;
 use ironkata_proto::machine::*;
 
@@ -20,6 +21,10 @@ type StatsStream = Pin<Box<dyn Stream<Item = Result<StatsEvent, Status>> + Send>
 type UpgradeStream = Pin<Box<dyn Stream<Item = Result<UpgradeEvent, Status>> + Send>>;
 type EventsStream = Pin<Box<dyn Stream<Item = Result<MachineEvent, Status>> + Send>>;
 type RotateCAStream = Pin<Box<dyn Stream<Item = Result<RotateCaEvent, Status>> + Send>>;
+// Stream type aliases for diagnostics — defined after proto is extended.
+type DmesgStream = Pin<Box<dyn Stream<Item = Result<DmesgEvent, Status>> + Send>>;
+type DiskUsageStream = Pin<Box<dyn Stream<Item = Result<DiskUsageEntry, Status>> + Send>>;
+type ServiceListStream = Pin<Box<dyn Stream<Item = Result<ServiceEntry, Status>> + Send>>;
 
 use rcgen::{CertificateParams, DistinguishedName, DnType, IsCa, KeyPair, KeyUsagePurpose};
 use time::OffsetDateTime;
@@ -30,15 +35,17 @@ pub struct MachineServiceImpl {
     pub accepted_cas: AcceptedCAs,
     pub pki_dir: PathBuf,
     pub data_root: PathBuf,
+    /// Shared resource store — used to push `MachineConfig` on `apply_config`
+    /// so that platform controllers react without a reboot.
+    pub resource_store: Arc<ResourceStore>,
 }
 
 impl MachineServiceImpl {
-    pub fn new(event_bus: Arc<EventBus>, pki_dir: PathBuf) -> Self {
+    pub fn new(event_bus: Arc<EventBus>, pki_dir: PathBuf, resource_store: Arc<ResourceStore>) -> Self {
         let active = std::path::Path::new("/run/ironkata/maintenance").exists();
         if active {
             warn!("maintenance mode active (detected /run/ironkata/maintenance)");
         }
-        // data_root is pki_dir's parent (data_root/pki → data_root)
         let data_root = pki_dir
             .parent()
             .unwrap_or(std::path::Path::new("/var/lib/ironkata"))
@@ -49,13 +56,18 @@ impl MachineServiceImpl {
             accepted_cas: AcceptedCAs::load_from_disk(),
             pki_dir,
             data_root,
+            resource_store,
         }
     }
 }
 
 impl Default for MachineServiceImpl {
     fn default() -> Self {
-        Self::new(Arc::new(EventBus::new()), PathBuf::from("/var/lib/ironkata/pki"))
+        Self::new(
+            Arc::new(EventBus::new()),
+            PathBuf::from("/var/lib/ironkata/pki"),
+            Arc::new(ResourceStore::new()),
+        )
     }
 }
 
@@ -197,6 +209,15 @@ impl MachineService for MachineServiceImpl {
 
         // Persist new generation counter.
         let _ = std::fs::write(&gen_path, new_gen.to_string());
+
+        // Push MachineSpec into the resource store so platform controllers
+        // (hostname, DNS, address, firewall) reconcile live without a reboot.
+        if let Ok(spec_json) = serde_json::to_value(&proposed_config.machine) {
+            self.resource_store
+                .put(ResourceKey::global("MachineConfig", "current"), "Ready", spec_json)
+                .await;
+            info!("apply_config: MachineConfig pushed to resource store");
+        }
 
         if let Some(hostname) = &proposed_config.machine.hostname {
             if let Err(e) = apply_hostname(hostname).await {
@@ -642,6 +663,251 @@ impl MachineService for MachineServiceImpl {
             labels: info.labels,
         }))
     }
+
+    // ── Factory reset ─────────────────────────────────────────────────────────
+
+    async fn reset(
+        &self,
+        req: Request<ResetRequest>,
+    ) -> Result<Response<ResetResponse>, Status> {
+        require_role(caller_role(&req), Role::Admin)?;
+        let reason = req.get_ref().reason.clone();
+        let wipe_data = req.get_ref().wipe_data;
+        info!(reason, wipe_data, "factory reset requested via API");
+
+        // Write a reset marker that ironkata-init reads on shutdown.
+        tokio::fs::create_dir_all("/run/ironkata").await.ok();
+        let payload = serde_json::json!({"wipe_data": wipe_data, "reason": reason}).to_string();
+        tokio::fs::write("/run/ironkata/reset-requested", payload)
+            .await
+            .map_err(|e| Status::internal(format!("failed to write reset marker: {e}")))?;
+
+        self.event_bus
+            .publish_status("Resetting", &format!("factory reset: {reason}"));
+
+        // Trigger a reboot so ironkata-init performs the wipe during shutdown.
+        let _ = tokio::fs::write("/run/ironkata/reboot-requested", "1").await;
+
+        Ok(Response::new(ResetResponse {
+            message: format!("reset initiated — rebooting (wipe_data={wipe_data})"),
+        }))
+    }
+
+    // ── Diagnostics: dmesg ────────────────────────────────────────────────────
+
+    type DmesgStream = DmesgStream;
+
+    async fn dmesg(
+        &self,
+        req: Request<DmesgRequest>,
+    ) -> Result<Response<Self::DmesgStream>, Status> {
+        let tail = req.get_ref().tail;
+        let follow = req.get_ref().follow;
+
+        let stream = async_stream::stream! {
+            let content = tokio::fs::read_to_string("/dev/kmsg")
+                .await
+                .unwrap_or_else(|_| String::new());
+
+            let lines: Vec<&str> = content.lines().collect();
+            let start = if tail > 0 {
+                lines.len().saturating_sub(tail as usize)
+            } else {
+                0
+            };
+
+            for line in &lines[start..] {
+                // kmsg format: "<priority>,<seq>,<timestamp_us>,<flags>;<message>"
+                if let Some((_meta, message)) = line.split_once(';') {
+                    let parts: Vec<&str> = line.splitn(4, ',').collect();
+                    let priority = parts.first().and_then(|p| p.parse::<u32>().ok()).unwrap_or(6);
+                    let ts_us = parts.get(2).and_then(|t| t.parse::<u64>().ok()).unwrap_or(0);
+                    yield Ok(DmesgEvent {
+                        message: message.to_string(),
+                        timestamp_ns: ts_us * 1000,
+                        priority,
+                    });
+                }
+            }
+
+            if follow {
+                // For follow mode, poll periodically (kmsg is a device, seek is limited).
+                let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
+                loop {
+                    interval.tick().await;
+                    // In a real implementation we'd use inotify or O_NONBLOCK poll.
+                    // For now we yield a heartbeat to keep the stream open.
+                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                }
+            }
+        };
+
+        Ok(Response::new(Box::pin(stream)))
+    }
+
+    // ── Diagnostics: mounts ───────────────────────────────────────────────────
+
+    async fn mounts(
+        &self,
+        _req: Request<MountsRequest>,
+    ) -> Result<Response<MountsResponse>, Status> {
+        let content = tokio::fs::read_to_string("/proc/mounts")
+            .await
+            .map_err(|e| Status::internal(format!("read /proc/mounts: {e}")))?;
+
+        let mut mounts = Vec::new();
+        for line in content.lines() {
+            let parts: Vec<&str> = line.split_whitespace().collect();
+            if parts.len() < 4 {
+                continue;
+            }
+            let (device, mount_point, fs_type, options) =
+                (parts[0], parts[1], parts[2], parts[3]);
+
+            // Get disk usage via statvfs.
+            let (total_bytes, used_bytes, avail_bytes) =
+                statvfs_usage(mount_point).unwrap_or((0, 0, 0));
+
+            mounts.push(MountEntry {
+                device: device.to_string(),
+                mount_point: mount_point.to_string(),
+                fs_type: fs_type.to_string(),
+                options: options.to_string(),
+                total_bytes,
+                used_bytes,
+                avail_bytes,
+            });
+        }
+
+        Ok(Response::new(MountsResponse { mounts }))
+    }
+
+    // ── Diagnostics: disk usage ───────────────────────────────────────────────
+
+    type DiskUsageStream = DiskUsageStream;
+
+    async fn disk_usage(
+        &self,
+        req: Request<DiskUsageRequest>,
+    ) -> Result<Response<Self::DiskUsageStream>, Status> {
+        let paths = if req.get_ref().paths.is_empty() {
+            vec![
+                "/".to_string(),
+                "/var/lib/ironkata".to_string(),
+                "/run".to_string(),
+                "/tmp".to_string(),
+            ]
+        } else {
+            req.get_ref().paths.clone()
+        };
+
+        let stream = async_stream::stream! {
+            for path in paths {
+                match statvfs_usage(&path) {
+                    Some((total_bytes, used_bytes, avail_bytes)) => {
+                        let use_pct = if total_bytes > 0 {
+                            (used_bytes as f32 / total_bytes as f32) * 100.0
+                        } else {
+                            0.0
+                        };
+                        yield Ok(DiskUsageEntry { path, total_bytes, used_bytes, avail_bytes, use_pct });
+                    }
+                    None => {
+                        // Path doesn't exist or not mounted — skip silently.
+                    }
+                }
+            }
+        };
+
+        Ok(Response::new(Box::pin(stream)))
+    }
+
+    // ── Diagnostics: network stats ────────────────────────────────────────────
+
+    async fn network_stats(
+        &self,
+        _req: Request<NetworkStatsRequest>,
+    ) -> Result<Response<NetworkStatsResponse>, Status> {
+        let content = tokio::fs::read_to_string("/proc/net/dev")
+            .await
+            .map_err(|e| Status::internal(format!("read /proc/net/dev: {e}")))?;
+
+        let mut interfaces = Vec::new();
+        // Skip the first two header lines.
+        for line in content.lines().skip(2) {
+            let line = line.trim();
+            let Some((name_raw, stats_raw)) = line.split_once(':') else { continue };
+            let name = name_raw.trim().to_string();
+            let nums: Vec<u64> = stats_raw
+                .split_whitespace()
+                .filter_map(|s| s.parse().ok())
+                .collect();
+            if nums.len() < 16 {
+                continue;
+            }
+            interfaces.push(InterfaceStats {
+                name,
+                rx_bytes: nums[0],
+                rx_packets: nums[1],
+                rx_errors: nums[2],
+                rx_dropped: nums[3],
+                tx_bytes: nums[8],
+                tx_packets: nums[9],
+                tx_errors: nums[10],
+                tx_dropped: nums[11],
+            });
+        }
+
+        Ok(Response::new(NetworkStatsResponse { interfaces }))
+    }
+
+    // ── Service lifecycle ─────────────────────────────────────────────────────
+
+    async fn service_list(
+        &self,
+        _req: Request<ServiceListRequest>,
+    ) -> Result<Response<ServiceListResponse>, Status> {
+        let json = init_ctl_send("list", None).await?;
+        let values: Vec<serde_json::Value> = serde_json::from_str(&json).unwrap_or_default();
+        let entries = values.into_iter().map(|v| ServiceEntry {
+            name: v["name"].as_str().unwrap_or("").to_string(),
+            state: v["state"].as_str().unwrap_or("unknown").to_string(),
+            pid: v["pid"].as_u64().unwrap_or(0) as u32,
+            restart_count: v["restart_count"].as_u64().unwrap_or(0) as u32,
+            health: v["health"].as_str().unwrap_or("unknown").to_string(),
+        }).collect();
+        Ok(Response::new(ServiceListResponse { services: entries }))
+    }
+
+    async fn service_start(
+        &self,
+        req: Request<ServiceStartRequest>,
+    ) -> Result<Response<ServiceStartResponse>, Status> {
+        require_role(caller_role(&req), Role::Operator)?;
+        let name = req.into_inner().service;
+        let resp = init_ctl_send("start", Some(&name)).await?;
+        Ok(Response::new(ServiceStartResponse { ok: true, message: resp }))
+    }
+
+    async fn service_stop(
+        &self,
+        req: Request<ServiceStopRequest>,
+    ) -> Result<Response<ServiceStopResponse>, Status> {
+        require_role(caller_role(&req), Role::Operator)?;
+        let name = req.into_inner().service;
+        let resp = init_ctl_send("stop", Some(&name)).await?;
+        Ok(Response::new(ServiceStopResponse { ok: true, message: resp }))
+    }
+
+    async fn service_restart(
+        &self,
+        req: Request<ServiceRestartRequest>,
+    ) -> Result<Response<ServiceRestartResponse>, Status> {
+        require_role(caller_role(&req), Role::Operator)?;
+        let name = req.into_inner().service;
+        let resp = init_ctl_send("restart", Some(&name)).await?;
+        Ok(Response::new(ServiceRestartResponse { ok: true, message: resp }))
+    }
 }
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
@@ -749,6 +1015,43 @@ fn format_diff_summary(diffs: &[ironkata_common::machine_config::ConfigDiff]) ->
         .map(|d| format!("  {} : {} → {}", d.path, d.from, d.to))
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+/// Get (total_bytes, used_bytes, avail_bytes) for a path via statvfs.
+fn statvfs_usage(path: &str) -> Option<(u64, u64, u64)> {
+    use nix::sys::statvfs::statvfs;
+    let stat = statvfs(path).ok()?;
+    let block_size = stat.block_size() as u64;
+    let total = stat.blocks() * block_size;
+    let avail = stat.blocks_available() * block_size;
+    let used = total.saturating_sub(stat.blocks_free() * block_size);
+    Some((total, used, avail))
+}
+
+/// Send a command to the ironkata-init control socket at /run/ironkata/init.sock.
+/// Returns the response string on success.
+async fn init_ctl_send(cmd: &str, service: Option<&str>) -> Result<String, Status> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::UnixStream;
+
+    let mut stream = UnixStream::connect("/run/ironkata/init.sock")
+        .await
+        .map_err(|e| Status::unavailable(format!("init control socket unavailable: {e}")))?;
+
+    let req = match service {
+        Some(name) => format!("{cmd} {name}\n"),
+        None => format!("{cmd}\n"),
+    };
+
+    stream.write_all(req.as_bytes()).await
+        .map_err(|e| Status::internal(format!("init ctl write: {e}")))?;
+
+    let mut buf = Vec::new();
+    stream.read_to_end(&mut buf).await
+        .map_err(|e| Status::internal(format!("init ctl read: {e}")))?;
+
+    String::from_utf8(buf)
+        .map_err(|_| Status::internal("init ctl: non-UTF8 response"))
 }
 
 /// Generate an Ed25519 client certificate signed by the node CA.

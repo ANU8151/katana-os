@@ -1,24 +1,23 @@
+use std::sync::Arc;
+
 use async_trait::async_trait;
 use tracing::{info, warn};
 
-use ironkata_controller::{Controller, ControllerError, ReconcileResult, ReconcileTrigger};
+use ironkata_common::machine_config::MachineSpec;
+use ironkata_controller::{
+    Controller, ControllerError, ReconcileResult, ReconcileTrigger, ResourceKey, ResourceStore,
+};
+
 use crate::firewall::{self, FirewallSpec};
 
-/// Controller that manages the host nftables firewall.
-///
-/// Reads `HostFirewallSpec` from MachineConfig and applies nftables rules.
-/// Only activates when `firewall.enabled = true`.
+/// Controller that manages the host nftables firewall from the live `MachineConfig` store.
 pub struct FirewallController {
-    pub enabled: bool,
-    pub allowed_management_cidrs: Vec<String>,
+    store: Arc<ResourceStore>,
 }
 
 impl FirewallController {
-    pub fn new(enabled: bool, allowed_management_cidrs: Vec<String>) -> Self {
-        Self {
-            enabled,
-            allowed_management_cidrs,
-        }
+    pub fn new(store: Arc<ResourceStore>) -> Self {
+        Self { store }
     }
 }
 
@@ -38,35 +37,26 @@ impl Controller for FirewallController {
 
     async fn reconcile(
         &self,
-        trigger: ReconcileTrigger,
+        _trigger: ReconcileTrigger,
     ) -> Result<ReconcileResult, ControllerError> {
-        match trigger {
-            ReconcileTrigger::Periodic
-            | ReconcileTrigger::ResourceCreated(_)
-            | ReconcileTrigger::ResourceUpdated(_) => {
-                if !self.enabled {
-                    // Flush any stale rules if firewall was disabled.
-                    let _ = firewall::flush();
-                    return Ok(ReconcileResult::Requeue(
-                        std::time::Duration::from_secs(300),
-                    ));
-                }
+        let key = ResourceKey::global("MachineConfig", "current");
+        let spec: Option<MachineSpec> = self.store.get_typed(&key).await;
 
-                let spec = FirewallSpec {
-                    allowed_management_cidrs: &self.allowed_management_cidrs,
-                };
+        let (enabled, allowed_cidrs) = spec
+            .map(|s| (s.firewall.enabled, s.firewall.allowed_management_cidrs))
+            .unwrap_or((false, vec![]));
 
-                match firewall::apply_rules(&spec) {
-                    Ok(()) => info!(
-                        allowed_cidrs = ?self.allowed_management_cidrs,
-                        "host firewall rules applied"
-                    ),
-                    Err(e) => warn!(error = %e, "failed to apply host firewall rules"),
-                }
-
-                Ok(ReconcileResult::Requeue(std::time::Duration::from_secs(300)))
-            }
-            _ => Ok(ReconcileResult::Ok),
+        if !enabled {
+            let _ = firewall::flush();
+            return Ok(ReconcileResult::Requeue(std::time::Duration::from_secs(300)));
         }
+
+        let spec = FirewallSpec { allowed_management_cidrs: &allowed_cidrs };
+        match firewall::apply_rules(&spec) {
+            Ok(()) => info!(allowed_cidrs = ?allowed_cidrs, "host firewall rules applied"),
+            Err(e) => warn!(error = %e, "failed to apply host firewall rules"),
+        }
+
+        Ok(ReconcileResult::Requeue(std::time::Duration::from_secs(300)))
     }
 }

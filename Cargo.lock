@@ -1390,6 +1390,7 @@ dependencies = [
  "ironkata-secrets",
  "ironkata-storage",
  "ironkata-tenant",
+ "nix",
  "prost 0.13.5",
  "rcgen",
  "rustls",

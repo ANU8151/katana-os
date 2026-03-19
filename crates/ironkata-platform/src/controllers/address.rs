@@ -1,26 +1,27 @@
+use std::sync::Arc;
+
 use async_trait::async_trait;
 use tracing::{info, warn};
 
-use ironkata_controller::{Controller, ControllerError, ReconcileResult, ReconcileTrigger};
+use ironkata_common::machine_config::MachineSpec;
+use ironkata_controller::{
+    Controller, ControllerError, ReconcileResult, ReconcileTrigger, ResourceKey, ResourceStore,
+};
 
 /// Controller that manages IP address assignment for network interfaces.
 ///
-/// On each reconcile it:
-/// 1. Reads the list of interfaces from /sys/class/net
-/// 2. For DHCP interfaces: ensures udhcpc is running (or restarts it if dead)
-/// 3. For static interfaces: calls `ip addr` to set/verify addresses
+/// Reads DHCP interface list from the live `MachineConfig` resource in the
+/// `ResourceStore`, so it reacts to `apply_config` without a reboot.
 pub struct AddressController {
-    /// Interface names configured for DHCP (from platform detection).
-    pub dhcp_interfaces: Vec<String>,
+    store: Arc<ResourceStore>,
 }
 
 impl AddressController {
-    pub fn new(dhcp_interfaces: Vec<String>) -> Self {
-        Self { dhcp_interfaces }
+    pub fn new(store: Arc<ResourceStore>) -> Self {
+        Self { store }
     }
 
     fn is_interface_up(name: &str) -> bool {
-        // Check /sys/class/net/<name>/operstate
         std::fs::read_to_string(format!("/sys/class/net/{name}/operstate"))
             .map(|s| {
                 let s = s.trim();
@@ -30,27 +31,21 @@ impl AddressController {
     }
 
     fn run_dhcp(iface: &str) {
-        // Check if udhcpc is already running for this interface
         let pidfile = format!("/run/udhcpc.{iface}.pid");
         if let Ok(pid_str) = std::fs::read_to_string(&pidfile) {
             let pid = pid_str.trim().to_string();
-            let proc_path = format!("/proc/{pid}/cmdline");
-            if std::path::Path::new(&proc_path).exists() {
+            if std::path::Path::new(&format!("/proc/{pid}/cmdline")).exists() {
                 return; // already running
             }
         }
-
         info!(iface, "starting udhcpc for DHCP");
         let _ = std::process::Command::new("udhcpc")
             .args([
-                "-i",
-                iface,
-                "-s",
-                "/etc/udhcpc/default.script",
-                "-p",
-                &pidfile,
+                "-i", iface,
+                "-s", "/etc/udhcpc/default.script",
+                "-p", &pidfile,
                 "-b", // background after obtaining lease
-                "-q", // quit after obtaining lease (one-shot renew handled by script)
+                "-q", // quit after lease obtained (one-shot; script handles renew)
             ])
             .spawn();
     }
@@ -72,22 +67,30 @@ impl Controller for AddressController {
 
     async fn reconcile(
         &self,
-        trigger: ReconcileTrigger,
+        _trigger: ReconcileTrigger,
     ) -> Result<ReconcileResult, ControllerError> {
-        match trigger {
-            ReconcileTrigger::Periodic
-            | ReconcileTrigger::ResourceCreated(_)
-            | ReconcileTrigger::ResourceUpdated(_) => {
-                for iface in &self.dhcp_interfaces {
-                    if Self::is_interface_up(iface) {
-                        Self::run_dhcp(iface);
-                    } else {
-                        warn!(iface, "interface not up — skipping DHCP");
-                    }
-                }
-                Ok(ReconcileResult::Requeue(std::time::Duration::from_secs(60)))
+        let key = ResourceKey::global("MachineConfig", "current");
+        let spec: Option<MachineSpec> = self.store.get_typed(&key).await;
+
+        let dhcp_ifaces: Vec<String> = spec
+            .map(|s| {
+                s.network
+                    .interfaces
+                    .into_iter()
+                    .filter(|i| i.dhcp)
+                    .map(|i| i.name)
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        for iface in &dhcp_ifaces {
+            if Self::is_interface_up(iface) {
+                Self::run_dhcp(iface);
+            } else {
+                warn!(iface, "interface not up — skipping DHCP");
             }
-            _ => Ok(ReconcileResult::Ok),
         }
+
+        Ok(ReconcileResult::Requeue(std::time::Duration::from_secs(60)))
     }
 }

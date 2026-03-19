@@ -49,42 +49,18 @@ pub trait Platform: Send + Sync {
 
     /// Return platform-appropriate network controllers for the controller runtime.
     ///
-    /// These run as long-lived reconcilers alongside the existing workload, tenant,
-    /// and volume controllers. They continuously reconcile node networking state
-    /// (DHCP leases, DNS, hostname, firewall) rather than performing a one-shot apply.
+    /// Controllers read configuration live from `store` (watching the `MachineConfig`
+    /// resource key), so they react to `katactl machine config --mode no-reboot`
+    /// without requiring a reboot.
     fn network_controllers(
         &self,
-        spec: &ironkata_common::machine_config::MachineSpec,
+        store: std::sync::Arc<ironkata_controller::ResourceStore>,
     ) -> Vec<Box<dyn ironkata_controller::Controller>> {
-        let dhcp_ifaces: Vec<String> = spec
-            .network
-            .interfaces
-            .iter()
-            .filter(|i| i.dhcp)
-            .map(|i| i.name.clone())
-            .collect();
-
-        let mut ctrls: Vec<Box<dyn ironkata_controller::Controller>> = Vec::new();
-
-        if !dhcp_ifaces.is_empty() {
-            ctrls.push(Box::new(controllers::AddressController::new(dhcp_ifaces)));
-        }
-        if !spec.network.nameservers.is_empty() {
-            ctrls.push(Box::new(controllers::DnsController::new(
-                spec.network.nameservers.clone(),
-                spec.network.search_domains.clone(),
-            )));
-        }
-        if let Some(ref h) = spec.hostname {
-            ctrls.push(Box::new(controllers::HostnameController::new(h.clone())));
-        }
-        if spec.firewall.enabled {
-            ctrls.push(Box::new(controllers::FirewallController::new(
-                true,
-                spec.firewall.allowed_management_cidrs.clone(),
-            )));
-        }
-
-        ctrls
+        vec![
+            Box::new(controllers::AddressController::new(std::sync::Arc::clone(&store))),
+            Box::new(controllers::DnsController::new(std::sync::Arc::clone(&store))),
+            Box::new(controllers::HostnameController::new(std::sync::Arc::clone(&store))),
+            Box::new(controllers::FirewallController::new(store)),
+        ]
     }
 }

@@ -1,5 +1,6 @@
 #![allow(unsafe_code)] // Required for reaper (signal handler + pipe) and libc calls.
 
+mod control;
 mod dashboard;
 mod event_log;
 mod health;
@@ -252,7 +253,8 @@ async fn main() -> anyhow::Result<()> {
     let events_rx = manager.subscribe();
     let service_snapshot = manager.snapshot();
 
-    // ── 8. Start system info collector ───────────────────────────────────────
+    // ── 8. Start system info collector + control socket ──────────────────────
+    control::spawn();
     seq.transition(sequencer::Phase::Running);
     let sys_info = dashboard::system_info::SystemInfo::new();
 
@@ -356,7 +358,32 @@ async fn main() -> anyhow::Result<()> {
         }
     }
 
-    // ── 11. Unmount & sync ───────────────────────────────────────────────────
+    // ── 11. Factory reset (if requested) ─────────────────────────────────────
+    let reset_path = "/run/ironkata/reset-requested";
+    if std::path::Path::new(reset_path).exists() {
+        if let Ok(payload) = std::fs::read_to_string(reset_path) {
+            let wipe_data = payload
+                .parse::<serde_json::Value>()
+                .ok()
+                .and_then(|v| v.get("wipe_data").and_then(|b| b.as_bool()))
+                .unwrap_or(false);
+            info!(wipe_data, "factory reset: wiping node state");
+
+            // Always wipe STATE-related directories in /var/lib/ironkata.
+            if let Err(e) = std::fs::remove_dir_all("/var/lib/ironkata") {
+                warn!(error = %e, "factory reset: failed to remove /var/lib/ironkata");
+            }
+            if wipe_data {
+                // Additional data volumes — best-effort removal.
+                for path in &["/var/lib/containerd", "/etc/ironkata"] {
+                    let _ = std::fs::remove_dir_all(path);
+                }
+            }
+            info!("factory reset complete — node will start fresh on next boot");
+        }
+    }
+
+    // ── 12. Unmount & sync ───────────────────────────────────────────────────
     info!("unmounting filesystems");
     mounts::teardown_state();
     mounts::teardown();

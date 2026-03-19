@@ -237,6 +237,72 @@ impl ServiceManager {
         self.stop_requested = true;
     }
 
+    /// Request a named service to restart (sends SIGTERM, then supervisor respawns).
+    pub fn request_restart(&mut self, name: &str) {
+        for svc in &mut self.services {
+            if svc.entry.name == name {
+                if let ServiceState::Running { pid } = svc.state {
+                    info!(service = name, pid, "restart requested via control socket");
+                    let _ = nix::sys::signal::kill(
+                        nix::unistd::Pid::from_raw(pid as i32),
+                        nix::sys::signal::Signal::SIGTERM,
+                    );
+                }
+                return;
+            }
+        }
+        warn!(service = name, "request_restart: service not found");
+    }
+
+    /// Request a named running service to stop (sends SIGTERM; won't restart).
+    pub fn request_stop(&mut self, name: &str) {
+        let mut transition: Option<(ServiceState, ServiceState, u32)> = None;
+        for svc in &mut self.services {
+            if svc.entry.name == name {
+                if let ServiceState::Running { pid } = svc.state {
+                    info!(service = name, pid, "stop requested via control socket");
+                    let old = svc.state.clone();
+                    svc.state = ServiceState::Stopped { exit_code: None };
+                    transition = Some((old, svc.state.clone(), pid));
+                }
+                break;
+            }
+        }
+        if let Some((old, new, pid)) = transition {
+            self.emit_event(name, old, new);
+            let _ = nix::sys::signal::kill(
+                nix::unistd::Pid::from_raw(pid as i32),
+                nix::sys::signal::Signal::SIGTERM,
+            );
+        } else if self.services.iter().all(|s| s.entry.name != name) {
+            warn!(service = name, "request_stop: service not found");
+        }
+    }
+
+    /// Request a stopped/failed service to start immediately.
+    pub fn request_start(&mut self, name: &str) {
+        let mut transition: Option<(ServiceState, ServiceState)> = None;
+        for svc in &mut self.services {
+            if svc.entry.name == name {
+                if matches!(svc.state, ServiceState::Stopped { .. } | ServiceState::Failed { .. }) {
+                    info!(service = name, "start requested via control socket");
+                    let old = svc.state.clone();
+                    svc.state = ServiceState::Restarting {
+                        attempt: 0,
+                        next_restart_at: chrono::Utc::now(),
+                    };
+                    transition = Some((old, svc.state.clone()));
+                }
+                break;
+            }
+        }
+        if let Some((old, new)) = transition {
+            self.emit_event(name, old, new);
+        } else if self.services.iter().all(|s| s.entry.name != name) {
+            warn!(service = name, "request_start: service not found");
+        }
+    }
+
     /// Send SIGTERM to all running services.
     pub fn sigterm_all(&self) {
         for svc in &self.services {
@@ -410,6 +476,9 @@ impl ServiceManager {
             // Must run AFTER check_children() to minimize the race window.
             self.reap_orphans();
 
+            // Drain any start/stop/restart commands written by the control socket.
+            self.drain_control_cmds();
+
             // Handle pending restarts.
             self.handle_restarts().await;
         }
@@ -513,10 +582,74 @@ impl ServiceManager {
         let event = ServiceEvent {
             name: name.to_string(),
             old_state,
-            new_state,
+            new_state: new_state.clone(),
             timestamp: Utc::now(),
         };
-        // Ignore send errors — no receivers is fine during early boot.
         let _ = self.event_tx.send(event);
+        // Also persist current status snapshot so the control socket can read it.
+        self.write_status_snapshot();
+    }
+
+    /// Write current service states to /run/ironkata/service-status.json.
+    /// Called after every state transition so the control socket sees live data.
+    fn write_status_snapshot(&self) {
+        let entries: Vec<serde_json::Value> = self
+            .services
+            .iter()
+            .map(|s| {
+                let (state_str, pid) = match &s.state {
+                    ServiceState::Pending => ("pending".into(), 0u32),
+                    ServiceState::Running { pid } => ("running".into(), *pid),
+                    ServiceState::Restarting { attempt, .. } => {
+                        (format!("restarting(attempt={attempt})"), 0)
+                    }
+                    ServiceState::Stopped { .. } => ("stopped".into(), 0),
+                    ServiceState::Failed { reason } => (format!("failed: {reason}"), 0),
+                };
+                let restart_count = match &s.state {
+                    ServiceState::Restarting { attempt, .. } => *attempt,
+                    _ => 0,
+                };
+                serde_json::json!({
+                    "name": s.entry.name,
+                    "state": state_str,
+                    "pid": pid,
+                    "restart_count": restart_count,
+                    "health": "unknown"
+                })
+            })
+            .collect();
+
+        if let Ok(json) = serde_json::to_string(&entries) {
+            let _ = std::fs::write("/run/ironkata/service-status.json", json);
+        }
+    }
+
+    /// Drain and execute any pending control commands written by the control socket.
+    ///
+    /// Each command is a file `/run/ironkata/service-ctl/<cmd>/<service-name>`.
+    /// The file is removed after execution to acknowledge the command.
+    pub(crate) fn drain_control_cmds(&mut self) {
+        let ctl_dir = std::path::Path::new("/run/ironkata/service-ctl");
+        if !ctl_dir.exists() {
+            return;
+        }
+        for cmd_name in &["restart", "stop", "start"] {
+            let cmd_dir = ctl_dir.join(cmd_name);
+            if !cmd_dir.exists() {
+                continue;
+            }
+            let Ok(entries) = std::fs::read_dir(&cmd_dir) else { continue };
+            for entry in entries.flatten() {
+                let service_name = entry.file_name().to_string_lossy().to_string();
+                match *cmd_name {
+                    "restart" => self.request_restart(&service_name),
+                    "stop" => self.request_stop(&service_name),
+                    "start" => self.request_start(&service_name),
+                    _ => {}
+                }
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
     }
 }

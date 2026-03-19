@@ -148,6 +148,56 @@ pub enum MachineCmd {
 
     /// Show detected platform, IMDS metadata, and node labels
     Platform,
+
+    /// Factory reset — wipe node state and reboot fresh
+    Reset {
+        /// Wipe all data volumes in addition to state (irreversible!)
+        #[arg(long)]
+        wipe_data: bool,
+
+        /// Reason for reset (logged and audited)
+        #[arg(long, default_value = "")]
+        reason: String,
+    },
+
+    /// Show kernel ring buffer (dmesg)
+    Dmesg {
+        #[arg(long, default_value = "100")]
+        tail: i32,
+
+        #[arg(long, short, help = "Follow new kernel messages")]
+        follow: bool,
+    },
+
+    /// Show mounted filesystems
+    Mounts,
+
+    /// Show disk usage for key paths
+    Df {
+        /// Paths to check (default: /, /var/lib/ironkata, /run, /tmp)
+        paths: Vec<String>,
+    },
+
+    /// Show per-interface network statistics
+    NetStats,
+
+    /// List managed services and their current state
+    ServiceList,
+
+    /// Start a stopped/failed service
+    ServiceStart {
+        service: String,
+    },
+
+    /// Stop a running service (sends SIGTERM)
+    ServiceStop {
+        service: String,
+    },
+
+    /// Restart a running service
+    ServiceRestart {
+        service: String,
+    },
 }
 
 #[derive(Debug, Serialize)]
@@ -748,9 +798,174 @@ pub async fn handle(cmd: MachineCmd, client: &mut IkataClient, fmt: OutputFormat
                 fmt,
             );
         }
+
+        MachineCmd::Reset { wipe_data, reason } => {
+            if wipe_data {
+                eprintln!("WARNING: --wipe-data will destroy all data volumes. Press Ctrl-C to abort.");
+                tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+            }
+            let resp = client
+                .machine
+                .reset(ironkata_proto::machine::ResetRequest { wipe_data, reason })
+                .await
+                .map_err(IkataError::from)?
+                .into_inner();
+            println!("{}", resp.message);
+        }
+
+        MachineCmd::Dmesg { tail, follow } => {
+            let mut stream = client
+                .machine
+                .dmesg(ironkata_proto::machine::DmesgRequest { tail, follow })
+                .await
+                .map_err(IkataError::from)?
+                .into_inner();
+
+            while let Some(event) = stream.message().await.map_err(IkataError::from)? {
+                println!("[{:>12}] {}", event.timestamp_ns / 1_000_000_000, event.message);
+            }
+        }
+
+        MachineCmd::Mounts => {
+            let resp = client
+                .machine
+                .mounts(ironkata_proto::machine::MountsRequest {})
+                .await
+                .map_err(IkataError::from)?
+                .into_inner();
+
+            let mut table = output::styled_table(&["DEVICE", "MOUNT", "FSTYPE", "SIZE", "USED", "AVAIL", "OPTIONS"]);
+            for m in &resp.mounts {
+                let total = m.total_bytes;
+                let used = m.used_bytes;
+                let avail = m.avail_bytes;
+                table.add_row([
+                    m.device.as_str(),
+                    m.mount_point.as_str(),
+                    m.fs_type.as_str(),
+                    &human_bytes(total),
+                    &human_bytes(used),
+                    &human_bytes(avail),
+                    &m.options[..m.options.len().min(40)],
+                ]);
+            }
+            println!("{table}");
+        }
+
+        MachineCmd::Df { paths } => {
+            let mut stream = client
+                .machine
+                .disk_usage(ironkata_proto::machine::DiskUsageRequest { paths })
+                .await
+                .map_err(IkataError::from)?
+                .into_inner();
+
+            let mut table = output::styled_table(&["PATH", "TOTAL", "USED", "AVAIL", "USE%"]);
+            while let Some(entry) = stream.message().await.map_err(IkataError::from)? {
+                table.add_row([
+                    entry.path.as_str(),
+                    &human_bytes(entry.total_bytes),
+                    &human_bytes(entry.used_bytes),
+                    &human_bytes(entry.avail_bytes),
+                    &format!("{:.1}%", entry.use_pct),
+                ]);
+            }
+            println!("{table}");
+        }
+
+        MachineCmd::NetStats => {
+            let resp = client
+                .machine
+                .network_stats(ironkata_proto::machine::NetworkStatsRequest {})
+                .await
+                .map_err(IkataError::from)?
+                .into_inner();
+
+            let mut table = output::styled_table(&[
+                "INTERFACE", "RX BYTES", "RX PKTS", "RX ERR", "TX BYTES", "TX PKTS", "TX ERR",
+            ]);
+            for iface in &resp.interfaces {
+                table.add_row([
+                    iface.name.as_str(),
+                    &human_bytes(iface.rx_bytes),
+                    &iface.rx_packets.to_string(),
+                    &iface.rx_errors.to_string(),
+                    &human_bytes(iface.tx_bytes),
+                    &iface.tx_packets.to_string(),
+                    &iface.tx_errors.to_string(),
+                ]);
+            }
+            println!("{table}");
+        }
+
+        MachineCmd::ServiceList => {
+            let resp = client
+                .machine
+                .service_list(ironkata_proto::machine::ServiceListRequest {})
+                .await
+                .map_err(IkataError::from)?
+                .into_inner();
+
+            let mut table = output::styled_table(&["SERVICE", "STATE", "PID", "RESTARTS", "HEALTH"]);
+            for svc in &resp.services {
+                table.add_row([
+                    svc.name.as_str(),
+                    svc.state.as_str(),
+                    &if svc.pid > 0 { svc.pid.to_string() } else { "-".into() },
+                    &svc.restart_count.to_string(),
+                    svc.health.as_str(),
+                ]);
+            }
+            println!("{table}");
+        }
+
+        MachineCmd::ServiceStart { service } => {
+            let resp = client
+                .machine
+                .service_start(ironkata_proto::machine::ServiceStartRequest { service })
+                .await
+                .map_err(IkataError::from)?
+                .into_inner();
+            println!("{}", resp.message);
+        }
+
+        MachineCmd::ServiceStop { service } => {
+            let resp = client
+                .machine
+                .service_stop(ironkata_proto::machine::ServiceStopRequest { service })
+                .await
+                .map_err(IkataError::from)?
+                .into_inner();
+            println!("{}", resp.message);
+        }
+
+        MachineCmd::ServiceRestart { service } => {
+            let resp = client
+                .machine
+                .service_restart(ironkata_proto::machine::ServiceRestartRequest { service })
+                .await
+                .map_err(IkataError::from)?
+                .into_inner();
+            println!("{}", resp.message);
+        }
     }
 
     Ok(())
+}
+
+fn human_bytes(bytes: u64) -> String {
+    const KB: u64 = 1024;
+    const MB: u64 = KB * 1024;
+    const GB: u64 = MB * 1024;
+    if bytes >= GB {
+        format!("{:.1}G", bytes as f64 / GB as f64)
+    } else if bytes >= MB {
+        format!("{:.1}M", bytes as f64 / MB as f64)
+    } else if bytes >= KB {
+        format!("{:.1}K", bytes as f64 / KB as f64)
+    } else {
+        format!("{bytes}B")
+    }
 }
 
 /// Fetch the CA cert PEM from the node's plain HTTP bootstrap endpoint.

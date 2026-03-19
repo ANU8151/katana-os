@@ -36,3 +36,4 @@ serde_json = { workspace = true }
 rustls-pemfile = "2"
 rcgen = { workspace = true }
 time = { workspace = true }
+nix = { workspace = true }
