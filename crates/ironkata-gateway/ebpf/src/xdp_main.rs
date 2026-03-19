@@ -192,7 +192,9 @@ fn rate_limit_check(src_ip: u32) -> bool {
     let elapsed = now.saturating_sub(entry.last_refill_ns);
 
     // Refill tokens.
-    let new_tokens = elapsed.saturating_mul(entry.refill_rate);
+    // Cap elapsed to 1 second to avoid 128-bit multiplication (unsupported in BPF).
+    let elapsed_capped = elapsed.min(1_000_000_000);
+    let new_tokens = elapsed_capped.wrapping_mul(entry.refill_rate);
     entry.tokens = core::cmp::min(
         entry.tokens.saturating_add(new_tokens),
         entry.max_tokens,

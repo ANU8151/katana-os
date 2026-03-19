@@ -705,19 +705,44 @@ impl MachineService for MachineServiceImpl {
         let tail = req.get_ref().tail;
         let follow = req.get_ref().follow;
 
-        let stream = async_stream::stream! {
-            let content = tokio::fs::read_to_string("/dev/kmsg")
-                .await
-                .unwrap_or_else(|_| String::new());
+        // Read /dev/kmsg with O_NONBLOCK so it returns immediately when the
+        // ring buffer is exhausted rather than blocking forever.
+        let kmsg_lines = tokio::task::spawn_blocking(|| {
+            use std::io::Read;
+            use std::os::unix::fs::OpenOptionsExt;
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(nix::libc::O_NONBLOCK)
+                .open("/dev/kmsg");
+            let mut file = match file {
+                Ok(f) => f,
+                Err(_) => return Vec::new(),
+            };
+            let mut buf = Vec::with_capacity(256 * 1024);
+            let mut tmp = [0u8; 4096];
+            loop {
+                match file.read(&mut tmp) {
+                    Ok(0) => break,
+                    Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                    Err(_) => break, // EAGAIN or permission error
+                }
+            }
+            String::from_utf8_lossy(&buf)
+                .lines()
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        })
+        .await
+        .unwrap_or_default();
 
-            let lines: Vec<&str> = content.lines().collect();
+        let stream = async_stream::stream! {
             let start = if tail > 0 {
-                lines.len().saturating_sub(tail as usize)
+                kmsg_lines.len().saturating_sub(tail as usize)
             } else {
                 0
             };
 
-            for line in &lines[start..] {
+            for line in &kmsg_lines[start..] {
                 // kmsg format: "<priority>,<seq>,<timestamp_us>,<flags>;<message>"
                 if let Some((_meta, message)) = line.split_once(';') {
                     let parts: Vec<&str> = line.splitn(4, ',').collect();
@@ -732,13 +757,45 @@ impl MachineService for MachineServiceImpl {
             }
 
             if follow {
-                // For follow mode, poll periodically (kmsg is a device, seek is limited).
-                let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
+                let mut interval = tokio::time::interval(std::time::Duration::from_secs(2));
                 loop {
                     interval.tick().await;
-                    // In a real implementation we'd use inotify or O_NONBLOCK poll.
-                    // For now we yield a heartbeat to keep the stream open.
-                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                    // Re-read new messages (O_NONBLOCK, seek to end not supported on kmsg).
+                    if let Ok(handle) = tokio::task::spawn_blocking(|| {
+                        use std::io::Read;
+                        use std::os::unix::fs::OpenOptionsExt;
+                        let file = std::fs::OpenOptions::new()
+                            .read(true)
+                            .custom_flags(nix::libc::O_NONBLOCK)
+                            .open("/dev/kmsg");
+                        let mut file = file.ok()?;
+                        let mut tmp = [0u8; 4096];
+                        let mut lines = Vec::new();
+                        loop {
+                            match file.read(&mut tmp) {
+                                Ok(0) | Err(_) => break,
+                                Ok(n) => {
+                                    for l in String::from_utf8_lossy(&tmp[..n]).lines() {
+                                        lines.push(l.to_owned());
+                                    }
+                                }
+                            }
+                        }
+                        Some(lines)
+                    }).await {
+                        for line in handle.into_iter().flatten() {
+                            if let Some((_meta, message)) = line.split_once(';') {
+                                let parts: Vec<&str> = line.splitn(4, ',').collect();
+                                let priority = parts.first().and_then(|p| p.parse::<u32>().ok()).unwrap_or(6);
+                                let ts_us = parts.get(2).and_then(|t| t.parse::<u64>().ok()).unwrap_or(0);
+                                yield Ok(DmesgEvent {
+                                    message: message.to_string(),
+                                    timestamp_ns: ts_us * 1000,
+                                    priority,
+                                });
+                            }
+                        }
+                    }
                 }
             }
         };
