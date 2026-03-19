@@ -40,17 +40,19 @@ async fn main() -> anyhow::Result<()> {
     );
 
     // ── Load eBPF programs ───────────────────────────────────────────
-    let (maps, _rule_engine) = match EbpfLoader::load(&cfg) {
-        Ok((_loader, maps)) => {
+    // _ebpf_loader must stay alive for the entire process lifetime —
+    // dropping it detaches all XDP/TC programs from the interface.
+    let (_ebpf_loader, maps, _rule_engine) = match EbpfLoader::load(&cfg) {
+        Ok((loader, maps)) => {
             let maps = Arc::new(maps);
             let engine = Arc::new(RuleEngine::with_maps(maps.clone()));
             info!("eBPF programs loaded and attached");
-            (Some(maps), engine)
+            (Some(loader), Some(maps), engine)
         }
         Err(e) => {
             warn!(error = %e, "eBPF not available — running in userspace-only mode");
             let engine = Arc::new(RuleEngine::standalone());
-            (None, engine)
+            (None, None, engine)
         }
     };
 
