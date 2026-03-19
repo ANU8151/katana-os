@@ -174,6 +174,50 @@ impl CertificateAuthority {
     }
 }
 
+/// Issue a client certificate (for mTLS or operator access) signed by the node CA.
+///
+/// Returns `(cert_pem, key_pem)`.
+pub fn issue_client_cert(
+    cn: &str,
+    role: &str,
+    dns_sans: &[&str],
+    ip_sans: &[IpAddr],
+    validity_days: u32,
+    ca_cert_pem: &str,
+    ca_key_pem: &str,
+) -> anyhow::Result<(String, String)> {
+    let now = time::OffsetDateTime::now_utc();
+
+    let ca_key = KeyPair::from_pem(ca_key_pem)?;
+    let ca_params = CertificateParams::from_ca_cert_pem(ca_cert_pem)?;
+    let ca_cert = ca_params.self_signed(&ca_key)?;
+
+    let mut params = CertificateParams::default();
+    params.distinguished_name.push(DnType::CommonName, cn);
+    if !role.is_empty() {
+        params
+            .distinguished_name
+            .push(DnType::OrganizationalUnitName, role);
+    }
+    params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
+    params.not_before = now;
+    params.not_after = now + Duration::days(validity_days as i64);
+
+    for name in dns_sans {
+        if let Ok(ia5) = rcgen::Ia5String::try_from(*name) {
+            params.subject_alt_names.push(SanType::DnsName(ia5));
+        }
+    }
+    for ip in ip_sans {
+        params.subject_alt_names.push(SanType::IpAddress(*ip));
+    }
+
+    let key = KeyPair::generate()?;
+    let cert = params.signed_by(&key, &ca_cert, &ca_key)?;
+
+    Ok((cert.pem(), key.serialize_pem()))
+}
+
 // ── Internal helpers ──────────────────────────────────────────────────────────
 
 /// Generate a server cert signed by `ca_cert`/`ca_key`.

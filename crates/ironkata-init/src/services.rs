@@ -95,13 +95,26 @@ pub const SERVICE_TABLE: &[ServiceEntry] = &[
         }),
         health_timeout: Duration::from_secs(5),
     },
+    // ironkata-trustd: PKI daemon — holds the CA key in memory, issues leaf certs
+    // over a Unix socket.  Must start before ironkata-api.
+    ServiceEntry {
+        name: "ironkata-trustd",
+        bin_path: "/usr/local/bin/ironkata-trustd",
+        args: &[],
+        restart_policy: RestartPolicy::Always,
+        depends_on: &[],
+        health_check: Some(HealthCheckKind::UnixSocket {
+            path: "/run/ironkata/trustd.sock",
+        }),
+        health_timeout: Duration::from_secs(5),
+    },
     // ironkata-api: gRPC control plane (embeds scheduler, storage, tenant managers).
     ServiceEntry {
         name: "ironkata-api",
         bin_path: "/usr/local/bin/ironkata-api",
         args: &[],
         restart_policy: RestartPolicy::Always,
-        depends_on: &["containerd"],
+        depends_on: &["containerd", "ironkata-trustd"],
         health_check: Some(HealthCheckKind::Tcp { addr: "[::1]:50051" }),
         health_timeout: Duration::from_secs(5),
     },
@@ -167,14 +180,14 @@ impl ServiceManager {
     /// Create a new ServiceManager.
     ///
     /// `reaper_rx` is the notification channel from the SIGCHLD handler.
-    /// `maintenance_mode` — when true, only `ironkata-api` is started (containerd and gateway
-    ///   are skipped so the system starts quickly for recovery operations).
+    /// `maintenance_mode` — when true, only `ironkata-trustd` and `ironkata-api` are started
+    ///   (containerd and gateway are skipped so the system starts quickly for recovery).
     pub fn new(reaper_rx: reaper::Receiver, maintenance_mode: bool) -> Self {
         let (event_tx, _event_rx) = broadcast::channel::<ServiceEvent>(256);
         let services = SERVICE_TABLE
             .iter()
             .copied()
-            .filter(|e| !maintenance_mode || e.name == "ironkata-api")
+            .filter(|e| !maintenance_mode || matches!(e.name, "ironkata-trustd" | "ironkata-api"))
             .map(ManagedService::new)
             .collect();
 

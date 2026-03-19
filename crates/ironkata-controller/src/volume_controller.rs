@@ -109,6 +109,15 @@ impl Controller for VolumeController {
                 info!(controller = "volume", id, "reconcile: volume deleted");
                 Ok(ReconcileResult::Ok)
             }
+            ReconcileTrigger::StoreEvent(event) => {
+                info!(
+                    controller = "volume",
+                    kind = event.kind(),
+                    name = %event.entry().key.name,
+                    "store event received"
+                );
+                Ok(ReconcileResult::Ok)
+            }
         }
     }
 }

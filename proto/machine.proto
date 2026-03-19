@@ -22,6 +22,8 @@ service MachineService {
     // Issue a client certificate signed by this node's CA.
     // Only accessible via the internal Unix socket (no mTLS required).
     rpc IssueCertificate (IssueCertificateRequest) returns (IssueCertificateResponse);
+    // Platform detection: cloud provider, IMDS metadata, labels, userdata.
+    rpc GetPlatformInfo (PlatformInfoRequest) returns (PlatformInfoResponse);
 }
 
 // ── Version ──────────────────────────────────────────────────────────────────
@@ -54,6 +56,11 @@ enum ApplyMode {
 message ApplyConfigRequest {
     string config_yaml = 1;
     ApplyMode mode = 2;
+    // If true, non-fatal validation warnings cause the apply to be rejected.
+    bool warnings_as_errors = 4;
+    // Optimistic concurrency: reject if current generation != expected.
+    // Set to 0 to skip the check.
+    uint64 expected_generation = 5;
 }
 
 message ApplyConfigResponse {
@@ -61,6 +68,10 @@ message ApplyConfigResponse {
     string message = 2;
     // Non-fatal warnings returned even on accepted = true.
     repeated string warnings = 3;
+    // Current config generation after apply.
+    uint64 generation = 4;
+    // Human-readable diff summary (what changed).
+    string diff_summary = 5;
 }
 
 // ── Reboot / Shutdown ────────────────────────────────────────────────────────
@@ -241,4 +252,21 @@ message IssueCertificateResponse {
     string client_id = 4;
     // Echo of the granted role.
     string role = 5;
+}
+
+// ── Platform Info ─────────────────────────────────────────────────────────
+
+message PlatformInfoRequest {}
+
+message PlatformInfoResponse {
+    string platform = 1;
+    string hostname = 2;
+    string instance_id = 3;
+    string region = 4;
+    string zone = 5;
+    string instance_type = 6;
+    // Cloud-init / userdata from IMDS (base64 or raw text).
+    string userdata = 7;
+    // Node labels derived from IMDS metadata.
+    map<string, string> labels = 8;
 }

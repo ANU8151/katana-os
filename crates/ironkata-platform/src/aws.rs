@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use crate::{Platform, PlatformError, PlatformInfo};
 use crate::qemu::{configure_dhcp, hostname};
 
@@ -14,8 +16,6 @@ impl Platform for AwsPlatform {
     }
 
     async fn platform_info(&self) -> Result<PlatformInfo, PlatformError> {
-        // IMDSv2: put-token, then use token to query metadata.
-        // Wrapped in a short timeout so a bare-metal machine with no IMDS doesn't hang.
         let info = tokio::time::timeout(
             std::time::Duration::from_secs(5),
             fetch_imds_info(),
@@ -26,11 +26,27 @@ impl Platform for AwsPlatform {
             Ok(ImdsInfo::default())
         })?;
 
+        let mut labels = HashMap::new();
+        labels.insert("ironkata.io/platform".to_string(), "aws".to_string());
+        if let Some(ref r) = info.region {
+            labels.insert("ironkata.io/region".to_string(), r.clone());
+        }
+        if let Some(ref z) = info.zone {
+            labels.insert("ironkata.io/zone".to_string(), z.clone());
+        }
+        if let Some(ref t) = info.instance_type {
+            labels.insert("ironkata.io/instance-type".to_string(), t.clone());
+        }
+
         Ok(PlatformInfo {
             platform: "aws".to_string(),
             hostname: info.hostname.unwrap_or_else(|| hostname().unwrap_or_default()),
             instance_id: info.instance_id,
             region: info.region,
+            zone: info.zone,
+            instance_type: info.instance_type,
+            userdata: info.userdata,
+            labels,
         })
     }
 }
@@ -40,12 +56,12 @@ struct ImdsInfo {
     hostname: Option<String>,
     instance_id: Option<String>,
     region: Option<String>,
+    zone: Option<String>,
+    instance_type: Option<String>,
+    userdata: Option<String>,
 }
 
 async fn fetch_imds_info() -> Result<ImdsInfo, PlatformError> {
-    // IMDSv2 requires a PUT to get a session token first.
-    // We use std::process::Command + curl (present in our busybox build) rather
-    // than adding an HTTP client dependency to this crate.
     let token_out = std::process::Command::new("/bin/busybox")
         .args([
             "wget", "-q", "-O", "-",
@@ -73,9 +89,25 @@ async fn fetch_imds_info() -> Result<ImdsInfo, PlatformError> {
             .filter(|s| !s.is_empty())
     };
 
+    // Userdata is at a different path (not under meta-data/).
+    let userdata = {
+        let url = "http://169.254.169.254/latest/user-data";
+        let header = format!("X-aws-ec2-metadata-token: {token}");
+        std::process::Command::new("/bin/busybox")
+            .args(["wget", "-q", "-O", "-", "--header", &header, url])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+            .filter(|s| !s.is_empty())
+    };
+
     Ok(ImdsInfo {
         hostname: get("local-hostname"),
         instance_id: get("instance-id"),
         region: get("placement/region"),
+        zone: get("placement/availability-zone"),
+        instance_type: get("instance-type"),
+        userdata,
     })
 }

@@ -1,11 +1,11 @@
-use clap::Args;
+use clap::{Args, Subcommand};
 use serde::Serialize;
 
 use crate::client::IkataClient;
 use crate::error::{IkataError, Result};
 use crate::output::{self, OutputFormat, Printable};
 
-use ironkata_proto::resource::GetResourceRequest;
+use ironkata_proto::resource::{GetResourceRequest, WatchResourcesRequest};
 
 #[derive(Args, Debug)]
 pub struct GetArgs {
@@ -15,12 +15,31 @@ pub struct GetArgs {
     pub id: Option<String>,
 }
 
+#[derive(Args, Debug)]
+pub struct WatchArgs {
+    /// Resource kind to watch (e.g. Workload, Tenant, BootPhase)
+    pub kind: String,
+    /// Namespace filter (empty = all namespaces)
+    #[arg(long, default_value = "")]
+    pub namespace: String,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum GetCmd {
+    /// Get resources by type
+    Get(GetArgs),
+    /// Watch resources of a kind for live changes
+    Watch(WatchArgs),
+}
+
 #[derive(Debug, Serialize)]
 pub struct ResourceEntry {
     pub r#type: String,
     pub id: String,
     pub name: String,
     pub phase: String,
+    pub namespace: String,
+    pub generation: u64,
 }
 
 #[derive(Debug, Serialize)]
@@ -28,13 +47,16 @@ pub struct ResourceList(pub Vec<ResourceEntry>);
 
 impl Printable for ResourceList {
     fn print_table(&self) {
-        let mut table = output::styled_table(&["TYPE", "ID", "NAME", "PHASE"]);
+        let mut table =
+            output::styled_table(&["TYPE", "ID", "NAME", "PHASE", "NS", "GEN"]);
         for r in &self.0 {
             table.add_row(vec![
                 comfy_table::Cell::new(&r.r#type),
                 comfy_table::Cell::new(&r.id),
                 comfy_table::Cell::new(&r.name),
                 output::state_cell(&r.phase),
+                comfy_table::Cell::new(&r.namespace),
+                comfy_table::Cell::new(r.generation),
             ]);
         }
         println!("{table}");
@@ -62,10 +84,71 @@ pub async fn handle(args: GetArgs, client: &mut IkataClient, fmt: OutputFormat) 
             id: r.id,
             name: r.name,
             phase: r.phase,
+            namespace: r.namespace,
+            generation: r.generation,
         })
         .collect();
 
     output::print(&ResourceList(entries), fmt);
+
+    Ok(())
+}
+
+pub async fn handle_watch(args: WatchArgs, client: &mut IkataClient) -> Result<()> {
+    use ironkata_proto::resource::ResourceEventType;
+
+    let req = WatchResourcesRequest {
+        kind: args.kind.clone(),
+        namespace: args.namespace.clone(),
+    };
+
+    let mut stream = client
+        .resource
+        .watch_resources(req)
+        .await
+        .map_err(IkataError::from)?
+        .into_inner();
+
+    println!("Watching kind={} (Ctrl-C to stop)...", args.kind);
+
+    loop {
+        match stream.message().await {
+            Ok(Some(event)) => {
+                let event_label = match event.event_type {
+                    t if t == ResourceEventType::ResourceCreated as i32 => "CREATED",
+                    t if t == ResourceEventType::ResourceUpdated as i32 => "UPDATED",
+                    t if t == ResourceEventType::ResourceDeleted as i32 => "DELETED",
+                    _ => "UNKNOWN",
+                };
+                if let Some(r) = event.resource {
+                    println!(
+                        "{:<8} {}/{} phase={} gen={}",
+                        event_label,
+                        if r.namespace.is_empty() {
+                            "cluster".to_string()
+                        } else {
+                            r.namespace.clone()
+                        },
+                        r.name,
+                        r.phase,
+                        r.generation
+                    );
+                    if event.old_resource.is_some() {
+                        if let Some(old) = event.old_resource {
+                            println!("         (was phase={} gen={})", old.phase, old.generation);
+                        }
+                    }
+                }
+            }
+            Ok(None) => {
+                println!("Stream closed by server.");
+                break;
+            }
+            Err(e) => {
+                return Err(IkataError::from(e));
+            }
+        }
+    }
 
     Ok(())
 }

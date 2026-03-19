@@ -118,7 +118,7 @@ fn collect_node_ips() -> Vec<IpAddr> {
                         if let Some(s) = addr.as_sockaddr_in6() {
                             let raw = s.ip();
                             // Skip link-local (fe80::/10)
-                            if !raw.is_loopback() && !(raw.segments()[0] & 0xffc0 == 0xfe80) {
+                            if !raw.is_loopback() && (raw.segments()[0] & 0xffc0 != 0xfe80) {
                                 ips.push(IpAddr::V6(raw));
                             }
                         }

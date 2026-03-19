@@ -22,6 +22,7 @@ ironkata-gateway = { workspace = true }
 ironkata-runtime = { workspace = true }
 ironkata-secrets = { workspace = true }
 ironkata-controller = { workspace = true }
+ironkata-platform = { path = "../ironkata-platform" }
 ironkata-bootloader = { path = "../ironkata-bootloader" }
 chrono = { workspace = true }
 hex = "0.4"
@@ -29,6 +30,7 @@ zeroize = { workspace = true }
 uuid = { workspace = true }
 tokio-stream = { version = "0.1", features = ["net"] }
 async-stream = "0.3"
+futures = { workspace = true }
 rustls = { workspace = true }
 serde_json = { workspace = true }
 rustls-pemfile = "2"

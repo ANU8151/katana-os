@@ -116,6 +116,7 @@ async fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
         Command::Attestation(cmd) => commands::attestation::handle(cmd, &mut ikc, fmt).await?,
         Command::Secret(cmd) => commands::secret::handle(cmd, &mut ikc, fmt).await?,
         Command::Get(args) => commands::get::handle(args, &mut ikc, fmt).await?,
+        Command::Watch(args) => commands::get::handle_watch(args, &mut ikc).await?,
         Command::Inspect(cmd) => commands::inspect::handle(cmd, &mut ikc, fmt).await?,
         // Already handled above.
         Command::Ctx(_) | Command::Completion(_) => unreachable!(),

@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -65,6 +67,14 @@ pub struct MachineSpec {
     pub logging: LoggingSpec,
     pub api: ApiSpec,
     pub storage: StorageSpec,
+    /// Cluster join configuration.
+    pub cluster: ClusterSpec,
+    /// Resource reservations for system processes.
+    pub reservations: WorkloadReservationSpec,
+    /// Host-level nftables firewall.
+    pub firewall: HostFirewallSpec,
+    /// Node labels (key-value pairs attached to this node in the resource store).
+    pub labels: HashMap<String, String>,
 }
 
 // ── Network ────────────────────────────────────────────────────────────────────
@@ -215,6 +225,49 @@ impl Default for StorageSpec {
     }
 }
 
+// ── Cluster ───────────────────────────────────────────────────────────────────
+
+/// Cluster-level configuration (join tokens, etcd peers, control-plane endpoint).
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct ClusterSpec {
+    /// Cluster name (informational).
+    pub name: Option<String>,
+    /// Control-plane endpoint (e.g. "https://192.168.1.10:6443").
+    pub endpoint: Option<String>,
+    /// CA certificate PEM for the cluster (used when joining).
+    pub ca_cert_pem: Option<String>,
+    /// Bootstrap token for joining the cluster.
+    pub join_token: Option<String>,
+    /// Etcd peer URLs for an existing cluster.
+    pub etcd_peers: Vec<String>,
+}
+
+// ── Workload reservations ─────────────────────────────────────────────────────
+
+/// CPU/memory reserved for system processes (not allocatable to workloads).
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct WorkloadReservationSpec {
+    /// CPU cores reserved for system (e.g. 0.5).
+    pub system_cpu: Option<f64>,
+    /// Memory reserved for system in MiB (e.g. 512).
+    pub system_memory_mb: Option<u64>,
+}
+
+// ── Firewall ──────────────────────────────────────────────────────────────────
+
+/// Host-level nftables firewall configuration.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct HostFirewallSpec {
+    /// Enable the host nftables firewall (default: false — safe default).
+    pub enabled: bool,
+    /// Source CIDRs allowed to reach management ports (50051, 9090).
+    /// If empty and enabled=true, all sources are allowed (open node).
+    pub allowed_management_cidrs: Vec<String>,
+}
+
 // ── Parsing ────────────────────────────────────────────────────────────────────
 
 /// Parse a (potentially multi-document) YAML string into a `MachineConfig`.
@@ -281,6 +334,18 @@ fn deep_merge(base: &mut serde_yaml::Value, overlay: serde_yaml::Value) {
 /// any fatal validation failure.
 pub fn validate(config: &MachineConfig) -> Result<Vec<String>, ConfigError> {
     let mut warnings = Vec::new();
+
+    // API version enforcement
+    const SUPPORTED_API_VERSIONS: &[&str] = &["ironkata.io/v1alpha1"];
+    if let Some(ref version) = config.api_version {
+        if !SUPPORTED_API_VERSIONS.contains(&version.as_str()) {
+            warnings.push(format!(
+                "unknown apiVersion {:?} — supported: {:?}",
+                version, SUPPORTED_API_VERSIONS
+            ));
+        }
+    }
+
     let spec = &config.machine;
 
     // Hostname
@@ -379,6 +444,51 @@ pub fn validate(config: &MachineConfig) -> Result<Vec<String>, ConfigError> {
     }
 
     Ok(warnings)
+}
+
+/// Returns the current schema version string.
+pub fn schema_version() -> &'static str {
+    "ironkata.io/v1alpha1"
+}
+
+/// A single difference between two configs.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ConfigDiff {
+    pub path: String,
+    pub from: String,
+    pub to: String,
+}
+
+/// Compute a human-readable diff between two configs.
+/// Returns a list of (path, from_value, to_value) tuples for changed fields.
+pub fn diff(current: &MachineConfig, proposed: &MachineConfig) -> Vec<ConfigDiff> {
+    let current_val = serde_json::to_value(current).unwrap_or_default();
+    let proposed_val = serde_json::to_value(proposed).unwrap_or_default();
+    let mut diffs = Vec::new();
+    diff_values("", &current_val, &proposed_val, &mut diffs);
+    diffs
+}
+
+fn diff_values(path: &str, a: &serde_json::Value, b: &serde_json::Value, out: &mut Vec<ConfigDiff>) {
+    match (a, b) {
+        (serde_json::Value::Object(ma), serde_json::Value::Object(mb)) => {
+            let mut all_keys: std::collections::BTreeSet<&String> = ma.keys().collect();
+            all_keys.extend(mb.keys());
+            for key in all_keys {
+                let child_path = if path.is_empty() { key.clone() } else { format!("{path}.{key}") };
+                match (ma.get(key), mb.get(key)) {
+                    (Some(av), Some(bv)) => diff_values(&child_path, av, bv, out),
+                    (Some(av), None) => out.push(ConfigDiff { path: child_path, from: av.to_string(), to: "(removed)".into() }),
+                    (None, Some(bv)) => out.push(ConfigDiff { path: child_path, from: "(absent)".into(), to: bv.to_string() }),
+                    (None, None) => {}
+                }
+            }
+        }
+        (av, bv) if av != bv => {
+            out.push(ConfigDiff { path: path.to_string(), from: av.to_string(), to: bv.to_string() });
+        }
+        _ => {}
+    }
 }
 
 /// Parse and validate a CIDR string (e.g. "192.168.1.0/24").

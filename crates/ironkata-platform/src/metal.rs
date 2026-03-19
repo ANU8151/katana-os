@@ -14,11 +14,17 @@ impl Platform for BareMetalPlatform {
     }
 
     async fn platform_info(&self) -> Result<PlatformInfo, PlatformError> {
+        let mut labels = std::collections::HashMap::new();
+        labels.insert("ironkata.io/platform".to_string(), "metal".to_string());
         Ok(PlatformInfo {
             platform: "metal".to_string(),
             hostname: hostname()?,
             instance_id: None,
             region: None,
+            zone: None,
+            instance_type: None,
+            userdata: None,
+            labels,
         })
     }
 }

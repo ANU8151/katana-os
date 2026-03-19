@@ -68,6 +68,9 @@ pub enum Command {
     /// Get resources by type (Workload, Tenant, Volume)
     Get(get::GetArgs),
 
+    /// Watch resources of a kind for live changes (COSI-style streaming)
+    Watch(get::WatchArgs),
+
     /// Inspect internal system structure (controller dependency graph, etc.)
     #[command(subcommand)]
     Inspect(inspect::InspectCmd),

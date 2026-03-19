@@ -1,0 +1,65 @@
+syntax = "proto3";
+
+package ironkata.trustd.v1;
+
+// TrustdService is served on the internal Unix socket only.
+// It manages node PKI: the CA key lives in trustd's memory; no other
+// process reads ca.key directly.
+service TrustdService {
+    // Issue a new certificate signed by the node CA.
+    rpc IssueCert (IssueCertRequest) returns (IssueCertResponse);
+
+    // Return the current CA certificate PEM (public, no key material).
+    rpc GetCACert (GetCACertRequest) returns (GetCACertResponse);
+
+    // Watch for cert reload events (e.g. after CA rotation).
+    rpc WatchCerts (WatchCertsRequest) returns (stream CertReloadEvent);
+
+    // Rotate the CA: zero-downtime four-phase protocol.
+    rpc RotateCA (RotateCaRequest) returns (stream RotateCaPhaseEvent);
+}
+
+message IssueCertRequest {
+    // Certificate subject CN (e.g. "alice", "ironkata-api")
+    string name = 1;
+    // DNS SANs
+    repeated string dns_sans = 2;
+    // IP SANs (string form, e.g. "192.168.1.10")
+    repeated string ip_sans = 3;
+    // Validity in days (default 365)
+    uint32 validity_days = 4;
+    // Role hint stored in OU (e.g. "os:admin")
+    string role = 5;
+}
+
+message IssueCertResponse {
+    string cert_pem = 1;
+    string key_pem = 2;
+    string ca_cert_pem = 3;
+}
+
+message GetCACertRequest {}
+
+message GetCACertResponse {
+    string ca_cert_pem = 1;
+}
+
+message WatchCertsRequest {}
+
+message CertReloadEvent {
+    // Which cert changed: "server", "gateway", "ca"
+    string cert_name = 1;
+    // When the new cert expires (Unix timestamp)
+    int64 not_after_unix = 2;
+}
+
+message RotateCaRequest {
+    string new_ca_pem = 1;
+    string new_ca_key_pem = 2;
+}
+
+message RotateCaPhaseEvent {
+    string phase = 1;
+    string message = 2;
+    bool error = 3;
+}

@@ -1,7 +1,10 @@
+use std::pin::Pin;
 use std::sync::Arc;
 
+use futures::Stream;
 use tonic::{Request, Response, Status};
 
+use ironkata_controller::{ResourceEntry, ResourceStore};
 use ironkata_controller::DependencyEdge;
 use ironkata_proto::resource::resource_service_server::ResourceService;
 use ironkata_proto::resource::*;
@@ -17,6 +20,8 @@ pub struct ResourceServiceImpl {
     storage: Arc<StorageManager>,
     /// Snapshot of the controller dependency graph collected at startup.
     dep_graph: Vec<DependencyEdge>,
+    /// COSI resource store.
+    store: Arc<ResourceStore>,
 }
 
 impl ResourceServiceImpl {
@@ -32,12 +37,35 @@ impl ResourceServiceImpl {
             tenant,
             storage,
             dep_graph: Vec::new(),
+            store: Arc::new(ResourceStore::new()),
         }
     }
 
     pub fn with_dep_graph(mut self, edges: Vec<DependencyEdge>) -> Self {
         self.dep_graph = edges;
         self
+    }
+
+    pub fn with_store(mut self, store: Arc<ResourceStore>) -> Self {
+        self.store = store;
+        self
+    }
+}
+
+fn entry_to_proto(entry: ResourceEntry) -> Resource {
+    entry_to_proto_ref(&entry)
+}
+
+fn entry_to_proto_ref(entry: &ResourceEntry) -> Resource {
+    Resource {
+        r#type: entry.key.kind.clone(),
+        id: entry.key.name.clone(),
+        name: entry.key.name.clone(),
+        phase: entry.phase.clone(),
+        spec_json: entry.spec_json.to_string(),
+        namespace: entry.key.namespace.clone(),
+        generation: entry.generation,
+        labels: std::collections::HashMap::new(),
     }
 }
 
@@ -153,6 +181,19 @@ impl ResourceService for ResourceServiceImpl {
         req: Request<GetResourceRequest>,
     ) -> Result<Response<GetResourceResponse>, Status> {
         let r = req.into_inner();
+
+        // First, try the COSI store for this kind.
+        let store_entries = self.store.list(&r.r#type).await;
+        if !store_entries.is_empty() {
+            let resources: Vec<Resource> = store_entries
+                .into_iter()
+                .filter(|e| r.id.is_empty() || e.key.name == r.id)
+                .map(entry_to_proto)
+                .collect();
+            return Ok(Response::new(GetResourceResponse { resources }));
+        }
+
+        // Fallback: legacy manager queries for well-known types.
         let resources = match r.r#type.as_str() {
             "Workload" => {
                 let filter = if r.id.is_empty() {
@@ -173,6 +214,9 @@ impl ResourceService for ResourceServiceImpl {
                             r#"{{"tenant":"{}","vcpus":{},"memory_mb":{}}}"#,
                             w.tenant, w.vcpus, w.memory_mb
                         ),
+                        namespace: String::new(),
+                        generation: 0,
+                        labels: std::collections::HashMap::new(),
                     })
                     .collect()
             }
@@ -191,6 +235,9 @@ impl ResourceService for ResourceServiceImpl {
                         r#"{{"max_vcpus":{},"max_memory_mb":{}}}"#,
                         t.max_vcpus, t.max_memory_mb
                     ),
+                    namespace: String::new(),
+                    generation: 0,
+                    labels: std::collections::HashMap::new(),
                 })
                 .collect(),
             "Volume" => self
@@ -208,6 +255,9 @@ impl ResourceService for ResourceServiceImpl {
                         r#"{{"size_gib":{},"encrypted":{}}}"#,
                         v.size_gib, v.encrypted
                     ),
+                    namespace: String::new(),
+                    generation: 0,
+                    labels: std::collections::HashMap::new(),
                 })
                 .collect(),
             other => {
@@ -233,6 +283,79 @@ impl ResourceService for ResourceServiceImpl {
             })
             .collect();
         Ok(Response::new(InspectDepsResponse { edges }))
+    }
+
+    type WatchResourcesStream =
+        Pin<Box<dyn Stream<Item = Result<ResourceEvent, Status>> + Send>>;
+
+    async fn watch_resources(
+        &self,
+        request: Request<WatchResourcesRequest>,
+    ) -> Result<Response<Self::WatchResourcesStream>, Status> {
+        let req = request.into_inner();
+        let kind = req.kind.clone();
+        let namespace_filter = req.namespace.clone();
+
+        // If kind is empty, we watch a synthetic "all" channel — but the store
+        // only supports per-kind watches. We use a special sentinel kind "" to
+        // mean "subscribe to nothing useful". For a real all-kinds watch the
+        // caller should supply a specific kind. Return Unimplemented for empty
+        // kind to keep the contract clear.
+        if kind.is_empty() {
+            return Err(Status::unimplemented(
+                "watching all kinds is not yet supported; please specify a kind",
+            ));
+        }
+
+        let mut rx = self.store.watch(&kind).await;
+
+        let stream = async_stream::stream! {
+            loop {
+                match rx.recv().await {
+                    Ok(ctrl_event) => {
+                        // Apply namespace filter if set.
+                        let entry = ctrl_event.entry();
+                        if !namespace_filter.is_empty()
+                            && entry.key.namespace != namespace_filter
+                        {
+                            continue;
+                        }
+
+                        let proto_event = match &ctrl_event {
+                            ironkata_controller::ResourceEvent::Created(e) => {
+                                ResourceEvent {
+                                    event_type: ResourceEventType::ResourceCreated as i32,
+                                    resource: Some(entry_to_proto_ref(e)),
+                                    old_resource: None,
+                                }
+                            }
+                            ironkata_controller::ResourceEvent::Updated { old, new } => {
+                                ResourceEvent {
+                                    event_type: ResourceEventType::ResourceUpdated as i32,
+                                    resource: Some(entry_to_proto_ref(new)),
+                                    old_resource: Some(entry_to_proto_ref(old)),
+                                }
+                            }
+                            ironkata_controller::ResourceEvent::Deleted(e) => {
+                                ResourceEvent {
+                                    event_type: ResourceEventType::ResourceDeleted as i32,
+                                    resource: Some(entry_to_proto_ref(e)),
+                                    old_resource: None,
+                                }
+                            }
+                        };
+
+                        yield Ok(proto_event);
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                        tracing::warn!(kind = %kind, skipped = n, "watch stream lagged");
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        };
+
+        Ok(Response::new(Box::pin(stream)))
     }
 }
 

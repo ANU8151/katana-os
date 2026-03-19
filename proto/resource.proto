@@ -11,6 +11,8 @@ service ResourceService {
     rpc GetResource (GetResourceRequest) returns (GetResourceResponse);
     // Controller dependency graph — analogous to `talosctl inspect dependencies`.
     rpc InspectDependencies (InspectDepsRequest) returns (InspectDepsResponse);
+    // Watch resources of a given type for changes (COSI-style watch).
+    rpc WatchResources (WatchResourcesRequest) returns (stream ResourceEvent);
 }
 
 // ── Node resources ───────────────────────────────────────────────────────────
@@ -104,6 +106,35 @@ message Resource {
     string name = 3;
     string phase = 4;
     string spec_json = 5;
+    // Namespace (empty = cluster-scoped).
+    string namespace = 6;
+    // Monotonically increasing version counter.
+    uint64 generation = 7;
+    // Key-value labels.
+    map<string, string> labels = 8;
+}
+
+// ── Watch resources ───────────────────────────────────────────────────────
+
+message WatchResourcesRequest {
+    // Resource kind to watch (e.g. "Workload", "Tenant", "NetworkAddress").
+    // Empty string watches all kinds.
+    string kind = 1;
+    // Namespace filter (empty = all namespaces).
+    string namespace = 2;
+}
+
+enum ResourceEventType {
+    RESOURCE_CREATED = 0;
+    RESOURCE_UPDATED = 1;
+    RESOURCE_DELETED = 2;
+}
+
+message ResourceEvent {
+    ResourceEventType event_type = 1;
+    Resource resource = 2;
+    // Previous value (only set for RESOURCE_UPDATED events).
+    Resource old_resource = 3;
 }
 
 // ── Controller dependency graph ───────────────────────────────────────────

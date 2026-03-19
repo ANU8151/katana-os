@@ -35,3 +35,7 @@ pub mod attestation {
 pub mod secret {
     tonic::include_proto!("ironkata.secret.v1");
 }
+
+pub mod trustd {
+    tonic::include_proto!("ironkata.trustd.v1");
+}

@@ -9,6 +9,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "../../proto/storage.proto",
         "../../proto/attestation.proto",
         "../../proto/secret.proto",
+        "../../proto/trustd.proto",
     ];
 
     tonic_build::configure()

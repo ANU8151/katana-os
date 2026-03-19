@@ -25,6 +25,10 @@ pub enum MachineCmd {
         /// Apply mode: reboot | no-reboot | staged
         #[arg(long, default_value = "no-reboot", value_parser = ["reboot", "no-reboot", "staged"])]
         mode: String,
+
+        /// Treat warnings as errors — reject config if any warnings exist
+        #[arg(long)]
+        warnings_as_errors: bool,
     },
 
     /// Reboot the node
@@ -141,6 +145,61 @@ pub enum MachineCmd {
         #[arg(long)]
         out_dir: Option<String>,
     },
+
+    /// Show detected platform, IMDS metadata, and node labels
+    Platform,
+}
+
+#[derive(Debug, Serialize)]
+pub struct PlatformInfoDisplay {
+    pub platform: String,
+    pub hostname: String,
+    pub instance_id: String,
+    pub region: String,
+    pub zone: String,
+    pub instance_type: String,
+    pub userdata: String,
+    pub labels: std::collections::HashMap<String, String>,
+}
+
+impl Printable for PlatformInfoDisplay {
+    fn print_table(&self) {
+        let mut table = output::styled_table(&["FIELD", "VALUE"]);
+        table.add_row(vec!["Platform", &self.platform]);
+        table.add_row(vec!["Hostname", &self.hostname]);
+        if !self.instance_id.is_empty() {
+            table.add_row(vec!["Instance ID", &self.instance_id]);
+        }
+        if !self.region.is_empty() {
+            table.add_row(vec!["Region", &self.region]);
+        }
+        if !self.zone.is_empty() {
+            table.add_row(vec!["Zone", &self.zone]);
+        }
+        if !self.instance_type.is_empty() {
+            table.add_row(vec!["Instance Type", &self.instance_type]);
+        }
+        if !self.userdata.is_empty() {
+            let preview = if self.userdata.len() > 80 {
+                format!("{}…", &self.userdata[..80])
+            } else {
+                self.userdata.clone()
+            };
+            table.add_row(vec!["Userdata", &preview]);
+        }
+        println!("{table}");
+
+        if !self.labels.is_empty() {
+            println!();
+            let mut ltable = output::styled_table(&["LABEL", "VALUE"]);
+            let mut keys: Vec<_> = self.labels.keys().collect();
+            keys.sort();
+            for k in keys {
+                ltable.add_row(vec![k.as_str(), self.labels[k].as_str()]);
+            }
+            println!("{ltable}");
+        }
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -250,6 +309,7 @@ pub async fn handle(cmd: MachineCmd, client: &mut IkataClient, fmt: OutputFormat
             file,
             dry_run,
             mode,
+            warnings_as_errors,
         } => {
             let yaml = std::fs::read_to_string(&file).map_err(|e| IkataError::InvalidFile {
                 path: file.into(),
@@ -273,6 +333,8 @@ pub async fn handle(cmd: MachineCmd, client: &mut IkataClient, fmt: OutputFormat
                 .apply_config(ironkata_proto::machine::ApplyConfigRequest {
                     config_yaml: yaml,
                     mode: apply_mode,
+                    warnings_as_errors,
+                    expected_generation: 0,
                 })
                 .await
                 .map_err(IkataError::from)?
@@ -280,6 +342,12 @@ pub async fn handle(cmd: MachineCmd, client: &mut IkataClient, fmt: OutputFormat
 
             if resp.accepted {
                 println!("{}", resp.message);
+                if resp.generation > 0 {
+                    println!("  config generation: {}", resp.generation);
+                }
+                if !resp.diff_summary.is_empty() {
+                    println!("  changes:\n{}", resp.diff_summary);
+                }
             } else {
                 eprintln!("Config rejected: {}", resp.message);
             }
@@ -654,6 +722,31 @@ pub async fn handle(cmd: MachineCmd, client: &mut IkataClient, fmt: OutputFormat
                     _ = &mut ctrl_c => break,
                 }
             }
+        }
+
+        // ── Platform ─────────────────────────────────────────────────────────
+
+        MachineCmd::Platform => {
+            let resp = client
+                .machine
+                .get_platform_info(ironkata_proto::machine::PlatformInfoRequest {})
+                .await
+                .map_err(IkataError::from)?
+                .into_inner();
+
+            output::print(
+                &PlatformInfoDisplay {
+                    platform: resp.platform,
+                    hostname: resp.hostname,
+                    instance_id: resp.instance_id,
+                    region: resp.region,
+                    zone: resp.zone,
+                    instance_type: resp.instance_type,
+                    userdata: resp.userdata,
+                    labels: resp.labels,
+                },
+                fmt,
+            );
         }
     }
 

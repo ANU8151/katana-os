@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use crate::{Platform, PlatformError, PlatformInfo};
 use crate::qemu::{configure_dhcp, hostname};
 
@@ -14,8 +16,6 @@ impl Platform for AzurePlatform {
     }
 
     async fn platform_info(&self) -> Result<PlatformInfo, PlatformError> {
-        // Azure IMDS: http://169.254.169.254/metadata/instance?api-version=2021-02-01
-        // Short timeout so bare-metal doesn't hang.
         let info = tokio::time::timeout(
             std::time::Duration::from_secs(5),
             fetch_imds_info(),
@@ -26,11 +26,27 @@ impl Platform for AzurePlatform {
             Ok(AzureImdsInfo::default())
         })?;
 
+        let mut labels = HashMap::new();
+        labels.insert("ironkata.io/platform".to_string(), "azure".to_string());
+        if let Some(ref r) = info.location {
+            labels.insert("ironkata.io/region".to_string(), r.clone());
+        }
+        if let Some(ref z) = info.zone {
+            labels.insert("ironkata.io/zone".to_string(), z.clone());
+        }
+        if let Some(ref t) = info.vm_size {
+            labels.insert("ironkata.io/instance-type".to_string(), t.clone());
+        }
+
         Ok(PlatformInfo {
             platform: "azure".to_string(),
             hostname: info.hostname.unwrap_or_else(|| hostname().unwrap_or_default()),
             instance_id: info.vm_id,
             region: info.location,
+            zone: info.zone,
+            instance_type: info.vm_size,
+            userdata: info.custom_data,
+            labels,
         })
     }
 }
@@ -40,6 +56,9 @@ struct AzureImdsInfo {
     hostname: Option<String>,
     vm_id: Option<String>,
     location: Option<String>,
+    zone: Option<String>,
+    vm_size: Option<String>,
+    custom_data: Option<String>,
 }
 
 async fn fetch_imds_info() -> Result<AzureImdsInfo, PlatformError> {
@@ -56,7 +75,6 @@ async fn fetch_imds_info() -> Result<AzureImdsInfo, PlatformError> {
         return Ok(AzureImdsInfo::default());
     }
 
-    // Minimal parse — avoid pulling in serde_json for a large struct.
     let body = String::from_utf8_lossy(&out.stdout);
     let extract = |key: &str| -> Option<String> {
         let needle = format!("\"{key}\":\"");
@@ -65,9 +83,28 @@ async fn fetch_imds_info() -> Result<AzureImdsInfo, PlatformError> {
         Some(body[start..end].to_string())
     };
 
+    // Fetch userdata from the separate custom-data endpoint.
+    let custom_data = {
+        let ud_out = std::process::Command::new("/bin/busybox")
+            .args([
+                "wget", "-q", "-O", "-",
+                "--header", "Metadata: true",
+                "http://169.254.169.254/metadata/instance/compute/userData?api-version=2021-02-01&format=text",
+            ])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .filter(|s| !s.is_empty());
+        ud_out
+    };
+
     Ok(AzureImdsInfo {
         hostname: extract("computerName"),
         vm_id: extract("vmId"),
         location: extract("location"),
+        zone: extract("zone"),
+        vm_size: extract("vmSize"),
+        custom_data,
     })
 }

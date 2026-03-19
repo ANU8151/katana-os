@@ -29,6 +29,7 @@ pub struct MachineServiceImpl {
     pub event_bus: Arc<EventBus>,
     pub accepted_cas: AcceptedCAs,
     pub pki_dir: PathBuf,
+    pub data_root: PathBuf,
 }
 
 impl MachineServiceImpl {
@@ -37,11 +38,17 @@ impl MachineServiceImpl {
         if active {
             warn!("maintenance mode active (detected /run/ironkata/maintenance)");
         }
+        // data_root is pki_dir's parent (data_root/pki → data_root)
+        let data_root = pki_dir
+            .parent()
+            .unwrap_or(std::path::Path::new("/var/lib/ironkata"))
+            .to_path_buf();
         Self {
             maintenance: Arc::new(AtomicBool::new(active)),
             event_bus,
             accepted_cas: AcceptedCAs::load_from_disk(),
             pki_dir,
+            data_root,
         }
     }
 }
@@ -103,20 +110,57 @@ impl MachineService for MachineServiceImpl {
 
         let params = req.into_inner();
         let mode = params.mode;
+        let warnings_as_errors = params.warnings_as_errors;
+        let expected_generation = params.expected_generation;
 
-        let config = ironkata_common::machine_config::parse_machine_config(&params.config_yaml)
-            .map_err(|e| Status::invalid_argument(format!("config parse error: {e}")))?;
+        let proposed_config =
+            ironkata_common::machine_config::parse_machine_config(&params.config_yaml)
+                .map_err(|e| Status::invalid_argument(format!("config parse error: {e}")))?;
 
-        let warnings = ironkata_common::machine_config::validate(&config)
+        let warnings = ironkata_common::machine_config::validate(&proposed_config)
             .map_err(|e| Status::invalid_argument(format!("config validation error: {e}")))?;
+
+        if warnings_as_errors && !warnings.is_empty() {
+            return Err(Status::invalid_argument(format!(
+                "config rejected (warnings-as-errors): {}",
+                warnings.join("; ")
+            )));
+        }
+
+        // Read the generation counter from disk.
+        let gen_path = self.data_root.join("config.generation");
+        let current_gen: u64 = std::fs::read_to_string(&gen_path)
+            .ok()
+            .and_then(|s| s.trim().parse().ok())
+            .unwrap_or(0);
+
+        if expected_generation != 0 && expected_generation != current_gen {
+            return Err(Status::aborted(format!(
+                "config generation mismatch: expected {}, current {}",
+                expected_generation, current_gen
+            )));
+        }
+        let new_gen = current_gen + 1;
+
+        // Load current config for diff (best-effort; ignore if file missing).
+        let current_config_yaml = tokio::fs::read_to_string("/etc/ironkata/config.yaml")
+            .await
+            .unwrap_or_default();
+        let current_config =
+            ironkata_common::machine_config::parse_machine_config(&current_config_yaml)
+                .unwrap_or_default();
 
         // DRY_RUN = 3
         if mode == 3 {
             info!("apply_config dry-run: config valid");
+            let diffs = ironkata_common::machine_config::diff(&current_config, &proposed_config);
+            let diff_summary = format_diff_summary(&diffs);
             return Ok(Response::new(ApplyConfigResponse {
                 accepted: true,
                 message: "dry-run: config is valid".to_string(),
                 warnings,
+                generation: current_gen,
+                diff_summary,
             }));
         }
 
@@ -130,10 +174,16 @@ impl MachineService for MachineServiceImpl {
             info!(path = staged_path, "apply_config staged: config queued for next boot");
             self.event_bus
                 .publish_task("apply-config", "staged", "config staged for next boot");
+            let diffs = ironkata_common::machine_config::diff(&current_config, &proposed_config);
+            let diff_summary = format_diff_summary(&diffs);
+            // Update generation even for staged.
+            let _ = std::fs::write(&gen_path, new_gen.to_string());
             return Ok(Response::new(ApplyConfigResponse {
                 accepted: true,
                 message: "config staged — will be applied on next boot".to_string(),
                 warnings,
+                generation: new_gen,
+                diff_summary,
             }));
         }
 
@@ -145,7 +195,10 @@ impl MachineService for MachineServiceImpl {
             .map_err(|e| Status::internal(format!("failed to write config: {e}")))?;
         info!(mode, "apply_config: config written");
 
-        if let Some(hostname) = &config.machine.hostname {
+        // Persist new generation counter.
+        let _ = std::fs::write(&gen_path, new_gen.to_string());
+
+        if let Some(hostname) = &proposed_config.machine.hostname {
             if let Err(e) = apply_hostname(hostname).await {
                 warn!(error = %e, "failed to apply hostname live");
             }
@@ -159,6 +212,9 @@ impl MachineService for MachineServiceImpl {
             info!("apply_config: reboot requested");
         }
 
+        let diffs = ironkata_common::machine_config::diff(&current_config, &proposed_config);
+        let diff_summary = format_diff_summary(&diffs);
+
         Ok(Response::new(ApplyConfigResponse {
             accepted: true,
             message: if mode == 0 {
@@ -167,6 +223,8 @@ impl MachineService for MachineServiceImpl {
                 "config applied (no reboot)".to_string()
             },
             warnings,
+            generation: new_gen,
+            diff_summary,
         }))
     }
 
@@ -560,6 +618,30 @@ impl MachineService for MachineServiceImpl {
             role,
         }))
     }
+
+    // ── GetPlatformInfo ──────────────────────────────────────────────────
+
+    async fn get_platform_info(
+        &self,
+        _req: Request<PlatformInfoRequest>,
+    ) -> Result<Response<PlatformInfoResponse>, Status> {
+        let platform = ironkata_platform::detect();
+        let info = platform
+            .platform_info()
+            .await
+            .map_err(|e| Status::internal(format!("platform info: {e}")))?;
+
+        Ok(Response::new(PlatformInfoResponse {
+            platform: info.platform,
+            hostname: info.hostname,
+            instance_id: info.instance_id.unwrap_or_default(),
+            region: info.region.unwrap_or_default(),
+            zone: info.zone.unwrap_or_default(),
+            instance_type: info.instance_type.unwrap_or_default(),
+            userdata: info.userdata.unwrap_or_default(),
+            labels: info.labels,
+        }))
+    }
 }
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
@@ -655,6 +737,18 @@ fn now_ns() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos() as u64
+}
+
+/// Format a list of config diffs as a compact human-readable summary string.
+fn format_diff_summary(diffs: &[ironkata_common::machine_config::ConfigDiff]) -> String {
+    if diffs.is_empty() {
+        return String::new();
+    }
+    diffs
+        .iter()
+        .map(|d| format!("  {} : {} → {}", d.path, d.from, d.to))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// Generate an Ed25519 client certificate signed by the node CA.

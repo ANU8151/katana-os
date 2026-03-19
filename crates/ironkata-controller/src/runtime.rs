@@ -3,19 +3,27 @@ use tokio::sync::broadcast;
 use tokio::time::Duration;
 use tracing::{info, warn};
 
-use crate::{Controller, DependencyEdge, ReconcileResult, ReconcileTrigger};
+use crate::{Controller, DependencyEdge, ReconcileResult, ReconcileTrigger, ResourceStore};
 
 pub struct ControllerRuntime {
     controllers: Vec<Arc<dyn Controller>>,
     tx: broadcast::Sender<ReconcileTrigger>,
+    store: Arc<ResourceStore>,
 }
 
 impl ControllerRuntime {
+    /// Create a new runtime with a fresh in-memory resource store.
     pub fn new() -> Self {
+        Self::new_with_store(Arc::new(ResourceStore::new()))
+    }
+
+    /// Create a new runtime sharing an existing resource store.
+    pub fn new_with_store(store: Arc<ResourceStore>) -> Self {
         let (tx, _) = broadcast::channel(256);
         Self {
             controllers: Vec::new(),
             tx,
+            store,
         }
     }
 
@@ -23,8 +31,17 @@ impl ControllerRuntime {
         self.controllers.push(Arc::new(c));
     }
 
+    pub fn register_boxed(&mut self, c: Box<dyn Controller>) {
+        self.controllers.push(Arc::from(c));
+    }
+
     pub fn trigger(&self, t: ReconcileTrigger) {
         let _ = self.tx.send(t);
+    }
+
+    /// Return a clone of the shared resource store handle.
+    pub fn store(&self) -> Arc<ResourceStore> {
+        self.store.clone()
     }
 
     /// Collect the full controller-resource dependency graph.
@@ -52,9 +69,18 @@ impl ControllerRuntime {
 
     pub async fn run(self) {
         let mut handles = Vec::new();
+        let store = self.store.clone();
+
         for controller in self.controllers {
             let mut rx = self.tx.subscribe();
             let c = controller.clone();
+
+            // Subscribe to store events for each input kind this controller watches.
+            let mut store_rxs: Vec<broadcast::Receiver<crate::ResourceEvent>> = Vec::new();
+            for kind in c.inputs() {
+                store_rxs.push(store.watch(kind).await);
+            }
+
             let handle = tokio::spawn(async move {
                 info!(controller = c.name(), "controller started");
                 // Initial periodic reconcile
@@ -68,6 +94,32 @@ impl ControllerRuntime {
                 }
 
                 loop {
+                    // Build select arms dynamically: first check the main trigger channel,
+                    // then drain any pending store events via try_recv before blocking.
+                    // For simplicity, interleave store events by try_recv each iteration.
+                    for store_rx in &mut store_rxs {
+                        loop {
+                            match store_rx.try_recv() {
+                                Ok(event) => {
+                                    match c.reconcile(ReconcileTrigger::StoreEvent(Box::new(event))).await {
+                                        Ok(ReconcileResult::Ok) => {}
+                                        Ok(ReconcileResult::Requeue(d)) => {
+                                            tokio::time::sleep(d).await;
+                                        }
+                                        Ok(ReconcileResult::Terminal) => return,
+                                        Err(e) => warn!(controller = c.name(), error = %e, "store reconcile failed"),
+                                    }
+                                }
+                                Err(broadcast::error::TryRecvError::Empty) => break,
+                                Err(broadcast::error::TryRecvError::Closed) => break,
+                                Err(broadcast::error::TryRecvError::Lagged(n)) => {
+                                    warn!(controller = c.name(), skipped = n, "store event queue lagged");
+                                    break;
+                                }
+                            }
+                        }
+                    }
+
                     match rx.recv().await {
                         Ok(trigger) => match c.reconcile(trigger).await {
                             Ok(ReconcileResult::Ok) => {}

@@ -72,7 +72,7 @@ async fn main() -> anyhow::Result<()> {
     info!(pid = pid.as_raw(), "IronKata init starting");
 
     // ── Boot sequencer ────────────────────────────────────────────────────────
-    let seq = sequencer::Sequencer::new();
+    let seq = std::sync::Arc::new(sequencer::Sequencer::new());
     seq.transition(sequencer::Phase::Initialize);
 
     // ── 3. Mount essential filesystems ───────────────────────────────────────

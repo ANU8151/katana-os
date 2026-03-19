@@ -10,3 +10,6 @@ thiserror = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 async-trait = "0.1"
+nix = { workspace = true }
+ironkata-controller = { workspace = true }
+ironkata-common = { workspace = true }

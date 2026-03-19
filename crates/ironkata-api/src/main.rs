@@ -108,7 +108,7 @@ async fn main() -> anyhow::Result<()> {
     runtime_manager.register_arc();
 
     // ── Start controller runtime ──────────────────────────────────────────────
-    let dep_graph = {
+    let (dep_graph, resource_store) = {
         let mut ctrl_runtime = ironkata_controller::runtime::ControllerRuntime::new();
         ctrl_runtime.register(
             ironkata_controller::workload_controller::WorkloadController::new(Arc::clone(
@@ -125,10 +125,50 @@ async fn main() -> anyhow::Result<()> {
                 &storage_manager,
             )),
         );
+
+        // ── Register platform network controllers ─────────────────────────────
+        // Parse machine config (best-effort; missing file is non-fatal).
+        // Platform controllers run as long-lived reconcilers that continuously
+        // enforce DHCP leases, DNS, hostname, and host firewall rules.
+        let machine_spec = std::fs::read_to_string("/etc/ironkata/config.yaml")
+            .ok()
+            .and_then(|yaml| {
+                ironkata_common::machine_config::parse_machine_config(&yaml)
+                    .ok()
+                    .map(|c| c.machine)
+            })
+            .unwrap_or_default();
+        let platform = ironkata_platform::detect();
+        for c in platform.network_controllers(&machine_spec) {
+            ctrl_runtime.register_boxed(c);
+        }
+
         let graph = ctrl_runtime.dependency_graph();
+        let store = ctrl_runtime.store();
         tokio::spawn(ctrl_runtime.run());
-        graph
+        (graph, store)
     };
+
+    // ── Write initial built-in resources into the store ──────────────────────
+    resource_store
+        .put(
+            ironkata_controller::ResourceKey::global("BootPhase", "current"),
+            "Running",
+            serde_json::json!({"phase": "Running"}),
+        )
+        .await;
+
+    if let Ok(json) = std::fs::read_to_string("/run/ironkata/platform-info.json") {
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&json) {
+            resource_store
+                .put(
+                    ironkata_controller::ResourceKey::global("PlatformInfo", "current"),
+                    "Ready",
+                    val,
+                )
+                .await;
+        }
+    }
 
     // ── Initialize gateway rule engine ─────────────────────────────────
     let gateway_rule_engine = Arc::new(ironkata_gateway::RuleEngine::standalone());
@@ -192,6 +232,7 @@ async fn main() -> anyhow::Result<()> {
         Arc::clone(&tenant_manager),
         Arc::clone(&storage_manager),
     )
+    .with_store(Arc::clone(&resource_store))
     .with_dep_graph(dep_graph.clone());
     let storage_impl = services::storage::StorageServiceImpl::new(Arc::clone(&storage_manager));
     let gateway_impl = services::gateway::GatewayServiceImpl::new(Arc::clone(&gateway_rule_engine));
@@ -266,6 +307,7 @@ async fn main() -> anyhow::Result<()> {
                     Arc::clone(&tenant_manager),
                     Arc::clone(&storage_manager),
                 )
+                .with_store(Arc::clone(&resource_store))
                 .with_dep_graph(dep_graph.clone()),
             ))
             .add_service(StorageServiceServer::new(

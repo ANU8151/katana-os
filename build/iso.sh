@@ -182,7 +182,7 @@ echo "==> Kernel: ${KERNEL} (${HOST_KVER})"
 
 # ── Step B: Verify IronKata binaries ─────────────────────────────────────────
 
-REQUIRED_BINS="ironkata-init ironkata-api ironkata-gateway"
+REQUIRED_BINS="ironkata-init ironkata-api ironkata-gateway ironkata-trustd"
 for bin in ${REQUIRED_BINS}; do
     if [ ! -f "${CARGO_RELEASE}/${bin}" ]; then
         echo "ERROR: Missing binary: ${CARGO_RELEASE}/${bin}" >&2
@@ -199,8 +199,12 @@ done
 
 echo "==> Building squashfs rootfs..."
 
-chmod -R u+w "${ROOTFS_DIR}" 2>/dev/null || true
-rm -rf "${ROOTFS_DIR}"
+# Rootfs may contain root-owned files from a previous sudo/Docker build.
+# Try unprivileged removal first; fall back to sudo if needed.
+if [ -e "${ROOTFS_DIR}" ]; then
+    chmod -R u+w "${ROOTFS_DIR}" 2>/dev/null || true
+    rm -rf "${ROOTFS_DIR}" 2>/dev/null || sudo rm -rf "${ROOTFS_DIR}"
+fi
 mkdir -p \
     "${ROOTFS_DIR}/usr/local/bin" \
     "${ROOTFS_DIR}/usr/lib/ironkata/kernel" \
@@ -228,7 +232,7 @@ chmod 1777 "${ROOTFS_DIR}/tmp"
 ln -sfn /run "${ROOTFS_DIR}/var/run"
 
 # IronKata service binaries.
-for bin in ironkata-init ironkata-api ironkata-gateway; do
+for bin in ironkata-init ironkata-api ironkata-gateway ironkata-trustd; do
     cp "${CARGO_RELEASE}/${bin}" "${ROOTFS_DIR}/usr/local/bin/${bin}"
 done
 # Optional extras.
@@ -706,7 +710,10 @@ fi
 
 echo "==> Building mini-initrd..."
 
-rm -rf "${MINI_INITRD_DIR}"
+if [ -e "${MINI_INITRD_DIR}" ]; then
+    chmod -R u+w "${MINI_INITRD_DIR}" 2>/dev/null || true
+    rm -rf "${MINI_INITRD_DIR}" 2>/dev/null || sudo rm -rf "${MINI_INITRD_DIR}"
+fi
 mkdir -p \
     "${MINI_INITRD_DIR}/bin" \
     "${MINI_INITRD_DIR}/mnt/iso" \

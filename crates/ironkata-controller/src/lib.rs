@@ -1,9 +1,12 @@
 #![deny(unsafe_code)]
 
 pub mod runtime;
+pub mod store;
 pub mod tenant_controller;
 pub mod volume_controller;
 pub mod workload_controller;
+
+pub use store::{ResourceEntry, ResourceEvent, ResourceKey, ResourceStore};
 
 use async_trait::async_trait;
 use std::time::Duration;
@@ -14,6 +17,7 @@ pub enum ReconcileTrigger {
     ResourceUpdated(String),
     ResourceDeleted(String),
     Periodic,
+    StoreEvent(Box<ResourceEvent>),
 }
 
 #[derive(Debug)]

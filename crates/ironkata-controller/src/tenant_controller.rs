@@ -72,6 +72,15 @@ impl Controller for TenantController {
                 info!(controller = "tenant", id, "reconcile: tenant deleted");
                 Ok(ReconcileResult::Ok)
             }
+            ReconcileTrigger::StoreEvent(event) => {
+                info!(
+                    controller = "tenant",
+                    kind = event.kind(),
+                    name = %event.entry().key.name,
+                    "store event received"
+                );
+                Ok(ReconcileResult::Ok)
+            }
         }
     }
 }
