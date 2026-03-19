@@ -48,8 +48,22 @@ async fn main() -> anyhow::Result<()> {
 
     info!(bind = %cfg.bind_addr, "configuration loaded");
 
+    // ── Kernel cmdline dev mode check ────────────────────────────────────
+    // If ironkata.dev=1 is on the kernel cmdline, force dev mode regardless
+    // of whether TLS certs exist on disk (state disk may have certs from a
+    // previous production boot).
+    let cmdline_dev = std::fs::read_to_string("/proc/cmdline")
+        .unwrap_or_default()
+        .split_whitespace()
+        .any(|t| t == "ironkata.dev=1");
+
     // ── Build TLS config ─────────────────────────────────────────────────
-    let tls = build_tls_config(&cfg).await?;
+    let tls = if cmdline_dev {
+        tracing::warn!("ironkata.dev=1 on kernel cmdline — forcing dev mode (no mTLS)");
+        None
+    } else {
+        build_tls_config(&cfg).await?
+    };
 
     // ── Auth interceptor ─────────────────────────────────────────────────
     let dev_mode = tls.is_none();
