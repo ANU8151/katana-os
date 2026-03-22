@@ -10,8 +10,8 @@ use crate::error::{GatewayError, Result};
 use crate::maps::GatewayMaps;
 
 /// Compiled eBPF bytecode (embedded by build.rs).
-/// Empty when eBPF programs have not been compiled for bpfel-unknown-none.
-static EBPF_BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ironkata-gateway-ebpf"));
+/// Must use include_bytes_aligned! — object crate requires 8-byte ELF alignment.
+static EBPF_BYTES: &[u8] = aya::include_bytes_aligned!(concat!(env!("OUT_DIR"), "/ironkata-gateway-ebpf"));
 
 /// eBPF program loader and lifecycle manager.
 pub struct EbpfLoader {

@@ -450,11 +450,35 @@ impl ServiceManager {
 
         info!(service = name, bin, "spawning");
 
+        // Redirect service stdout+stderr to /run/ironkata/<name>.log so that
+        // machine logs can surface them through the gRPC API.
+        let log_path = format!("/run/ironkata/{name}.log");
+        let log_file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log_path)
+            .ok()
+            .map(|f| {
+                let f2 = f.try_clone().ok();
+                (f, f2)
+            });
+
+        let (stdout_fd, stderr_fd) = match log_file {
+            Some((f, Some(f2))) => (
+                std::process::Stdio::from(f),
+                std::process::Stdio::from(f2),
+            ),
+            _ => (
+                std::process::Stdio::inherit(),
+                std::process::Stdio::inherit(),
+            ),
+        };
+
         let result = Command::new(bin)
             .args(svc.entry.args)
             .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::inherit())
-            .stderr(std::process::Stdio::inherit())
+            .stdout(stdout_fd)
+            .stderr(stderr_fd)
             .spawn();
 
         match result {

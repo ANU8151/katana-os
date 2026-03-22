@@ -284,7 +284,21 @@ impl MachineService for MachineServiceImpl {
         let service_filter = params.service.clone();
         let follow = params.follow;
 
-        let log_data = tokio::fs::read_to_string("/run/ironkata/api.log")
+        // If service is specified, read from /run/ironkata/<service>.log;
+        // otherwise read from ironkata-api's own log.
+        let log_path = if service_filter.is_empty() {
+            "/run/ironkata/ironkata-api.log".to_string()
+        } else {
+            format!("/run/ironkata/{}.log", service_filter)
+        };
+
+        let service_name = if service_filter.is_empty() {
+            "ironkata-api".to_string()
+        } else {
+            service_filter.clone()
+        };
+
+        let log_data = tokio::fs::read_to_string(&log_path)
             .await
             .unwrap_or_default();
 
@@ -302,16 +316,9 @@ impl MachineService for MachineServiceImpl {
 
         let stream = async_stream::stream! {
             for line in &lines {
-                if !service_filter.is_empty() && !line.contains(&service_filter) {
-                    continue;
-                }
                 let level = parse_log_level(line);
                 yield Ok(LogEvent {
-                    service: if service_filter.is_empty() {
-                        "ironkata-api".into()
-                    } else {
-                        service_filter.clone()
-                    },
+                    service: service_name.clone(),
                     level,
                     message: line.clone(),
                     timestamp_ns: now_ns,
