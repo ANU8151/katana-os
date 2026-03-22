@@ -91,7 +91,8 @@ impl IkataClient {
         })
     }
 
-    /// Create a client connected to the internal Unix socket.
+    /// Create a client connected to the internal Unix socket (Unix only).
+    #[cfg(unix)]
     pub async fn from_unix_socket(path: &str) -> Result<Self> {
         let path = path.to_string();
         let channel = tonic::transport::Endpoint::try_from("http://[::]:50051")

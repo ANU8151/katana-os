@@ -29,8 +29,9 @@ struct Cli {
     #[arg(long, global = true)]
     node: Option<String>,
 
-    /// Use the internal Unix socket (no TLS, local only)
+    /// Use the internal Unix socket (no TLS, local only) [Unix only]
     #[arg(long, global = true)]
+    #[cfg_attr(not(unix), arg(hide = true))]
     internal: bool,
 
     /// Comma-separated list of node endpoints for multi-node fan-out
@@ -80,9 +81,17 @@ async fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
 
     // For all other commands, build a gRPC client.
     let mut ikc = if cli.internal {
-        let sock = std::env::var("IRONKATA_INTERNAL_SOCK")
-            .unwrap_or_else(|_| "/run/ironkata/internal.sock".to_string());
-        client::IkataClient::from_unix_socket(&sock).await?
+        #[cfg(unix)]
+        {
+            let sock = std::env::var("IRONKATA_INTERNAL_SOCK")
+                .unwrap_or_else(|_| "/run/ironkata/internal.sock".to_string());
+            client::IkataClient::from_unix_socket(&sock).await?
+        }
+        #[cfg(not(unix))]
+        {
+            eprintln!("error: --internal is not supported on this platform");
+            std::process::exit(1);
+        }
     } else if let Some(ref nodes) = cli.nodes {
         // Single node in --nodes, treat same as --node
         let endpoint = nodes

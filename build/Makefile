@@ -47,7 +47,7 @@ KATA_VERSION       ?= 3.10.0
 
 # ── Phony targets ────────────────────────────────────────────────────────────
 
-.PHONY: all kernel rootfs image iso uki disk verity-info katactl clean sign check qemu-uefi fetch-external
+.PHONY: all kernel rootfs image iso uki disk verity-info katactl katactl-dist clean sign check qemu-uefi fetch-external
 
 all: kernel rootfs image
 	@echo "==> IronKata build complete. Image: $(IMAGE)"
@@ -78,6 +78,65 @@ katactl: rust-binaries
 	cp $(CARGO_RELEASE)/katactl $(OUTPUT_DIR)/katactl
 	llvm-strip --strip-all $(OUTPUT_DIR)/katactl 2>/dev/null || strip $(OUTPUT_DIR)/katactl
 	@echo "==> CLI binary: $(OUTPUT_DIR)/katactl"
+
+# ── katactl cross-platform distribution builds ───────────────────────────────
+#
+# Builds katactl for Linux (musl), macOS (x86_64 + arm64), and Windows (x86_64).
+# Requires cargo-zigbuild + zig for macOS/Windows cross-compilation:
+#   cargo install cargo-zigbuild
+#   pip3 install ziglang   (or: snap install zig --classic --beta)
+#
+# Usage: make katactl-dist
+# Output: dist/katactl-linux-amd64, dist/katactl-darwin-amd64,
+#         dist/katactl-darwin-arm64, dist/katactl-windows-amd64.exe
+
+KATACTL_TARGETS = \
+	x86_64-unknown-linux-musl \
+	aarch64-unknown-linux-musl \
+	x86_64-apple-darwin \
+	aarch64-apple-darwin \
+	x86_64-pc-windows-gnu
+
+katactl-dist:
+	@mkdir -p $(OUTPUT_DIR)
+	@echo "==> Building katactl for all platforms..."
+	@# Linux amd64 (musl static — no zigbuild needed)
+	cd $(WORKSPACE_ROOT) && $(CARGO) build -p katactl --release \
+		--target x86_64-unknown-linux-musl
+	cp $(WORKSPACE_ROOT)/target/x86_64-unknown-linux-musl/release/katactl \
+		$(OUTPUT_DIR)/katactl-linux-amd64
+	@echo "  linux-amd64 OK"
+
+	@# Linux arm64 (musl static via zigbuild)
+	cd $(WORKSPACE_ROOT) && $(CARGO) zigbuild -p katactl --release \
+		--target aarch64-unknown-linux-musl
+	cp $(WORKSPACE_ROOT)/target/aarch64-unknown-linux-musl/release/katactl \
+		$(OUTPUT_DIR)/katactl-linux-arm64
+	@echo "  linux-arm64 OK"
+
+	@# macOS amd64 (via zigbuild — requires macOS SDK in zig sysroot)
+	cd $(WORKSPACE_ROOT) && $(CARGO) zigbuild -p katactl --release \
+		--target x86_64-apple-darwin
+	cp $(WORKSPACE_ROOT)/target/x86_64-apple-darwin/release/katactl \
+		$(OUTPUT_DIR)/katactl-darwin-amd64
+	@echo "  darwin-amd64 OK"
+
+	@# macOS arm64 (Apple Silicon via zigbuild)
+	cd $(WORKSPACE_ROOT) && $(CARGO) zigbuild -p katactl --release \
+		--target aarch64-apple-darwin
+	cp $(WORKSPACE_ROOT)/target/aarch64-apple-darwin/release/katactl \
+		$(OUTPUT_DIR)/katactl-darwin-arm64
+	@echo "  darwin-arm64 OK"
+
+	@# Windows amd64 (gnu via zigbuild)
+	cd $(WORKSPACE_ROOT) && $(CARGO) zigbuild -p katactl --release \
+		--target x86_64-pc-windows-gnu
+	cp $(WORKSPACE_ROOT)/target/x86_64-pc-windows-gnu/release/katactl.exe \
+		$(OUTPUT_DIR)/katactl-windows-amd64.exe
+	@echo "  windows-amd64 OK"
+
+	@echo "==> katactl distribution binaries:"
+	@ls -lh $(OUTPUT_DIR)/katactl-*
 
 # ── Kernel ───────────────────────────────────────────────────────────────────
 
