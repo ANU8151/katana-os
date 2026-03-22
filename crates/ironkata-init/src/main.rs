@@ -320,11 +320,26 @@ async fn main() -> anyhow::Result<()> {
     //   2. stdout is a non-serial TTY         → dev terminal        → show TUI
     //   3. otherwise                          → headless            → no TUI
     let is_interactive_tty = if std::fs::OpenOptions::new()
+        .read(true)
         .write(true)
         .open("/dev/tty0")
         .is_ok()
     {
-        info!("VGA console detected (/dev/tty0) — TUI enabled");
+        // PID 1's stdin/stdout point to /dev/console (= ttyS0 with our cmdline).
+        // Redirect both to /dev/tty0 so crossterm reads keyboard from VGA and
+        // renders to the VGA display instead of the serial console.
+        let tty0 = std::ffi::CStr::from_bytes_with_nul(b"/dev/tty0\0").unwrap();
+        let fd = unsafe { libc::open(tty0.as_ptr(), libc::O_RDWR | libc::O_NOCTTY) };
+        if fd >= 0 {
+            unsafe {
+                libc::dup2(fd, libc::STDIN_FILENO);
+                libc::dup2(fd, libc::STDOUT_FILENO);
+                libc::close(fd);
+            }
+            info!("VGA console detected — stdin/stdout redirected to /dev/tty0, TUI enabled");
+        } else {
+            info!("VGA console detected (/dev/tty0) — TUI enabled");
+        }
         true
     } else {
         let is_tty = unsafe { libc::isatty(libc::STDOUT_FILENO) } == 1;
