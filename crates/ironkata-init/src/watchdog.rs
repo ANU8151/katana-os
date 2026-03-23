@@ -15,7 +15,7 @@ use tracing::{info, warn};
 // ioctl codes for /dev/watchdog (from <linux/watchdog.h>).
 // WDIOC_SETTIMEOUT  = _IOWR(WATCHDOG_IOCTL_BASE, 6, int) = 0xC0045706
 // WDIOC_KEEPALIVE   = _IO(WATCHDOG_IOCTL_BASE, 1)         = 0x00005701
-const WDIOC_SETTIMEOUT: u64 = 0xC004_5706;
+const WDIOC_SETTIMEOUT: libc::Ioctl = 0xC004_5706_u32 as libc::Ioctl;
 
 /// Spawn the watchdog keepalive task.
 ///
