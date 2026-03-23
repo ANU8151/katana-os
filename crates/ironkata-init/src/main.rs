@@ -358,18 +358,36 @@ async fn main() -> anyhow::Result<()> {
     };
 
     if is_interactive_tty {
+        // Dashboard runs in a separate task so that if it crashes or exits
+        // (crossterm error, user closes terminal, etc.) the service manager
+        // and shutdown handler keep running.  Only a user 'q' press or an
+        // explicit shutdown signal should bring down PID 1.
+        let dashboard_task = tokio::spawn(async move {
+            match dashboard::run(events_rx, sys_info, service_snapshot).await {
+                Ok(true) => {
+                    info!("dashboard: user requested shutdown");
+                    true
+                }
+                Ok(false) => {
+                    info!("dashboard: event channel closed — continuing headless");
+                    false
+                }
+                Err(e) => {
+                    error!(error = %e, "dashboard exited with error — continuing headless");
+                    false
+                }
+            }
+        });
+
         tokio::select! {
             result = manager.run() => {
                 if let Err(e) = result {
                     error!(error = %e, "service manager exited with error");
                 }
             }
-            result = dashboard::run(events_rx, sys_info, service_snapshot) => {
-                match result {
-                    Ok(true) => info!("dashboard: user requested shutdown"),
-                    Ok(false) => info!("dashboard: event channel closed"),
-                    Err(e) => error!(error = %e, "dashboard exited with error"),
-                }
+            // Only exit if dashboard explicitly returned true (user pressed 'q').
+            Ok(true) = dashboard_task => {
+                info!("dashboard requested shutdown");
             }
             result = shutdown::wait_for_signal() => {
                 if let Err(e) = result {
