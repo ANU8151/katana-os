@@ -198,6 +198,28 @@ pub enum MachineCmd {
     ServiceRestart {
         service: String,
     },
+
+    /// Show node security state (SecureBoot, TPM, FIPS, PCR values)
+    Security,
+
+    /// Run health diagnostics checks
+    Diagnostics,
+
+    /// Show A/B boot slot status and confirmation state
+    BootStatus,
+
+    /// Show SBOM (Software Bill of Materials)
+    Sbom,
+
+    /// List cluster members discovered via the rendezvous service
+    Members,
+
+    /// Stream or tail the audit log
+    AuditLog {
+        /// Number of most-recent lines to show (0 = all)
+        #[arg(long, default_value = "50")]
+        lines: u32,
+    },
 }
 
 #[derive(Debug, Serialize)]
@@ -947,6 +969,145 @@ pub async fn handle(cmd: MachineCmd, client: &mut IkataClient, fmt: OutputFormat
                 .map_err(IkataError::from)?
                 .into_inner();
             println!("{}", resp.message);
+        }
+
+        MachineCmd::Security => {
+            let resp = client
+                .machine
+                .get_security_state(ironkata_proto::machine::SecurityStateRequest {})
+                .await
+                .map_err(IkataError::from)?
+                .into_inner();
+            match fmt {
+                OutputFormat::Json => println!("{}", serde_json::json!({
+                    "secure_boot": resp.secure_boot_enabled,
+                    "secure_boot_state": resp.secure_boot_state,
+                    "tpm_present": resp.tpm_present,
+                    "fips_enabled": resp.fips_enabled,
+                    "kernel_modules_signed": resp.kernel_modules_signed,
+                })),
+                _ => {
+                    let mut table = output::styled_table(&["PROPERTY", "VALUE"]);
+                    table.add_row(vec!["Secure Boot", if resp.secure_boot_enabled { "enabled" } else { "disabled" }]);
+                    table.add_row(vec!["Secure Boot State", &resp.secure_boot_state]);
+                    table.add_row(vec!["TPM Present", if resp.tpm_present { "yes" } else { "no" }]);
+                    table.add_row(vec!["FIPS Mode", if resp.fips_enabled { "enabled" } else { "disabled" }]);
+                    table.add_row(vec!["Kernel Modules Signed", if resp.kernel_modules_signed { "enforced" } else { "not enforced" }]);
+                    println!("{table}");
+                }
+            }
+        }
+
+        MachineCmd::Diagnostics => {
+            let resp = client
+                .machine
+                .get_diagnostics(ironkata_proto::machine::DiagnosticsRequest {})
+                .await
+                .map_err(IkataError::from)?
+                .into_inner();
+            match fmt {
+                OutputFormat::Json => {
+                    let checks: Vec<serde_json::Value> = resp.checks.iter().map(|c| serde_json::json!({
+                        "name": c.name,
+                        "status": match c.status { 0 => "OK", 1 => "WARN", _ => "FAIL" },
+                        "message": c.message,
+                    })).collect();
+                    println!("{}", serde_json::to_string_pretty(&checks).unwrap_or_default());
+                }
+                _ => {
+                    let mut table = output::styled_table(&["CHECK", "STATUS", "MESSAGE"]);
+                    for c in &resp.checks {
+                        let status = match c.status { 0 => "OK", 1 => "WARN", _ => "FAIL" };
+                        table.add_row(vec![&c.name, status, &c.message]);
+                    }
+                    println!("{table}");
+                }
+            }
+        }
+
+        MachineCmd::BootStatus => {
+            let resp = client
+                .machine
+                .get_boot_status(ironkata_proto::machine::BootStatusRequest {})
+                .await
+                .map_err(IkataError::from)?
+                .into_inner();
+            match fmt {
+                OutputFormat::Json => println!("{}", serde_json::json!({
+                    "slot": resp.slot,
+                    "confirmed": resp.confirmed,
+                    "attempt_count": resp.attempt_count,
+                    "efi_available": resp.efi_available,
+                })),
+                _ => {
+                    let mut table = output::styled_table(&["PROPERTY", "VALUE"]);
+                    table.add_row(vec!["Active Slot", &resp.slot]);
+                    table.add_row(vec!["Boot Confirmed", if resp.confirmed { "yes" } else { "no" }]);
+                    table.add_row(vec!["Attempt Count", &resp.attempt_count.to_string()]);
+                    table.add_row(vec!["EFI Available", if resp.efi_available { "yes" } else { "no" }]);
+                    println!("{table}");
+                }
+            }
+        }
+
+        MachineCmd::Sbom => {
+            let resp = client
+                .machine
+                .get_sbom(ironkata_proto::machine::SbomRequest {})
+                .await
+                .map_err(IkataError::from)?
+                .into_inner();
+            match fmt {
+                OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&resp.items.iter().map(|i| serde_json::json!({
+                    "name": i.name, "version": i.version, "license": i.license, "supplier": i.supplier,
+                })).collect::<Vec<_>>()).unwrap_or_default()),
+                _ => {
+                    let mut table = output::styled_table(&["NAME", "VERSION", "LICENSE", "SUPPLIER"]);
+                    for item in &resp.items {
+                        table.add_row(vec![&item.name, &item.version, &item.license, &item.supplier]);
+                    }
+                    println!("{table}");
+                    if resp.items.is_empty() {
+                        println!("(no SBOM files found — place *.spdx.json in /usr/lib/ironkata/sbom/)");
+                    }
+                }
+            }
+        }
+
+        MachineCmd::Members => {
+            let resp = client
+                .machine
+                .get_cluster_members(ironkata_proto::machine::ClusterMembersRequest {})
+                .await
+                .map_err(IkataError::from)?
+                .into_inner();
+            match fmt {
+                OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&resp.members.iter().map(|m| serde_json::json!({
+                    "node_id": m.node_id, "grpc_endpoint": m.grpc_endpoint,
+                })).collect::<Vec<_>>()).unwrap_or_default()),
+                _ => {
+                    let mut table = output::styled_table(&["NODE ID", "GRPC ENDPOINT", "VXLAN ENDPOINT"]);
+                    for m in &resp.members {
+                        table.add_row(vec![&m.node_id, &m.grpc_endpoint, &m.vxlan_endpoint]);
+                    }
+                    println!("{table}");
+                    if resp.members.is_empty() {
+                        println!("(no members — configure machine.discovery in config.yaml)");
+                    }
+                }
+            }
+        }
+
+        MachineCmd::AuditLog { lines } => {
+            let mut stream = client
+                .machine
+                .get_audit_log(ironkata_proto::machine::AuditLogRequest { lines })
+                .await
+                .map_err(IkataError::from)?
+                .into_inner();
+            while let Some(ev) = stream.message().await.map_err(IkataError::from)? {
+                println!("{} [{}] {:?}", ev.timestamp_unix, ev.event_type, ev.fields);
+            }
         }
     }
 

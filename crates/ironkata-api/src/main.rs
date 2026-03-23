@@ -2,7 +2,10 @@
 
 mod ca_rotation;
 mod config;
+mod diagnostics;
 mod events;
+mod events_sink;
+mod fanout;
 mod interceptor;
 mod rbac;
 mod services;
@@ -237,10 +240,16 @@ async fn main() -> anyhow::Result<()> {
     );
 
     // ── Build shared service impls ────────────────────────────────────────
+    // ── Diagnostics controller (hysteresis-based health checks) ─────────────
+    diagnostics::spawn(data_root.join("pki"));
+
     // Each impl wraps Arc<Manager>, so cloning is cheap.
     let event_bus = Arc::new(events::EventBus::new());
     event_bus.publish_phase("Running", "entered");
-    let machine_impl = services::machine::MachineServiceImpl::new(Arc::clone(&event_bus), data_root.join("pki"), Arc::clone(&resource_store));
+
+    // ── Events sink forwarder (wired after shutdown channel is created below) ─
+    let fanout_pool = fanout::FanOutPool::new();
+    let machine_impl = services::machine::MachineServiceImpl::new(Arc::clone(&event_bus), data_root.join("pki"), Arc::clone(&resource_store), fanout_pool.clone());
     let network_impl = services::network::NetworkServiceImpl;
     let workload_impl = services::workload::WorkloadServiceImpl::new(
         Arc::clone(&runtime_manager),
@@ -279,7 +288,18 @@ async fn main() -> anyhow::Result<()> {
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let mut shutdown_rx1 = shutdown_rx.clone();
     let mut shutdown_rx2 = shutdown_rx.clone();
-    let shutdown_rx3 = shutdown_rx;
+    let shutdown_rx3 = shutdown_rx.clone();
+
+    // ── Events sink forwarder ─────────────────────────────────────────────────
+    {
+        let mc = ironkata_common::machine_config::parse_machine_config(
+            &std::fs::read_to_string("/etc/ironkata/config.yaml").unwrap_or_default(),
+        ).unwrap_or_default();
+        if let Some(sink_cfg) = mc.machine.events_sink {
+            let (_, bus_rx) = event_bus.subscribe();
+            events_sink::spawn(bus_rx, sink_cfg, shutdown_rx);
+        }
+    }
 
     // SIGTERM listener
     let shutdown_tx2 = shutdown_tx.clone();
@@ -307,7 +327,7 @@ async fn main() -> anyhow::Result<()> {
 
         Server::builder()
             .add_service(MachineServiceServer::new(
-                services::machine::MachineServiceImpl::new(Arc::clone(&event_bus), data_root.join("pki"), Arc::clone(&resource_store)),
+                services::machine::MachineServiceImpl::new(Arc::clone(&event_bus), data_root.join("pki"), Arc::clone(&resource_store), fanout_pool.clone()),
             ))
             .add_service(NetworkServiceServer::new(
                 services::network::NetworkServiceImpl,
@@ -434,6 +454,9 @@ async fn main() -> anyhow::Result<()> {
                 .map_err(|e| anyhow::anyhow!("external server: {e}"))
         },
     )?;
+
+    // Signal events sink to drain and stop.
+    let _ = shutdown_tx.send(true);
 
     info!("ironkata-api stopped");
     Ok(())

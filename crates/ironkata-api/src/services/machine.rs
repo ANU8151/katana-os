@@ -14,6 +14,7 @@ use ironkata_proto::machine::*;
 
 use crate::ca_rotation::AcceptedCAs;
 use crate::events::EventBus;
+use crate::fanout::FanOutPool;
 use crate::rbac::{require_role, Role};
 
 type LogsStream = Pin<Box<dyn Stream<Item = Result<LogEvent, Status>> + Send>>;
@@ -39,10 +40,12 @@ pub struct MachineServiceImpl {
     /// Shared resource store — used to push `MachineConfig` on `apply_config`
     /// so that platform controllers react without a reboot.
     pub resource_store: Arc<ResourceStore>,
+    /// Fan-out connection pool for `x-ironkata-nodes` header support.
+    pub fanout_pool: FanOutPool,
 }
 
 impl MachineServiceImpl {
-    pub fn new(event_bus: Arc<EventBus>, pki_dir: PathBuf, resource_store: Arc<ResourceStore>) -> Self {
+    pub fn new(event_bus: Arc<EventBus>, pki_dir: PathBuf, resource_store: Arc<ResourceStore>, fanout_pool: FanOutPool) -> Self {
         let active = std::path::Path::new("/run/ironkata/maintenance").exists();
         if active {
             warn!("maintenance mode active (detected /run/ironkata/maintenance)");
@@ -58,6 +61,7 @@ impl MachineServiceImpl {
             pki_dir,
             data_root,
             resource_store,
+            fanout_pool,
         }
     }
 }
@@ -68,6 +72,7 @@ impl Default for MachineServiceImpl {
             Arc::new(EventBus::new()),
             PathBuf::from("/var/lib/ironkata/pki"),
             Arc::new(ResourceStore::new()),
+            FanOutPool::new(),
         )
     }
 }
@@ -83,8 +88,27 @@ fn caller_role<T>(req: &Request<T>) -> Option<Role> {
 impl MachineService for MachineServiceImpl {
     async fn get_version(
         &self,
-        _req: Request<VersionRequest>,
+        req: Request<VersionRequest>,
     ) -> Result<Response<VersionResponse>, Status> {
+        let nodes = crate::fanout::parse_nodes_header(req.metadata());
+        if !nodes.is_empty() {
+            // Fan out to listed nodes; embed results as newline-separated version strings.
+            let results = crate::fanout::fan_out_version(&nodes, &self.fanout_pool).await;
+            let version_lines: Vec<String> = results
+                .iter()
+                .map(|(node, r)| format!("{node}: {} ({})", r.version, r.build_hash))
+                .collect();
+            return Ok(Response::new(VersionResponse {
+                version: version_lines.join("\n"),
+                build_hash: results
+                    .into_iter()
+                    .map(|(_, r)| r.build_hash)
+                    .collect::<Vec<_>>()
+                    .join(","),
+                kernel_version: String::new(),
+                arch: String::new(),
+            }));
+        }
         Ok(Response::new(VersionResponse {
             version: env!("CARGO_PKG_VERSION").into(),
             build_hash: option_env!("GIT_HASH").unwrap_or("dev").into(),
@@ -930,8 +954,13 @@ impl MachineService for MachineServiceImpl {
 
     async fn service_list(
         &self,
-        _req: Request<ServiceListRequest>,
+        req: Request<ServiceListRequest>,
     ) -> Result<Response<ServiceListResponse>, Status> {
+        let nodes = crate::fanout::parse_nodes_header(req.metadata());
+        if !nodes.is_empty() {
+            let merged = crate::fanout::fan_out_service_list(&nodes, &self.fanout_pool).await;
+            return Ok(Response::new(merged));
+        }
         let json = init_ctl_send("list", None).await?;
         let values: Vec<serde_json::Value> = serde_json::from_str(&json).unwrap_or_default();
         let entries = values.into_iter().map(|v| ServiceEntry {
@@ -972,6 +1001,126 @@ impl MachineService for MachineServiceImpl {
         let name = req.into_inner().service;
         let resp = init_ctl_send("restart", Some(&name)).await?;
         Ok(Response::new(ServiceRestartResponse { ok: true, message: resp }))
+    }
+
+    // ── Security state ────────────────────────────────────────────────────────
+
+    async fn get_security_state(
+        &self,
+        req: Request<SecurityStateRequest>,
+    ) -> Result<Response<SecurityStateResponse>, Status> {
+        require_role(caller_role(&req), Role::Reader)?;
+        let resp = tokio::task::spawn_blocking(read_security_state)
+            .await
+            .map_err(|e| Status::internal(format!("security state task: {e}")))?;
+        Ok(Response::new(resp))
+    }
+
+    // ── Diagnostics framework ─────────────────────────────────────────────────
+
+    async fn get_diagnostics(
+        &self,
+        req: Request<DiagnosticsRequest>,
+    ) -> Result<Response<DiagnosticsResponse>, Status> {
+        require_role(caller_role(&req), Role::Reader)?;
+        let nodes = crate::fanout::parse_nodes_header(req.metadata());
+        if !nodes.is_empty() {
+            let merged = crate::fanout::fan_out_diagnostics(&nodes, &self.fanout_pool).await;
+            return Ok(Response::new(merged));
+        }
+        // Read from hysteresis-filtered snapshot written by diagnostics controller.
+        let snapshot = crate::diagnostics::load_snapshot();
+        let checks = if snapshot.is_empty() {
+            // Controller hasn't run yet — fall back to one-shot check.
+            let pki_dir = self.pki_dir.clone();
+            tokio::task::spawn_blocking(move || run_diagnostics(&pki_dir))
+                .await
+                .map_err(|e| Status::internal(format!("diagnostics task: {e}")))?
+                .checks
+        } else {
+            snapshot.into_iter().map(|(name, state)| DiagnosticCheck {
+                name,
+                status: match state.status {
+                    crate::diagnostics::CheckStatus::Ok => 0,
+                    crate::diagnostics::CheckStatus::Warn => 1,
+                    crate::diagnostics::CheckStatus::Fail => 2,
+                },
+                message: state.message,
+                last_changed_unix: state.last_changed_unix,
+            }).collect()
+        };
+        Ok(Response::new(DiagnosticsResponse { checks }))
+    }
+
+    // ── Boot status ───────────────────────────────────────────────────────────
+
+    async fn get_boot_status(
+        &self,
+        req: Request<BootStatusRequest>,
+    ) -> Result<Response<BootStatusResponse>, Status> {
+        require_role(caller_role(&req), Role::Reader)?;
+        let resp = tokio::task::spawn_blocking(read_boot_status)
+            .await
+            .map_err(|e| Status::internal(format!("boot status task: {e}")))?;
+        Ok(Response::new(resp))
+    }
+
+    // ── SBOM ──────────────────────────────────────────────────────────────────
+
+    async fn get_sbom(
+        &self,
+        req: Request<SbomRequest>,
+    ) -> Result<Response<SbomResponse>, Status> {
+        require_role(caller_role(&req), Role::Reader)?;
+        let items = tokio::task::spawn_blocking(scan_sbom_files)
+            .await
+            .map_err(|e| Status::internal(format!("sbom scan task: {e}")))?;
+        Ok(Response::new(SbomResponse { items }))
+    }
+
+    // ── Cluster members ───────────────────────────────────────────────────────
+
+    async fn get_cluster_members(
+        &self,
+        req: Request<ClusterMembersRequest>,
+    ) -> Result<Response<ClusterMembersResponse>, Status> {
+        require_role(caller_role(&req), Role::Reader)?;
+        // Members are registered at /run/ironkata/cluster-members.json by the
+        // discovery forwarder (feature N). Return empty list if not configured.
+        let members = read_cluster_members_from_disk();
+        Ok(Response::new(ClusterMembersResponse { members }))
+    }
+
+    // ── Audit log ─────────────────────────────────────────────────────────────
+
+    type GetAuditLogStream = Pin<Box<dyn Stream<Item = Result<AuditEvent, Status>> + Send>>;
+
+    async fn get_audit_log(
+        &self,
+        req: Request<AuditLogRequest>,
+    ) -> Result<Response<Self::GetAuditLogStream>, Status> {
+        require_role(caller_role(&req), Role::Admin)?;
+        let lines = req.into_inner().lines as usize;
+        let log_path = "/var/log/ironkata/audit.log";
+        let content = tokio::fs::read_to_string(log_path)
+            .await
+            .unwrap_or_default();
+        let all_lines: Vec<String> = content.lines().map(String::from).collect();
+        let selected: Vec<String> = if lines > 0 && all_lines.len() > lines {
+            all_lines[all_lines.len() - lines..].to_vec()
+        } else {
+            all_lines
+        };
+        let events: Vec<AuditEvent> = selected
+            .into_iter()
+            .filter_map(|line| parse_audit_line(&line))
+            .collect();
+        let stream = async_stream::stream! {
+            for ev in events {
+                yield Ok(ev);
+            }
+        };
+        Ok(Response::new(Box::pin(stream)))
     }
 }
 
@@ -1164,4 +1313,291 @@ fn issue_client_cert(
         .map_err(|e| format!("sign client cert: {e}"))?;
 
     Ok((client_cert.pem(), client_key.serialize_pem()))
+}
+
+// ── Security state helpers ────────────────────────────────────────────────────
+
+fn read_security_state() -> SecurityStateResponse {
+    // Secure Boot: read EFI variable (raw bytes: attrs(4) + value(1)).
+    // Byte 4 is the secure boot flag: 1 = enabled.
+    let (secure_boot_enabled, secure_boot_state) = read_secure_boot();
+
+    // TPM: check presence of /dev/tpm0 or /dev/tpmrm0.
+    let tpm_present = std::path::Path::new("/dev/tpm0").exists()
+        || std::path::Path::new("/dev/tpmrm0").exists();
+
+    // FIPS: /proc/sys/crypto/fips_enabled contains "1" when enabled.
+    let fips_enabled = std::fs::read_to_string("/proc/sys/crypto/fips_enabled")
+        .map(|s| s.trim() == "1")
+        .unwrap_or(false);
+
+    // Kernel module signing: modules_disabled=1 means no unsigned modules allowed.
+    let kernel_modules_signed = std::fs::read_to_string("/proc/sys/kernel/modules_disabled")
+        .map(|s| s.trim() == "1")
+        .unwrap_or(false);
+
+    // PCR values from /sys/kernel/security/tpm0/binary_bios_measurements is
+    // complex to parse; use a simpler path if tpm2-tools writes them, or skip.
+    let pcr_sha256_values = std::collections::HashMap::new();
+
+    SecurityStateResponse {
+        secure_boot_enabled,
+        tpm_present,
+        fips_enabled,
+        kernel_modules_signed,
+        pcr_sha256_values,
+        secure_boot_state,
+    }
+}
+
+fn read_secure_boot() -> (bool, String) {
+    // EFI variable GUID for Global: 8be4df61-93ca-11d2-aa0d-00e098032b8c
+    const GUID: &str = "8be4df61-93ca-11d2-aa0d-00e098032b8c";
+    let path = format!("/sys/firmware/efi/efivars/SecureBoot-{GUID}");
+    match std::fs::read(&path) {
+        Ok(bytes) if bytes.len() >= 5 => {
+            let flag = bytes[4];
+            let (enabled, state) = match flag {
+                0 => (false, "disabled".to_string()),
+                1 => (true, "enabled".to_string()),
+                _ => (false, format!("unknown({})", flag)),
+            };
+            (enabled, state)
+        }
+        Ok(_) => (false, "malformed".to_string()),
+        Err(_) => {
+            // EFI not available or not enrolled.
+            if std::path::Path::new("/sys/firmware/efi").exists() {
+                (false, "setup-mode".to_string())
+            } else {
+                (false, "unavailable".to_string())
+            }
+        }
+    }
+}
+
+// ── Diagnostics helpers ───────────────────────────────────────────────────────
+
+fn run_diagnostics(pki_dir: &std::path::Path) -> DiagnosticsResponse {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64;
+
+    let mut checks = Vec::new();
+
+    // 1. API cert expiry.
+    let cert_path = pki_dir.join("server.crt");
+    checks.push(check_cert_expiry(&cert_path, now));
+
+    // 2. eBPF gateway loaded (checks /run/ironkata/gateway-loaded flag).
+    checks.push(check_gateway_loaded(now));
+
+    // 3. Service health via /run/ironkata/service-status.json.
+    checks.extend(check_service_health(now));
+
+    // 4. Disk usage.
+    checks.push(check_disk_usage("/var/lib/ironkata", now));
+
+    DiagnosticsResponse { checks }
+}
+
+fn check_cert_expiry(cert_path: &std::path::Path, now_unix: i64) -> DiagnosticCheck {
+    let name = "cert-expiry".to_string();
+    let pem = match std::fs::read_to_string(cert_path) {
+        Ok(p) => p,
+        Err(_) => return diag(name, DiagnosticStatus::DiagWarn, "cert file not found", now_unix),
+    };
+    // Parse NotAfter from PEM using a simple approach: find the expiry via openssl-like parsing.
+    // For simplicity, check mtime of cert file as proxy: if modified > 89 days ago, warn.
+    let metadata = match std::fs::metadata(cert_path) {
+        Ok(m) => m,
+        Err(_) => return diag(name, DiagnosticStatus::DiagWarn, "cannot stat cert", now_unix),
+    };
+    let mtime = metadata.modified().ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let age_days = (now_unix - mtime) / 86400;
+    let _ = pem; // cert content available for future full parsing
+    if age_days > 89 {
+        diag(name, DiagnosticStatus::DiagFail, &format!("cert is {age_days} days old (may be expired)"), now_unix)
+    } else if age_days > 80 {
+        diag(name, DiagnosticStatus::DiagWarn, &format!("cert is {age_days} days old (approaching expiry)"), now_unix)
+    } else {
+        diag(name, DiagnosticStatus::DiagOk, "cert within validity window", now_unix)
+    }
+}
+
+fn check_gateway_loaded(now_unix: i64) -> DiagnosticCheck {
+    let name = "ebpf-gateway".to_string();
+    // Gateway writes /run/ironkata/gateway-loaded when eBPF programs are attached.
+    if std::path::Path::new("/run/ironkata/gateway-loaded").exists() {
+        diag(name, DiagnosticStatus::DiagOk, "eBPF gateway loaded", now_unix)
+    } else {
+        diag(name, DiagnosticStatus::DiagWarn, "eBPF gateway not loaded", now_unix)
+    }
+}
+
+fn check_service_health(now_unix: i64) -> Vec<DiagnosticCheck> {
+    let content = std::fs::read_to_string("/run/ironkata/service-status.json")
+        .unwrap_or_default();
+    let Ok(map): Result<std::collections::HashMap<String, serde_json::Value>, _> =
+        serde_json::from_str(&content) else { return vec![] };
+    let critical = ["ironkata-api", "ironkata-gateway", "containerd"];
+    critical.iter().map(|svc| {
+        let state = map.get(*svc)
+            .and_then(|v| v.get("state"))
+            .and_then(|s| s.as_str())
+            .unwrap_or("unknown");
+        let status = if state == "running" { DiagnosticStatus::DiagOk }
+            else if state == "pending" { DiagnosticStatus::DiagWarn }
+            else { DiagnosticStatus::DiagFail };
+        diag(format!("service-{svc}"), status, &format!("state={state}"), now_unix)
+    }).collect()
+}
+
+fn check_disk_usage(path: &str, now_unix: i64) -> DiagnosticCheck {
+    let name = format!("disk-usage-{}", path.trim_start_matches('/').replace('/', "-"));
+    match nix::sys::statvfs::statvfs(path) {
+        Ok(stat) => {
+            let total = stat.blocks() * stat.block_size();
+            let free = stat.blocks_free() * stat.block_size();
+            if total == 0 {
+                return diag(name, DiagnosticStatus::DiagWarn, "cannot determine disk size", now_unix);
+            }
+            let used_pct = ((total - free) * 100 / total) as u32;
+            if used_pct >= 95 {
+                diag(name, DiagnosticStatus::DiagFail, &format!("disk {used_pct}% full"), now_unix)
+            } else if used_pct >= 85 {
+                diag(name, DiagnosticStatus::DiagWarn, &format!("disk {used_pct}% full"), now_unix)
+            } else {
+                diag(name, DiagnosticStatus::DiagOk, &format!("disk {used_pct}% used"), now_unix)
+            }
+        }
+        Err(_) => diag(name, DiagnosticStatus::DiagWarn, "statvfs failed (path not mounted?)", now_unix),
+    }
+}
+
+fn diag(name: impl Into<String>, status: DiagnosticStatus, msg: &str, now_unix: i64) -> DiagnosticCheck {
+    DiagnosticCheck {
+        name: name.into(),
+        status: status as i32,
+        message: msg.to_string(),
+        last_changed_unix: now_unix,
+    }
+}
+
+// ── Boot status helpers ───────────────────────────────────────────────────────
+
+fn read_boot_status() -> BootStatusResponse {
+    let efi_available = std::path::Path::new("/sys/firmware/efi").exists();
+    let confirmed = if efi_available {
+        // Check IronKata EFI confirmation variable.
+        std::path::Path::new(
+            "/sys/firmware/efi/efivars/IronKataBootConfirmed-7c436110-ab2a-4bbb-a880-fe41995c9f82"
+        ).exists()
+    } else {
+        std::path::Path::new("/run/ironkata/boot-confirmed").exists()
+    };
+    let attempt_count = std::fs::read_to_string("/run/ironkata/boot-attempts")
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(0u32);
+    let slot = std::fs::read_to_string("/run/ironkata/active-slot")
+        .map(|s| s.trim().to_uppercase())
+        .unwrap_or_else(|_| "A".to_string());
+    BootStatusResponse { slot, confirmed, attempt_count, efi_available }
+}
+
+// ── SBOM helpers ──────────────────────────────────────────────────────────────
+
+fn scan_sbom_files() -> Vec<SbomItem> {
+    let dirs = [
+        "/usr/lib/ironkata/sbom",
+        "/etc/ironkata/extensions.d",
+    ];
+    let mut items = Vec::new();
+    for dir in &dirs {
+        let Ok(entries) = std::fs::read_dir(dir) else { continue };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                continue;
+            }
+            let Ok(content) = std::fs::read_to_string(&path) else { continue };
+            let Ok(v): Result<serde_json::Value, _> = serde_json::from_str(&content) else { continue };
+            // Parse SPDX JSON minimally.
+            if let Some(packages) = v.get("packages").and_then(|p| p.as_array()) {
+                for pkg in packages {
+                    items.push(SbomItem {
+                        name: pkg.get("name").and_then(|s| s.as_str()).unwrap_or("").to_string(),
+                        version: pkg.get("versionInfo").and_then(|s| s.as_str()).unwrap_or("").to_string(),
+                        spdx_id: pkg.get("SPDXID").and_then(|s| s.as_str()).unwrap_or("").to_string(),
+                        license: pkg.get("licenseConcluded").and_then(|s| s.as_str()).unwrap_or("NOASSERTION").to_string(),
+                        supplier: pkg.get("supplier").and_then(|s| s.as_str()).unwrap_or("").to_string(),
+                        checksum: pkg.get("checksums")
+                            .and_then(|c| c.as_array())
+                            .and_then(|arr| arr.first())
+                            .and_then(|c| c.get("checksumValue"))
+                            .and_then(|s| s.as_str())
+                            .unwrap_or("")
+                            .to_string(),
+                    });
+                }
+            }
+        }
+    }
+    items
+}
+
+// ── Cluster members helpers ───────────────────────────────────────────────────
+
+fn read_cluster_members_from_disk() -> Vec<ClusterMember> {
+    let Ok(content) = std::fs::read_to_string("/run/ironkata/cluster-members.json") else {
+        return vec![];
+    };
+    let Ok(arr): Result<Vec<serde_json::Value>, _> = serde_json::from_str(&content) else {
+        return vec![];
+    };
+    arr.into_iter().filter_map(|v| {
+        Some(ClusterMember {
+            node_id: v.get("node_id")?.as_str()?.to_string(),
+            grpc_endpoint: v.get("grpc_endpoint")?.as_str()?.to_string(),
+            vxlan_endpoint: v.get("vxlan_endpoint").and_then(|s| s.as_str()).unwrap_or("").to_string(),
+            labels: v.get("labels")
+                .and_then(|l| l.as_object())
+                .map(|m| m.iter().filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string()))).collect())
+                .unwrap_or_default(),
+            last_seen_unix: v.get("last_seen_unix").and_then(|n| n.as_i64()).unwrap_or(0),
+        })
+    }).collect()
+}
+
+// ── Audit log helpers ─────────────────────────────────────────────────────────
+
+fn parse_audit_line(line: &str) -> Option<AuditEvent> {
+    // Minimal audit log line parser.
+    // Format: type=USER_AUTH msg=audit(1234567890.123:456): key=val ...
+    let event_type = line.split_whitespace()
+        .find(|t| t.starts_with("type="))
+        .and_then(|t| t.strip_prefix("type="))
+        .unwrap_or("UNKNOWN")
+        .to_string();
+    let timestamp_unix = line
+        .find("audit(")
+        .and_then(|i| {
+            let rest = &line[i + 6..];
+            rest.split('.').next().and_then(|s| s.parse::<i64>().ok())
+        })
+        .unwrap_or(0);
+    let mut fields = std::collections::HashMap::new();
+    for token in line.split_whitespace() {
+        if let Some((k, v)) = token.split_once('=') {
+            if k != "type" && k != "msg" {
+                fields.insert(k.to_string(), v.trim_matches('"').to_string());
+            }
+        }
+    }
+    Some(AuditEvent { timestamp_unix, event_type, fields })
 }

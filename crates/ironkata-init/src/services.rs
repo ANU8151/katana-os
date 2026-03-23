@@ -5,6 +5,7 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use nix::sys::wait::{waitpid, WaitPidFlag, WaitStatus};
 use nix::unistd::Pid;
+use serde::Deserialize;
 use tokio::process::{Child, Command};
 use tokio::sync::{broadcast, RwLock};
 use tracing::{error, info, warn};
@@ -12,6 +13,42 @@ use tracing::{error, info, warn};
 use crate::event_log::{EventKind, EventRingBuffer, ServiceHistoryEvent};
 use crate::health::HealthCheckKind;
 use crate::reaper;
+
+// ── Extension services ────────────────────────────────────────────────────────
+
+/// YAML format for extension service specs in extensions_dir.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ExtensionServiceSpec {
+    pub name: String,
+    pub bin: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default = "default_restart")]
+    pub restart_policy: String,
+    #[serde(default)]
+    pub depends_on: Vec<String>,
+}
+
+fn default_restart() -> String { "always".to_string() }
+
+/// Scan `dir` for `*.yaml` extension service specs and spawn each one.
+pub fn load_extension_services(dir: &str) -> Vec<ExtensionServiceSpec> {
+    let Ok(entries) = std::fs::read_dir(dir) else { return vec![] };
+    let mut specs = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("yaml") { continue; }
+        let Ok(content) = std::fs::read_to_string(&path) else { continue };
+        match serde_yaml::from_str::<ExtensionServiceSpec>(&content) {
+            Ok(spec) => {
+                info!(name = %spec.name, bin = %spec.bin, "extension service loaded");
+                specs.push(spec);
+            }
+            Err(e) => warn!(path = %path.display(), error = %e, "invalid extension service YAML"),
+        }
+    }
+    specs
+}
 
 // ── Types ────────────────────────────────────────────────────────────────────
 
@@ -204,6 +241,44 @@ impl ServiceManager {
             boot_deadline: Some(
                 tokio::time::Instant::now() + Duration::from_secs(300),
             ),
+        }
+    }
+
+    /// Register extension services loaded from the extensions directory.
+    /// Must be called before `run()`.
+    pub fn add_extension_services(&mut self, specs: Vec<ExtensionServiceSpec>) {
+        for spec in specs {
+            let policy = match spec.restart_policy.as_str() {
+                "on-failure" => RestartPolicy::OnFailure,
+                "never" => RestartPolicy::Never,
+                _ => RestartPolicy::Always,
+            };
+            // Leak strings to get 'static references (only happens at boot, bounded count).
+            let name: &'static str = Box::leak(spec.name.into_boxed_str());
+            let bin: &'static str = Box::leak(spec.bin.into_boxed_str());
+            let args: &'static [&'static str] = Box::leak(
+                spec.args.into_iter()
+                    .map(|a| -> &'static str { Box::leak(a.into_boxed_str()) })
+                    .collect::<Vec<_>>()
+                    .into_boxed_slice(),
+            );
+            let depends: &'static [&'static str] = Box::leak(
+                spec.depends_on.into_iter()
+                    .map(|d| -> &'static str { Box::leak(d.into_boxed_str()) })
+                    .collect::<Vec<_>>()
+                    .into_boxed_slice(),
+            );
+            let entry = ServiceEntry {
+                name,
+                bin_path: bin,
+                args,
+                restart_policy: policy,
+                depends_on: depends,
+                health_check: None,
+                health_timeout: Duration::from_secs(5),
+            };
+            self.services.push(ManagedService::new(entry));
+            info!(name, bin_path = bin, "extension service registered");
         }
     }
 
@@ -450,35 +525,20 @@ impl ServiceManager {
 
         info!(service = name, bin, "spawning");
 
-        // Redirect service stdout+stderr to /run/ironkata/<name>.log so that
-        // machine logs can surface them through the gRPC API.
-        let log_path = format!("/run/ironkata/{name}.log");
-        let log_file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&log_path)
-            .ok()
-            .map(|f| {
-                let f2 = f.try_clone().ok();
-                (f, f2)
-            });
-
-        let (stdout_fd, stderr_fd) = match log_file {
-            Some((f, Some(f2))) => (
-                std::process::Stdio::from(f),
-                std::process::Stdio::from(f2),
-            ),
-            _ => (
-                std::process::Stdio::inherit(),
-                std::process::Stdio::inherit(),
-            ),
+        // Redirect service stdout+stderr to the rotating log file.
+        // crate::log_rotate::open_log() tries /var/log/ironkata first (persistent
+        // STATE partition), falls back to /run/ironkata (ephemeral tmpfs).
+        let stdout_file = crate::log_rotate::open_log(name);
+        let stderr_file = match stdout_file.try_clone() {
+            Ok(f) => f,
+            Err(_) => crate::log_rotate::open_log(name),
         };
 
         let result = Command::new(bin)
             .args(svc.entry.args)
             .stdin(std::process::Stdio::null())
-            .stdout(stdout_fd)
-            .stderr(stderr_fd)
+            .stdout(std::process::Stdio::from(stdout_file))
+            .stderr(std::process::Stdio::from(stderr_file))
             .spawn();
 
         match result {

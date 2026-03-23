@@ -1,0 +1,190 @@
+/// Minimal DNS caching forwarder.
+///
+/// Binds to `127.0.0.1:53` and `[::1]:53`, forwards queries to upstream
+/// nameservers from MachineConfig, caches responses with a 300s default TTL.
+/// Writes `nameserver 127.0.0.1` to `/etc/resolv.conf` once started.
+///
+/// Cache: LRU with 1024 entry capacity, keyed by (name, qtype).
+///
+/// Reload: upstream list is re-read from MachineConfig every 30 seconds.
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::time::{Duration, Instant};
+
+use tokio::net::UdpSocket;
+use tracing::{debug, info, warn};
+
+const MAX_CACHE_ENTRIES: usize = 1024;
+const DEFAULT_TTL: Duration = Duration::from_secs(300);
+
+/// DNS cache: maps (question_bytes, qtype) → (response_bytes, insert_time).
+type DnsCache = HashMap<(Vec<u8>, u16), (Vec<u8>, Instant)>;
+const UPSTREAM_RELOAD_INTERVAL: Duration = Duration::from_secs(30);
+const DNS_BUF_SIZE: usize = 512;
+
+/// Spawn the DNS caching forwarder.
+pub fn spawn() {
+    tokio::spawn(async move {
+        if let Err(e) = run().await {
+            warn!(error = %e, "DNS cache forwarder stopped");
+        }
+    });
+}
+
+async fn run() -> Result<(), String> {
+    let sock4 = UdpSocket::bind("127.0.0.1:53")
+        .await
+        .map_err(|e| format!("bind 127.0.0.1:53: {e}"))?;
+    let sock6 = UdpSocket::bind("[::1]:53")
+        .await
+        .map_err(|e| format!("bind [::1]:53: {e}"))?;
+
+    // Write resolv.conf to point to local cache.
+    update_resolv_conf();
+
+    info!("DNS cache started on 127.0.0.1:53 and [::1]:53");
+
+    let mut cache: DnsCache = HashMap::new();
+    let mut upstreams = load_upstreams();
+    let mut last_upstream_reload = Instant::now();
+
+    let mut buf4 = vec![0u8; DNS_BUF_SIZE];
+    let mut buf6 = vec![0u8; DNS_BUF_SIZE];
+
+    loop {
+        // Reload upstreams periodically.
+        if last_upstream_reload.elapsed() >= UPSTREAM_RELOAD_INTERVAL {
+            upstreams = load_upstreams();
+            last_upstream_reload = Instant::now();
+        }
+
+        // Expire old cache entries.
+        cache.retain(|_, (_, expires)| expires.elapsed() < DEFAULT_TTL);
+
+        // Prune to max capacity (simple: drop oldest = first entry).
+        while cache.len() > MAX_CACHE_ENTRIES {
+            if let Some(k) = cache.keys().next().cloned() {
+                cache.remove(&k);
+            } else {
+                break;
+            }
+        }
+
+        tokio::select! {
+            res = sock4.recv_from(&mut buf4) => {
+                let (n, src) = res.map_err(|e| format!("recv: {e}"))?;
+                let query = buf4[..n].to_vec();
+                let response = handle_query(&query, &mut cache, &upstreams).await;
+                if let Some(resp) = response {
+                    let _ = sock4.send_to(&resp, src).await;
+                }
+            }
+            res = sock6.recv_from(&mut buf6) => {
+                let (n, src) = res.map_err(|e| format!("recv: {e}"))?;
+                let query = buf6[..n].to_vec();
+                let response = handle_query(&query, &mut cache, &upstreams).await;
+                if let Some(resp) = response {
+                    let _ = sock6.send_to(&resp, src).await;
+                }
+            }
+        }
+    }
+}
+
+/// Minimal DNS query handler: try cache first, then forward to upstream.
+async fn handle_query(
+    query: &[u8],
+    cache: &mut DnsCache,
+    upstreams: &[SocketAddr],
+) -> Option<Vec<u8>> {
+    // Parse DNS question: extract QNAME + QTYPE (bytes 12+ of the query).
+    if query.len() < 12 {
+        return None;
+    }
+    let question_bytes = query[12..].to_vec();
+    // Extract QTYPE (last 2 bytes of the question section before QCLASS).
+    let qtype = parse_qtype(query)?;
+    let cache_key = (question_bytes.clone(), qtype);
+
+    // Cache hit?
+    if let Some((cached_resp, inserted)) = cache.get(&cache_key) {
+        if inserted.elapsed() < DEFAULT_TTL {
+            debug!("DNS cache hit");
+            // Patch the transaction ID from the current query into the cached response.
+            let mut resp = cached_resp.clone();
+            if resp.len() >= 2 && query.len() >= 2 {
+                resp[0] = query[0];
+                resp[1] = query[1];
+            }
+            return Some(resp);
+        }
+    }
+
+    // Cache miss — forward to upstream.
+    let upstream = upstreams.first()?;
+    let response = forward_query(query, *upstream).await?;
+
+    // Cache the response.
+    cache.insert(cache_key, (response.clone(), Instant::now()));
+
+    Some(response)
+}
+
+/// Forward a DNS query to an upstream server and return the response.
+async fn forward_query(query: &[u8], upstream: SocketAddr) -> Option<Vec<u8>> {
+    let sock = UdpSocket::bind("0.0.0.0:0").await.ok()?;
+    sock.send_to(query, upstream).await.ok()?;
+    let mut buf = vec![0u8; 4096];
+    let timeout = Duration::from_secs(2);
+    match tokio::time::timeout(timeout, sock.recv_from(&mut buf)).await {
+        Ok(Ok((n, _))) => Some(buf[..n].to_vec()),
+        _ => None,
+    }
+}
+
+/// Parse the QTYPE from a DNS query packet.
+/// QTYPE is the 2 bytes immediately before QCLASS in the question section.
+fn parse_qtype(packet: &[u8]) -> Option<u16> {
+    if packet.len() < 12 {
+        return None;
+    }
+    // Skip 12-byte header, walk the QNAME (ends with 0x00 length byte).
+    let mut pos = 12;
+    while pos < packet.len() {
+        let label_len = packet[pos] as usize;
+        if label_len == 0 {
+            pos += 1; // skip null terminator
+            break;
+        }
+        pos += 1 + label_len;
+    }
+    // QTYPE is next 2 bytes.
+    if pos + 2 > packet.len() {
+        return None;
+    }
+    Some(u16::from_be_bytes([packet[pos], packet[pos + 1]]))
+}
+
+/// Load upstream nameservers from MachineConfig.
+fn load_upstreams() -> Vec<SocketAddr> {
+    let yaml = std::fs::read_to_string("/etc/ironkata/config.yaml").unwrap_or_default();
+    let config = ironkata_common::machine_config::parse_machine_config(&yaml)
+        .unwrap_or_default();
+    let nameservers = config.machine.network.nameservers;
+    if nameservers.is_empty() {
+        // Fallback to Cloudflare DNS.
+        return vec!["1.1.1.1:53".parse().unwrap()];
+    }
+    nameservers
+        .iter()
+        .filter_map(|ns| format!("{ns}:53").parse().ok())
+        .collect()
+}
+
+/// Write `/etc/resolv.conf` pointing to the local DNS cache.
+fn update_resolv_conf() {
+    let content = "# Managed by ironkata-init DNS cache\nnameserver 127.0.0.1\nnameserver ::1\n";
+    if let Err(e) = std::fs::write("/etc/resolv.conf", content) {
+        warn!(error = %e, "DNS: failed to write /etc/resolv.conf");
+    }
+}

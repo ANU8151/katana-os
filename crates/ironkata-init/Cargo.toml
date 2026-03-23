@@ -10,6 +10,8 @@ ironkata-platform = { path = "../ironkata-platform" }
 ironkata-bootloader = { path = "../ironkata-bootloader" }
 serde = { workspace = true }
 serde_json = { workspace = true }
+serde_yaml = { workspace = true }
+cel-interpreter = { workspace = true }
 libc = "0.2"
 tokio = { workspace = true }
 tracing = { workspace = true }

@@ -1,0 +1,23 @@
+syntax = "proto3";
+
+package ironkata.events_sink.v1;
+
+/// Remote gRPC endpoint that accepts a stream of machine events.
+/// Events are serialized as protobuf-encoded MachineEvent bytes so no
+/// cross-file import is needed (avoids tonic super:: resolution issues).
+service EventSinkService {
+    /// Push a stream of encoded events from a single node.
+    rpc Push (stream EncodedEvent) returns (PushResponse);
+}
+
+message EncodedEvent {
+    /// Protobuf-serialized ironkata.machine.v1.MachineEvent bytes.
+    bytes payload = 1;
+    /// Source node identifier.
+    string node_id = 2;
+    int64 timestamp_unix = 3;
+}
+
+message PushResponse {
+    uint64 received = 1;
+}

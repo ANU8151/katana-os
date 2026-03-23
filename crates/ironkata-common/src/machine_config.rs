@@ -75,6 +75,27 @@ pub struct MachineSpec {
     pub firewall: HostFirewallSpec,
     /// Node labels (key-value pairs attached to this node in the resource store).
     pub labels: HashMap<String, String>,
+    /// Hardware watchdog timeout in seconds. When set, ironkata-init opens
+    /// `/dev/watchdog` and feeds it every `timeout/2` seconds. The system
+    /// reboots automatically if the process hangs and stops feeding.
+    pub watchdog_timeout_secs: Option<u32>,
+    /// Declarative sysctl overrides applied at boot. Keys use dot notation
+    /// (e.g. `net.ipv4.ip_forward`). Values are restored to kernel defaults
+    /// when the key is removed from config.
+    pub sysctls: HashMap<String, String>,
+    /// Kernel modules to load at boot (module names, not file paths).
+    pub kernel_modules: Vec<String>,
+    /// Directory scanned for extension service YAML specs at boot.
+    /// Defaults to `/etc/ironkata/extensions.d/`.
+    pub extensions_dir: Option<String>,
+    /// OOM score CEL expression used to rank cgroups when PSI threshold fires.
+    /// Context vars: memory_used_bytes (u64), cgroup_name (string).
+    /// Defaults to ranking by memory_used_bytes descending.
+    pub oom_score_expression: Option<String>,
+    /// Node discovery configuration.
+    pub discovery: Option<DiscoveryConfig>,
+    /// Remote events sink configuration.
+    pub events_sink: Option<EventsSinkConfig>,
 }
 
 // ── Network ────────────────────────────────────────────────────────────────────
@@ -266,6 +287,33 @@ pub struct HostFirewallSpec {
     /// Source CIDRs allowed to reach management ports (50051, 9090).
     /// If empty and enabled=true, all sources are allowed (open node).
     pub allowed_management_cidrs: Vec<String>,
+}
+
+// ── Discovery ─────────────────────────────────────────────────────────────────
+
+/// Node discovery configuration (register with a rendezvous endpoint so
+/// multi-node operations can discover peers automatically).
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct DiscoveryConfig {
+    /// gRPC endpoint of the discovery rendezvous service.
+    pub rendezvous_endpoint: String,
+    /// Shared cluster ID used to scope discovery to a specific cluster.
+    pub cluster_id: String,
+    /// Registration TTL in seconds (default 1800).
+    pub ttl_secs: Option<u32>,
+}
+
+// ── Events sink ───────────────────────────────────────────────────────────────
+
+/// Configuration for forwarding machine events to an external gRPC endpoint.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct EventsSinkConfig {
+    /// gRPC endpoint to forward events to (e.g. "https://siem.example.com:9090").
+    pub endpoint: String,
+    /// Optional PEM-encoded CA certificate for verifying the sink's TLS cert.
+    pub tls_ca_cert_pem: Option<String>,
 }
 
 // ── Parsing ────────────────────────────────────────────────────────────────────

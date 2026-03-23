@@ -56,6 +56,9 @@ aya = "0.13"
 # System info
 sysinfo = "0.33"
 
+# CEL (Common Expression Language) for policy expressions
+cel-interpreter = "0.10"
+
 # Time / IDs
 chrono = { version = "0.4", features = ["serde"] }
 uuid = { version = "1.11", features = ["v4", "serde"] }

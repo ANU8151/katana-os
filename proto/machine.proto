@@ -41,6 +41,24 @@ service MachineService {
     rpc ServiceStart (ServiceStartRequest) returns (ServiceStartResponse);
     rpc ServiceStop (ServiceStopRequest) returns (ServiceStopResponse);
     rpc ServiceRestart (ServiceRestartRequest) returns (ServiceRestartResponse);
+
+    // ── Security state ────────────────────────────────────────────────────
+    rpc GetSecurityState (SecurityStateRequest) returns (SecurityStateResponse);
+
+    // ── Diagnostics framework ─────────────────────────────────────────────
+    rpc GetDiagnostics (DiagnosticsRequest) returns (DiagnosticsResponse);
+
+    // ── Boot status (A/B confirmation) ────────────────────────────────────
+    rpc GetBootStatus (BootStatusRequest) returns (BootStatusResponse);
+
+    // ── SBOM ──────────────────────────────────────────────────────────────
+    rpc GetSbom (SbomRequest) returns (SbomResponse);
+
+    // ── Cluster members (node discovery) ─────────────────────────────────
+    rpc GetClusterMembers (ClusterMembersRequest) returns (ClusterMembersResponse);
+
+    // ── Audit log ─────────────────────────────────────────────────────────
+    rpc GetAuditLog (AuditLogRequest) returns (stream AuditEvent);
 }
 
 // ── Version ──────────────────────────────────────────────────────────────────
@@ -420,4 +438,106 @@ message ServiceRestartRequest {
 message ServiceRestartResponse {
     bool ok = 1;
     string message = 2;
+}
+
+// ── Security state ────────────────────────────────────────────────────────────
+
+message SecurityStateRequest {}
+
+message SecurityStateResponse {
+    bool secure_boot_enabled = 1;
+    bool tpm_present = 2;
+    bool fips_enabled = 3;
+    // 1 = kernel module signature enforcement is on, 0 = off.
+    bool kernel_modules_signed = 4;
+    // PCR bank → SHA-256 hex digest.
+    map<uint32, string> pcr_sha256_values = 5;
+    // Human-readable SecureBoot state string (e.g. "enabled", "disabled", "setup").
+    string secure_boot_state = 6;
+}
+
+// ── Diagnostics framework ─────────────────────────────────────────────────────
+
+message DiagnosticsRequest {}
+
+enum DiagnosticStatus {
+    DIAG_OK = 0;
+    DIAG_WARN = 1;
+    DIAG_FAIL = 2;
+}
+
+message DiagnosticCheck {
+    string name = 1;
+    DiagnosticStatus status = 2;
+    string message = 3;
+    // Unix timestamp of the last status change.
+    int64 last_changed_unix = 4;
+}
+
+message DiagnosticsResponse {
+    repeated DiagnosticCheck checks = 1;
+}
+
+// ── Boot status ───────────────────────────────────────────────────────────────
+
+message BootStatusRequest {}
+
+message BootStatusResponse {
+    // Active boot slot: "A" or "B".
+    string slot = 1;
+    // Whether this boot was confirmed (EFI var or file marker written).
+    bool confirmed = 2;
+    // Number of consecutive unconfirmed boot attempts.
+    uint32 attempt_count = 3;
+    // Whether EFI variables are available on this platform.
+    bool efi_available = 4;
+}
+
+// ── SBOM ─────────────────────────────────────────────────────────────────────
+
+message SbomRequest {}
+
+message SbomItem {
+    string name = 1;
+    string version = 2;
+    string spdx_id = 3;
+    string license = 4;
+    string supplier = 5;
+    string checksum = 6;
+}
+
+message SbomResponse {
+    repeated SbomItem items = 1;
+}
+
+// ── Cluster members ───────────────────────────────────────────────────────────
+
+message ClusterMembersRequest {}
+
+message ClusterMember {
+    string node_id = 1;
+    string grpc_endpoint = 2;
+    string vxlan_endpoint = 3;
+    map<string, string> labels = 4;
+    // Unix timestamp of last registration refresh.
+    int64 last_seen_unix = 5;
+}
+
+message ClusterMembersResponse {
+    repeated ClusterMember members = 1;
+}
+
+// ── Audit log ─────────────────────────────────────────────────────────────────
+
+message AuditLogRequest {
+    // Number of most-recent lines to return (0 = no limit).
+    uint32 lines = 1;
+}
+
+message AuditEvent {
+    int64 timestamp_unix = 1;
+    // Audit record type string (e.g. "USER_AUTH", "USER_LOGIN").
+    string event_type = 2;
+    // Raw audit record fields as key=value pairs.
+    map<string, string> fields = 3;
 }

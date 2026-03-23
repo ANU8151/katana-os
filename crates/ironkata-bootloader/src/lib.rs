@@ -61,3 +61,44 @@ pub fn detect() -> Box<dyn Bootloader> {
     tracing::warn!("no bootloader detected — using GRUB stub");
     Box::new(GrubBootloader::new("/boot/grub/grubenv"))
 }
+
+// ── Boot confirmation ─────────────────────────────────────────────────────────
+
+/// GUID used for the IronKata EFI confirmation variable.
+const IRONKATA_EFI_GUID: &str = "7c436110-ab2a-4bbb-a880-fe41995c9f82";
+
+/// Write a boot-confirmed marker.
+///
+/// On EFI systems: writes the `IronKataBootConfirmed` EFI variable.
+/// On BIOS/non-EFI systems: writes `/run/ironkata/boot-confirmed`.
+///
+/// Also writes the active slot name to `/run/ironkata/active-slot`.
+pub fn confirm_boot(slot: Slot) -> std::io::Result<()> {
+    // Write active slot file for GetBootStatus RPC.
+    let _ = std::fs::create_dir_all("/run/ironkata");
+    std::fs::write("/run/ironkata/active-slot", format!("{slot}").to_uppercase())?;
+
+    let efi_vars = Path::new("/sys/firmware/efi/efivars");
+    if efi_vars.exists() {
+        // EFI variable format: 4-byte attributes (little-endian u32) + value bytes.
+        // Attributes: EFI_VARIABLE_NON_VOLATILE | EFI_VARIABLE_BOOTSERVICE_ACCESS | EFI_VARIABLE_RUNTIME_ACCESS = 0x07
+        let var_path = efi_vars.join(format!("IronKataBootConfirmed-{IRONKATA_EFI_GUID}"));
+        // Attributes LE u32 = 0x00000007, value = 0x01
+        let payload: [u8; 5] = [0x07, 0x00, 0x00, 0x00, 0x01];
+        // Remove immutable flag if set, then write.
+        // If the variable is immutable (common on some firmware), the write may fail silently.
+        let _ = std::process::Command::new("chattr")
+            .args(["-i", &var_path.to_string_lossy()])
+            .output();
+        if let Err(e) = std::fs::write(&var_path, payload) {
+            tracing::warn!(error = %e, "EFI: cannot write IronKataBootConfirmed — falling back to file marker");
+            std::fs::write("/run/ironkata/boot-confirmed", "1")?;
+        } else {
+            tracing::info!(slot = %slot, "EFI: boot confirmed via EFI variable");
+        }
+    } else {
+        std::fs::write("/run/ironkata/boot-confirmed", "1")?;
+        tracing::info!(slot = %slot, "boot confirmed via file marker (non-EFI)");
+    }
+    Ok(())
+}

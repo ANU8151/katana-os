@@ -1,14 +1,19 @@
 #![allow(unsafe_code)] // Required for reaper (signal handler + pipe) and libc calls.
 
+mod audit;
 mod control;
+mod dns_cache;
 mod dashboard;
 mod event_log;
 mod health;
 mod installer;
 mod key_manager;
 mod kmsg;
+mod log_rotate;
 mod mounts;
+mod oom;
 mod pki;
+mod watchdog;
 mod reaper;
 mod sequencer;
 mod services;
@@ -282,7 +287,39 @@ async fn main() -> anyhow::Result<()> {
     } else {
         seq.transition(sequencer::Phase::Boot);
     }
+    // ── OOM controller (PSI-based cgroup kill) ────────────────────────────────
+    oom::spawn();
+
+    // ── Audit log consumer ────────────────────────────────────────────────────
+    audit::spawn();
+
+    // ── DNS caching forwarder ─────────────────────────────────────────────────
+    dns_cache::spawn();
+
+    // ── Hardware watchdog timer ───────────────────────────────────────────────
+    // Read timeout from MachineConfig if present.
+    let _watchdog_stop = {
+        let timeout = ironkata_common::machine_config::parse_machine_config(
+            &std::fs::read_to_string("/etc/ironkata/config.yaml").unwrap_or_default(),
+        )
+        .ok()
+        .and_then(|c| c.machine.watchdog_timeout_secs);
+        timeout.map(watchdog::spawn)
+    };
+
+    // ── K: Extension services hot-reload ─────────────────────────────────────
+    // Scan extensions_dir (default /etc/ironkata/extensions.d/) for YAML specs
+    // and spawn them after the core services. Loaded before the supervision loop.
+    let extensions_dir = ironkata_common::machine_config::parse_machine_config(
+        &std::fs::read_to_string("/etc/ironkata/config.yaml").unwrap_or_default(),
+    )
+    .ok()
+    .and_then(|c| c.machine.extensions_dir)
+    .unwrap_or_else(|| "/etc/ironkata/extensions.d".to_string());
+    let extension_specs = services::load_extension_services(&extensions_dir);
+
     let mut manager = services::ServiceManager::new(reaper_rx, maintenance_mode);
+    manager.add_extension_services(extension_specs);
     let events_rx = manager.subscribe();
     let service_snapshot = manager.snapshot();
 
@@ -290,14 +327,21 @@ async fn main() -> anyhow::Result<()> {
     control::spawn();
     seq.transition(sequencer::Phase::Running);
 
-    // Mark current boot slot as good (clears A/B rollback counter).
+    // ── A/B boot confirmation ─────────────────────────────────────────────────
+    // Reached Running phase — confirm this boot as good.
+    // 1. Write EFI variable (or file marker on non-EFI).
+    // 2. Commit slot in the bootloader (clears pending-rollback flag).
+    // 3. Reset the consecutive failure counter.
     {
         let bl = ironkata_bootloader::detect();
         let current_slot = bl.get_active_slot().await.unwrap_or(ironkata_bootloader::Slot::A);
+        if let Err(e) = ironkata_bootloader::confirm_boot(current_slot) {
+            warn!(error = %e, "boot confirmation write failed");
+        }
         if let Err(e) = bl.commit_slot(current_slot).await {
             warn!(error = %e, "bootloader: failed to mark slot good");
         } else {
-            info!("bootloader: current slot marked as good");
+            info!(slot = %current_slot, "bootloader: slot confirmed and committed");
         }
         // Reset the boot failure counter now that we've successfully reached Running.
         let _ = std::fs::write("/run/ironkata/boot-attempts", "0");
@@ -328,7 +372,7 @@ async fn main() -> anyhow::Result<()> {
         // PID 1's stdin/stdout point to /dev/console (= ttyS0 with our cmdline).
         // Redirect both to /dev/tty0 so crossterm reads keyboard from VGA and
         // renders to the VGA display instead of the serial console.
-        let tty0 = std::ffi::CStr::from_bytes_with_nul(b"/dev/tty0\0").unwrap();
+        let tty0 = c"/dev/tty0";
         let fd = unsafe { libc::open(tty0.as_ptr(), libc::O_RDWR | libc::O_NOCTTY) };
         if fd >= 0 {
             unsafe {

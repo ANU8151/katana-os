@@ -7,6 +7,7 @@ mod address;
 mod dns;
 mod firewall;
 mod hostname;
+pub mod sysctl;
 
 pub use address::AddressController;
 pub use dns::DnsController;

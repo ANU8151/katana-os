@@ -39,3 +39,7 @@ pub mod secret {
 pub mod trustd {
     tonic::include_proto!("ironkata.trustd.v1");
 }
+
+pub mod events_sink {
+    tonic::include_proto!("ironkata.events_sink.v1");
+}
