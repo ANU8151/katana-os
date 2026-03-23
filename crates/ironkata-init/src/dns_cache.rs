@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 use tokio::net::UdpSocket;
 use tracing::{debug, info, warn};
 
+
 const MAX_CACHE_ENTRIES: usize = 1024;
 const DEFAULT_TTL: Duration = Duration::from_secs(300);
 
@@ -182,9 +183,46 @@ fn load_upstreams() -> Vec<SocketAddr> {
 }
 
 /// Write `/etc/resolv.conf` pointing to the local DNS cache.
+///
+/// On squashfs rootfs the overlayfs upper-dir may not have an `etc/` entry yet,
+/// so a direct write to `/etc/resolv.conf` can fail with EROFS/EACCES before the
+/// first copy-up.  Fall back to writing `/run/ironkata/resolv.conf` and bind-
+/// mounting it over `/etc/resolv.conf` so that existing resolvers see it.
 fn update_resolv_conf() {
     let content = "# Managed by ironkata-init DNS cache\nnameserver 127.0.0.1\nnameserver ::1\n";
-    if let Err(e) = std::fs::write("/etc/resolv.conf", content) {
-        warn!(error = %e, "DNS: failed to write /etc/resolv.conf");
+
+    // Primary: direct write (works once overlayfs copy-up has happened).
+    if std::fs::write("/etc/resolv.conf", content).is_ok() {
+        return;
+    }
+
+    // Fallback: write to tmpfs, bind-mount over /etc/resolv.conf.
+    let run_path = "/run/ironkata/resolv.conf";
+    let _ = std::fs::create_dir_all("/run/ironkata");
+    if let Err(e) = std::fs::write(run_path, content) {
+        warn!(error = %e, "DNS: failed to write {run_path}");
+        return;
+    }
+
+    // Ensure /etc/resolv.conf exists as a regular file so bind-mount works.
+    let _ = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open("/etc/resolv.conf");
+
+    let ret = unsafe {
+        libc::mount(
+            run_path.as_ptr() as *const libc::c_char,
+            c"/etc/resolv.conf".as_ptr(),
+            std::ptr::null(),
+            libc::MS_BIND,
+            std::ptr::null(),
+        )
+    };
+    if ret != 0 {
+        let e = std::io::Error::last_os_error();
+        warn!(error = %e, "DNS: bind-mount of resolv.conf failed — DNS may not resolve");
+    } else {
+        info!("DNS: /etc/resolv.conf bind-mounted from {run_path}");
     }
 }
