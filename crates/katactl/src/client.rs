@@ -17,21 +17,9 @@ use ironkata_proto::workload::workload_service_client::WorkloadServiceClient;
 
 /// Build a gRPC channel with mTLS from a node context.
 pub async fn build_channel(ctx: &NodeContext) -> Result<Channel> {
-    let cert_pem =
-        std::fs::read_to_string(&ctx.client_cert).map_err(|e| IkataError::ConnectionFailed {
-            endpoint: ctx.endpoint.clone(),
-            reason: format!("read client cert: {e}"),
-        })?;
-    let key_pem =
-        std::fs::read_to_string(&ctx.client_key).map_err(|e| IkataError::ConnectionFailed {
-            endpoint: ctx.endpoint.clone(),
-            reason: format!("read client key: {e}"),
-        })?;
-    let ca_pem =
-        std::fs::read_to_string(&ctx.ca_cert).map_err(|e| IkataError::ConnectionFailed {
-            endpoint: ctx.endpoint.clone(),
-            reason: format!("read CA cert: {e}"),
-        })?;
+    let cert_pem = ctx.read_client_cert()?;
+    let key_pem = ctx.read_client_key()?;
+    let ca_pem = ctx.read_ca_cert()?;
 
     let identity = tonic::transport::Identity::from_pem(cert_pem, key_pem);
     let ca = tonic::transport::Certificate::from_pem(ca_pem);

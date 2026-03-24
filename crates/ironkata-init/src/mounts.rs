@@ -192,11 +192,17 @@ const STATE_SUBDIRS: &[&str] = &[
     "kernel",
     "kata-rootfs",
     "containerd",
+    "etc-ironkata",
+    "log",
 ];
 
 /// Directories on the read-only squashfs rootfs that need writable backing
 /// from the STATE partition. Each tuple is (state_subdir, target_mountpoint).
-const WRITABLE_BIND_MOUNTS: &[(&str, &str)] = &[("containerd", "/var/lib/containerd")];
+const WRITABLE_BIND_MOUNTS: &[(&str, &str)] = &[
+    ("containerd", "/var/lib/containerd"),
+    ("etc-ironkata", "/etc/ironkata"),
+    ("log", "/var/log/ironkata"),
+];
 
 /// Enumerate all storage block devices from `/sys/block/`.
 ///

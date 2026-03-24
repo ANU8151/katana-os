@@ -63,6 +63,14 @@ impl Printable for ResourceList {
 }
 
 pub async fn handle(args: GetArgs, client: &mut IkataClient, fmt: OutputFormat) -> Result<()> {
+    // Special-case: `katactl get disks` uses MachineService.GetDisks
+    // (works with --insecure for pre-bootstrap disk discovery).
+    if args.resource_type.eq_ignore_ascii_case("disks")
+        || args.resource_type.eq_ignore_ascii_case("disk")
+    {
+        return handle_get_disks(client, fmt).await;
+    }
+
     let req = GetResourceRequest {
         r#type: args.resource_type,
         id: args.id.unwrap_or_default(),
@@ -89,6 +97,77 @@ pub async fn handle(args: GetArgs, client: &mut IkataClient, fmt: OutputFormat) 
         .collect();
 
     output::print(&ResourceList(entries), fmt);
+
+    Ok(())
+}
+
+fn human_size(bytes: u64) -> String {
+    const GB: u64 = 1_000_000_000;
+    const TB: u64 = 1_000_000_000_000;
+    if bytes >= TB {
+        format!("{:.1} TB", bytes as f64 / TB as f64)
+    } else {
+        format!("{:.1} GB", bytes as f64 / GB as f64)
+    }
+}
+
+async fn handle_get_disks(client: &mut IkataClient, fmt: OutputFormat) -> Result<()> {
+    let resp = client
+        .machine
+        .get_disks(ironkata_proto::machine::GetDisksRequest {})
+        .await
+        .map_err(IkataError::from)?
+        .into_inner();
+
+    #[derive(Debug, Serialize)]
+    struct DiskRow {
+        device: String,
+        model: String,
+        size: String,
+        transport: String,
+        read_only: bool,
+        in_use: bool,
+    }
+
+    let rows: Vec<DiskRow> = resp
+        .disks
+        .iter()
+        .map(|d| DiskRow {
+            device: d.device.clone(),
+            model: d.model.clone(),
+            size: human_size(d.size_bytes),
+            transport: d.transport.clone(),
+            read_only: d.read_only,
+            in_use: d.in_use,
+        })
+        .collect();
+
+    match fmt {
+        OutputFormat::Json => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&rows).unwrap_or_default()
+            );
+        }
+        _ => {
+            let mut table =
+                output::styled_table(&["DEVICE", "MODEL", "SIZE", "TRANSPORT", "RO", "IN USE"]);
+            for d in &rows {
+                table.add_row([
+                    d.device.as_str(),
+                    d.model.as_str(),
+                    d.size.as_str(),
+                    d.transport.as_str(),
+                    if d.read_only { "yes" } else { "no" },
+                    if d.in_use { "yes" } else { "no" },
+                ]);
+            }
+            println!("{table}");
+            if rows.is_empty() {
+                println!("(no block devices found)");
+            }
+        }
+    }
 
     Ok(())
 }

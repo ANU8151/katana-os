@@ -1,5 +1,3 @@
-use std::path::PathBuf;
-
 use clap::Subcommand;
 use serde::Serialize;
 
@@ -87,9 +85,9 @@ pub fn handle(cmd: CtxCmd, fmt: OutputFormat) -> Result<()> {
                 name.clone(),
                 NodeContext {
                     endpoint,
-                    client_cert: PathBuf::from(cert),
-                    client_key: PathBuf::from(key),
-                    ca_cert: PathBuf::from(ca),
+                    client_cert: cert,
+                    client_key: key,
+                    ca_cert: ca,
                 },
             );
 

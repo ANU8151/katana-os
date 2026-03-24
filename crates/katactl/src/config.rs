@@ -8,19 +8,69 @@ use serde::{Deserialize, Serialize};
 use crate::error::{IkataError, Result};
 
 /// ikata CLI configuration.
+///
+/// Supports two formats:
+/// - `~/.ikata/config.yaml` — file-path based (ctx add)
+/// - `kataconfig` — inline PEM (gen-config)
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct IkataConfig {
+    /// Active context name. Accepts both `active_context` and `context` keys.
+    #[serde(alias = "context", default)]
     pub active_context: String,
     pub contexts: HashMap<String, NodeContext>,
 }
 
 /// A single node context.
+///
+/// Cert fields accept either a file path or inline PEM.
+/// If the value starts with `-----BEGIN` it is treated as inline PEM;
+/// otherwise it is a file path.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NodeContext {
     pub endpoint: String,
-    pub client_cert: PathBuf,
-    pub client_key: PathBuf,
-    pub ca_cert: PathBuf,
+
+    /// Client cert: file path or inline PEM.
+    #[serde(alias = "cert")]
+    pub client_cert: String,
+
+    /// Client key: file path or inline PEM.
+    #[serde(alias = "key")]
+    pub client_key: String,
+
+    /// CA cert: file path or inline PEM.
+    #[serde(alias = "ca")]
+    pub ca_cert: String,
+}
+
+impl NodeContext {
+    /// Read the client cert PEM — from file if it's a path, or inline.
+    pub fn read_client_cert(&self) -> Result<String> {
+        read_pem_or_file(&self.client_cert, "client cert")
+    }
+
+    /// Read the client key PEM — from file if it's a path, or inline.
+    pub fn read_client_key(&self) -> Result<String> {
+        read_pem_or_file(&self.client_key, "client key")
+    }
+
+    /// Read the CA cert PEM — from file if it's a path, or inline.
+    pub fn read_ca_cert(&self) -> Result<String> {
+        read_pem_or_file(&self.ca_cert, "CA cert")
+    }
+}
+
+/// If the value starts with `-----BEGIN`, return it as-is (inline PEM).
+/// Otherwise treat it as a file path and read from disk.
+fn read_pem_or_file(value: &str, label: &str) -> Result<String> {
+    let trimmed = value.trim();
+    if trimmed.starts_with("-----BEGIN") {
+        Ok(trimmed.to_string())
+    } else {
+        std::fs::read_to_string(trimmed).map_err(|e| IkataError::ConnectionFailed {
+            endpoint: String::new(),
+            reason: format!("read {label} from {trimmed}: {e}"),
+        })
+    }
 }
 
 impl IkataConfig {
@@ -43,7 +93,7 @@ impl IkataConfig {
     pub fn load_from(path: &Path) -> Result<Self> {
         if !path.exists() {
             return Err(IkataError::NoConfig(format!(
-                "Config file not found at {}. Run 'ikata ctx add' to create one.",
+                "Config file not found at {}. Run 'katactl ctx add' or 'katactl machine gen-config' to create one.",
                 path.display()
             )));
         }

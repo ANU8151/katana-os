@@ -75,7 +75,7 @@ async fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
     let fmt = cli.output;
 
-    // Context and completion commands don't need a gRPC connection.
+    // Context, completion, and gen-config commands don't need a gRPC connection.
     match cli.command {
         Command::Ctx(cmd) => {
             commands::ctx::handle(cmd, fmt)?;
@@ -84,6 +84,22 @@ async fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
         Command::Completion(cmd) => {
             let mut cli_cmd = <Cli as clap::CommandFactory>::command();
             commands::completion::handle(cmd, &mut cli_cmd)?;
+            return Ok(());
+        }
+        Command::Machine(commands::machine::MachineCmd::GenConfig {
+            ref cluster_name,
+            ref endpoint,
+            ref output,
+            ref install_disk,
+            ref hostname,
+        }) => {
+            commands::machine::handle_gen_config(
+                cluster_name,
+                endpoint,
+                output.as_deref(),
+                install_disk,
+                hostname.as_deref(),
+            )?;
             return Ok(());
         }
         _ => {}

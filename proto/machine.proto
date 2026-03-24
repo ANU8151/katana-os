@@ -59,6 +59,11 @@ service MachineService {
 
     // ── Audit log ─────────────────────────────────────────────────────────
     rpc GetAuditLog (AuditLogRequest) returns (stream AuditEvent);
+
+    // ── Disk discovery (pre-bootstrap) ─────────────────────────────────
+    // List block devices on the node — used before install to pick a disk.
+    // Analogous to `talosctl get disks`.
+    rpc GetDisks (GetDisksRequest) returns (GetDisksResponse);
 }
 
 // ── Version ──────────────────────────────────────────────────────────────────
@@ -540,4 +545,29 @@ message AuditEvent {
     string event_type = 2;
     // Raw audit record fields as key=value pairs.
     map<string, string> fields = 3;
+}
+
+// ── Disk discovery ────────────────────────────────────────────────────────────
+
+message GetDisksRequest {}
+
+message DiskInfo {
+    // Device path (e.g. /dev/sda, /dev/nvme0n1)
+    string device = 1;
+    // Human-readable model name
+    string model = 2;
+    // Size in bytes
+    uint64 size_bytes = 3;
+    // Transport type (e.g. "sata", "nvme", "virtio", "usb")
+    string transport = 4;
+    // True if the device is read-only (e.g. CD-ROM)
+    bool read_only = 5;
+    // True if the device has a mounted filesystem or is in use
+    bool in_use = 6;
+    // Partition table type ("gpt", "mbr", "none")
+    string partition_table = 7;
+}
+
+message GetDisksResponse {
+    repeated DiskInfo disks = 1;
 }

@@ -1166,6 +1166,17 @@ impl MachineService for MachineServiceImpl {
         };
         Ok(Response::new(Box::pin(stream)))
     }
+
+    async fn get_disks(
+        &self,
+        _req: Request<GetDisksRequest>,
+    ) -> Result<Response<GetDisksResponse>, Status> {
+        // No role check — this is used pre-bootstrap with --insecure.
+        let disks = tokio::task::spawn_blocking(scan_block_devices)
+            .await
+            .map_err(|e| Status::internal(format!("scan disks: {e}")))?;
+        Ok(Response::new(GetDisksResponse { disks }))
+    }
 }
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
@@ -1783,4 +1794,95 @@ fn parse_audit_line(line: &str) -> Option<AuditEvent> {
         event_type,
         fields,
     })
+}
+
+/// Scan /sys/block/ for block devices and return disk info.
+fn scan_block_devices() -> Vec<DiskInfo> {
+    let mut disks = Vec::new();
+    let Ok(entries) = std::fs::read_dir("/sys/block") else {
+        return disks;
+    };
+
+    // Collect mounted devices to detect "in_use".
+    let mounts = std::fs::read_to_string("/proc/mounts").unwrap_or_default();
+
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+
+        // Skip loop, ram, dm devices.
+        if name.starts_with("loop")
+            || name.starts_with("ram")
+            || name.starts_with("dm-")
+            || name.starts_with("zram")
+        {
+            continue;
+        }
+
+        let sys = format!("/sys/block/{name}");
+        let dev = format!("/dev/{name}");
+
+        // Size in 512-byte sectors → bytes.
+        let size_bytes: u64 = std::fs::read_to_string(format!("{sys}/size"))
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(0)
+            * 512;
+
+        // Skip zero-size devices.
+        if size_bytes == 0 {
+            continue;
+        }
+
+        let model = std::fs::read_to_string(format!("{sys}/device/model"))
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+
+        let read_only = std::fs::read_to_string(format!("{sys}/ro"))
+            .ok()
+            .map(|s| s.trim() == "1")
+            .unwrap_or(false);
+
+        // Detect transport from device path / subsystem.
+        let transport = if name.starts_with("nvme") {
+            "nvme"
+        } else if name.starts_with("vd") {
+            "virtio"
+        } else if name.starts_with("sd") {
+            // Could be SATA or USB — check removable as heuristic.
+            let removable = std::fs::read_to_string(format!("{sys}/removable"))
+                .ok()
+                .map(|s| s.trim() == "1")
+                .unwrap_or(false);
+            if removable {
+                "usb"
+            } else {
+                "sata"
+            }
+        } else {
+            "unknown"
+        }
+        .to_string();
+
+        // Check if any partition of this device is mounted.
+        let in_use = mounts.lines().any(|line| {
+            line.split_whitespace()
+                .next()
+                .map(|d| d.starts_with(&dev))
+                .unwrap_or(false)
+        });
+
+        disks.push(DiskInfo {
+            device: dev,
+            model,
+            size_bytes,
+            transport,
+            read_only,
+            in_use,
+            partition_table: String::new(),
+        });
+    }
+
+    disks.sort_by(|a, b| a.device.cmp(&b.device));
+    disks
 }
