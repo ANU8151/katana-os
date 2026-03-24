@@ -1,6 +1,6 @@
 syntax = "proto3";
 
-package ironkata.machine.v1;
+package katana.machine.v1;
 
 service MachineService {
     rpc GetVersion (VersionRequest) returns (VersionResponse);

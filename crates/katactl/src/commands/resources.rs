@@ -1,8 +1,8 @@
 use clap::Subcommand;
 use serde::Serialize;
 
-use crate::client::IkataClient;
-use crate::error::{IkataError, Result};
+use crate::client::KatanaClient;
+use crate::error::{KatanaError, Result};
 use crate::output::{self, OutputFormat, Printable};
 
 #[derive(Subcommand)]
@@ -179,14 +179,14 @@ impl Printable for WorkloadUsageInfo {
     }
 }
 
-pub async fn handle(cmd: ResourcesCmd, client: &mut IkataClient, fmt: OutputFormat) -> Result<()> {
+pub async fn handle(cmd: ResourcesCmd, client: &mut KatanaClient, fmt: OutputFormat) -> Result<()> {
     match cmd {
         ResourcesCmd::Node => {
             let resp = client
                 .resource
-                .get_node_resources(ironkata_proto::resource::NodeResourcesRequest {})
+                .get_node_resources(katana_proto::resource::NodeResourcesRequest {})
                 .await
-                .map_err(IkataError::from)?
+                .map_err(KatanaError::from)?
                 .into_inner();
 
             let info = NodeResourceInfo {
@@ -205,9 +205,9 @@ pub async fn handle(cmd: ResourcesCmd, client: &mut IkataClient, fmt: OutputForm
         ResourcesCmd::Tenant { name } => {
             let resp = client
                 .resource
-                .get_tenant_quota(ironkata_proto::resource::TenantQuotaRequest { tenant_id: name })
+                .get_tenant_quota(katana_proto::resource::TenantQuotaRequest { tenant_id: name })
                 .await
-                .map_err(IkataError::from)?
+                .map_err(KatanaError::from)?
                 .into_inner();
 
             let info = TenantQuotaInfo {
@@ -226,11 +226,11 @@ pub async fn handle(cmd: ResourcesCmd, client: &mut IkataClient, fmt: OutputForm
         ResourcesCmd::Workload { name, tenant: _ } => {
             let resp = client
                 .resource
-                .get_workload_usage(ironkata_proto::resource::WorkloadUsageRequest {
+                .get_workload_usage(katana_proto::resource::WorkloadUsageRequest {
                     workload_id: name,
                 })
                 .await
-                .map_err(IkataError::from)?
+                .map_err(KatanaError::from)?
                 .into_inner();
 
             let info = WorkloadUsageInfo {
@@ -252,14 +252,14 @@ pub async fn handle(cmd: ResourcesCmd, client: &mut IkataClient, fmt: OutputForm
         }) => {
             client
                 .resource
-                .set_tenant_quota(ironkata_proto::resource::SetTenantQuotaRequest {
+                .set_tenant_quota(katana_proto::resource::SetTenantQuotaRequest {
                     tenant_id: tenant.clone(),
                     max_vcpus: cpu,
                     max_memory_mb: memory * 1024, // GiB -> MiB
                     max_storage_gib: storage,
                 })
                 .await
-                .map_err(IkataError::from)?;
+                .map_err(KatanaError::from)?;
 
             println!(
                 "Quota set for tenant '{}': {} vCPU, {} GiB RAM, {} GiB storage",

@@ -1,5 +1,5 @@
 #!/bin/sh
-# IronKata OS — Extract pre-built Kata guest artifacts from kata-static.tar.zst
+# Katana OS — Extract pre-built Kata guest artifacts from kata-static.tar.zst
 #
 # Replaces the old from-source build (Linux 6.1.62 + kata-agent compilation).
 # runtime-rs ships its own Dragonball-experimental kernel and Alpine initrd.

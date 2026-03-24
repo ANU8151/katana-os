@@ -1,4 +1,4 @@
-# IronKata OS — Top-level build orchestration
+# Katana OS — Top-level build orchestration
 # Usage: make all | make kernel | make rootfs | make image | make katactl | make clean | make sign
 
 SHELL := /bin/sh
@@ -30,12 +30,12 @@ KERNEL_URL      = https://cdn.kernel.org/pub/linux/kernel/v$(KERNEL_MAJOR).x/$(K
 KERNEL_DIR      = $(BUILD_DIR)/linux-$(KERNEL_VERSION)
 ROOTFS_DIR      = $(BUILD_DIR)/rootfs
 SQUASHFS        = $(BUILD_DIR)/rootfs.squashfs
-IMAGE           = $(OUTPUT_DIR)/ironkata.img
+IMAGE           = $(OUTPUT_DIR)/katana.img
 
 # Binaries produced by the Rust workspace.
-IRONKATA_BINS = ironkata-init ironkata-api ironkata-gateway \
-                ironkata-scheduler ironkata-runtime ironkata-storage \
-                ironkata-tenant katactl
+KATANA_BINS = katana-init katana-api katana-gateway \
+                katana-scheduler katana-runtime katana-storage \
+                katana-tenant katactl
 
 CARGO_RELEASE = $(WORKSPACE_ROOT)/target/$(RUST_TARGET)/release
 
@@ -50,9 +50,9 @@ KATA_VERSION       ?= 3.10.0
 .PHONY: all kernel rootfs image iso uki disk verity-info katactl katactl-dist clean sign check qemu-uefi fetch-external
 
 all: kernel rootfs image
-	@echo "==> IronKata build complete. Image: $(IMAGE)"
+	@echo "==> Katana build complete. Image: $(IMAGE)"
 
-ISO = $(OUTPUT_DIR)/ironkata.iso
+ISO = $(OUTPUT_DIR)/katana.iso
 
 # ── Check (lint + test) ──────────────────────────────────────────────────────
 
@@ -178,9 +178,9 @@ $(OUTPUT_DIR):
 
 # ── STATE disk (persistent data partition for QEMU testing) ──────────────────
 #
-# Creates a 512 MiB raw ext4 image labeled IRONKATA_STATE.
+# Creates a 512 MiB raw ext4 image labeled KATANA_STATE.
 # Pass to QEMU with: -drive file=dist/state.img,if=virtio,format=raw
-# ironkata-init detects it as /dev/vdb and mounts it at /var/lib/ironkata.
+# katana-init detects it as /dev/vdb and mounts it at /var/lib/katana.
 
 STATE_DISK ?= $(OUTPUT_DIR)/state.img
 STATE_SIZE_MB ?= 512
@@ -193,7 +193,7 @@ state-disk:
 	else \
 		echo "==> Creating STATE disk: $(STATE_DISK) ($(STATE_SIZE_MB) MiB)"; \
 		dd if=/dev/zero of="$(STATE_DISK)" bs=1M count=$(STATE_SIZE_MB) status=progress; \
-		mkfs.ext4 -L IRONKATA_STATE -F "$(STATE_DISK)"; \
+		mkfs.ext4 -L KATANA_STATE -F "$(STATE_DISK)"; \
 		echo "==> STATE disk ready: $(STATE_DISK)"; \
 	fi
 
@@ -300,7 +300,7 @@ qemu-uefi: iso
 	fi
 	@OVMF="$$(ls /usr/share/ovmf/OVMF.fd /usr/share/OVMF/OVMF_CODE.fd 2>/dev/null | head -1)"; \
 	echo "==> Booting $(ISO) with systemd-boot (UEFI via OVMF)..."; \
-	echo "    DEV MODE entry: select 'IronKata ... DEV MODE' in the systemd-boot menu"; \
+	echo "    DEV MODE entry: select 'Katana ... DEV MODE' in the systemd-boot menu"; \
 	qemu-system-x86_64 -m 2G -smp 2 -enable-kvm -cpu host \
 	  -bios "$$OVMF" \
 	  -cdrom $(ISO) \
@@ -328,7 +328,7 @@ disk: iso
 	@mkdir -p $(OUTPUT_DIR)
 	chmod +x disk.sh
 	./disk.sh $(BUILD_DIR) $(OUTPUT_DIR)
-	@echo "==> Disk image: $(OUTPUT_DIR)/ironkata-disk.img"
+	@echo "==> Disk image: $(OUTPUT_DIR)/katana-disk.img"
 
 # ── Sign ─────────────────────────────────────────────────────────────────────
 

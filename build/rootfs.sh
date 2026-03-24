@@ -1,5 +1,5 @@
 #!/bin/sh
-# IronKata OS — Rootfs construction script
+# Katana OS — Rootfs construction script
 # Usage: ./rootfs.sh <workspace_root> <rust_target> <build_dir> <output_squashfs>
 set -euo pipefail
 
@@ -16,10 +16,10 @@ echo "==> Building rootfs..."
 
 # ── Step A: Verify Rust binaries exist ───────────────────────────────────────
 
-IRONKATA_BINS="ironkata-init ironkata-api ironkata-gateway ironkata-scheduler \
-               ironkata-runtime ironkata-storage ironkata-tenant ikata"
+KATANA_BINS="katana-init katana-api katana-gateway katana-scheduler \
+               katana-runtime katana-storage katana-tenant katana"
 
-for bin in ${IRONKATA_BINS}; do
+for bin in ${KATANA_BINS}; do
     if [ ! -f "${CARGO_RELEASE}/${bin}" ]; then
         echo "ERROR: Missing binary: ${CARGO_RELEASE}/${bin}" >&2
         echo "Run: cargo build --release --target ${RUST_TARGET} --workspace" >&2
@@ -33,26 +33,26 @@ rm -rf "${ROOTFS}"
 mkdir -p "${ROOTFS}"
 
 # Configuration
-mkdir -p "${ROOTFS}/etc/ironkata"
+mkdir -p "${ROOTFS}/etc/katana"
 
 # Default API config
-cat > "${ROOTFS}/etc/ironkata/api.yaml" << 'APIEOF'
-# IronKata API server configuration
+cat > "${ROOTFS}/etc/katana/api.yaml" << 'APIEOF'
+# Katana API server configuration
 listen_addr: "[::]:50051"
 tls:
-  cert_path: /var/lib/ironkata/pki/server.crt
-  key_path: /var/lib/ironkata/pki/server.key
-  ca_path: /var/lib/ironkata/pki/ca.crt
+  cert_path: /var/lib/katana/pki/server.crt
+  key_path: /var/lib/katana/pki/server.key
+  ca_path: /var/lib/katana/pki/ca.crt
   client_auth: true
 allowed_client_cns: []
 dev_mode: false
 APIEOF
 
 # Default runtime config
-cat > "${ROOTFS}/etc/ironkata/runtime.yaml" << 'RTEOF'
-# IronKata runtime-rs configuration
-kernel_path: /usr/lib/ironkata/kernel/vmlinux.bin
-initrd_path: /usr/lib/ironkata/kernel/initrd.img
+cat > "${ROOTFS}/etc/katana/runtime.yaml" << 'RTEOF'
+# Katana runtime-rs configuration
+kernel_path: /usr/lib/katana/kernel/vmlinux.bin
+initrd_path: /usr/lib/katana/kernel/initrd.img
 kernel_params: "console=ttyS1 agent.log_vport=1025"
 virtiofsd_path: /usr/local/bin/virtiofsd
 shim_path: /usr/local/bin/containerd-shim-kata-v2
@@ -69,7 +69,7 @@ touch "${ROOTFS}/etc/resolv.conf"
 
 # Binaries
 mkdir -p "${ROOTFS}/usr/local/bin"
-for bin in ${IRONKATA_BINS}; do
+for bin in ${KATANA_BINS}; do
     cp "${CARGO_RELEASE}/${bin}" "${ROOTFS}/usr/local/bin/${bin}"
 done
 
@@ -100,27 +100,27 @@ else
 fi
 
 # Kata guest kernel + initrd
-# NOTE: /usr/lib/ not /var/lib/ — STATE ext4 is mounted at /var/lib/ironkata at
+# NOTE: /usr/lib/ not /var/lib/ — STATE ext4 is mounted at /var/lib/katana at
 # boot and would hide files placed there before the mount.
-mkdir -p "${ROOTFS}/usr/lib/ironkata/kernel"
+mkdir -p "${ROOTFS}/usr/lib/katana/kernel"
 if [ -f "${BUILD_DIR}/external/kata-vmlinux.bin" ]; then
-    cp "${BUILD_DIR}/external/kata-vmlinux.bin" "${ROOTFS}/usr/lib/ironkata/kernel/vmlinux.bin"
+    cp "${BUILD_DIR}/external/kata-vmlinux.bin" "${ROOTFS}/usr/lib/katana/kernel/vmlinux.bin"
     echo "  bundled: kata guest kernel ($(du -sh "${BUILD_DIR}/external/kata-vmlinux.bin" | awk '{print $1}'))"
 else
     echo "WARN: Kata guest kernel not found (placeholder created)" >&2
-    touch "${ROOTFS}/usr/lib/ironkata/kernel/vmlinux.bin"
+    touch "${ROOTFS}/usr/lib/katana/kernel/vmlinux.bin"
 fi
 if [ -f "${BUILD_DIR}/external/kata-initrd.img" ]; then
-    cp "${BUILD_DIR}/external/kata-initrd.img" "${ROOTFS}/usr/lib/ironkata/kernel/initrd.img"
+    cp "${BUILD_DIR}/external/kata-initrd.img" "${ROOTFS}/usr/lib/katana/kernel/initrd.img"
     echo "  bundled: kata guest initrd ($(du -sh "${BUILD_DIR}/external/kata-initrd.img" | awk '{print $1}'))"
 else
     echo "WARN: Kata guest initrd not found (placeholder created)" >&2
-    touch "${ROOTFS}/usr/lib/ironkata/kernel/initrd.img"
+    touch "${ROOTFS}/usr/lib/katana/kernel/initrd.img"
 fi
 
 # Runtime directories (empty, populated at runtime)
-mkdir -p "${ROOTFS}/var/lib/ironkata/tenants"
-mkdir -p "${ROOTFS}/var/lib/ironkata/pki"
+mkdir -p "${ROOTFS}/var/lib/katana/tenants"
+mkdir -p "${ROOTFS}/var/lib/katana/pki"
 
 # Standard mountpoints
 mkdir -p "${ROOTFS}/proc"
@@ -139,7 +139,7 @@ RUST_VERSION="$(rustc --version 2>/dev/null || echo "unknown")"
 CARGO_VERSION="$(grep '^version' "${WORKSPACE_ROOT}/Cargo.toml" | head -1 | sed 's/.*"\(.*\)".*/\1/' 2>/dev/null || echo "0.1.0")"
 
 # Placeholder — verity root hash is computed after squashfs is built.
-cat > "${ROOTFS}/etc/ironkata/build-info.json" << BIEOF
+cat > "${ROOTFS}/etc/katana/build-info.json" << BIEOF
 {
   "version": "${CARGO_VERSION}",
   "git_sha": "${GIT_SHA}",

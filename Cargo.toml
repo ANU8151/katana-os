@@ -1,21 +1,21 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/ironkata-common",
-    "crates/ironkata-proto",
-    "crates/ironkata-crypto",
-    "crates/ironkata-api",
-    "crates/ironkata-tenant",
-    "crates/ironkata-runtime",
-    "crates/ironkata-scheduler",
-    "crates/ironkata-storage",
-    "crates/ironkata-gateway",
-    "crates/ironkata-init",
-    "crates/ironkata-secrets",
-    "crates/ironkata-controller",
-    "crates/ironkata-platform",
-    "crates/ironkata-bootloader",
-    "crates/ironkata-trustd",
+    "crates/katana-common",
+    "crates/katana-proto",
+    "crates/katana-crypto",
+    "crates/katana-api",
+    "crates/katana-tenant",
+    "crates/katana-runtime",
+    "crates/katana-scheduler",
+    "crates/katana-storage",
+    "crates/katana-gateway",
+    "crates/katana-init",
+    "crates/katana-secrets",
+    "crates/katana-controller",
+    "crates/katana-platform",
+    "crates/katana-bootloader",
+    "crates/katana-trustd",
     "crates/katactl",
 ]
 
@@ -79,16 +79,16 @@ time = { version = "0.3", features = ["std"] }
 serde_json = "1.0"
 
 # Workspace crates
-ironkata-common = { path = "crates/ironkata-common" }
-ironkata-proto = { path = "crates/ironkata-proto" }
-ironkata-crypto = { path = "crates/ironkata-crypto" }
-ironkata-tenant = { path = "crates/ironkata-tenant" }
-ironkata-runtime = { path = "crates/ironkata-runtime" }
-ironkata-scheduler = { path = "crates/ironkata-scheduler" }
-ironkata-storage = { path = "crates/ironkata-storage" }
-ironkata-gateway = { path = "crates/ironkata-gateway" }
-ironkata-secrets = { path = "crates/ironkata-secrets" }
-ironkata-controller = { path = "crates/ironkata-controller" }
+katana-common = { path = "crates/katana-common" }
+katana-proto = { path = "crates/katana-proto" }
+katana-crypto = { path = "crates/katana-crypto" }
+katana-tenant = { path = "crates/katana-tenant" }
+katana-runtime = { path = "crates/katana-runtime" }
+katana-scheduler = { path = "crates/katana-scheduler" }
+katana-storage = { path = "crates/katana-storage" }
+katana-gateway = { path = "crates/katana-gateway" }
+katana-secrets = { path = "crates/katana-secrets" }
+katana-controller = { path = "crates/katana-controller" }
 
 # Ed25519 signatures
 ed25519-dalek = { version = "2.1", features = ["rand_core"] }

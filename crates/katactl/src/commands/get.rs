@@ -1,11 +1,11 @@
 use clap::{Args, Subcommand};
 use serde::Serialize;
 
-use crate::client::IkataClient;
-use crate::error::{IkataError, Result};
+use crate::client::KatanaClient;
+use crate::error::{KatanaError, Result};
 use crate::output::{self, OutputFormat, Printable};
 
-use ironkata_proto::resource::{GetResourceRequest, WatchResourcesRequest};
+use katana_proto::resource::{GetResourceRequest, WatchResourcesRequest};
 
 #[derive(Args, Debug)]
 pub struct GetArgs {
@@ -62,7 +62,7 @@ impl Printable for ResourceList {
     }
 }
 
-pub async fn handle(args: GetArgs, client: &mut IkataClient, fmt: OutputFormat) -> Result<()> {
+pub async fn handle(args: GetArgs, client: &mut KatanaClient, fmt: OutputFormat) -> Result<()> {
     // Special-case: `katactl get disks` uses MachineService.GetDisks
     // (works with --insecure for pre-bootstrap disk discovery).
     if args.resource_type.eq_ignore_ascii_case("disks")
@@ -80,7 +80,7 @@ pub async fn handle(args: GetArgs, client: &mut IkataClient, fmt: OutputFormat) 
         .resource
         .get_resource(req)
         .await
-        .map_err(IkataError::from)?
+        .map_err(KatanaError::from)?
         .into_inner();
 
     let entries: Vec<ResourceEntry> = resp
@@ -111,12 +111,12 @@ fn human_size(bytes: u64) -> String {
     }
 }
 
-async fn handle_get_disks(client: &mut IkataClient, fmt: OutputFormat) -> Result<()> {
+async fn handle_get_disks(client: &mut KatanaClient, fmt: OutputFormat) -> Result<()> {
     let resp = client
         .machine
-        .get_disks(ironkata_proto::machine::GetDisksRequest {})
+        .get_disks(katana_proto::machine::GetDisksRequest {})
         .await
-        .map_err(IkataError::from)?
+        .map_err(KatanaError::from)?
         .into_inner();
 
     #[derive(Debug, Serialize)]
@@ -172,8 +172,8 @@ async fn handle_get_disks(client: &mut IkataClient, fmt: OutputFormat) -> Result
     Ok(())
 }
 
-pub async fn handle_watch(args: WatchArgs, client: &mut IkataClient) -> Result<()> {
-    use ironkata_proto::resource::ResourceEventType;
+pub async fn handle_watch(args: WatchArgs, client: &mut KatanaClient) -> Result<()> {
+    use katana_proto::resource::ResourceEventType;
 
     let req = WatchResourcesRequest {
         kind: args.kind.clone(),
@@ -184,7 +184,7 @@ pub async fn handle_watch(args: WatchArgs, client: &mut IkataClient) -> Result<(
         .resource
         .watch_resources(req)
         .await
-        .map_err(IkataError::from)?
+        .map_err(KatanaError::from)?
         .into_inner();
 
     println!("Watching kind={} (Ctrl-C to stop)...", args.kind);
@@ -223,7 +223,7 @@ pub async fn handle_watch(args: WatchArgs, client: &mut IkataClient) -> Result<(
                 break;
             }
             Err(e) => {
-                return Err(IkataError::from(e));
+                return Err(KatanaError::from(e));
             }
         }
     }

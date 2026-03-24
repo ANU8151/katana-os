@@ -1,11 +1,11 @@
 #![allow(dead_code)]
 
-use crate::client::IkataClient;
+use crate::client::KatanaClient;
 use crate::error::Result;
 
 pub struct MultiNodeClient {
     pub nodes: Vec<String>,
-    pub clients: Vec<IkataClient>,
+    pub clients: Vec<KatanaClient>,
 }
 
 impl MultiNodeClient {
@@ -13,7 +13,7 @@ impl MultiNodeClient {
         let mut clients = Vec::new();
         for node in nodes {
             let client =
-                IkataClient::from_endpoint(node, &crate::client::TlsOverride::none()).await?;
+                KatanaClient::from_endpoint(node, &crate::client::TlsOverride::none()).await?;
             clients.push(client);
         }
         Ok(Self {

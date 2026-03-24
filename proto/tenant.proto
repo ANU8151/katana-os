@@ -1,6 +1,6 @@
 syntax = "proto3";
 
-package ironkata.tenant.v1;
+package katana.tenant.v1;
 
 service TenantService {
     rpc CreateTenant (CreateTenantRequest) returns (CreateTenantResponse);

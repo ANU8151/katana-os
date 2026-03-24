@@ -1,0 +1,27 @@
+[package]
+name = "katana-trustd"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "katana-trustd"
+path = "src/main.rs"
+
+[dependencies]
+katana-crypto = { path = "../katana-crypto" }
+katana-proto = { path = "../katana-proto" }
+tokio = { workspace = true }
+tonic = { workspace = true }
+tokio-stream = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+anyhow = { workspace = true }
+thiserror = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+zeroize = { workspace = true }
+rcgen = { workspace = true }
+time = { workspace = true }
+futures = { workspace = true }
+async-stream = { workspace = true }
+rustls = { workspace = true }

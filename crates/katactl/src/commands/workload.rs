@@ -3,8 +3,8 @@ use std::collections::HashMap;
 use clap::Subcommand;
 use serde::Serialize;
 
-use crate::client::IkataClient;
-use crate::error::{IkataError, Result};
+use crate::client::KatanaClient;
+use crate::error::{KatanaError, Result};
 use crate::output::{self, OutputFormat, Printable};
 
 #[derive(Subcommand)]
@@ -113,16 +113,16 @@ impl Printable for WorkloadList {
     }
 }
 
-pub async fn handle(cmd: WorkloadCmd, client: &mut IkataClient, fmt: OutputFormat) -> Result<()> {
+pub async fn handle(cmd: WorkloadCmd, client: &mut KatanaClient, fmt: OutputFormat) -> Result<()> {
     match cmd {
         WorkloadCmd::Create { file, tenant } => {
-            let yaml = std::fs::read_to_string(&file).map_err(|e| IkataError::InvalidFile {
+            let yaml = std::fs::read_to_string(&file).map_err(|e| KatanaError::InvalidFile {
                 path: file.into(),
                 reason: e.to_string(),
             })?;
 
             let doc: serde_yaml::Value =
-                serde_yaml::from_str(&yaml).map_err(|e| IkataError::InvalidFile {
+                serde_yaml::from_str(&yaml).map_err(|e| KatanaError::InvalidFile {
                     path: "(stdin)".into(),
                     reason: format!("YAML parse: {e}"),
                 })?;
@@ -165,7 +165,7 @@ pub async fn handle(cmd: WorkloadCmd, client: &mut IkataClient, fmt: OutputForma
 
             let resources = doc
                 .get("resources")
-                .map(|r| ironkata_proto::workload::KataResources {
+                .map(|r| katana_proto::workload::KataResources {
                     vcpus: r["vcpus"].as_u64().unwrap_or(1) as u32,
                     memory_mb_min: r["memory_mb_min"].as_u64().unwrap_or(256),
                     memory_mb_max: r["memory_mb_max"].as_u64().unwrap_or(256),
@@ -175,7 +175,7 @@ pub async fn handle(cmd: WorkloadCmd, client: &mut IkataClient, fmt: OutputForma
 
             let resp = client
                 .workload
-                .create_workload(ironkata_proto::workload::CreateWorkloadRequest {
+                .create_workload(katana_proto::workload::CreateWorkloadRequest {
                     name: name.clone(),
                     tenant: tenant_name,
                     image,
@@ -186,7 +186,7 @@ pub async fn handle(cmd: WorkloadCmd, client: &mut IkataClient, fmt: OutputForma
                     storage_mounts: Vec::new(),
                 })
                 .await
-                .map_err(IkataError::from)?
+                .map_err(KatanaError::from)?
                 .into_inner();
 
             println!("{}", resp.workload_id);
@@ -195,11 +195,11 @@ pub async fn handle(cmd: WorkloadCmd, client: &mut IkataClient, fmt: OutputForma
         WorkloadCmd::List { tenant } => {
             let resp = client
                 .workload
-                .list_workloads(ironkata_proto::workload::ListWorkloadsRequest {
+                .list_workloads(katana_proto::workload::ListWorkloadsRequest {
                     tenant: tenant.unwrap_or_default(),
                 })
                 .await
-                .map_err(IkataError::from)?
+                .map_err(KatanaError::from)?
                 .into_inner();
 
             let entries: Vec<WorkloadListEntry> = resp
@@ -254,12 +254,12 @@ pub async fn handle(cmd: WorkloadCmd, client: &mut IkataClient, fmt: OutputForma
 
             client
                 .workload
-                .delete_workload(ironkata_proto::workload::DeleteWorkloadRequest {
+                .delete_workload(katana_proto::workload::DeleteWorkloadRequest {
                     workload_id: name.clone(),
                     force,
                 })
                 .await
-                .map_err(IkataError::from)?;
+                .map_err(KatanaError::from)?;
 
             println!("Workload '{name}' deleted.");
         }
@@ -271,12 +271,12 @@ pub async fn handle(cmd: WorkloadCmd, client: &mut IkataClient, fmt: OutputForma
         } => {
             let mut stream = client
                 .workload
-                .get_workload_stats(ironkata_proto::workload::WorkloadStatsRequest {
+                .get_workload_stats(katana_proto::workload::WorkloadStatsRequest {
                     workload_id: name,
                     interval_ms: interval * 1000,
                 })
                 .await
-                .map_err(IkataError::from)?
+                .map_err(KatanaError::from)?
                 .into_inner();
 
             let ctrl_c = tokio::signal::ctrl_c();
@@ -320,13 +320,13 @@ pub async fn handle(cmd: WorkloadCmd, client: &mut IkataClient, fmt: OutputForma
         } => {
             let mut stream = client
                 .workload
-                .exec_in_workload(ironkata_proto::workload::ExecRequest {
+                .exec_in_workload(katana_proto::workload::ExecRequest {
                     workload_id: name,
                     command,
                     tty: true,
                 })
                 .await
-                .map_err(IkataError::from)?
+                .map_err(KatanaError::from)?
                 .into_inner();
 
             let mut exit_code = 0i32;

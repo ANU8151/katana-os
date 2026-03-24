@@ -1,8 +1,8 @@
 use clap::Subcommand;
 use serde::Serialize;
 
-use crate::client::IkataClient;
-use crate::error::{IkataError, Result};
+use crate::client::KatanaClient;
+use crate::error::{KatanaError, Result};
 use crate::output::{self, OutputFormat, Printable};
 
 #[derive(Subcommand)]
@@ -39,19 +39,19 @@ impl Printable for DepGraph {
     }
 }
 
-pub async fn handle(cmd: InspectCmd, client: &mut IkataClient, fmt: OutputFormat) -> Result<()> {
+pub async fn handle(cmd: InspectCmd, client: &mut KatanaClient, fmt: OutputFormat) -> Result<()> {
     match cmd {
         InspectCmd::Dependencies { dot } => {
             let resp = client
                 .resource
-                .inspect_dependencies(ironkata_proto::resource::InspectDepsRequest {})
+                .inspect_dependencies(katana_proto::resource::InspectDepsRequest {})
                 .await
-                .map_err(IkataError::from)?
+                .map_err(KatanaError::from)?
                 .into_inner();
 
             if dot {
                 // Emit Graphviz DOT format.
-                println!("digraph ironkata_controllers {{");
+                println!("digraph katana_controllers {{");
                 println!("  rankdir=LR;");
                 println!("  node [shape=box];");
                 for edge in &resp.edges {

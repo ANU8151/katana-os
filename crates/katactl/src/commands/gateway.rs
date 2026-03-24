@@ -1,8 +1,8 @@
 use clap::Subcommand;
 use serde::Serialize;
 
-use crate::client::IkataClient;
-use crate::error::{IkataError, Result};
+use crate::client::KatanaClient;
+use crate::error::{KatanaError, Result};
 use crate::output::{self, OutputFormat, Printable};
 
 #[derive(Subcommand)]
@@ -124,7 +124,7 @@ impl Printable for GatewayStatusInfo {
     }
 }
 
-pub async fn handle(cmd: GatewayCmd, client: &mut IkataClient, fmt: OutputFormat) -> Result<()> {
+pub async fn handle(cmd: GatewayCmd, client: &mut KatanaClient, fmt: OutputFormat) -> Result<()> {
     match cmd {
         GatewayCmd::Rules(rules_cmd) => handle_rules(rules_cmd, client, fmt).await,
         GatewayCmd::Bpf(bpf_cmd) => handle_bpf(bpf_cmd, client, fmt).await,
@@ -132,16 +132,16 @@ pub async fn handle(cmd: GatewayCmd, client: &mut IkataClient, fmt: OutputFormat
     }
 }
 
-async fn handle_rules(cmd: RulesCmd, client: &mut IkataClient, fmt: OutputFormat) -> Result<()> {
+async fn handle_rules(cmd: RulesCmd, client: &mut KatanaClient, fmt: OutputFormat) -> Result<()> {
     match cmd {
         RulesCmd::List { tenant } => {
             let resp = client
                 .gateway
-                .list_rules(ironkata_proto::gateway::ListRulesRequest {
+                .list_rules(katana_proto::gateway::ListRulesRequest {
                     tenant: tenant.unwrap_or_default(),
                 })
                 .await
-                .map_err(IkataError::from)?
+                .map_err(KatanaError::from)?
                 .into_inner();
 
             let entries: Vec<RuleListEntry> = resp
@@ -175,13 +175,13 @@ async fn handle_rules(cmd: RulesCmd, client: &mut IkataClient, fmt: OutputFormat
         }
 
         RulesCmd::Add { file } => {
-            let yaml = std::fs::read_to_string(&file).map_err(|e| IkataError::InvalidFile {
+            let yaml = std::fs::read_to_string(&file).map_err(|e| KatanaError::InvalidFile {
                 path: file.into(),
                 reason: e.to_string(),
             })?;
 
             let doc: serde_yaml::Value =
-                serde_yaml::from_str(&yaml).map_err(|e| IkataError::InvalidFile {
+                serde_yaml::from_str(&yaml).map_err(|e| KatanaError::InvalidFile {
                     path: "(stdin)".into(),
                     reason: format!("YAML parse: {e}"),
                 })?;
@@ -208,8 +208,8 @@ async fn handle_rules(cmd: RulesCmd, client: &mut IkataClient, fmt: OutputFormat
 
             let resp = client
                 .gateway
-                .add_rule(ironkata_proto::gateway::AddRuleRequest {
-                    rule: Some(ironkata_proto::gateway::GatewayRule {
+                .add_rule(katana_proto::gateway::AddRuleRequest {
+                    rule: Some(katana_proto::gateway::GatewayRule {
                         rule_id: String::new(),
                         tenant: doc["tenant"].as_str().unwrap_or("").to_string(),
                         direction,
@@ -230,7 +230,7 @@ async fn handle_rules(cmd: RulesCmd, client: &mut IkataClient, fmt: OutputFormat
                     }),
                 })
                 .await
-                .map_err(IkataError::from)?
+                .map_err(KatanaError::from)?
                 .into_inner();
 
             println!("Rule added (id: {})", resp.rule_id);
@@ -239,11 +239,11 @@ async fn handle_rules(cmd: RulesCmd, client: &mut IkataClient, fmt: OutputFormat
         RulesCmd::Remove { id, tenant: _ } => {
             client
                 .gateway
-                .remove_rule(ironkata_proto::gateway::RemoveRuleRequest {
+                .remove_rule(katana_proto::gateway::RemoveRuleRequest {
                     rule_id: id.clone(),
                 })
                 .await
-                .map_err(IkataError::from)?;
+                .map_err(KatanaError::from)?;
 
             println!("Rule '{id}' removed.");
         }
@@ -252,17 +252,17 @@ async fn handle_rules(cmd: RulesCmd, client: &mut IkataClient, fmt: OutputFormat
     Ok(())
 }
 
-async fn handle_bpf(cmd: BpfCmd, client: &mut IkataClient, fmt: OutputFormat) -> Result<()> {
+async fn handle_bpf(cmd: BpfCmd, client: &mut KatanaClient, fmt: OutputFormat) -> Result<()> {
     match cmd {
         BpfCmd::Maps { inspect: map_name } => {
             let resp = client
                 .gateway
-                .inspect_bpf_map(ironkata_proto::gateway::InspectBpfMapRequest {
+                .inspect_bpf_map(katana_proto::gateway::InspectBpfMapRequest {
                     map_name: map_name.clone(),
                     max_entries: 1000,
                 })
                 .await
-                .map_err(IkataError::from)?
+                .map_err(KatanaError::from)?
                 .into_inner();
 
             if resp.entries.is_empty() {
@@ -305,12 +305,12 @@ async fn handle_bpf(cmd: BpfCmd, client: &mut IkataClient, fmt: OutputFormat) ->
     Ok(())
 }
 
-async fn handle_status(client: &mut IkataClient, fmt: OutputFormat) -> Result<()> {
+async fn handle_status(client: &mut KatanaClient, fmt: OutputFormat) -> Result<()> {
     let resp = client
         .gateway
-        .get_gateway_status(ironkata_proto::gateway::GatewayStatusRequest {})
+        .get_gateway_status(katana_proto::gateway::GatewayStatusRequest {})
         .await
-        .map_err(IkataError::from)?
+        .map_err(KatanaError::from)?
         .into_inner();
 
     let info = GatewayStatusInfo {

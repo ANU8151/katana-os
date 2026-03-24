@@ -5,15 +5,15 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::error::{IkataError, Result};
+use crate::error::{KatanaError, Result};
 
-/// ikata CLI configuration.
+/// katana CLI configuration.
 ///
 /// Supports two formats:
-/// - `~/.ikata/config.yaml` — file-path based (ctx add)
+/// - `~/.katana/config.yaml` — file-path based (ctx add)
 /// - `kataconfig` — inline PEM (gen-config)
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct IkataConfig {
+pub struct KatanaConfig {
     /// Active context name. Accepts both `active_context` and `context` keys.
     #[serde(alias = "context", default)]
     pub active_context: String,
@@ -66,21 +66,21 @@ fn read_pem_or_file(value: &str, label: &str) -> Result<String> {
     if trimmed.starts_with("-----BEGIN") {
         Ok(trimmed.to_string())
     } else {
-        std::fs::read_to_string(trimmed).map_err(|e| IkataError::ConnectionFailed {
+        std::fs::read_to_string(trimmed).map_err(|e| KatanaError::ConnectionFailed {
             endpoint: String::new(),
             reason: format!("read {label} from {trimmed}: {e}"),
         })
     }
 }
 
-impl IkataConfig {
-    /// Default config file path: ~/.ikata/config.yaml or IKATA_CONFIG env var.
+impl KatanaConfig {
+    /// Default config file path: ~/.katana/config.yaml or IKATA_CONFIG env var.
     pub fn config_path() -> PathBuf {
         if let Ok(p) = std::env::var("IKATA_CONFIG") {
             return PathBuf::from(p);
         }
         let home = std::env::var("HOME").unwrap_or_else(|_| "/root".to_string());
-        PathBuf::from(home).join(".ikata").join("config.yaml")
+        PathBuf::from(home).join(".katana").join("config.yaml")
     }
 
     /// Load configuration from disk.
@@ -92,14 +92,14 @@ impl IkataConfig {
     /// Load from a specific path.
     pub fn load_from(path: &Path) -> Result<Self> {
         if !path.exists() {
-            return Err(IkataError::NoConfig(format!(
+            return Err(KatanaError::NoConfig(format!(
                 "Config file not found at {}. Run 'katactl ctx add' or 'katactl machine gen-config' to create one.",
                 path.display()
             )));
         }
 
         let content = std::fs::read_to_string(path)?;
-        serde_yaml::from_str(&content).map_err(|e| IkataError::InvalidFile {
+        serde_yaml::from_str(&content).map_err(|e| KatanaError::InvalidFile {
             path: path.to_path_buf(),
             reason: format!("YAML parse error: {e}"),
         })
@@ -116,7 +116,7 @@ impl IkataConfig {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let content = serde_yaml::to_string(self).map_err(|e| IkataError::InvalidFile {
+        let content = serde_yaml::to_string(self).map_err(|e| KatanaError::InvalidFile {
             path: path.to_path_buf(),
             reason: format!("YAML serialize error: {e}"),
         })?;
@@ -128,13 +128,13 @@ impl IkataConfig {
     pub fn active_context(&self) -> Result<&NodeContext> {
         self.contexts
             .get(&self.active_context)
-            .ok_or_else(|| IkataError::ContextNotFound(self.active_context.clone()))
+            .ok_or_else(|| KatanaError::ContextNotFound(self.active_context.clone()))
     }
 
     /// Get a named context.
     pub fn get_context(&self, name: &str) -> Result<&NodeContext> {
         self.contexts
             .get(name)
-            .ok_or_else(|| IkataError::ContextNotFound(name.to_string()))
+            .ok_or_else(|| KatanaError::ContextNotFound(name.to_string()))
     }
 }

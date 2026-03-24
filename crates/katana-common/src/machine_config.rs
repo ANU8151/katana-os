@@ -1,0 +1,652 @@
+use std::collections::HashMap;
+
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+// ── Error ─────────────────────────────────────────────────────────────────────
+
+#[derive(Debug, Error)]
+pub enum ConfigError {
+    #[error("parse error: {0}")]
+    Parse(#[from] serde_yaml::Error),
+
+    #[error("validation error: {0}")]
+    Validation(String),
+
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+// ── Top-level ──────────────────────────────────────────────────────────────────
+
+/// Top-level Katana machine configuration.
+///
+/// Supports multi-document YAML (documents separated by `---`).
+/// Later documents perform a deep merge over earlier ones, so partial
+/// overrides are possible without repeating the whole config.
+///
+/// # Minimal example
+/// ```yaml
+/// apiVersion: katana.io/v1alpha1
+/// kind: MachineConfig
+/// machine:
+///   hostname: node-01
+///   network:
+///     nameservers: [1.1.1.1, 8.8.8.8]
+///   time:
+///     servers: [pool.ntp.org]
+/// ```
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct MachineConfig {
+    pub api_version: Option<String>,
+    pub kind: Option<String>,
+    pub metadata: ConfigMetadata,
+    pub machine: MachineSpec,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct ConfigMetadata {
+    /// Optional document name for deduplication in multi-doc configs.
+    pub name: Option<String>,
+}
+
+// ── Machine spec ───────────────────────────────────────────────────────────────
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct MachineSpec {
+    /// Node hostname. Applied live on `NO_REBOOT` apply.
+    pub hostname: Option<String>,
+    pub network: NetworkSpec,
+    pub time: TimeSpec,
+    pub security: SecuritySpec,
+    pub features: FeaturesSpec,
+    pub install: InstallSpec,
+    pub logging: LoggingSpec,
+    pub api: ApiSpec,
+    pub storage: StorageSpec,
+    /// Cluster join configuration.
+    pub cluster: ClusterSpec,
+    /// Resource reservations for system processes.
+    pub reservations: WorkloadReservationSpec,
+    /// Host-level nftables firewall.
+    pub firewall: HostFirewallSpec,
+    /// Node labels (key-value pairs attached to this node in the resource store).
+    pub labels: HashMap<String, String>,
+    /// Hardware watchdog timeout in seconds. When set, katana-init opens
+    /// `/dev/watchdog` and feeds it every `timeout/2` seconds. The system
+    /// reboots automatically if the process hangs and stops feeding.
+    pub watchdog_timeout_secs: Option<u32>,
+    /// Declarative sysctl overrides applied at boot. Keys use dot notation
+    /// (e.g. `net.ipv4.ip_forward`). Values are restored to kernel defaults
+    /// when the key is removed from config.
+    pub sysctls: HashMap<String, String>,
+    /// Kernel modules to load at boot (module names, not file paths).
+    pub kernel_modules: Vec<String>,
+    /// Directory scanned for extension service YAML specs at boot.
+    /// Defaults to `/etc/katana/extensions.d/`.
+    pub extensions_dir: Option<String>,
+    /// OOM score CEL expression used to rank cgroups when PSI threshold fires.
+    /// Context vars: memory_used_bytes (u64), cgroup_name (string).
+    /// Defaults to ranking by memory_used_bytes descending.
+    pub oom_score_expression: Option<String>,
+    /// Node discovery configuration.
+    pub discovery: Option<DiscoveryConfig>,
+    /// Remote events sink configuration.
+    pub events_sink: Option<EventsSinkConfig>,
+}
+
+// ── Network ────────────────────────────────────────────────────────────────────
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct NetworkSpec {
+    /// Network interfaces to statically configure.
+    pub interfaces: Vec<InterfaceSpec>,
+    /// DNS nameserver IP addresses (IPv4 or IPv6).
+    pub nameservers: Vec<String>,
+    /// DNS search domain suffixes.
+    pub search_domains: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InterfaceSpec {
+    /// Interface name (e.g. "eth0", "ens3").
+    pub name: String,
+    /// Static CIDR addresses (e.g. "192.168.1.10/24").
+    #[serde(default)]
+    pub addresses: Vec<String>,
+    /// Static routes.
+    #[serde(default)]
+    pub routes: Vec<RouteSpec>,
+    /// Enable DHCP (mutually exclusive with `addresses`).
+    #[serde(default)]
+    pub dhcp: bool,
+    /// MTU override in bytes.
+    pub mtu: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RouteSpec {
+    /// Destination network in CIDR notation (e.g. "0.0.0.0/0").
+    pub network: String,
+    /// Gateway IP address (e.g. "192.168.1.1").
+    pub gateway: String,
+    /// Route metric (lower = higher priority).
+    pub metric: Option<u32>,
+}
+
+// ── Time ───────────────────────────────────────────────────────────────────────
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct TimeSpec {
+    /// NTP server hostnames or IPs. Defaults to system NTP if empty.
+    pub servers: Vec<String>,
+    /// Set to true to disable NTP entirely.
+    pub disabled: bool,
+}
+
+// ── Security ──────────────────────────────────────────────────────────────────
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct SecuritySpec {
+    /// Extra SANs appended to the server TLS certificate.
+    /// Useful when the node is behind a load balancer or has multiple DNS names.
+    pub cert_sans: Vec<String>,
+    /// Seal private keys with TPM2. Requires /dev/tpm0 or /dev/tpmrm0.
+    pub tpm_enabled: bool,
+}
+
+// ── Features ──────────────────────────────────────────────────────────────────
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct FeaturesSpec {
+    /// Dev mode: disable mTLS and attestation enforcement.
+    /// Equivalent to `katana.dev=1` kernel argument.
+    pub dev_mode: bool,
+    /// Disable the ratatui TUI dashboard at boot.
+    pub disable_tui: bool,
+}
+
+// ── Install ───────────────────────────────────────────────────────────────────
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct InstallSpec {
+    /// Block device to install/boot from (e.g. "/dev/sda").
+    pub disk: Option<String>,
+    /// Installer image for OS upgrades (e.g. "ghcr.io/katana/installer:v2.0").
+    pub image: Option<String>,
+    /// Extra kernel arguments appended to the GRUB cmdline.
+    pub extra_kernel_args: Vec<String>,
+}
+
+// ── Logging ───────────────────────────────────────────────────────────────────
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LoggingSpec {
+    /// Log level: `trace`, `debug`, `info`, `warn`, `error`.
+    pub level: String,
+    /// Log format: `text` (human-readable) or `json` (structured).
+    pub format: String,
+}
+
+impl Default for LoggingSpec {
+    fn default() -> Self {
+        Self {
+            level: "info".into(),
+            format: "text".into(),
+        }
+    }
+}
+
+// ── API ───────────────────────────────────────────────────────────────────────
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ApiSpec {
+    /// TCP listen address for the external gRPC server (e.g. "[::]:50051").
+    pub listen: String,
+    /// Unix socket path for internal init ↔ api communication.
+    pub internal_socket: String,
+}
+
+impl Default for ApiSpec {
+    fn default() -> Self {
+        Self {
+            listen: "[::]:50051".into(),
+            internal_socket: "/run/katana/internal.sock".into(),
+        }
+    }
+}
+
+// ── Storage ───────────────────────────────────────────────────────────────────
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StorageSpec {
+    /// Block device holding the STATE partition (e.g. "/dev/vda").
+    pub state_device: Option<String>,
+    /// Base directory for persistent runtime data.
+    pub data_dir: String,
+}
+
+impl Default for StorageSpec {
+    fn default() -> Self {
+        Self {
+            state_device: None,
+            data_dir: "/var/lib/katana".into(),
+        }
+    }
+}
+
+// ── Cluster ───────────────────────────────────────────────────────────────────
+
+/// Cluster-level configuration (join tokens, etcd peers, control-plane endpoint).
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct ClusterSpec {
+    /// Cluster name (informational).
+    pub name: Option<String>,
+    /// Control-plane endpoint (e.g. "https://192.168.1.10:6443").
+    pub endpoint: Option<String>,
+    /// CA certificate PEM for the cluster (used when joining).
+    pub ca_cert_pem: Option<String>,
+    /// Bootstrap token for joining the cluster.
+    pub join_token: Option<String>,
+    /// Etcd peer URLs for an existing cluster.
+    pub etcd_peers: Vec<String>,
+}
+
+// ── Workload reservations ─────────────────────────────────────────────────────
+
+/// CPU/memory reserved for system processes (not allocatable to workloads).
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct WorkloadReservationSpec {
+    /// CPU cores reserved for system (e.g. 0.5).
+    pub system_cpu: Option<f64>,
+    /// Memory reserved for system in MiB (e.g. 512).
+    pub system_memory_mb: Option<u64>,
+}
+
+// ── Firewall ──────────────────────────────────────────────────────────────────
+
+/// Host-level nftables firewall configuration.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct HostFirewallSpec {
+    /// Enable the host nftables firewall (default: false — safe default).
+    pub enabled: bool,
+    /// Source CIDRs allowed to reach management ports (50051, 9090).
+    /// If empty and enabled=true, all sources are allowed (open node).
+    pub allowed_management_cidrs: Vec<String>,
+}
+
+// ── Discovery ─────────────────────────────────────────────────────────────────
+
+/// Node discovery configuration (register with a rendezvous endpoint so
+/// multi-node operations can discover peers automatically).
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct DiscoveryConfig {
+    /// gRPC endpoint of the discovery rendezvous service.
+    pub rendezvous_endpoint: String,
+    /// Shared cluster ID used to scope discovery to a specific cluster.
+    pub cluster_id: String,
+    /// Registration TTL in seconds (default 1800).
+    pub ttl_secs: Option<u32>,
+}
+
+// ── Events sink ───────────────────────────────────────────────────────────────
+
+/// Configuration for forwarding machine events to an external gRPC endpoint.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct EventsSinkConfig {
+    /// gRPC endpoint to forward events to (e.g. "https://siem.example.com:9090").
+    pub endpoint: String,
+    /// Optional PEM-encoded CA certificate for verifying the sink's TLS cert.
+    pub tls_ca_cert_pem: Option<String>,
+}
+
+// ── Parsing ────────────────────────────────────────────────────────────────────
+
+/// Parse a (potentially multi-document) YAML string into a `MachineConfig`.
+///
+/// Documents separated by `---` are deep-merged: later documents override
+/// scalar values and lists, but mappings are recursively merged so that
+/// a partial overlay document doesn't wipe unmentioned sibling keys.
+pub fn parse_machine_config(yaml: &str) -> Result<MachineConfig, ConfigError> {
+    // Split on document boundaries.  We accept both `\n---\n` and `---\n` at
+    // the start of a line so that the first document needn't be preceded by `---`.
+    let raw_parts: Vec<&str> = yaml.split("\n---").collect();
+
+    let parts: Vec<&str> = raw_parts
+        .iter()
+        .map(|s| s.trim_start_matches('-').trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    if parts.is_empty() {
+        return Ok(MachineConfig::default());
+    }
+
+    let mut merged: serde_yaml::Value = serde_yaml::from_str(parts[0])?;
+
+    for part in &parts[1..] {
+        let overlay: serde_yaml::Value = serde_yaml::from_str(part)?;
+        deep_merge(&mut merged, overlay);
+    }
+
+    Ok(serde_yaml::from_value(merged)?)
+}
+
+/// Recursively merge `overlay` into `base`.
+/// Mappings are merged key-by-key; all other types (scalars, sequences)
+/// are replaced by the overlay value.
+fn deep_merge(base: &mut serde_yaml::Value, overlay: serde_yaml::Value) {
+    match overlay {
+        serde_yaml::Value::Mapping(o) => {
+            if let serde_yaml::Value::Mapping(b) = base {
+                for (k, v) in o {
+                    match b.get_mut(&k) {
+                        Some(existing) if existing.is_mapping() && v.is_mapping() => {
+                            deep_merge(existing, v);
+                        }
+                        Some(slot) => *slot = v,
+                        None => {
+                            b.insert(k, v);
+                        }
+                    }
+                }
+            } else {
+                *base = serde_yaml::Value::Mapping(o);
+            }
+        }
+        other => *base = other,
+    }
+}
+
+// ── Validation ────────────────────────────────────────────────────────────────
+
+/// Validate a parsed `MachineConfig`.
+///
+/// Returns a list of non-fatal warnings on success, or a `ConfigError` for
+/// any fatal validation failure.
+pub fn validate(config: &MachineConfig) -> Result<Vec<String>, ConfigError> {
+    let mut warnings = Vec::new();
+
+    // API version enforcement
+    const SUPPORTED_API_VERSIONS: &[&str] = &["katana.io/v1alpha1"];
+    if let Some(ref version) = config.api_version {
+        if !SUPPORTED_API_VERSIONS.contains(&version.as_str()) {
+            warnings.push(format!(
+                "unknown apiVersion {:?} — supported: {:?}",
+                version, SUPPORTED_API_VERSIONS
+            ));
+        }
+    }
+
+    let spec = &config.machine;
+
+    // Hostname
+    if let Some(hostname) = &spec.hostname {
+        if hostname.is_empty() {
+            return Err(ConfigError::Validation("hostname cannot be empty".into()));
+        }
+        if hostname.len() > 253 {
+            return Err(ConfigError::Validation(
+                "hostname too long (max 253 characters)".into(),
+            ));
+        }
+        for label in hostname.split('.') {
+            if label.is_empty() || label.len() > 63 {
+                return Err(ConfigError::Validation(format!(
+                    "invalid hostname label {label:?} (each label must be 1–63 chars)"
+                )));
+            }
+            if !label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+                return Err(ConfigError::Validation(format!(
+                    "invalid hostname label {label:?} (only [a-z0-9-] allowed)"
+                )));
+            }
+        }
+    }
+
+    // Network interfaces
+    for iface in &spec.network.interfaces {
+        if iface.dhcp && !iface.addresses.is_empty() {
+            warnings.push(format!(
+                "interface {}: both dhcp=true and static addresses set — dhcp takes precedence",
+                iface.name
+            ));
+        }
+
+        for addr in &iface.addresses {
+            validate_cidr(addr).map_err(|e| {
+                ConfigError::Validation(format!("interface {}: address {addr:?}: {e}", iface.name))
+            })?;
+        }
+
+        for route in &iface.routes {
+            validate_cidr(&route.network).map_err(|e| {
+                ConfigError::Validation(format!(
+                    "interface {}: route network {:?}: {e}",
+                    iface.name, route.network
+                ))
+            })?;
+            route.gateway.parse::<std::net::IpAddr>().map_err(|_| {
+                ConfigError::Validation(format!(
+                    "interface {}: route gateway {:?} is not a valid IP address",
+                    iface.name, route.gateway
+                ))
+            })?;
+        }
+    }
+
+    // Nameservers
+    for ns in &spec.network.nameservers {
+        ns.parse::<std::net::IpAddr>().map_err(|_| {
+            ConfigError::Validation(format!("nameserver {ns:?} is not a valid IP address"))
+        })?;
+    }
+
+    // Log level
+    if !matches!(
+        spec.logging.level.as_str(),
+        "trace" | "debug" | "info" | "warn" | "error"
+    ) {
+        return Err(ConfigError::Validation(format!(
+            "invalid log level {:?} — must be one of: trace, debug, info, warn, error",
+            spec.logging.level
+        )));
+    }
+
+    // Log format
+    if !matches!(spec.logging.format.as_str(), "text" | "json") {
+        return Err(ConfigError::Validation(format!(
+            "invalid log format {:?} — must be 'text' or 'json'",
+            spec.logging.format
+        )));
+    }
+
+    // Cert SANs — must be non-empty strings
+    for san in &spec.security.cert_sans {
+        if san.trim().is_empty() {
+            return Err(ConfigError::Validation(
+                "cert_sans must not contain empty strings".into(),
+            ));
+        }
+    }
+
+    Ok(warnings)
+}
+
+/// Returns the current schema version string.
+pub fn schema_version() -> &'static str {
+    "katana.io/v1alpha1"
+}
+
+/// A single difference between two configs.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ConfigDiff {
+    pub path: String,
+    pub from: String,
+    pub to: String,
+}
+
+/// Compute a human-readable diff between two configs.
+/// Returns a list of (path, from_value, to_value) tuples for changed fields.
+pub fn diff(current: &MachineConfig, proposed: &MachineConfig) -> Vec<ConfigDiff> {
+    let current_val = serde_json::to_value(current).unwrap_or_default();
+    let proposed_val = serde_json::to_value(proposed).unwrap_or_default();
+    let mut diffs = Vec::new();
+    diff_values("", &current_val, &proposed_val, &mut diffs);
+    diffs
+}
+
+fn diff_values(
+    path: &str,
+    a: &serde_json::Value,
+    b: &serde_json::Value,
+    out: &mut Vec<ConfigDiff>,
+) {
+    match (a, b) {
+        (serde_json::Value::Object(ma), serde_json::Value::Object(mb)) => {
+            let mut all_keys: std::collections::BTreeSet<&String> = ma.keys().collect();
+            all_keys.extend(mb.keys());
+            for key in all_keys {
+                let child_path = if path.is_empty() {
+                    key.clone()
+                } else {
+                    format!("{path}.{key}")
+                };
+                match (ma.get(key), mb.get(key)) {
+                    (Some(av), Some(bv)) => diff_values(&child_path, av, bv, out),
+                    (Some(av), None) => out.push(ConfigDiff {
+                        path: child_path,
+                        from: av.to_string(),
+                        to: "(removed)".into(),
+                    }),
+                    (None, Some(bv)) => out.push(ConfigDiff {
+                        path: child_path,
+                        from: "(absent)".into(),
+                        to: bv.to_string(),
+                    }),
+                    (None, None) => {}
+                }
+            }
+        }
+        (av, bv) if av != bv => {
+            out.push(ConfigDiff {
+                path: path.to_string(),
+                from: av.to_string(),
+                to: bv.to_string(),
+            });
+        }
+        _ => {}
+    }
+}
+
+/// Parse and validate a CIDR string (e.g. "192.168.1.0/24").
+fn validate_cidr(s: &str) -> Result<(), String> {
+    let Some((addr, prefix)) = s.split_once('/') else {
+        return Err(format!(
+            "missing prefix length — use CIDR notation (e.g. {s}/24)"
+        ));
+    };
+    addr.parse::<std::net::IpAddr>()
+        .map_err(|_| format!("invalid IP address {addr:?}"))?;
+    let bits: u8 = prefix
+        .parse()
+        .map_err(|_| format!("invalid prefix length {prefix:?}"))?;
+    let max = if addr.contains(':') { 128 } else { 32 };
+    if bits > max {
+        return Err(format!("prefix length {bits} exceeds maximum {max}"));
+    }
+    Ok(())
+}
+
+// ── Tests ─────────────────────────────────────────────────────────────────────
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_minimal_config() {
+        let yaml = r#"
+apiVersion: katana.io/v1alpha1
+kind: MachineConfig
+machine:
+  hostname: test-node
+  network:
+    nameservers: ["1.1.1.1", "8.8.8.8"]
+  time:
+    servers: ["pool.ntp.org"]
+"#;
+        let cfg = parse_machine_config(yaml).unwrap();
+        assert_eq!(cfg.machine.hostname.as_deref(), Some("test-node"));
+        assert_eq!(cfg.machine.network.nameservers, ["1.1.1.1", "8.8.8.8"]);
+        assert_eq!(cfg.machine.time.servers, ["pool.ntp.org"]);
+    }
+
+    #[test]
+    fn multi_doc_deep_merge() {
+        let yaml = r#"
+machine:
+  hostname: base-node
+  logging:
+    level: info
+---
+machine:
+  logging:
+    level: debug
+"#;
+        let cfg = parse_machine_config(yaml).unwrap();
+        // hostname from first doc preserved
+        assert_eq!(cfg.machine.hostname.as_deref(), Some("base-node"));
+        // logging.level overridden by second doc
+        assert_eq!(cfg.machine.logging.level, "debug");
+    }
+
+    #[test]
+    fn validate_invalid_hostname() {
+        let mut cfg = MachineConfig::default();
+        cfg.machine.hostname = Some("not valid!".into());
+        assert!(validate(&cfg).is_err());
+    }
+
+    #[test]
+    fn validate_bad_cidr() {
+        let mut cfg = MachineConfig::default();
+        cfg.machine.network.interfaces.push(InterfaceSpec {
+            name: "eth0".into(),
+            addresses: vec!["192.168.1.10".into()], // missing /prefix
+            routes: vec![],
+            dhcp: false,
+            mtu: None,
+        });
+        assert!(validate(&cfg).is_err());
+    }
+
+    #[test]
+    fn validate_invalid_log_level() {
+        let mut cfg = MachineConfig::default();
+        cfg.machine.logging.level = "verbose".into();
+        assert!(validate(&cfg).is_err());
+    }
+
+    #[test]
+    fn defaults_are_valid() {
+        let cfg = MachineConfig::default();
+        assert!(validate(&cfg).is_ok());
+    }
+}

@@ -1,8 +1,8 @@
 use clap::Subcommand;
 use serde::Serialize;
 
-use crate::client::IkataClient;
-use crate::error::{IkataError, Result};
+use crate::client::KatanaClient;
+use crate::error::{KatanaError, Result};
 use crate::output::{self, OutputFormat, Printable};
 
 #[derive(Subcommand)]
@@ -107,17 +107,17 @@ impl Printable for TenantStatusInfo {
     }
 }
 
-pub async fn handle(cmd: TenantCmd, client: &mut IkataClient, fmt: OutputFormat) -> Result<()> {
+pub async fn handle(cmd: TenantCmd, client: &mut KatanaClient, fmt: OutputFormat) -> Result<()> {
     match cmd {
         TenantCmd::Create { file } => {
-            let yaml = std::fs::read_to_string(&file).map_err(|e| IkataError::InvalidFile {
+            let yaml = std::fs::read_to_string(&file).map_err(|e| KatanaError::InvalidFile {
                 path: file.into(),
                 reason: e.to_string(),
             })?;
 
             // Parse tenant YAML to extract fields.
             let doc: serde_yaml::Value =
-                serde_yaml::from_str(&yaml).map_err(|e| IkataError::InvalidFile {
+                serde_yaml::from_str(&yaml).map_err(|e| KatanaError::InvalidFile {
                     path: "(stdin)".into(),
                     reason: format!("YAML parse: {e}"),
                 })?;
@@ -130,7 +130,7 @@ pub async fn handle(cmd: TenantCmd, client: &mut IkataClient, fmt: OutputFormat)
 
             let resp = client
                 .tenant
-                .create_tenant(ironkata_proto::tenant::CreateTenantRequest {
+                .create_tenant(katana_proto::tenant::CreateTenantRequest {
                     name: name.clone(),
                     network_cidr,
                     max_vcpus,
@@ -138,7 +138,7 @@ pub async fn handle(cmd: TenantCmd, client: &mut IkataClient, fmt: OutputFormat)
                     max_storage_gib,
                 })
                 .await
-                .map_err(IkataError::from)?
+                .map_err(KatanaError::from)?
                 .into_inner();
 
             println!("Tenant '{}' created (id: {})", name, resp.tenant_id);
@@ -147,9 +147,9 @@ pub async fn handle(cmd: TenantCmd, client: &mut IkataClient, fmt: OutputFormat)
         TenantCmd::List => {
             let resp = client
                 .tenant
-                .list_tenants(ironkata_proto::tenant::ListTenantsRequest {})
+                .list_tenants(katana_proto::tenant::ListTenantsRequest {})
                 .await
-                .map_err(IkataError::from)?
+                .map_err(KatanaError::from)?
                 .into_inner();
 
             let entries: Vec<TenantListEntry> = resp
@@ -185,12 +185,12 @@ pub async fn handle(cmd: TenantCmd, client: &mut IkataClient, fmt: OutputFormat)
 
             client
                 .tenant
-                .delete_tenant(ironkata_proto::tenant::DeleteTenantRequest {
+                .delete_tenant(katana_proto::tenant::DeleteTenantRequest {
                     tenant_id: name.clone(),
                     force,
                 })
                 .await
-                .map_err(IkataError::from)?;
+                .map_err(KatanaError::from)?;
 
             println!("Tenant '{name}' deleted.");
         }
@@ -198,11 +198,9 @@ pub async fn handle(cmd: TenantCmd, client: &mut IkataClient, fmt: OutputFormat)
         TenantCmd::Status { name } => {
             let resp = client
                 .tenant
-                .get_tenant_status(ironkata_proto::tenant::GetTenantStatusRequest {
-                    tenant_id: name,
-                })
+                .get_tenant_status(katana_proto::tenant::GetTenantStatusRequest { tenant_id: name })
                 .await
-                .map_err(IkataError::from)?
+                .map_err(KatanaError::from)?
                 .into_inner();
 
             if let Some(status) = resp.status {
@@ -236,11 +234,11 @@ pub async fn handle(cmd: TenantCmd, client: &mut IkataClient, fmt: OutputFormat)
 
             client
                 .tenant
-                .rotate_tenant_key(ironkata_proto::tenant::RotateTenantKeyRequest {
+                .rotate_tenant_key(katana_proto::tenant::RotateTenantKeyRequest {
                     tenant_id: name.clone(),
                 })
                 .await
-                .map_err(IkataError::from)?;
+                .map_err(KatanaError::from)?;
 
             println!("Tenant key rotated for '{name}'.");
         }

@@ -1,6 +1,6 @@
 syntax = "proto3";
 
-package ironkata.workload.v1;
+package katana.workload.v1;
 
 service WorkloadService {
     rpc CreateWorkload (CreateWorkloadRequest) returns (CreateWorkloadResponse);

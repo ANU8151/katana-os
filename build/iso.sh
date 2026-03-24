@@ -1,17 +1,17 @@
 #!/bin/sh
-# IronKata OS — Talos-style hybrid ISO image (BIOS + EFI)
+# Katana OS — Talos-style hybrid ISO image (BIOS + EFI)
 #
 # Architecture:
 #   Stage 1: mini-initrd (cpio.gz) — loop/squashfs module loading + switch_root
-#   Stage 2: squashfs rootfs       — full IronKata system (immutable, dm-verity signed)
+#   Stage 2: squashfs rootfs       — full Katana system (immutable, dm-verity signed)
 #
 # Usage:
 #   ./iso.sh <workspace_root> <rust_target> <build_dir> <output_dir> [kernel_path]
 #
 # Outputs:
-#   <output_dir>/ironkata.iso    — hybrid ISO (dd to USB or boot in QEMU/VirtualBox)
+#   <output_dir>/katana.iso    — hybrid ISO (dd to USB or boot in QEMU/VirtualBox)
 #   <build_dir>/rootfs.squashfs  — squashfs rootfs (verity-signed if veritysetup present)
-#   <output_dir>/ironkata.efi    — UKI (if EFI stub found)
+#   <output_dir>/katana.efi    — UKI (if EFI stub found)
 #
 # Requirements:
 #   - xorriso              (ISO assembly — apt install xorriso)
@@ -46,9 +46,9 @@ ISO_ROOT="${BUILD_DIR}/iso-root"
 ROOTFS_DIR="${BUILD_DIR}/iso-rootfs"
 MINI_INITRD_DIR="${BUILD_DIR}/mini-initrd"
 SQUASHFS="${BUILD_DIR}/rootfs.squashfs"
-INITRD="${BUILD_DIR}/ironkata.initrd"
-ISO_OUT="${OUTPUT_DIR}/ironkata.iso"
-UKI_OUT="${OUTPUT_DIR}/ironkata.efi"
+INITRD="${BUILD_DIR}/katana.initrd"
+ISO_OUT="${OUTPUT_DIR}/katana.iso"
+UKI_OUT="${OUTPUT_DIR}/katana.efi"
 
 GIT_SHA="$(cd "${WORKSPACE_ROOT}" && git rev-parse --short HEAD 2>/dev/null || echo "dev")"
 VERSION="$(grep '^version' "${WORKSPACE_ROOT}/Cargo.toml" | head -1 | sed 's/.*"\(.*\)".*/\1/' 2>/dev/null || echo "0.1.0")"
@@ -61,16 +61,16 @@ if [ "${IK_DEV_ISO}" = "1" ]; then
     KATA_ENABLE_DEBUG="true"
 fi
 
-echo "==> Building IronKata ISO (Talos-style squashfs+mini-initrd)..."
+echo "==> Building Katana ISO (Talos-style squashfs+mini-initrd)..."
 echo "    Version : ${VERSION} (${GIT_SHA})"
 
 # ── Kernel version (must be set before Step A) ────────────────────────────────
 #
-# IRONKATA_KERNEL_VER pins the kernel to a specific version for reproducible
-# builds (e.g. IRONKATA_KERNEL_VER=6.8.0-57-generic for Ubuntu 24.04 LTS).
+# KATANA_KERNEL_VER pins the kernel to a specific version for reproducible
+# builds (e.g. KATANA_KERNEL_VER=6.8.0-57-generic for Ubuntu 24.04 LTS).
 # Defaults to the running kernel so dev builds work out of the box.
-if [ -n "${IRONKATA_KERNEL_VER:-}" ]; then
-    HOST_KVER="${IRONKATA_KERNEL_VER}"
+if [ -n "${KATANA_KERNEL_VER:-}" ]; then
+    HOST_KVER="${KATANA_KERNEL_VER}"
 else
     # Resolve linux-image-generic metapackage → actual versioned kernel package.
     # This gives a generic kernel with all common drivers (NIC, NVMe, SATA, USB)
@@ -163,18 +163,18 @@ if [ -z "${KERNEL}" ]; then
         KERNEL="${KERNEL_EXTRACTED}"
     elif [ -f "${BUILD_DIR}/vmlinuz" ]; then
         KERNEL="${BUILD_DIR}/vmlinuz"
-    elif [ -f "/tmp/ironkata-vmlinuz" ]; then
-        KERNEL="/tmp/ironkata-vmlinuz"
+    elif [ -f "/tmp/katana-vmlinuz" ]; then
+        KERNEL="/tmp/katana-vmlinuz"
     else
         HOST_KERNEL="/boot/vmlinuz-${HOST_KVER}"
         if [ -f "${HOST_KERNEL}" ]; then
             echo "WARN: Using host kernel ${HOST_KERNEL} for testing" >&2
             if [ ! -r "${HOST_KERNEL}" ]; then
-                if sudo -n cp "${HOST_KERNEL}" /tmp/ironkata-vmlinuz 2>/dev/null; then
-                    KERNEL="/tmp/ironkata-vmlinuz"
+                if sudo -n cp "${HOST_KERNEL}" /tmp/katana-vmlinuz 2>/dev/null; then
+                    KERNEL="/tmp/katana-vmlinuz"
                 else
                     echo "ERROR: Cannot read ${HOST_KERNEL}." >&2
-                    echo "  Fix: sudo cp ${HOST_KERNEL} /tmp/ironkata-vmlinuz" >&2
+                    echo "  Fix: sudo cp ${HOST_KERNEL} /tmp/katana-vmlinuz" >&2
                     exit 1
                 fi
             else
@@ -188,9 +188,9 @@ if [ -z "${KERNEL}" ]; then
 fi
 echo "==> Kernel: ${KERNEL} (${HOST_KVER})"
 
-# ── Step B: Verify IronKata binaries ─────────────────────────────────────────
+# ── Step B: Verify Katana binaries ─────────────────────────────────────────
 
-REQUIRED_BINS="ironkata-init ironkata-api ironkata-gateway ironkata-trustd"
+REQUIRED_BINS="katana-init katana-api katana-gateway katana-trustd"
 for bin in ${REQUIRED_BINS}; do
     if [ ! -f "${CARGO_RELEASE}/${bin}" ]; then
         echo "ERROR: Missing binary: ${CARGO_RELEASE}/${bin}" >&2
@@ -201,7 +201,7 @@ done
 
 # ── Step C: Build squashfs rootfs ─────────────────────────────────────────────
 #
-# The squashfs contains the full IronKata system — everything that used to be
+# The squashfs contains the full Katana system — everything that used to be
 # packed directly into the initrd.  The mini-initrd (Step D) mounts this
 # squashfs and exec's switch_root into it.
 
@@ -215,13 +215,13 @@ if [ -e "${ROOTFS_DIR}" ]; then
 fi
 mkdir -p \
     "${ROOTFS_DIR}/usr/local/bin" \
-    "${ROOTFS_DIR}/usr/lib/ironkata/kernel" \
-    "${ROOTFS_DIR}/etc/ironkata" \
+    "${ROOTFS_DIR}/usr/lib/katana/kernel" \
+    "${ROOTFS_DIR}/etc/katana" \
     "${ROOTFS_DIR}/etc/kata-containers/runtime-rs" \
     "${ROOTFS_DIR}/etc/containerd" \
     "${ROOTFS_DIR}/etc/ssl/certs" \
-    "${ROOTFS_DIR}/var/lib/ironkata/tenants" \
-    "${ROOTFS_DIR}/var/lib/ironkata/pki" \
+    "${ROOTFS_DIR}/var/lib/katana/tenants" \
+    "${ROOTFS_DIR}/var/lib/katana/pki" \
     "${ROOTFS_DIR}/var/lib/containerd" \
     "${ROOTFS_DIR}/run/kata-containers" \
     "${ROOTFS_DIR}/run/containerd" \
@@ -239,8 +239,8 @@ chmod 1777 "${ROOTFS_DIR}/tmp"
 # /var/run → /run symlink (modern Linux convention; netns bind-mounts go here)
 ln -sfn /run "${ROOTFS_DIR}/var/run"
 
-# IronKata service binaries.
-for bin in ironkata-init ironkata-api ironkata-gateway ironkata-trustd; do
+# Katana service binaries.
+for bin in katana-init katana-api katana-gateway katana-trustd; do
     cp "${CARGO_RELEASE}/${bin}" "${ROOTFS_DIR}/usr/local/bin/${bin}"
 done
 # Optional extras.
@@ -302,11 +302,11 @@ fi
 
 # Kata guest kernel + initrd.
 if [ -f "${BUILD_DIR}/external/kata-vmlinux.bin" ]; then
-    cp "${BUILD_DIR}/external/kata-vmlinux.bin" "${ROOTFS_DIR}/usr/lib/ironkata/kernel/vmlinux.bin"
+    cp "${BUILD_DIR}/external/kata-vmlinux.bin" "${ROOTFS_DIR}/usr/lib/katana/kernel/vmlinux.bin"
     echo "  bundled: kata guest kernel ($(du -sh "${BUILD_DIR}/external/kata-vmlinux.bin" | awk '{print $1}'))"
 fi
 if [ -f "${BUILD_DIR}/external/kata-initrd.img" ]; then
-    cp "${BUILD_DIR}/external/kata-initrd.img" "${ROOTFS_DIR}/usr/lib/ironkata/kernel/initrd.img"
+    cp "${BUILD_DIR}/external/kata-initrd.img" "${ROOTFS_DIR}/usr/lib/katana/kernel/initrd.img"
     echo "  bundled: kata guest initrd ($(du -sh "${BUILD_DIR}/external/kata-initrd.img" | awk '{print $1}'))"
 fi
 
@@ -315,8 +315,8 @@ cat > "${ROOTFS_DIR}/etc/kata-containers/runtime-rs/configuration.toml" << KATAE
 [hypervisor.dragonball]
 path = ""
 ctlpath = ""
-kernel = "/usr/lib/ironkata/kernel/vmlinux.bin"
-initrd = "/usr/lib/ironkata/kernel/initrd.img"
+kernel = "/usr/lib/katana/kernel/vmlinux.bin"
+initrd = "/usr/lib/katana/kernel/initrd.img"
 rootfs_type = "ext4"
 vm_rootfs_driver = "virtio-blk-pci"
 enable_annotations = ["enable_iommu", "virtio_fs_extra_args", "kernel_params", "kernel_verity_params", "default_vcpus", "default_memory"]
@@ -406,7 +406,7 @@ else
     mkdir -p "${ROOTFS_DIR}/etc/udhcpc"
     cat > "${ROOTFS_DIR}/etc/udhcpc/default.script" << 'UDHCPCEOF'
 #!/bin/sh
-# Minimal udhcpc script for IronKata.  Called by busybox udhcpc.
+# Minimal udhcpc script for Katana.  Called by busybox udhcpc.
 case "$1" in
     bound|renew)
         ip addr flush dev "$interface" 2>/dev/null
@@ -445,16 +445,16 @@ HOSTSEOF
 
 # /etc/os-release — standard OS identification (read by containerd, systemd, etc.)
 cat > "${ROOTFS_DIR}/etc/os-release" << OSEOF
-NAME="IronKata OS"
+NAME="Katana OS"
 VERSION="${VERSION}"
-ID=ironkata
+ID=katana
 VERSION_ID="${VERSION}"
-PRETTY_NAME="IronKata OS ${VERSION} (${GIT_SHA})"
+PRETTY_NAME="Katana OS ${VERSION} (${GIT_SHA})"
 BUILD_ID="${GIT_SHA}"
 VARIANT_ID=production
-HOME_URL="https://github.com/ironkata/ironkata"
+HOME_URL="https://github.com/katana/katana"
 OSEOF
-echo "  /etc/os-release: IronKata OS ${VERSION} (${GIT_SHA})"
+echo "  /etc/os-release: Katana OS ${VERSION} (${GIT_SHA})"
 
 # /etc/passwd and /etc/group — required by containerd and glibc name resolution.
 cat > "${ROOTFS_DIR}/etc/passwd" << 'PWEOF'
@@ -485,23 +485,23 @@ if [ -f "/usr/share/zoneinfo/UTC" ]; then
 fi
 
 # Default API config.
-cat > "${ROOTFS_DIR}/etc/ironkata/api.yaml" << 'APIEOF'
+cat > "${ROOTFS_DIR}/etc/katana/api.yaml" << 'APIEOF'
 bind_addr: "[::]:50051"
-tls_cert_path: /var/lib/ironkata/pki/server.crt
-tls_key_path: /var/lib/ironkata/pki/server.key
-ca_cert_path: /var/lib/ironkata/pki/ca.crt
+tls_cert_path: /var/lib/katana/pki/server.crt
+tls_key_path: /var/lib/katana/pki/server.key
+ca_cert_path: /var/lib/katana/pki/ca.crt
 allowed_client_cns: []
 max_concurrent_streams: 256
 APIEOF
 
 # Default gateway config.
-cat > "${ROOTFS_DIR}/etc/ironkata/gateway.yaml" << 'GWEOF'
+cat > "${ROOTFS_DIR}/etc/katana/gateway.yaml" << 'GWEOF'
 uplink_interface: eth0
 proxy_listen_addr: "[::]:443"
-tls_cert_path: /var/lib/ironkata/pki/gateway.crt
-tls_key_path: /var/lib/ironkata/pki/gateway.key
-ca_cert_path: /var/lib/ironkata/pki/ca.crt
-bpf_map_dir: /sys/fs/bpf/ironkata
+tls_cert_path: /var/lib/katana/pki/gateway.crt
+tls_key_path: /var/lib/katana/pki/gateway.key
+ca_cert_path: /var/lib/katana/pki/ca.crt
+bpf_map_dir: /sys/fs/bpf/katana
 xdp_mode: SkbMode
 default_rate_limit_pps: 10000
 conn_track_timeout_secs: 300
@@ -509,10 +509,10 @@ max_concurrent_connections: 1000
 proxy_timeout_secs: 30
 GWEOF
 
-# IronKata runtime config.
-cat > "${ROOTFS_DIR}/etc/ironkata/runtime.yaml" << 'RTEOF'
-kernel_path: /usr/lib/ironkata/kernel/vmlinux.bin
-initrd_path: /usr/lib/ironkata/kernel/initrd.img
+# Katana runtime config.
+cat > "${ROOTFS_DIR}/etc/katana/runtime.yaml" << 'RTEOF'
+kernel_path: /usr/lib/katana/kernel/vmlinux.bin
+initrd_path: /usr/lib/katana/kernel/initrd.img
 virtiofsd_path: /usr/local/bin/virtiofsd
 shim_path: /usr/local/bin/containerd-shim-kata-v2
 default_vcpus: 1
@@ -522,12 +522,12 @@ boot_timeout_ms: 60000
 agent_sock_timeout_ms: 60000
 RTEOF
 
-# Base nftables firewall rules — loaded by ironkata-gateway/firewall controller.
+# Base nftables firewall rules — loaded by katana-gateway/firewall controller.
 mkdir -p "${ROOTFS_DIR}/etc/nftables"
 cat > "${ROOTFS_DIR}/etc/nftables/base.nft" << 'NFTEOF'
 #!/usr/sbin/nft -f
-# IronKata base firewall ruleset
-table inet ironkata {
+# Katana base firewall ruleset
+table inet katana {
     chain input {
         type filter hook input priority 0; policy accept;
         ct state { established, related } accept
@@ -551,8 +551,8 @@ else
     _IK_DEV_MODE="false"
     _IK_FIREWALL="true"
 fi
-cat > "${ROOTFS_DIR}/etc/ironkata/config.yaml" << MACHCFGEOF
-apiVersion: ironkata.io/v1alpha1
+cat > "${ROOTFS_DIR}/etc/katana/config.yaml" << MACHCFGEOF
+apiVersion: katana.io/v1alpha1
 kind: MachineConfig
 machine:
   network:
@@ -579,11 +579,11 @@ machine:
     dev_mode: ${_IK_DEV_MODE}
     disable_tui: false
 MACHCFGEOF
-echo "  /etc/ironkata/config.yaml: default MachineConfig (firewall=${_IK_FIREWALL}, dev=${_IK_DEV_MODE})"
+echo "  /etc/katana/config.yaml: default MachineConfig (firewall=${_IK_FIREWALL}, dev=${_IK_DEV_MODE})"
 
 # Kernel modules — bundle into rootfs /lib/modules/<kver>/.
 # The mini-initrd loads loop+squashfs itself; everything else (vxlan, kvm, …)
-# is loaded from the rootfs after switch_root, by ironkata-init.
+# is loaded from the rootfs after switch_root, by katana-init.
 #
 # If the kernel was extracted from a deb (KERNEL_CACHE), use `modprobe -b` so
 # module resolution uses the extracted modules dir instead of the host's
@@ -766,7 +766,7 @@ for nft_candidate in /usr/sbin/nft /sbin/nft /usr/bin/nft; do
     fi
 done
 
-# grub-editenv — needed by ironkata-bootloader for A/B slot management at runtime.
+# grub-editenv — needed by katana-bootloader for A/B slot management at runtime.
 # Without this binary in the rootfs, set_next_slot() and commit_slot() silently fail.
 GRUB_EDITENV_BIN=""
 for candidate in \
@@ -870,7 +870,7 @@ VIRTIOFSD_VERSION="${VIRTIOFSD_VERSION:-1.11.0}"
 KATA_VERSION="${KATA_VERSION:-3.10.0}"
 
 echo "==> Generating SBOM..."
-SBOM_DIR="${ROOTFS_DIR}/usr/lib/ironkata/sbom"
+SBOM_DIR="${ROOTFS_DIR}/usr/lib/katana/sbom"
 mkdir -p "${SBOM_DIR}"
 
 # Helper: emit one SPDX package JSON object.
@@ -887,7 +887,7 @@ spdx_pkg() {
       "SPDXID": "SPDXRef-${_spkg_name}",
       "versionInfo": "${_spkg_ver}",
       "licenseConcluded": "${_spkg_lic}",
-      "supplier": "Organization: IronKata",
+      "supplier": "Organization: Katana",
       "downloadLocation": "NOASSERTION",
       "checksums": [{"algorithm": "SHA256", "checksumValue": "${_spkg_sha}"}]
     }
@@ -902,10 +902,10 @@ fi
 
 # Collect all package entries (comma-separated).
 _SBOM_PKGS=""
-_SBOM_PKGS="${_SBOM_PKGS}$(spdx_pkg ironkata-init "${VERSION}" Apache-2.0 "${ROOTFS_DIR}/usr/local/bin/ironkata-init"),"
-_SBOM_PKGS="${_SBOM_PKGS}$(spdx_pkg ironkata-api "${VERSION}" Apache-2.0 "${ROOTFS_DIR}/usr/local/bin/ironkata-api"),"
-_SBOM_PKGS="${_SBOM_PKGS}$(spdx_pkg ironkata-gateway "${VERSION}" Apache-2.0 "${ROOTFS_DIR}/usr/local/bin/ironkata-gateway"),"
-_SBOM_PKGS="${_SBOM_PKGS}$(spdx_pkg ironkata-trustd "${VERSION}" Apache-2.0 "${ROOTFS_DIR}/usr/local/bin/ironkata-trustd"),"
+_SBOM_PKGS="${_SBOM_PKGS}$(spdx_pkg katana-init "${VERSION}" Apache-2.0 "${ROOTFS_DIR}/usr/local/bin/katana-init"),"
+_SBOM_PKGS="${_SBOM_PKGS}$(spdx_pkg katana-api "${VERSION}" Apache-2.0 "${ROOTFS_DIR}/usr/local/bin/katana-api"),"
+_SBOM_PKGS="${_SBOM_PKGS}$(spdx_pkg katana-gateway "${VERSION}" Apache-2.0 "${ROOTFS_DIR}/usr/local/bin/katana-gateway"),"
+_SBOM_PKGS="${_SBOM_PKGS}$(spdx_pkg katana-trustd "${VERSION}" Apache-2.0 "${ROOTFS_DIR}/usr/local/bin/katana-trustd"),"
 _SBOM_PKGS="${_SBOM_PKGS}$(spdx_pkg katactl "${VERSION}" Apache-2.0 "${ROOTFS_DIR}/usr/local/bin/katactl"),"
 _SBOM_PKGS="${_SBOM_PKGS}$(spdx_pkg containerd "${CONTAINERD_VERSION}" Apache-2.0 "${ROOTFS_DIR}/usr/local/bin/containerd"),"
 _SBOM_PKGS="${_SBOM_PKGS}$(spdx_pkg virtiofsd "${VIRTIOFSD_VERSION}" "Apache-2.0 OR BSD-3-Clause" "${ROOTFS_DIR}/usr/local/bin/virtiofsd"),"
@@ -913,23 +913,23 @@ _SBOM_PKGS="${_SBOM_PKGS}$(spdx_pkg kata-runtime-rs "${KATA_VERSION}" Apache-2.0
 _SBOM_PKGS="${_SBOM_PKGS}$(spdx_pkg busybox "${_BB_VER}" GPL-2.0-only "${ROOTFS_DIR}/bin/busybox"),"
 _SBOM_PKGS="${_SBOM_PKGS}$(spdx_pkg linux-kernel "${HOST_KVER}" GPL-2.0-only "${KERNEL}")"
 
-cat > "${SBOM_DIR}/ironkata-os.spdx.json" <<SPDXEOF
+cat > "${SBOM_DIR}/katana-os.spdx.json" <<SPDXEOF
 {
   "spdxVersion": "SPDX-2.3",
   "dataLicense": "CC0-1.0",
   "SPDXID": "SPDXRef-DOCUMENT",
-  "name": "ironkata-os",
-  "documentNamespace": "https://ironkata.io/spdx/ironkata-os-${VERSION}-${GIT_SHA}",
+  "name": "katana-os",
+  "documentNamespace": "https://katana.io/spdx/katana-os-${VERSION}-${GIT_SHA}",
   "creationInfo": {
     "created": "$(date -u +%Y-%m-%dT%H:%M:%SZ)",
-    "creators": ["Tool: ironkata-iso-builder"]
+    "creators": ["Tool: katana-iso-builder"]
   },
   "packages": [
 ${_SBOM_PKGS}
   ]
 }
 SPDXEOF
-echo "  SBOM: ${SBOM_DIR}/ironkata-os.spdx.json ($(grep -c '"SPDXID"' "${SBOM_DIR}/ironkata-os.spdx.json" || echo 0) packages)"
+echo "  SBOM: ${SBOM_DIR}/katana-os.spdx.json ($(grep -c '"SPDXID"' "${SBOM_DIR}/katana-os.spdx.json" || echo 0) packages)"
 
 # Pack rootfs as squashfs.
 echo "==> Packing squashfs rootfs..."
@@ -986,7 +986,7 @@ if [ -n "${SHIM_EFI}" ] && [ -n "${SBSIGN_BIN}" ] && [ -n "${OPENSSL_BIN}" ]; th
             -out "${MOK_CRT}" \
             -days 3650 \
             -nodes \
-            -subj "/CN=IronKata Machine Owner Key/O=IronKata/OU=SecureBoot" \
+            -subj "/CN=Katana Machine Owner Key/O=Katana/OU=SecureBoot" \
             2>/dev/null && echo "  MOK generated: ${MOK_CRT}" \
             || { echo "  WARN: MOK key generation failed — SecureBoot signing skipped" >&2; SBSIGN_BIN=""; }
         # Convert to DER for MOK enrollment.
@@ -1024,15 +1024,15 @@ if [ -n "${SHIM_EFI}" ] && [ -n "${SBSIGN_BIN}" ] && [ -n "${OPENSSL_BIN}" ]; th
         cp "${MOK_CRT}" "${SECUREBOOT_DIR}/mok.crt" 2>/dev/null || true
         [ -f "${MOK_DER}" ] && cp "${MOK_DER}" "${SECUREBOOT_DIR}/mok.der" 2>/dev/null || true
         cat > "${SECUREBOOT_DIR}/README" << 'MOKEOF'
-IronKata Machine Owner Key (MOK)
+Katana Machine Owner Key (MOK)
 ---------------------------------
 Enroll mok.der in UEFI MOK Manager (run 'mokutil --import mok.der') to allow
-SecureBoot-signed IronKata binaries to run without disabling SecureBoot.
+SecureBoot-signed Katana binaries to run without disabling SecureBoot.
 
   mokutil --import /etc/secureboot/mok.der
   reboot   # MokManager will prompt for enrollment at next boot
 
-After enrollment all IronKata EFI binaries signed with this key will boot
+After enrollment all Katana EFI binaries signed with this key will boot
 under SecureBoot without any warnings.
 MOKEOF
         echo "  SecureBoot: MOK public key in ${SECUREBOOT_DIR}"
@@ -1082,7 +1082,7 @@ fi
 # The mini-initrd is intentionally tiny: busybox + /init script that:
 #   1. Mounts proc/sys/dev
 #   2. Loads loop + squashfs kernel modules
-#   3. Finds the ISO (reads ironkata.squashfs= from cmdline, falls back to /dev/sr0)
+#   3. Finds the ISO (reads katana.squashfs= from cmdline, falls back to /dev/sr0)
 #   4. Mounts the ISO, then mounts rootfs.squashfs from it
 #   5. Falls back to an embedded /rootfs.squashfs if the ISO cannot be found
 #   6. exec switch_root into the squashfs rootfs
@@ -1149,10 +1149,10 @@ done
 # Write the mini-initrd /init script.
 cat > "${MINI_INITRD_DIR}/init" << 'MINI_INIT_EOF'
 #!/bin/sh
-# IronKata mini-initrd /init
+# Katana mini-initrd /init
 # Loads squashfs, finds the ISO, mounts the rootfs squashfs, switch_root.
 
-log() { echo "ironkata-init: $*" >/dev/console 2>/dev/null || true; }
+log() { echo "katana-init: $*" >/dev/console 2>/dev/null || true; }
 
 # Mount essential pseudo-filesystems.
 mount -t proc proc /proc 2>/dev/null || true
@@ -1182,19 +1182,19 @@ sleep 1
 # ── Find the squashfs source ──────────────────────────────────────────────────
 #
 # Priority:
-#   1. ironkata.squashfs=<device> kernel cmdline param
-#   2. ISO device detected via blkid -L IRONKATA  or /dev/sr0
+#   1. katana.squashfs=<device> kernel cmdline param
+#   2. ISO device detected via blkid -L KATANA  or /dev/sr0
 #   3. /rootfs.squashfs embedded directly in this initrd (fallback)
 
 SQUASHFS_DEV=""
 SQUASHFS_PATH=""
 
-# Parse kernel cmdline for ironkata.squashfs=<dev> and ironkata.verity_root=<hash>.
+# Parse kernel cmdline for katana.squashfs=<dev> and katana.verity_root=<hash>.
 CMDLINE=$(cat /proc/cmdline 2>/dev/null || true)
 for param in ${CMDLINE}; do
     case "${param}" in
-        ironkata.squashfs=*) SQUASHFS_DEV="${param#ironkata.squashfs=}" ;;
-        ironkata.verity_root=*) VERITY_ROOT="${param#ironkata.verity_root=}" ;;
+        katana.squashfs=*) SQUASHFS_DEV="${param#katana.squashfs=}" ;;
+        katana.verity_root=*) VERITY_ROOT="${param#katana.verity_root=}" ;;
     esac
 done
 
@@ -1208,7 +1208,7 @@ fi
 if [ -z "${SQUASHFS_PATH}" ] || [ ! -f "${SQUASHFS_PATH}" ]; then
     log "auto-detecting ISO device..."
     for candidate in \
-        "$(blkid -L IRONKATA 2>/dev/null || true)" \
+        "$(blkid -L KATANA 2>/dev/null || true)" \
         /dev/sr0 /dev/sr1 /dev/cdrom /dev/dvd; do
         if [ -n "${candidate}" ] && [ -b "${candidate}" ]; then
             umount /mnt/iso 2>/dev/null || true
@@ -1240,8 +1240,8 @@ log "mounting squashfs from ${SQUASHFS_PATH}"
 mount -o ro,loop "${SQUASHFS_PATH}" /mnt/root 2>/dev/null || \
     mount -t squashfs -o ro,loop "${SQUASHFS_PATH}" /mnt/root
 
-if [ ! -f "/mnt/root/usr/local/bin/ironkata-init" ]; then
-    log "FATAL: squashfs mounted but ironkata-init not found — dropping to shell"
+if [ ! -f "/mnt/root/usr/local/bin/katana-init" ]; then
+    log "FATAL: squashfs mounted but katana-init not found — dropping to shell"
     exec /bin/sh
 fi
 
@@ -1291,8 +1291,8 @@ for _iface in eth0 ens3 ens4 ens5 enp0s3 enp1s0 enp2s0 enp3s0 enp4s0; do
 done
 [ "${_net_up}" -eq 0 ] && log "WARN: DHCP failed on all interfaces — network unavailable"
 
-log "switch_root -> /mnt/root /usr/local/bin/ironkata-init"
-exec switch_root /mnt/root /usr/local/bin/ironkata-init
+log "switch_root -> /mnt/root /usr/local/bin/katana-init"
+exec switch_root /mnt/root /usr/local/bin/katana-init
 MINI_INIT_EOF
 chmod +x "${MINI_INITRD_DIR}/init"
 
@@ -1324,9 +1324,9 @@ echo "==> Mini-initrd size: $(du -sh "${INITRD}" | awk '{print $1}')"
 #   EFI/BOOT/BOOTX64.EFI            — systemd-boot binary (UEFI loads this)
 #   EFI/systemd/systemd-bootx64.efi — canonical path (for bootctl)
 #   loader/loader.conf               — default entry + timeout
-#   loader/entries/ironkata-*.conf   — slot-a, slot-b, dev mode entries
-#   ironkata/vmlinuz                 — kernel
-#   ironkata/initrd                  — mini-initrd
+#   loader/entries/katana-*.conf   — slot-a, slot-b, dev mode entries
+#   katana/vmlinuz                 — kernel
+#   katana/initrd                  — mini-initrd
 #
 # xorriso embeds this image as the El Torito EFI boot entry so UEFI firmware
 # mounts it as a virtual FAT ESP and executes EFI/BOOT/BOOTX64.EFI directly.
@@ -1336,9 +1336,9 @@ ESP_BUILT=false
 
 VERITY_PARAM=""
 if [ -n "${VERITY_ROOT_HASH}" ]; then
-    VERITY_PARAM=" ironkata.verity_root=${VERITY_ROOT_HASH}"
+    VERITY_PARAM=" katana.verity_root=${VERITY_ROOT_HASH}"
 fi
-BASE_OPTS="console=tty0 console=ttyS0,115200 ironkata.squashfs=/dev/sr0${VERITY_PARAM} IRONKATA_CGROUP_DIR=/sys/fs/cgroup/ironkata panic=10 loglevel=7"
+BASE_OPTS="console=tty0 console=ttyS0,115200 katana.squashfs=/dev/sr0${VERITY_PARAM} KATANA_CGROUP_DIR=/sys/fs/cgroup/katana panic=10 loglevel=7"
 
 # Locate systemd-boot EFI binary.
 SDBOOT_EFI=""
@@ -1365,7 +1365,7 @@ if [ -n "${SDBOOT_EFI}" ]; then
 
     mmd -i "${ESP_IMG}" \
         ::/EFI ::/EFI/BOOT ::/EFI/systemd \
-        ::/loader ::/loader/entries ::/ironkata
+        ::/loader ::/loader/entries ::/katana
 
     mcopy -i "${ESP_IMG}" "${SDBOOT_EFI}" ::/EFI/BOOT/BOOTX64.EFI
     mcopy -i "${ESP_IMG}" "${SDBOOT_EFI}" ::/EFI/systemd/systemd-bootx64.efi
@@ -1373,24 +1373,24 @@ if [ -n "${SDBOOT_EFI}" ]; then
     IK_LOADER_CONF="$(mktemp /tmp/ik-loader-XXXXXX.conf)"
     IK_ENTRY_CONF="$(mktemp /tmp/ik-entry-XXXXXX.conf)"
 
-    printf 'default        ironkata-slot-a.conf\ntimeout        3\neditor         yes\nauto-firmware  yes\nconsole-mode   keep\n' \
+    printf 'default        katana-slot-a.conf\ntimeout        3\neditor         yes\nauto-firmware  yes\nconsole-mode   keep\n' \
         > "${IK_LOADER_CONF}"
     mcopy -i "${ESP_IMG}" "${IK_LOADER_CONF}" ::/loader/loader.conf
 
-    printf 'title   IronKata %s [slot-a] (%s)\nlinux   /ironkata/vmlinuz\ninitrd  /ironkata/initrd\noptions %s ironkata.slot=a\n' \
+    printf 'title   Katana %s [slot-a] (%s)\nlinux   /katana/vmlinuz\ninitrd  /katana/initrd\noptions %s katana.slot=a\n' \
         "${VERSION}" "${GIT_SHA}" "${BASE_OPTS}" > "${IK_ENTRY_CONF}"
-    mcopy -i "${ESP_IMG}" "${IK_ENTRY_CONF}" ::/loader/entries/ironkata-slot-a.conf
+    mcopy -i "${ESP_IMG}" "${IK_ENTRY_CONF}" ::/loader/entries/katana-slot-a.conf
 
-    printf 'title   IronKata %s [slot-b]\nlinux   /ironkata/vmlinuz\ninitrd  /ironkata/initrd\noptions %s ironkata.slot=b\n' \
+    printf 'title   Katana %s [slot-b]\nlinux   /katana/vmlinuz\ninitrd  /katana/initrd\noptions %s katana.slot=b\n' \
         "${VERSION}" "${BASE_OPTS}" > "${IK_ENTRY_CONF}"
-    mcopy -i "${ESP_IMG}" "${IK_ENTRY_CONF}" ::/loader/entries/ironkata-slot-b.conf
+    mcopy -i "${ESP_IMG}" "${IK_ENTRY_CONF}" ::/loader/entries/katana-slot-b.conf
 
-    printf 'title   IronKata %s — DEV MODE (no mTLS)\nlinux   /ironkata/vmlinuz\ninitrd  /ironkata/initrd\noptions %s ironkata.dev=1 panic=60\n' \
+    printf 'title   Katana %s — DEV MODE (no mTLS)\nlinux   /katana/vmlinuz\ninitrd  /katana/initrd\noptions %s katana.dev=1 panic=60\n' \
         "${VERSION}" "${BASE_OPTS}" > "${IK_ENTRY_CONF}"
-    mcopy -i "${ESP_IMG}" "${IK_ENTRY_CONF}" ::/loader/entries/ironkata-dev.conf
+    mcopy -i "${ESP_IMG}" "${IK_ENTRY_CONF}" ::/loader/entries/katana-dev.conf
 
-    mcopy -i "${ESP_IMG}" "${KERNEL}" ::/ironkata/vmlinuz
-    mcopy -i "${ESP_IMG}" "${INITRD}" ::/ironkata/initrd
+    mcopy -i "${ESP_IMG}" "${KERNEL}" ::/katana/vmlinuz
+    mcopy -i "${ESP_IMG}" "${INITRD}" ::/katana/initrd
 
     ESP_BUILT=true
     echo "  systemd-boot ESP: ${ESP_IMG} (${ESP_MB} MiB) — entries: slot-a, slot-b, dev"
@@ -1406,7 +1406,7 @@ rm -rf "${ISO_ROOT}"
 mkdir -p "${ISO_ROOT}/boot/grub"
 
 cp "${KERNEL}"   "${ISO_ROOT}/boot/vmlinuz"
-cp "${INITRD}"   "${ISO_ROOT}/boot/ironkata.initrd"
+cp "${INITRD}"   "${ISO_ROOT}/boot/katana.initrd"
 cp "${SQUASHFS}" "${ISO_ROOT}/rootfs.squashfs"
 
 if [ -f "${SQUASHFS}.verity" ]; then
@@ -1415,9 +1415,9 @@ if [ -f "${SQUASHFS}.verity" ]; then
 fi
 
 # GRUB config — used for the BIOS El Torito path and grub-mkrescue fallback.
-BASE_CMDLINE="console=tty0 console=ttyS0,115200 ironkata.squashfs=/dev/sr0"
+BASE_CMDLINE="console=tty0 console=ttyS0,115200 katana.squashfs=/dev/sr0"
 if [ -n "${VERITY_ROOT_HASH}" ]; then
-    BASE_CMDLINE="${BASE_CMDLINE} ironkata.verity_root=${VERITY_ROOT_HASH}"
+    BASE_CMDLINE="${BASE_CMDLINE} katana.verity_root=${VERITY_ROOT_HASH}"
 fi
 
 # Production ISO boots Slot-A by default.  IK_DEV_ISO=1 switches to DEV MODE.
@@ -1431,28 +1431,28 @@ else
 fi
 
 cat > "${ISO_ROOT}/boot/grub/grub.cfg" << GRUBCFG
-# IronKata ${VERSION} (${GIT_SHA}) — GRUB BIOS boot menu
+# Katana ${VERSION} (${GIT_SHA}) — GRUB BIOS boot menu
 serial --speed=115200 --unit=0 --word=8 --parity=no --stop=1
 terminal_input  serial console
 terminal_output serial console
 set default=${GRUB_DEFAULT}
 set timeout=${GRUB_TIMEOUT}
 
-menuentry "IronKata ${VERSION} [slot-a] (${GIT_SHA})" {
-    linux  /boot/vmlinuz ${BASE_CMDLINE} IRONKATA_CGROUP_DIR=/sys/fs/cgroup/ironkata ironkata.slot=a panic=10 loglevel=7
-    initrd /boot/ironkata.initrd
+menuentry "Katana ${VERSION} [slot-a] (${GIT_SHA})" {
+    linux  /boot/vmlinuz ${BASE_CMDLINE} KATANA_CGROUP_DIR=/sys/fs/cgroup/katana katana.slot=a panic=10 loglevel=7
+    initrd /boot/katana.initrd
 }
-menuentry "IronKata ${VERSION} [slot-b]" {
-    linux  /boot/vmlinuz ${BASE_CMDLINE} IRONKATA_CGROUP_DIR=/sys/fs/cgroup/ironkata ironkata.slot=b panic=10 loglevel=7
-    initrd /boot/ironkata.initrd
+menuentry "Katana ${VERSION} [slot-b]" {
+    linux  /boot/vmlinuz ${BASE_CMDLINE} KATANA_CGROUP_DIR=/sys/fs/cgroup/katana katana.slot=b panic=10 loglevel=7
+    initrd /boot/katana.initrd
 }
-menuentry "IronKata ${VERSION} — DEV MODE (no mTLS, plain gRPC)" {
-    linux  /boot/vmlinuz ${BASE_CMDLINE} IRONKATA_CGROUP_DIR=/sys/fs/cgroup/ironkata ironkata.dev=1 panic=60 loglevel=7
-    initrd /boot/ironkata.initrd
+menuentry "Katana ${VERSION} — DEV MODE (no mTLS, plain gRPC)" {
+    linux  /boot/vmlinuz ${BASE_CMDLINE} KATANA_CGROUP_DIR=/sys/fs/cgroup/katana katana.dev=1 panic=60 loglevel=7
+    initrd /boot/katana.initrd
 }
-menuentry "IronKata ${VERSION} — debug console (verbose)" {
-    linux  /boot/vmlinuz ${BASE_CMDLINE} IRONKATA_CGROUP_DIR=/sys/fs/cgroup/ironkata panic=60
-    initrd /boot/ironkata.initrd
+menuentry "Katana ${VERSION} — debug console (verbose)" {
+    linux  /boot/vmlinuz ${BASE_CMDLINE} KATANA_CGROUP_DIR=/sys/fs/cgroup/katana panic=60
+    initrd /boot/katana.initrd
 }
 GRUBCFG
 
@@ -1506,7 +1506,7 @@ if [ "${ESP_BUILT}" = true ] && command -v xorriso >/dev/null 2>&1; then
 
     if [ "${BIOS_OK}" = true ]; then
         XORRISO_CMD="xorriso -as mkisofs"
-        XORRISO_CMD="${XORRISO_CMD} -iso-level 3 -r -J -V IRONKATA"
+        XORRISO_CMD="${XORRISO_CMD} -iso-level 3 -r -J -V KATANA"
         XORRISO_CMD="${XORRISO_CMD} -b boot/grub/bios-eltorito.img"
         XORRISO_CMD="${XORRISO_CMD} -no-emul-boot -boot-load-size 4 -boot-info-table"
         if [ -n "${HYBRID_MBR}" ]; then
@@ -1522,7 +1522,7 @@ if [ "${ESP_BUILT}" = true ] && command -v xorriso >/dev/null 2>&1; then
     else
         # EFI-only ISO via xorriso (no BIOS El Torito).
         xorriso -as mkisofs \
-            -iso-level 3 -r -J -V IRONKATA \
+            -iso-level 3 -r -J -V KATANA \
             -eltorito-alt-boot \
             --efi-boot boot/esp.img -efi-boot-part --efi-boot-image \
             -c boot/boot.cat \
@@ -1562,7 +1562,7 @@ fi
 echo ""
 echo "==> Test with QEMU (BIOS, DEV MODE = entry 3):"
 echo "    dd if=/dev/zero of=${OUTPUT_DIR}/state.img bs=1M count=512 status=none && \\"
-echo "        mkfs.ext4 -L IRONKATA_STATE -F ${OUTPUT_DIR}/state.img -q"
+echo "        mkfs.ext4 -L KATANA_STATE -F ${OUTPUT_DIR}/state.img -q"
 echo ""
 echo "    qemu-system-x86_64 -m 2G -smp 2 -enable-kvm -cpu host \\"
 echo "      -cdrom ${ISO_OUT} \\"

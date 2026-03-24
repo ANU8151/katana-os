@@ -1,6 +1,6 @@
 syntax = "proto3";
 
-package ironkata.storage.v1;
+package katana.storage.v1;
 
 service StorageService {
     rpc CreateVolume (CreateVolumeRequest) returns (CreateVolumeResponse);

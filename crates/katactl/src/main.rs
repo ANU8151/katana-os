@@ -10,12 +10,12 @@ mod output;
 use clap::Parser;
 
 use commands::Command;
-use config::IkataConfig;
+use config::KatanaConfig;
 use output::OutputFormat;
 
-/// katactl — CLI for the IronKata OS control plane.
+/// katactl — CLI for the Katana OS control plane.
 #[derive(Parser)]
-#[command(name = "katactl", version, about = "IronKata CLI")]
+#[command(name = "katactl", version, about = "Katana CLI")]
 struct Cli {
     /// Output format
     #[arg(long, short, default_value = "table", global = true)]
@@ -120,9 +120,9 @@ async fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let mut ikc = if cli.internal {
         #[cfg(unix)]
         {
-            let sock = std::env::var("IRONKATA_INTERNAL_SOCK")
-                .unwrap_or_else(|_| "/run/ironkata/internal.sock".to_string());
-            client::IkataClient::from_unix_socket(&sock).await?
+            let sock = std::env::var("KATANA_INTERNAL_SOCK")
+                .unwrap_or_else(|_| "/run/katana/internal.sock".to_string());
+            client::KatanaClient::from_unix_socket(&sock).await?
         }
         #[cfg(not(unix))]
         {
@@ -134,7 +134,7 @@ async fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
             .first()
             .map(String::as_str)
             .unwrap_or("http://[::1]:50051");
-        client::IkataClient::from_endpoint(
+        client::KatanaClient::from_endpoint(
             endpoint,
             &client::TlsOverride::from_flags(
                 cli.insecure,
@@ -145,7 +145,7 @@ async fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
         )
         .await?
     } else if let Some(ref endpoint) = cli.node {
-        client::IkataClient::from_endpoint(
+        client::KatanaClient::from_endpoint(
             endpoint,
             &client::TlsOverride::from_flags(
                 cli.insecure,
@@ -157,13 +157,13 @@ async fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
         .await?
     } else {
         // Load config and resolve context.
-        let config = IkataConfig::load()?;
+        let config = KatanaConfig::load()?;
         let ctx = if let Some(ref name) = cli.context {
             config.get_context(name)?
         } else {
             config.active_context()?
         };
-        client::IkataClient::new(ctx).await?
+        client::KatanaClient::new(ctx).await?
     };
 
     match cli.command {

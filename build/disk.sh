@@ -1,12 +1,12 @@
 #!/bin/sh
-# disk.sh — Create a production GPT disk image with A/B slots for IronKata OS
+# disk.sh — Create a production GPT disk image with A/B slots for Katana OS
 #
 # Partition layout:
 #   Part 1 (EFI,  100 MiB, FAT32)  — systemd-boot + loader entries (UEFI)
 #   Part 2 (slot-a, squashfs+pad)  — active rootfs squashfs (slot A)
 #   Part 3 (slot-b, same size)     — upgrade target (initially zeroed)
 #   Part 4 (META, 1 MiB, raw)      — active_slot env for GRUB
-#   Part 5 (STATE, remaining ext4) — /var/lib/ironkata persistent data
+#   Part 5 (STATE, remaining ext4) — /var/lib/katana persistent data
 #
 # Usage:
 #   ./disk.sh <build_dir> <output_dir>
@@ -28,11 +28,11 @@ BUILD_DIR="$(cd "${BUILD_DIR}" && pwd)"
 OUTPUT_DIR="$(cd "${OUTPUT_DIR}" && pwd)"
 
 SQUASHFS="${BUILD_DIR}/rootfs.squashfs"
-DISK="${OUTPUT_DIR}/ironkata-disk.img"
+DISK="${OUTPUT_DIR}/katana-disk.img"
 KERNEL="${BUILD_DIR}/vmlinuz"
-INITRD="${BUILD_DIR}/ironkata.initrd"
+INITRD="${BUILD_DIR}/katana.initrd"
 GRUB_CFG="${BUILD_DIR}/iso-root/boot/grub/grub.cfg"
-UKI="${OUTPUT_DIR}/ironkata.efi"
+UKI="${OUTPUT_DIR}/katana.efi"
 
 if [ ! -f "${SQUASHFS}" ]; then
     echo "ERROR: ${SQUASHFS} not found — run 'make iso' first" >&2
@@ -47,7 +47,7 @@ if [ ! -f "${INITRD}" ]; then
     exit 1
 fi
 
-echo "==> Building IronKata GPT disk image..."
+echo "==> Building Katana GPT disk image..."
 
 # ── Compute partition sizes ───────────────────────────────────────────────────
 
@@ -79,10 +79,10 @@ fi
 
 sgdisk \
     -n 1:0:+${EFI_MIB}M   -t 1:ef00 -c 1:"EFI System" \
-    -n 2:0:+${SLOT_MIB}M  -t 2:8300 -c 2:"IRONKATA-A" \
-    -n 3:0:+${SLOT_MIB}M  -t 3:8300 -c 3:"IRONKATA-B" \
-    -n 4:0:+${META_MIB}M  -t 4:8300 -c 4:"IRONKATA-META" \
-    -n 5:0:0              -t 5:8300 -c 5:"IRONKATA-STATE" \
+    -n 2:0:+${SLOT_MIB}M  -t 2:8300 -c 2:"KATANA-A" \
+    -n 3:0:+${SLOT_MIB}M  -t 3:8300 -c 3:"KATANA-B" \
+    -n 4:0:+${META_MIB}M  -t 4:8300 -c 4:"KATANA-META" \
+    -n 5:0:0              -t 5:8300 -c 5:"KATANA-STATE" \
     "${DISK}"
 echo "  partitioned: GPT with 5 partitions"
 
@@ -119,8 +119,8 @@ mkfs.fat -F32 -n "EFI" "${EFI_DEV}" >/dev/null
 echo "  formatted: EFI partition (FAT32)"
 
 # STATE — ext4
-mkfs.ext4 -L "IRONKATA_STATE" -F -q "${STATE_DEV}"
-echo "  formatted: STATE partition (ext4, label IRONKATA_STATE)"
+mkfs.ext4 -L "KATANA_STATE" -F -q "${STATE_DEV}"
+echo "  formatted: STATE partition (ext4, label KATANA_STATE)"
 
 # META — raw 1 MiB; write initial GRUB env (active_slot=a).
 # grub-editenv requires a real file then we dd it in.
@@ -152,32 +152,32 @@ trap cleanup_all EXIT
 GIT_SHA="$(git -C "$(dirname "${BUILD_DIR}")" rev-parse --short HEAD 2>/dev/null || echo "dev")"
 VERSION="$(grep '^version' "$(dirname "${BUILD_DIR}")/Cargo.toml" | head -1 | sed 's/.*"\(.*\)".*/\1/' 2>/dev/null || echo "0.1.0")"
 
-SQUASHFS_PARAM="ironkata.squashfs=PARTLABEL=IRONKATA-A"
+SQUASHFS_PARAM="katana.squashfs=PARTLABEL=KATANA-A"
 
 VERITY_PARAM=""
 VERITY_INFO="${SQUASHFS}.verity.info"
 if [ -f "${VERITY_INFO}" ]; then
     ROOT_HASH="$(grep "Root hash:" "${VERITY_INFO}" | awk '{print $NF}')"
     if [ -n "${ROOT_HASH}" ]; then
-        VERITY_PARAM=" ironkata.verity_root=${ROOT_HASH}"
+        VERITY_PARAM=" katana.verity_root=${ROOT_HASH}"
     fi
 fi
 
-BASE_OPTS="console=tty0 console=ttyS0,115200 ${SQUASHFS_PARAM} ironkata.state=PARTLABEL=IRONKATA-STATE${VERITY_PARAM} IRONKATA_CGROUP_DIR=/sys/fs/cgroup/ironkata panic=10 loglevel=7"
+BASE_OPTS="console=tty0 console=ttyS0,115200 ${SQUASHFS_PARAM} katana.state=PARTLABEL=KATANA-STATE${VERITY_PARAM} KATANA_CGROUP_DIR=/sys/fs/cgroup/katana panic=10 loglevel=7"
 
 mkdir -p \
     "${MNT_EFI}/EFI/BOOT" \
     "${MNT_EFI}/EFI/systemd" \
     "${MNT_EFI}/loader/entries" \
-    "${MNT_EFI}/ironkata" \
+    "${MNT_EFI}/katana" \
     "${MNT_EFI}/boot/grub"
 
 # Kernel + initrd live on the ESP so both systemd-boot and GRUB can find them.
-cp "${KERNEL}" "${MNT_EFI}/ironkata/vmlinuz"
-cp "${INITRD}"  "${MNT_EFI}/ironkata/initrd"
-# Symlinks for GRUB paths (grub.cfg references /boot/vmlinuz, /boot/ironkata.initrd).
-ln -sf ../ironkata/vmlinuz  "${MNT_EFI}/boot/vmlinuz"
-ln -sf ../ironkata/initrd   "${MNT_EFI}/boot/ironkata.initrd"
+cp "${KERNEL}" "${MNT_EFI}/katana/vmlinuz"
+cp "${INITRD}"  "${MNT_EFI}/katana/initrd"
+# Symlinks for GRUB paths (grub.cfg references /boot/vmlinuz, /boot/katana.initrd).
+ln -sf ../katana/vmlinuz  "${MNT_EFI}/boot/vmlinuz"
+ln -sf ../katana/initrd   "${MNT_EFI}/boot/katana.initrd"
 
 # ── systemd-boot ──────────────────────────────────────────────────────────────
 
@@ -198,32 +198,32 @@ if [ -n "${SDBOOT_EFI}" ]; then
     echo "  systemd-boot: installed ($(du -sh "${SDBOOT_EFI}" | awk '{print $1}'))"
 
     cat > "${MNT_EFI}/loader/loader.conf" << LOADEREOF
-default        ironkata-slot-a.conf
+default        katana-slot-a.conf
 timeout        3
 editor         yes
 auto-firmware  yes
 console-mode   keep
 LOADEREOF
 
-    cat > "${MNT_EFI}/loader/entries/ironkata-slot-a.conf" << ENTRYEOF
-title   IronKata ${VERSION} [slot-a] (${GIT_SHA})
-linux   /ironkata/vmlinuz
-initrd  /ironkata/initrd
-options ${BASE_OPTS} ironkata.slot=a
+    cat > "${MNT_EFI}/loader/entries/katana-slot-a.conf" << ENTRYEOF
+title   Katana ${VERSION} [slot-a] (${GIT_SHA})
+linux   /katana/vmlinuz
+initrd  /katana/initrd
+options ${BASE_OPTS} katana.slot=a
 ENTRYEOF
 
-    cat > "${MNT_EFI}/loader/entries/ironkata-slot-b.conf" << ENTRYEOF
-title   IronKata ${VERSION} [slot-b]
-linux   /ironkata/vmlinuz
-initrd  /ironkata/initrd
-options ${BASE_OPTS} ironkata.slot=b
+    cat > "${MNT_EFI}/loader/entries/katana-slot-b.conf" << ENTRYEOF
+title   Katana ${VERSION} [slot-b]
+linux   /katana/vmlinuz
+initrd  /katana/initrd
+options ${BASE_OPTS} katana.slot=b
 ENTRYEOF
 
-    cat > "${MNT_EFI}/loader/entries/ironkata-dev.conf" << ENTRYEOF
-title   IronKata ${VERSION} — DEV MODE (no mTLS)
-linux   /ironkata/vmlinuz
-initrd  /ironkata/initrd
-options ${BASE_OPTS} ironkata.dev=1 panic=60
+    cat > "${MNT_EFI}/loader/entries/katana-dev.conf" << ENTRYEOF
+title   Katana ${VERSION} — DEV MODE (no mTLS)
+linux   /katana/vmlinuz
+initrd  /katana/initrd
+options ${BASE_OPTS} katana.dev=1 panic=60
 ENTRYEOF
 
     echo "  systemd-boot: loader entries written (slot-a, slot-b, dev)"
@@ -241,24 +241,24 @@ fi
 # systemd-boot is UEFI-only; keep GRUB for BIOS boot.
 
 cat > "${MNT_EFI}/boot/grub/grub.cfg" << GRUBCFG
-# IronKata ${VERSION} (${GIT_SHA}) — GRUB BIOS fallback menu
+# Katana ${VERSION} (${GIT_SHA}) — GRUB BIOS fallback menu
 serial --speed=115200 --unit=0 --word=8 --parity=no --stop=1
 terminal_input  serial console
 terminal_output serial console
 set default=0
 set timeout=3
 
-menuentry "IronKata ${VERSION} [slot-a] (${GIT_SHA})" {
-    linux  /boot/vmlinuz ${BASE_OPTS} ironkata.slot=a
-    initrd /boot/ironkata.initrd
+menuentry "Katana ${VERSION} [slot-a] (${GIT_SHA})" {
+    linux  /boot/vmlinuz ${BASE_OPTS} katana.slot=a
+    initrd /boot/katana.initrd
 }
-menuentry "IronKata ${VERSION} [slot-b]" {
-    linux  /boot/vmlinuz ${BASE_OPTS} ironkata.slot=b
-    initrd /boot/ironkata.initrd
+menuentry "Katana ${VERSION} [slot-b]" {
+    linux  /boot/vmlinuz ${BASE_OPTS} katana.slot=b
+    initrd /boot/katana.initrd
 }
-menuentry "IronKata ${VERSION} — DEV MODE" {
-    linux  /boot/vmlinuz ${BASE_OPTS} ironkata.dev=1 panic=60
-    initrd /boot/ironkata.initrd
+menuentry "Katana ${VERSION} — DEV MODE" {
+    linux  /boot/vmlinuz ${BASE_OPTS} katana.dev=1 panic=60
+    initrd /boot/katana.initrd
 }
 GRUBCFG
 
@@ -292,7 +292,7 @@ echo "    Size   : ${DISK_SIZE}"
 echo "    SHA256 : ${DISK_SHA256}"
 echo "    Slot-A : squashfs rootfs (active)"
 echo "    Slot-B : (empty, reserved for upgrades)"
-echo "    STATE  : ext4, label IRONKATA_STATE"
+echo "    STATE  : ext4, label KATANA_STATE"
 echo ""
 echo "==> Test with QEMU:"
 echo "    qemu-system-x86_64 -m 2G -smp 2 -enable-kvm -cpu host \\"

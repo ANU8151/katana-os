@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# IronKata QEMU integration test — full functionality
+# Katana QEMU integration test — full functionality
 #
 # Boots the ISO in DEV MODE (no mTLS) by extracting the kernel+initrd
-# directly from the ISO and passing ironkata.dev=1 on the cmdline,
+# directly from the ISO and passing katana.dev=1 on the cmdline,
 # bypassing the GRUB menu entirely.
 #
 # Usage:
@@ -13,8 +13,8 @@
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-IKATA="$ROOT/target/x86_64-unknown-linux-musl/release/ikata"
-ISO="$ROOT/build/dist/ironkata.iso"
+IKATA="$ROOT/target/x86_64-unknown-linux-musl/release/katana"
+ISO="$ROOT/build/dist/katana.iso"
 STATE_IMG="$ROOT/build/dist/state.img"
 API_PORT=15054
 NODE="http://localhost:$API_PORT"
@@ -22,8 +22,8 @@ N="$IKATA --node $NODE"
 BOOT_TIMEOUT=120   # seconds to wait for API to come up
 QEMU_LOG="$ROOT/test/qemu.log"
 SERIAL_LOG="$ROOT/test/qemu-serial.log"
-TMP_KERNEL="/tmp/ironkata-qemu-vmlinuz"
-TMP_INITRD="/tmp/ironkata-qemu-initrd"
+TMP_KERNEL="/tmp/katana-qemu-vmlinuz"
+TMP_INITRD="/tmp/katana-qemu-initrd"
 
 BUILD=0
 KVM_FLAGS="-enable-kvm -cpu host"
@@ -52,7 +52,7 @@ cleanup() {
         kill "$QEMU_PID" 2>/dev/null || true
         wait "$QEMU_PID" 2>/dev/null || true
     fi
-    umount /mnt/ironkata-iso 2>/dev/null || true
+    umount /mnt/katana-iso 2>/dev/null || true
 }
 trap cleanup EXIT
 
@@ -85,20 +85,20 @@ for cmd in qemu-system-x86_64 mkfs.ext4; do
 done
 
 [ -f "$ISO" ]   || { echo -e "${RED}  ERROR:${NC} ISO not found: $ISO  (run with --build)"; exit 1; }
-[ -f "$IKATA" ] || { echo -e "${RED}  ERROR:${NC} ikata binary not found: $IKATA  (run with --build)"; exit 1; }
+[ -f "$IKATA" ] || { echo -e "${RED}  ERROR:${NC} katana binary not found: $IKATA  (run with --build)"; exit 1; }
 
 echo "  ISO:    $ISO ($(du -sh "$ISO" | awk '{print $1}'))"
-echo "  ikata:  $IKATA"
+echo "  katana:  $IKATA"
 
 # ── Step 2: Extract kernel + initrd from ISO ──────────────────────────────────
 
 echo "  Extracting kernel + initrd from ISO..."
-mkdir -p /mnt/ironkata-iso
-mount -o loop,ro "$ISO" /mnt/ironkata-iso
+mkdir -p /mnt/katana-iso
+mount -o loop,ro "$ISO" /mnt/katana-iso
 
-cp /mnt/ironkata-iso/boot/vmlinuz         "$TMP_KERNEL"
-cp /mnt/ironkata-iso/boot/ironkata.initrd "$TMP_INITRD"
-umount /mnt/ironkata-iso
+cp /mnt/katana-iso/boot/vmlinuz         "$TMP_KERNEL"
+cp /mnt/katana-iso/boot/katana.initrd "$TMP_INITRD"
+umount /mnt/katana-iso
 
 echo "  kernel: $TMP_KERNEL ($(du -sh "$TMP_KERNEL" | awk '{print $1}'))"
 echo "  initrd: $TMP_INITRD ($(du -sh "$TMP_INITRD" | awk '{print $1}'))"
@@ -108,16 +108,16 @@ pass "kernel + initrd extracted"
 
 echo "  Resetting state disk (512 MiB)..."
 dd if=/dev/zero of="$STATE_IMG" bs=1M count=512 status=none
-mkfs.ext4 -L IRONKATA_STATE -F -q "$STATE_IMG"
+mkfs.ext4 -L KATANA_STATE -F -q "$STATE_IMG"
 pass "state disk ready"
 
 # ── Step 4: Boot QEMU ─────────────────────────────────────────────────────────
 
 CMDLINE="console=tty0 console=ttyS0,115200"
-CMDLINE="$CMDLINE ironkata.squashfs=/dev/sr0"
-CMDLINE="$CMDLINE ironkata.state=/dev/vda"
-CMDLINE="$CMDLINE IRONKATA_CGROUP_DIR=/sys/fs/cgroup/ironkata"
-CMDLINE="$CMDLINE ironkata.dev=1"
+CMDLINE="$CMDLINE katana.squashfs=/dev/sr0"
+CMDLINE="$CMDLINE katana.state=/dev/vda"
+CMDLINE="$CMDLINE KATANA_CGROUP_DIR=/sys/fs/cgroup/katana"
+CMDLINE="$CMDLINE katana.dev=1"
 CMDLINE="$CMDLINE panic=60 loglevel=3"
 
 echo "  Killing any stale process on port $API_PORT..."
@@ -227,7 +227,7 @@ else
 fi
 
 out=$($N machine logs --tail 20 2>&1)
-if echo "$out" | grep -qiE "ironkata|ERROR|INFO|WARN|Unimplemented|log"; then
+if echo "$out" | grep -qiE "katana|ERROR|INFO|WARN|Unimplemented|log"; then
     pass "machine logs --tail 20"
 else
     fail "machine logs" "$out"

@@ -1,6 +1,6 @@
 syntax = "proto3";
 
-package ironkata.network.v1;
+package katana.network.v1;
 
 service NetworkService {
     rpc ListInterfaces (ListInterfacesRequest) returns (ListInterfacesResponse);

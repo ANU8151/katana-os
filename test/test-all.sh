@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
-# IronKata full system test — comprehensive coverage
+# Katana full system test — comprehensive coverage
 # Run as root (sudo bash test/test-all.sh) for full coverage, OR
-# set IRONKATA_NODE=http://... to test a remote VM (API runs as root on VM).
+# set KATANA_NODE=http://... to test a remote VM (API runs as root on VM).
 
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 KATACTL="$ROOT/target/debug/katactl"
 DATA="$ROOT/test/data"
-NODE="${IRONKATA_NODE:-http://[::1]:50051}"
+NODE="${KATANA_NODE:-http://[::1]:50051}"
 N="$KATACTL --node $NODE"
 
 # Colour helpers
@@ -19,21 +19,21 @@ PASS=0; FAIL=0; SKIP=0
 # (remote API runs as root inside the VM).
 IS_ROOT=0
 [ "$(id -u)" -eq 0 ] && IS_ROOT=1
-[ -n "${IRONKATA_NODE:-}" ] && IS_ROOT=1
+[ -n "${KATANA_NODE:-}" ] && IS_ROOT=1
 
 pass() { echo -e "${GREEN}  PASS${NC}  $1"; ((PASS++)); }
 fail() { echo -e "${RED}  FAIL${NC}  $1 — $2"; ((FAIL++)); }
 skip() { echo -e "${YELLOW}  SKIP${NC}  $1 — $2"; ((SKIP++)); }
 section() { echo -e "\n${BLUE}━━━ $1 ━━━${NC}"; }
 
-# ── API startup (skipped when IRONKATA_NODE points to a remote VM) ────────────
+# ── API startup (skipped when KATANA_NODE points to a remote VM) ────────────
 
 section "ENVIRONMENT"
 
 API_PID=""
 PKI_MOVED=0
 
-if [ -n "${IRONKATA_NODE:-}" ]; then
+if [ -n "${KATANA_NODE:-}" ]; then
     # Remote node — verify it's reachable, don't start a local API
     echo "  Remote node: $NODE"
     if $N machine version >/dev/null 2>&1; then
@@ -45,36 +45,36 @@ if [ -n "${IRONKATA_NODE:-}" ]; then
     cleanup() { true; }
     trap cleanup EXIT
 else
-    # Local mode — start ironkata-api
-    if [ -d /var/lib/ironkata/pki ]; then
-        mv /var/lib/ironkata/pki /var/lib/ironkata/pki.bak
+    # Local mode — start katana-api
+    if [ -d /var/lib/katana/pki ]; then
+        mv /var/lib/katana/pki /var/lib/katana/pki.bak
         PKI_MOVED=1
     fi
 
-    mkdir -p /tmp/ironkata-test/data /tmp/ironkata-run /run/ironkata 2>/dev/null || true
+    mkdir -p /tmp/katana-test/data /tmp/katana-run /run/katana 2>/dev/null || true
 
-    LOG="$ROOT/test/ironkata-api.log"
+    LOG="$ROOT/test/katana-api.log"
     rm -f "$LOG"
 
-    IRONKATA_DATA_DIR=/tmp/ironkata-test/data \
-      IRONKATA_INTERNAL_SOCK=/tmp/ironkata-run/internal.sock \
-      IRONKATA_CGROUP_DIR=/sys/fs/cgroup/ironkata \
-      "$ROOT/target/debug/ironkata-api" >"$LOG" 2>&1 &
+    KATANA_DATA_DIR=/tmp/katana-test/data \
+      KATANA_INTERNAL_SOCK=/tmp/katana-run/internal.sock \
+      KATANA_CGROUP_DIR=/sys/fs/cgroup/katana \
+      "$ROOT/target/debug/katana-api" >"$LOG" 2>&1 &
     API_PID=$!
-    echo "  ironkata-api pid=$API_PID"
+    echo "  katana-api pid=$API_PID"
     sleep 2
 
     if kill -0 $API_PID 2>/dev/null; then
-        pass "ironkata-api started"
+        pass "katana-api started"
     else
-        fail "ironkata-api started" "process exited — check $ROOT/test/ironkata-api.log"
-        [ $PKI_MOVED -eq 1 ] && mv /var/lib/ironkata/pki.bak /var/lib/ironkata/pki
+        fail "katana-api started" "process exited — check $ROOT/test/katana-api.log"
+        [ $PKI_MOVED -eq 1 ] && mv /var/lib/katana/pki.bak /var/lib/katana/pki
         exit 1
     fi
 
     cleanup() {
         [ -n "$API_PID" ] && { kill $API_PID 2>/dev/null || true; wait $API_PID 2>/dev/null || true; }
-        [ $PKI_MOVED -eq 1 ] && mv /var/lib/ironkata/pki.bak /var/lib/ironkata/pki 2>/dev/null || true
+        [ $PKI_MOVED -eq 1 ] && mv /var/lib/katana/pki.bak /var/lib/katana/pki 2>/dev/null || true
     }
     trap cleanup EXIT
 fi
@@ -122,7 +122,7 @@ fi
 
 out=$(timeout 3 $N machine logs --tail 20 2>&1 || true)
 # Accept: log lines, Unimplemented, or empty stream (dev mode has no journal)
-if echo "$out" | grep -qiE "ironkata|ERROR|INFO|WARN|Unimplemented|log" || [ -z "$out" ]; then
+if echo "$out" | grep -qiE "katana|ERROR|INFO|WARN|Unimplemented|log" || [ -z "$out" ]; then
     pass "machine logs --tail 20"
 else
     fail "machine logs" "$out"
@@ -673,7 +673,7 @@ else
 fi
 
 out=$($N inspect dependencies --dot 2>&1)
-if echo "$out" | grep -q "digraph ironkata_controllers"; then
+if echo "$out" | grep -q "digraph katana_controllers"; then
     pass "inspect dependencies --dot (Graphviz)"
     echo "$out" | head -5 | sed 's/^/    /'
 else
@@ -687,8 +687,8 @@ section "CONFIG DRY-RUN"
 DATA="${DATA:-$ROOT/test/data}"
 
 # Ensure test config exists
-cat > /tmp/ironkata-test-config.yaml <<'YAML'
-apiVersion: ironkata.io/v1alpha1
+cat > /tmp/katana-test-config.yaml <<'YAML'
+apiVersion: katana.io/v1alpha1
 kind: MachineConfig
 machine:
   hostname: test-node
@@ -696,7 +696,7 @@ machine:
     nameservers: ["1.1.1.1"]
 YAML
 
-out=$($N machine config --file /tmp/ironkata-test-config.yaml --dry-run 2>&1)
+out=$($N machine config --file /tmp/katana-test-config.yaml --dry-run 2>&1)
 if echo "$out" | grep -qiE "dry.run|valid|applied|ok"; then
     pass "machine config --dry-run"
     echo "    $out"
@@ -704,7 +704,7 @@ else
     fail "machine config --dry-run" "$out"
 fi
 
-rm -f /tmp/ironkata-test-config.yaml
+rm -f /tmp/katana-test-config.yaml
 
 # ── Multi-node (loopback fan-out) ─────────────────────────────────────────────
 
@@ -732,7 +732,7 @@ echo -e "${BLUE}━━━━━━━━━━━━━━━━━━━━━�
 echo -e "  Results:  ${GREEN}$PASS passed${NC}  ${RED}$FAIL failed${NC}  ${YELLOW}$SKIP skipped${NC}"
 echo -e "${BLUE}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}"
 echo ""
-echo "  API log: $ROOT/test/ironkata-api.log"
+echo "  API log: $ROOT/test/katana-api.log"
 echo ""
 
 [ $FAIL -eq 0 ]

@@ -1,11 +1,11 @@
 use clap::Subcommand;
 use serde::Serialize;
 
-use crate::client::IkataClient;
+use crate::client::KatanaClient;
 use crate::error::Result;
 use crate::output::{state_cell, styled_table, OutputFormat, Printable};
 
-use ironkata_proto::attestation::*;
+use katana_proto::attestation::*;
 
 #[derive(Subcommand)]
 pub enum AttestationCmd {
@@ -155,7 +155,7 @@ impl Printable for PolicyList {
 
 pub async fn handle(
     cmd: AttestationCmd,
-    client: &mut IkataClient,
+    client: &mut KatanaClient,
     fmt: OutputFormat,
 ) -> Result<()> {
     match cmd {
@@ -212,7 +212,7 @@ pub async fn handle(
     }
 }
 
-async fn handle_policy(cmd: PolicyCmd, client: &mut IkataClient, fmt: OutputFormat) -> Result<()> {
+async fn handle_policy(cmd: PolicyCmd, client: &mut KatanaClient, fmt: OutputFormat) -> Result<()> {
     match cmd {
         PolicyCmd::Set {
             tenant,

@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use thiserror::Error;
 
 #[derive(Debug, Error)]
-pub enum IkataError {
+pub enum KatanaError {
     #[error("no config file found: {0}")]
     NoConfig(String),
 
@@ -25,7 +25,7 @@ pub enum IkataError {
     Io(#[from] std::io::Error),
 }
 
-impl From<tonic::Status> for IkataError {
+impl From<tonic::Status> for KatanaError {
     fn from(status: tonic::Status) -> Self {
         Self::RpcError {
             code: format!("{:?}", status.code()),
@@ -34,4 +34,4 @@ impl From<tonic::Status> for IkataError {
     }
 }
 
-pub type Result<T> = std::result::Result<T, IkataError>;
+pub type Result<T> = std::result::Result<T, KatanaError>;

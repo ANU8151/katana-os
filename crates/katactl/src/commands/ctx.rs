@@ -1,7 +1,7 @@
 use clap::Subcommand;
 use serde::Serialize;
 
-use crate::config::{IkataConfig, NodeContext};
+use crate::config::{KatanaConfig, NodeContext};
 use crate::error::Result;
 use crate::output::{self, OutputFormat, Printable};
 
@@ -79,7 +79,7 @@ pub fn handle(cmd: CtxCmd, fmt: OutputFormat) -> Result<()> {
             key,
             ca,
         } => {
-            let mut config = IkataConfig::load().unwrap_or_default();
+            let mut config = KatanaConfig::load().unwrap_or_default();
 
             config.contexts.insert(
                 name.clone(),
@@ -101,10 +101,10 @@ pub fn handle(cmd: CtxCmd, fmt: OutputFormat) -> Result<()> {
         }
 
         CtxCmd::Use { name } => {
-            let mut config = IkataConfig::load()?;
+            let mut config = KatanaConfig::load()?;
 
             if !config.contexts.contains_key(&name) {
-                return Err(crate::error::IkataError::ContextNotFound(name));
+                return Err(crate::error::KatanaError::ContextNotFound(name));
             }
 
             config.active_context = name.clone();
@@ -113,7 +113,7 @@ pub fn handle(cmd: CtxCmd, fmt: OutputFormat) -> Result<()> {
         }
 
         CtxCmd::List => {
-            let config = IkataConfig::load().unwrap_or_default();
+            let config = KatanaConfig::load().unwrap_or_default();
 
             let entries: Vec<ContextListEntry> = config
                 .contexts
@@ -126,7 +126,7 @@ pub fn handle(cmd: CtxCmd, fmt: OutputFormat) -> Result<()> {
                 .collect();
 
             if entries.is_empty() {
-                println!("No contexts configured. Run 'ikata ctx add' to add one.");
+                println!("No contexts configured. Run 'katana ctx add' to add one.");
                 return Ok(());
             }
 
@@ -134,10 +134,10 @@ pub fn handle(cmd: CtxCmd, fmt: OutputFormat) -> Result<()> {
         }
 
         CtxCmd::Remove { name } => {
-            let mut config = IkataConfig::load()?;
+            let mut config = KatanaConfig::load()?;
 
             if config.contexts.remove(&name).is_none() {
-                return Err(crate::error::IkataError::ContextNotFound(name));
+                return Err(crate::error::KatanaError::ContextNotFound(name));
             }
 
             if config.active_context == name {

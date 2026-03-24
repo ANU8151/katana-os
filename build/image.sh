@@ -1,5 +1,5 @@
 #!/bin/sh
-# IronKata OS — Disk image assembly
+# Katana OS — Disk image assembly
 # Usage: ./image.sh <build_dir> <output_dir> <squashfs_path> <kernel_path>
 set -euo pipefail
 
@@ -7,7 +7,7 @@ BUILD_DIR="${1:?Usage: image.sh <build_dir> <output_dir> <squashfs_path> <kernel
 OUTPUT_DIR="${2:?}"
 SQUASHFS="${3:?}"
 KERNEL="${4:?}"
-IMAGE="${OUTPUT_DIR}/ironkata.img"
+IMAGE="${OUTPUT_DIR}/katana.img"
 
 echo "==> Assembling disk image..."
 
@@ -24,11 +24,11 @@ sgdisk --zap-all "${IMAGE}"
 # Partition 1: EFI System Partition, 256 MiB
 sgdisk --new=1:2048:+256M --typecode=1:EF00 --change-name=1:"EFI" "${IMAGE}"
 
-# Partition 2: IronKata root (squashfs + dm-verity), 1 GiB
-sgdisk --new=2:0:+1G --typecode=2:8300 --change-name=2:"ironkata-root" "${IMAGE}"
+# Partition 2: Katana root (squashfs + dm-verity), 1 GiB
+sgdisk --new=2:0:+1G --typecode=2:8300 --change-name=2:"katana-root" "${IMAGE}"
 
-# Partition 3: IronKata data (/var/lib/ironkata), remaining space
-sgdisk --new=3:0:0 --typecode=3:8300 --change-name=3:"ironkata-data" "${IMAGE}"
+# Partition 3: Katana data (/var/lib/katana), remaining space
+sgdisk --new=3:0:0 --typecode=3:8300 --change-name=3:"katana-data" "${IMAGE}"
 
 sgdisk --print "${IMAGE}"
 
@@ -71,11 +71,11 @@ if command -v bootctl >/dev/null 2>&1; then
 fi
 
 # Create boot directories.
-mkdir -p "${BUILD_DIR}/mnt/esp/EFI/ironkata"
+mkdir -p "${BUILD_DIR}/mnt/esp/EFI/katana"
 mkdir -p "${BUILD_DIR}/mnt/esp/loader/entries"
 
 # Copy kernel.
-cp "${KERNEL}" "${BUILD_DIR}/mnt/esp/EFI/ironkata/vmlinuz"
+cp "${KERNEL}" "${BUILD_DIR}/mnt/esp/EFI/katana/vmlinuz"
 
 # ── Step F: Setup dm-verity on partition 2 ───────────────────────────────────
 
@@ -109,21 +109,21 @@ fi
 
 # Loader config.
 cat > "${BUILD_DIR}/mnt/esp/loader/loader.conf" << 'LCONF'
-default ironkata.conf
+default katana.conf
 timeout 3
 console-mode max
 LCONF
 
 # Boot entry.
-cat > "${BUILD_DIR}/mnt/esp/loader/entries/ironkata.conf" << ENTRY
-title   IronKata
-linux   /EFI/ironkata/vmlinuz
-options root=/dev/sda2 ro quiet console=ttyS0 console=hvc0 ironkata.verity=${ROOTHASH}
+cat > "${BUILD_DIR}/mnt/esp/loader/entries/katana.conf" << ENTRY
+title   Katana
+linux   /EFI/katana/vmlinuz
+options root=/dev/sda2 ro quiet console=ttyS0 console=hvc0 katana.verity=${ROOTHASH}
 ENTRY
 
 # ── Step H: Format partition 3 as ext4 (data) ───────────────────────────────
 
-mkfs.ext4 -F -L ironkata-data -q "${PART3}"
+mkfs.ext4 -F -L katana-data -q "${PART3}"
 
 # ── Step I: Unmount ──────────────────────────────────────────────────────────
 

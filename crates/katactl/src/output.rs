@@ -35,7 +35,7 @@ pub fn print<T: Printable + serde::Serialize>(value: &T, format: OutputFormat) {
     }
 }
 
-/// Create a styled table with the IronKata look.
+/// Create a styled table with the Katana look.
 pub fn styled_table(headers: &[&str]) -> Table {
     let mut table = Table::new();
     table

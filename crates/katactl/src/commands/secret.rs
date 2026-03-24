@@ -1,11 +1,11 @@
 use clap::Subcommand;
 use serde::Serialize;
 
-use crate::client::IkataClient;
+use crate::client::KatanaClient;
 use crate::error::Result;
 use crate::output::{styled_table, OutputFormat, Printable};
 
-use ironkata_proto::secret::*;
+use katana_proto::secret::*;
 
 #[derive(Subcommand)]
 pub enum SecretCmd {
@@ -92,7 +92,7 @@ impl Printable for SecretList {
 
 // ── Handlers ────────────────────────────────────────────────────────────────
 
-pub async fn handle(cmd: SecretCmd, client: &mut IkataClient, fmt: OutputFormat) -> Result<()> {
+pub async fn handle(cmd: SecretCmd, client: &mut KatanaClient, fmt: OutputFormat) -> Result<()> {
     match cmd {
         SecretCmd::Create {
             tenant,
@@ -102,7 +102,7 @@ pub async fn handle(cmd: SecretCmd, client: &mut IkataClient, fmt: OutputFormat)
         } => {
             // Prompt for secret value via hidden input — NEVER accept as CLI arg.
             eprint!("Enter secret value for '{name}': ");
-            let value = rpassword::read_password().map_err(crate::error::IkataError::from)?;
+            let value = rpassword::read_password().map_err(crate::error::KatanaError::from)?;
 
             let rotation_secs = parse_rotation(&rotation);
 
@@ -170,7 +170,7 @@ pub async fn handle(cmd: SecretCmd, client: &mut IkataClient, fmt: OutputFormat)
         }
         SecretCmd::Rotate { tenant, name } => {
             eprint!("Enter new value for '{name}': ");
-            let new_value = rpassword::read_password().map_err(crate::error::IkataError::from)?;
+            let new_value = rpassword::read_password().map_err(crate::error::KatanaError::from)?;
 
             client
                 .secret

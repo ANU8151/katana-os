@@ -1,8 +1,8 @@
 use clap::Subcommand;
 use serde::Serialize;
 
-use crate::client::IkataClient;
-use crate::error::{IkataError, Result};
+use crate::client::KatanaClient;
+use crate::error::{KatanaError, Result};
 use crate::output::{self, OutputFormat, Printable};
 
 #[derive(Subcommand)]
@@ -331,7 +331,7 @@ impl Printable for SecretList {
 
 // ── Handlers ─────────────────────────────────────────────────────────────────
 
-pub async fn handle(cmd: StorageCmd, client: &mut IkataClient, fmt: OutputFormat) -> Result<()> {
+pub async fn handle(cmd: StorageCmd, client: &mut KatanaClient, fmt: OutputFormat) -> Result<()> {
     match cmd {
         StorageCmd::Volume(vol_cmd) => handle_volume(vol_cmd, client, fmt).await,
         StorageCmd::Snapshot(snap_cmd) => handle_snapshot(snap_cmd, client, fmt).await,
@@ -340,7 +340,7 @@ pub async fn handle(cmd: StorageCmd, client: &mut IkataClient, fmt: OutputFormat
     }
 }
 
-async fn handle_volume(cmd: VolumeCmd, client: &mut IkataClient, fmt: OutputFormat) -> Result<()> {
+async fn handle_volume(cmd: VolumeCmd, client: &mut KatanaClient, fmt: OutputFormat) -> Result<()> {
     match cmd {
         VolumeCmd::Create {
             name,
@@ -354,7 +354,7 @@ async fn handle_volume(cmd: VolumeCmd, client: &mut IkataClient, fmt: OutputForm
 
             let resp = client
                 .storage
-                .create_volume(ironkata_proto::storage::CreateVolumeRequest {
+                .create_volume(katana_proto::storage::CreateVolumeRequest {
                     tenant_id: tenant,
                     name: name.clone(),
                     size_gib: size,
@@ -363,7 +363,7 @@ async fn handle_volume(cmd: VolumeCmd, client: &mut IkataClient, fmt: OutputForm
                     lock_to_state,
                 })
                 .await
-                .map_err(IkataError::from)?
+                .map_err(KatanaError::from)?
                 .into_inner();
 
             println!("Volume '{}' created (id: {})", name, resp.volume_id);
@@ -372,11 +372,11 @@ async fn handle_volume(cmd: VolumeCmd, client: &mut IkataClient, fmt: OutputForm
         VolumeCmd::List { tenant } => {
             let resp = client
                 .storage
-                .list_volumes(ironkata_proto::storage::ListVolumesRequest {
+                .list_volumes(katana_proto::storage::ListVolumesRequest {
                     tenant_id: tenant.unwrap_or_default(),
                 })
                 .await
-                .map_err(IkataError::from)?
+                .map_err(KatanaError::from)?
                 .into_inner();
 
             let entries: Vec<VolumeListEntry> = resp
@@ -415,12 +415,12 @@ async fn handle_volume(cmd: VolumeCmd, client: &mut IkataClient, fmt: OutputForm
 
             client
                 .storage
-                .delete_volume(ironkata_proto::storage::DeleteVolumeRequest {
+                .delete_volume(katana_proto::storage::DeleteVolumeRequest {
                     volume_id: vol.clone(),
                     force,
                 })
                 .await
-                .map_err(IkataError::from)?;
+                .map_err(KatanaError::from)?;
 
             println!("Volume '{vol}' deleted.");
         }
@@ -434,14 +434,14 @@ async fn handle_volume(cmd: VolumeCmd, client: &mut IkataClient, fmt: OutputForm
         } => {
             client
                 .storage
-                .attach_volume(ironkata_proto::storage::AttachVolumeRequest {
+                .attach_volume(katana_proto::storage::AttachVolumeRequest {
                     volume_id: vol.clone(),
                     workload_id: workload.clone(),
                     mount_path,
                     read_only,
                 })
                 .await
-                .map_err(IkataError::from)?;
+                .map_err(KatanaError::from)?;
 
             println!("Volume '{vol}' attached to workload '{workload}'.");
         }
@@ -452,7 +452,7 @@ async fn handle_volume(cmd: VolumeCmd, client: &mut IkataClient, fmt: OutputForm
 
 async fn handle_snapshot(
     cmd: SnapshotCmd,
-    client: &mut IkataClient,
+    client: &mut KatanaClient,
     fmt: OutputFormat,
 ) -> Result<()> {
     match cmd {
@@ -463,12 +463,12 @@ async fn handle_snapshot(
         } => {
             let resp = client
                 .storage
-                .create_snapshot(ironkata_proto::storage::CreateSnapshotRequest {
+                .create_snapshot(katana_proto::storage::CreateSnapshotRequest {
                     volume_id: vol.clone(),
                     name: name.unwrap_or_default(),
                 })
                 .await
-                .map_err(IkataError::from)?
+                .map_err(KatanaError::from)?
                 .into_inner();
 
             println!("Snapshot created (id: {})", resp.snapshot_id);
@@ -477,11 +477,11 @@ async fn handle_snapshot(
         SnapshotCmd::List { tenant } => {
             let resp = client
                 .storage
-                .list_snapshots(ironkata_proto::storage::ListSnapshotsRequest {
+                .list_snapshots(katana_proto::storage::ListSnapshotsRequest {
                     tenant_id: tenant.unwrap_or_default(),
                 })
                 .await
-                .map_err(IkataError::from)?
+                .map_err(KatanaError::from)?
                 .into_inner();
 
             let entries: Vec<SnapshotListEntry> = resp
@@ -504,12 +504,12 @@ async fn handle_snapshot(
         } => {
             let resp = client
                 .storage
-                .restore_snapshot(ironkata_proto::storage::RestoreSnapshotRequest {
+                .restore_snapshot(katana_proto::storage::RestoreSnapshotRequest {
                     snapshot_id: snapshot,
                     new_volume_name: name.unwrap_or_default(),
                 })
                 .await
-                .map_err(IkataError::from)?
+                .map_err(KatanaError::from)?
                 .into_inner();
 
             println!("Snapshot restored to volume: {}", resp.volume_id);
@@ -519,16 +519,16 @@ async fn handle_snapshot(
     Ok(())
 }
 
-async fn handle_nas(cmd: NasCmd, client: &mut IkataClient, fmt: OutputFormat) -> Result<()> {
+async fn handle_nas(cmd: NasCmd, client: &mut KatanaClient, fmt: OutputFormat) -> Result<()> {
     match cmd {
         NasCmd::Attach { tenant, file } => {
-            let yaml = std::fs::read_to_string(&file).map_err(|e| IkataError::InvalidFile {
+            let yaml = std::fs::read_to_string(&file).map_err(|e| KatanaError::InvalidFile {
                 path: file.into(),
                 reason: e.to_string(),
             })?;
 
             let doc: serde_yaml::Value =
-                serde_yaml::from_str(&yaml).map_err(|e| IkataError::InvalidFile {
+                serde_yaml::from_str(&yaml).map_err(|e| KatanaError::InvalidFile {
                     path: "(stdin)".into(),
                     reason: format!("YAML parse: {e}"),
                 })?;
@@ -556,7 +556,7 @@ async fn handle_nas(cmd: NasCmd, client: &mut IkataClient, fmt: OutputFormat) ->
 
             let resp = client
                 .storage
-                .attach_nas(ironkata_proto::storage::AttachNasRequest {
+                .attach_nas(katana_proto::storage::AttachNasRequest {
                     tenant_id: tenant,
                     r#type: nas_type,
                     server: doc["server"].as_str().unwrap_or("").to_string(),
@@ -566,7 +566,7 @@ async fn handle_nas(cmd: NasCmd, client: &mut IkataClient, fmt: OutputFormat) ->
                     name: doc["name"].as_str().unwrap_or("").to_string(),
                 })
                 .await
-                .map_err(IkataError::from)?
+                .map_err(KatanaError::from)?
                 .into_inner();
 
             println!(
@@ -578,13 +578,13 @@ async fn handle_nas(cmd: NasCmd, client: &mut IkataClient, fmt: OutputFormat) ->
         NasCmd::Detach { name, tenant } => {
             client
                 .storage
-                .detach_nas(ironkata_proto::storage::DetachNasRequest {
+                .detach_nas(katana_proto::storage::DetachNasRequest {
                     nas_id: String::new(),
                     tenant_id: tenant,
                     name: name.clone(),
                 })
                 .await
-                .map_err(IkataError::from)?;
+                .map_err(KatanaError::from)?;
 
             println!("NAS '{name}' detached.");
         }
@@ -592,11 +592,11 @@ async fn handle_nas(cmd: NasCmd, client: &mut IkataClient, fmt: OutputFormat) ->
         NasCmd::List { tenant } => {
             let resp = client
                 .storage
-                .list_nas(ironkata_proto::storage::ListNasRequest {
+                .list_nas(katana_proto::storage::ListNasRequest {
                     tenant_id: tenant.clone().unwrap_or_default(),
                 })
                 .await
-                .map_err(IkataError::from)?
+                .map_err(KatanaError::from)?
                 .into_inner();
 
             let entries: Vec<NasListEntry> = resp
@@ -631,7 +631,7 @@ async fn handle_nas(cmd: NasCmd, client: &mut IkataClient, fmt: OutputFormat) ->
     Ok(())
 }
 
-async fn handle_secret(cmd: SecretCmd, client: &mut IkataClient, fmt: OutputFormat) -> Result<()> {
+async fn handle_secret(cmd: SecretCmd, client: &mut KatanaClient, fmt: OutputFormat) -> Result<()> {
     match cmd {
         SecretCmd::Add {
             tenant,
@@ -647,21 +647,21 @@ async fn handle_secret(cmd: SecretCmd, client: &mut IkataClient, fmt: OutputForm
                     let mut line = String::new();
                     std::io::stdin()
                         .read_line(&mut line)
-                        .map_err(IkataError::from)?;
+                        .map_err(KatanaError::from)?;
                     line.trim().to_string()
                 }
             };
 
             client
                 .storage
-                .store_secret(ironkata_proto::storage::StoreSecretRequest {
+                .store_secret(katana_proto::storage::StoreSecretRequest {
                     tenant_id: tenant.clone(),
                     secret_name: secret.clone(),
                     username,
                     password,
                 })
                 .await
-                .map_err(IkataError::from)?;
+                .map_err(KatanaError::from)?;
 
             println!("Secret '{secret}' stored for tenant '{tenant}'.");
         }
@@ -669,11 +669,11 @@ async fn handle_secret(cmd: SecretCmd, client: &mut IkataClient, fmt: OutputForm
         SecretCmd::List { tenant } => {
             let resp = client
                 .storage
-                .list_secrets(ironkata_proto::storage::ListSecretsRequest {
+                .list_secrets(katana_proto::storage::ListSecretsRequest {
                     tenant_id: tenant.clone(),
                 })
                 .await
-                .map_err(IkataError::from)?
+                .map_err(KatanaError::from)?
                 .into_inner();
 
             let entries: Vec<SecretListEntry> = resp
@@ -696,12 +696,12 @@ async fn handle_secret(cmd: SecretCmd, client: &mut IkataClient, fmt: OutputForm
 
             client
                 .storage
-                .delete_secret(ironkata_proto::storage::DeleteSecretRequest {
+                .delete_secret(katana_proto::storage::DeleteSecretRequest {
                     tenant_id: tenant.clone(),
                     secret_name: secret.clone(),
                 })
                 .await
-                .map_err(IkataError::from)?;
+                .map_err(KatanaError::from)?;
 
             println!("Secret '{secret}' deleted.");
         }

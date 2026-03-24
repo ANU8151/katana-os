@@ -3,17 +3,17 @@
 use tonic::transport::Channel;
 
 use crate::config::NodeContext;
-use crate::error::{IkataError, Result};
+use crate::error::{KatanaError, Result};
 
-use ironkata_proto::attestation::attestation_service_client::AttestationServiceClient;
-use ironkata_proto::gateway::gateway_service_client::GatewayServiceClient;
-use ironkata_proto::machine::machine_service_client::MachineServiceClient;
-use ironkata_proto::network::network_service_client::NetworkServiceClient;
-use ironkata_proto::resource::resource_service_client::ResourceServiceClient;
-use ironkata_proto::secret::secret_service_client::SecretServiceClient;
-use ironkata_proto::storage::storage_service_client::StorageServiceClient;
-use ironkata_proto::tenant::tenant_service_client::TenantServiceClient;
-use ironkata_proto::workload::workload_service_client::WorkloadServiceClient;
+use katana_proto::attestation::attestation_service_client::AttestationServiceClient;
+use katana_proto::gateway::gateway_service_client::GatewayServiceClient;
+use katana_proto::machine::machine_service_client::MachineServiceClient;
+use katana_proto::network::network_service_client::NetworkServiceClient;
+use katana_proto::resource::resource_service_client::ResourceServiceClient;
+use katana_proto::secret::secret_service_client::SecretServiceClient;
+use katana_proto::storage::storage_service_client::StorageServiceClient;
+use katana_proto::tenant::tenant_service_client::TenantServiceClient;
+use katana_proto::workload::workload_service_client::WorkloadServiceClient;
 
 /// Build a gRPC channel with mTLS from a node context.
 pub async fn build_channel(ctx: &NodeContext) -> Result<Channel> {
@@ -29,19 +29,19 @@ pub async fn build_channel(ctx: &NodeContext) -> Result<Channel> {
         .ca_certificate(ca);
 
     let channel = Channel::from_shared(ctx.endpoint.clone())
-        .map_err(|e| IkataError::ConnectionFailed {
+        .map_err(|e| KatanaError::ConnectionFailed {
             endpoint: ctx.endpoint.clone(),
             reason: format!("invalid endpoint: {e}"),
         })?
         .tls_config(tls)
-        .map_err(|e| IkataError::ConnectionFailed {
+        .map_err(|e| KatanaError::ConnectionFailed {
             endpoint: ctx.endpoint.clone(),
             reason: format!("TLS config: {e}"),
         })?
         .connect_timeout(std::time::Duration::from_secs(10))
         .connect()
         .await
-        .map_err(|e| IkataError::ConnectionFailed {
+        .map_err(|e| KatanaError::ConnectionFailed {
             endpoint: ctx.endpoint.clone(),
             reason: format!("{e}"),
         })?;
@@ -50,7 +50,7 @@ pub async fn build_channel(ctx: &NodeContext) -> Result<Channel> {
 }
 
 /// Aggregated gRPC client with all service stubs.
-pub struct IkataClient {
+pub struct KatanaClient {
     pub machine: MachineServiceClient<Channel>,
     pub network: NetworkServiceClient<Channel>,
     pub workload: WorkloadServiceClient<Channel>,
@@ -62,7 +62,7 @@ pub struct IkataClient {
     pub secret: SecretServiceClient<Channel>,
 }
 
-impl IkataClient {
+impl KatanaClient {
     /// Create a new client connected to the given context.
     pub async fn new(ctx: &NodeContext) -> Result<Self> {
         let channel = build_channel(ctx).await?;
@@ -97,8 +97,8 @@ impl IkataClient {
                 }
             }))
             .await
-            .map_err(|e| IkataError::ConnectionFailed {
-                endpoint: "unix:///run/ironkata/internal.sock".into(),
+            .map_err(|e| KatanaError::ConnectionFailed {
+                endpoint: "unix:///run/katana/internal.sock".into(),
                 reason: e.to_string(),
             })?;
 
@@ -121,7 +121,7 @@ impl IkataClient {
     /// - `https://` → TLS; behaviour controlled by `tls`
     pub async fn from_endpoint(endpoint: &str, tls: &TlsOverride) -> Result<Self> {
         let mut ep = Channel::from_shared(endpoint.to_string())
-            .map_err(|e| IkataError::ConnectionFailed {
+            .map_err(|e| KatanaError::ConnectionFailed {
                 endpoint: endpoint.to_string(),
                 reason: format!("invalid endpoint: {e}"),
             })?
@@ -131,7 +131,7 @@ impl IkataClient {
             let tls_cfg = tls.build_client_tls()?;
             ep = ep
                 .tls_config(tls_cfg)
-                .map_err(|e| IkataError::ConnectionFailed {
+                .map_err(|e| KatanaError::ConnectionFailed {
                     endpoint: endpoint.to_string(),
                     reason: format!("TLS config: {e}"),
                 })?;
@@ -140,7 +140,7 @@ impl IkataClient {
         let channel = ep
             .connect()
             .await
-            .map_err(|e| IkataError::ConnectionFailed {
+            .map_err(|e| KatanaError::ConnectionFailed {
                 endpoint: endpoint.to_string(),
                 reason: format!("{e}"),
             })?;
@@ -191,19 +191,19 @@ impl TlsOverride {
         key: Option<&str>,
     ) -> crate::error::Result<Self> {
         let ca_pem = ca.map(std::fs::read_to_string).transpose().map_err(|e| {
-            IkataError::ConnectionFailed {
+            KatanaError::ConnectionFailed {
                 endpoint: String::new(),
                 reason: format!("--ca: {e}"),
             }
         })?;
         let client_cert_pem = cert.map(std::fs::read_to_string).transpose().map_err(|e| {
-            IkataError::ConnectionFailed {
+            KatanaError::ConnectionFailed {
                 endpoint: String::new(),
                 reason: format!("--cert: {e}"),
             }
         })?;
         let client_key_pem = key.map(std::fs::read_to_string).transpose().map_err(|e| {
-            IkataError::ConnectionFailed {
+            KatanaError::ConnectionFailed {
                 endpoint: String::new(),
                 reason: format!("--key: {e}"),
             }

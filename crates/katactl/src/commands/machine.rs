@@ -3,8 +3,8 @@ use std::path::PathBuf;
 use clap::Subcommand;
 use serde::Serialize;
 
-use crate::client::IkataClient;
-use crate::error::{IkataError, Result};
+use crate::client::KatanaClient;
+use crate::error::{KatanaError, Result};
 use crate::multi_node::MultiNodeClient;
 use crate::output::{self, OutputFormat, Printable};
 
@@ -143,7 +143,7 @@ pub enum MachineCmd {
         #[arg(long, default_value = "365")]
         days: u32,
 
-        /// Directory to write client.crt, client.key, ca.crt (default: ~/.ikata/<client-id>/)
+        /// Directory to write client.crt, client.key, ca.crt (default: ~/.katana/<client-id>/)
         #[arg(long)]
         out_dir: Option<String>,
     },
@@ -176,7 +176,7 @@ pub enum MachineCmd {
 
     /// Show disk usage for key paths
     Df {
-        /// Paths to check (default: /, /var/lib/ironkata, /run, /tmp)
+        /// Paths to check (default: /, /var/lib/katana, /run, /tmp)
         paths: Vec<String>,
     },
 
@@ -336,7 +336,7 @@ pub async fn handle_multi_node_version(mut mnc: MultiNodeClient, fmt: OutputForm
     for (node, client) in mnc.nodes.iter().zip(mnc.clients.iter_mut()) {
         match client
             .machine
-            .get_version(ironkata_proto::machine::VersionRequest {})
+            .get_version(katana_proto::machine::VersionRequest {})
             .await
         {
             Ok(resp) => {
@@ -371,7 +371,7 @@ pub async fn handle_multi_node_version(mut mnc: MultiNodeClient, fmt: OutputForm
 ///   2. `kataconfig`         — katactl client config (endpoint only, for --insecure)
 ///
 /// No certificates are generated. The node creates its own PKI on first boot
-/// via ironkata-trustd. After bootstrap, use `katactl machine bootstrap` to
+/// via katana-trustd. After bootstrap, use `katactl machine bootstrap` to
 /// fetch the CA cert and `katactl machine issue-cert` to get client credentials.
 pub fn handle_gen_config(
     cluster_name: &str,
@@ -381,7 +381,7 @@ pub fn handle_gen_config(
     hostname: Option<&str>,
 ) -> Result<()> {
     let out = PathBuf::from(output_dir.unwrap_or(cluster_name));
-    std::fs::create_dir_all(&out).map_err(|e| IkataError::InvalidFile {
+    std::fs::create_dir_all(&out).map_err(|e| KatanaError::InvalidFile {
         path: out.clone(),
         reason: e.to_string(),
     })?;
@@ -397,7 +397,7 @@ pub fn handle_gen_config(
 
     // ── File 1: machineconfig.yaml ──────────────────────────────────────────
     let machine_config = format!(
-        r#"apiVersion: ironkata.io/v1alpha1
+        r#"apiVersion: katana.io/v1alpha1
 kind: MachineConfig
 machine:
   hostname: {hostname}
@@ -423,7 +423,7 @@ machine:
     disk: {disk}
   api:
     listen: "[::]:50051"
-    internal_socket: /run/ironkata/internal.sock
+    internal_socket: /run/katana/internal.sock
   cluster:
     name: {cluster}
     endpoint: {endpoint}
@@ -436,7 +436,7 @@ machine:
     );
 
     let mc_path = out.join("machineconfig.yaml");
-    std::fs::write(&mc_path, &machine_config).map_err(|e| IkataError::InvalidFile {
+    std::fs::write(&mc_path, &machine_config).map_err(|e| KatanaError::InvalidFile {
         path: mc_path.clone(),
         reason: e.to_string(),
     })?;
@@ -463,7 +463,7 @@ contexts:
     );
 
     let kc_path = out.join("kataconfig");
-    std::fs::write(&kc_path, &kataconfig).map_err(|e| IkataError::InvalidFile {
+    std::fs::write(&kc_path, &kataconfig).map_err(|e| KatanaError::InvalidFile {
         path: kc_path.clone(),
         reason: e.to_string(),
     })?;
@@ -521,14 +521,14 @@ impl Printable for VersionInfo {
     }
 }
 
-pub async fn handle(cmd: MachineCmd, client: &mut IkataClient, fmt: OutputFormat) -> Result<()> {
+pub async fn handle(cmd: MachineCmd, client: &mut KatanaClient, fmt: OutputFormat) -> Result<()> {
     match cmd {
         MachineCmd::Version => {
             let resp = client
                 .machine
-                .get_version(ironkata_proto::machine::VersionRequest {})
+                .get_version(katana_proto::machine::VersionRequest {})
                 .await
-                .map_err(IkataError::from)?
+                .map_err(KatanaError::from)?
                 .into_inner();
             output::print(
                 &VersionInfo {
@@ -548,7 +548,7 @@ pub async fn handle(cmd: MachineCmd, client: &mut IkataClient, fmt: OutputFormat
             mode,
             warnings_as_errors,
         } => {
-            let yaml = std::fs::read_to_string(&file).map_err(|e| IkataError::InvalidFile {
+            let yaml = std::fs::read_to_string(&file).map_err(|e| KatanaError::InvalidFile {
                 path: file.into(),
                 reason: e.to_string(),
             })?;
@@ -567,14 +567,14 @@ pub async fn handle(cmd: MachineCmd, client: &mut IkataClient, fmt: OutputFormat
 
             let resp = client
                 .machine
-                .apply_config(ironkata_proto::machine::ApplyConfigRequest {
+                .apply_config(katana_proto::machine::ApplyConfigRequest {
                     config_yaml: yaml,
                     mode: apply_mode,
                     warnings_as_errors,
                     expected_generation: 0,
                 })
                 .await
-                .map_err(IkataError::from)?
+                .map_err(KatanaError::from)?
                 .into_inner();
 
             if resp.accepted {
@@ -600,11 +600,11 @@ pub async fn handle(cmd: MachineCmd, client: &mut IkataClient, fmt: OutputFormat
             }
             client
                 .machine
-                .reboot(ironkata_proto::machine::RebootRequest {
-                    reason: "user requested via ikata CLI".to_string(),
+                .reboot(katana_proto::machine::RebootRequest {
+                    reason: "user requested via katana CLI".to_string(),
                 })
                 .await
-                .map_err(IkataError::from)?;
+                .map_err(KatanaError::from)?;
             println!("Reboot initiated.");
         }
 
@@ -615,11 +615,11 @@ pub async fn handle(cmd: MachineCmd, client: &mut IkataClient, fmt: OutputFormat
             }
             client
                 .machine
-                .shutdown(ironkata_proto::machine::ShutdownRequest {
-                    reason: "user requested via ikata CLI".to_string(),
+                .shutdown(katana_proto::machine::ShutdownRequest {
+                    reason: "user requested via katana CLI".to_string(),
                 })
                 .await
-                .map_err(IkataError::from)?;
+                .map_err(KatanaError::from)?;
             println!("Shutdown initiated.");
         }
 
@@ -630,13 +630,13 @@ pub async fn handle(cmd: MachineCmd, client: &mut IkataClient, fmt: OutputFormat
         } => {
             let mut stream = client
                 .machine
-                .logs(ironkata_proto::machine::LogsRequest {
+                .logs(katana_proto::machine::LogsRequest {
                     service: service.unwrap_or_default(),
                     follow,
                     tail,
                 })
                 .await
-                .map_err(IkataError::from)?
+                .map_err(KatanaError::from)?
                 .into_inner();
 
             let ctrl_c = tokio::signal::ctrl_c();
@@ -668,9 +668,9 @@ pub async fn handle(cmd: MachineCmd, client: &mut IkataClient, fmt: OutputFormat
         MachineCmd::Phase => {
             let resp = client
                 .machine
-                .get_boot_phase(ironkata_proto::machine::BootPhaseRequest {})
+                .get_boot_phase(katana_proto::machine::BootPhaseRequest {})
                 .await
-                .map_err(IkataError::from)?
+                .map_err(KatanaError::from)?
                 .into_inner();
             println!("Boot phase: {}", resp.phase);
         }
@@ -683,11 +683,11 @@ pub async fn handle(cmd: MachineCmd, client: &mut IkataClient, fmt: OutputFormat
             if enter {
                 let resp = client
                     .machine
-                    .enter_maintenance(ironkata_proto::machine::MaintenanceRequest {
+                    .enter_maintenance(katana_proto::machine::MaintenanceRequest {
                         reason: reason.clone(),
                     })
                     .await
-                    .map_err(IkataError::from)?
+                    .map_err(KatanaError::from)?
                     .into_inner();
                 println!(
                     "Maintenance mode {}: {}",
@@ -697,11 +697,11 @@ pub async fn handle(cmd: MachineCmd, client: &mut IkataClient, fmt: OutputFormat
             } else if exit {
                 let resp = client
                     .machine
-                    .exit_maintenance(ironkata_proto::machine::MaintenanceRequest {
+                    .exit_maintenance(katana_proto::machine::MaintenanceRequest {
                         reason: String::new(),
                     })
                     .await
-                    .map_err(IkataError::from)?
+                    .map_err(KatanaError::from)?
                     .into_inner();
                 println!(
                     "Maintenance mode {}: {}",
@@ -715,9 +715,9 @@ pub async fn handle(cmd: MachineCmd, client: &mut IkataClient, fmt: OutputFormat
             } else {
                 let resp = client
                     .machine
-                    .get_maintenance_status(ironkata_proto::machine::MaintenanceStatusRequest {})
+                    .get_maintenance_status(katana_proto::machine::MaintenanceStatusRequest {})
                     .await
-                    .map_err(IkataError::from)?
+                    .map_err(KatanaError::from)?
                     .into_inner();
                 if resp.active {
                     println!("Maintenance mode: ACTIVE — {}", resp.reason);
@@ -739,13 +739,13 @@ pub async fn handle(cmd: MachineCmd, client: &mut IkataClient, fmt: OutputFormat
 
             let mut stream = client
                 .machine
-                .upgrade(ironkata_proto::machine::UpgradeRequest {
+                .upgrade(katana_proto::machine::UpgradeRequest {
                     image: image.clone(),
                     preserve,
                     staged: stage,
                 })
                 .await
-                .map_err(IkataError::from)?
+                .map_err(KatanaError::from)?
                 .into_inner();
 
             let ctrl_c = tokio::signal::ctrl_c();
@@ -771,11 +771,11 @@ pub async fn handle(cmd: MachineCmd, client: &mut IkataClient, fmt: OutputFormat
         MachineCmd::Stats { interval } => {
             let mut stream = client
                 .machine
-                .stats(ironkata_proto::machine::StatsRequest {
+                .stats(katana_proto::machine::StatsRequest {
                     interval_ms: interval * 1000,
                 })
                 .await
-                .map_err(IkataError::from)?
+                .map_err(KatanaError::from)?
                 .into_inner();
 
             let ctrl_c = tokio::signal::ctrl_c();
@@ -806,9 +806,9 @@ pub async fn handle(cmd: MachineCmd, client: &mut IkataClient, fmt: OutputFormat
         MachineCmd::Events { follow } => {
             let mut stream = client
                 .machine
-                .events(ironkata_proto::machine::EventsRequest { follow })
+                .events(katana_proto::machine::EventsRequest { follow })
                 .await
-                .map_err(IkataError::from)?
+                .map_err(KatanaError::from)?
                 .into_inner();
 
             let ctrl_c = tokio::signal::ctrl_c();
@@ -836,7 +836,7 @@ pub async fn handle(cmd: MachineCmd, client: &mut IkataClient, fmt: OutputFormat
             let out_path = out.unwrap_or_else(|| "node-ca.crt".to_string());
             let ca_pem = fetch_ca_cert(&node).await?;
 
-            std::fs::write(&out_path, ca_pem.as_bytes()).map_err(|e| IkataError::InvalidFile {
+            std::fs::write(&out_path, ca_pem.as_bytes()).map_err(|e| KatanaError::InvalidFile {
                 path: out_path.clone().into(),
                 reason: e.to_string(),
             })?;
@@ -867,13 +867,13 @@ pub async fn handle(cmd: MachineCmd, client: &mut IkataClient, fmt: OutputFormat
         } => {
             let resp = client
                 .machine
-                .issue_certificate(ironkata_proto::machine::IssueCertificateRequest {
+                .issue_certificate(katana_proto::machine::IssueCertificateRequest {
                     client_id: client_id.clone(),
                     role: role.clone(),
                     validity_days: days,
                 })
                 .await
-                .map_err(IkataError::from)?
+                .map_err(KatanaError::from)?
                 .into_inner();
 
             let out = match out_dir {
@@ -881,11 +881,11 @@ pub async fn handle(cmd: MachineCmd, client: &mut IkataClient, fmt: OutputFormat
                 None => {
                     let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
                     std::path::PathBuf::from(home)
-                        .join(".ikata")
+                        .join(".katana")
                         .join(&client_id)
                 }
             };
-            std::fs::create_dir_all(&out).map_err(|e| IkataError::InvalidFile {
+            std::fs::create_dir_all(&out).map_err(|e| KatanaError::InvalidFile {
                 path: out.clone(),
                 reason: e.to_string(),
             })?;
@@ -895,18 +895,18 @@ pub async fn handle(cmd: MachineCmd, client: &mut IkataClient, fmt: OutputFormat
             let ca_path = out.join("ca.crt");
 
             std::fs::write(&cert_path, &resp.client_cert_pem).map_err(|e| {
-                IkataError::InvalidFile {
+                KatanaError::InvalidFile {
                     path: cert_path.clone(),
                     reason: e.to_string(),
                 }
             })?;
             std::fs::write(&key_path, &resp.client_key_pem).map_err(|e| {
-                IkataError::InvalidFile {
+                KatanaError::InvalidFile {
                     path: key_path.clone(),
                     reason: e.to_string(),
                 }
             })?;
-            std::fs::write(&ca_path, &resp.ca_cert_pem).map_err(|e| IkataError::InvalidFile {
+            std::fs::write(&ca_path, &resp.ca_cert_pem).map_err(|e| KatanaError::InvalidFile {
                 path: ca_path.clone(),
                 reason: e.to_string(),
             })?;
@@ -926,8 +926,8 @@ pub async fn handle(cmd: MachineCmd, client: &mut IkataClient, fmt: OutputFormat
             println!("  key:  {}", key_path.display());
             println!("  ca:   {}", ca_path.display());
             println!();
-            println!("Add to ikata context:");
-            println!("  ikata ctx add {} <node-url> \\", resp.client_id);
+            println!("Add to katana context:");
+            println!("  katana ctx add {} <node-url> \\", resp.client_id);
             println!("    --cert {} \\", cert_path.display());
             println!("    --key {} \\", key_path.display());
             println!("    --ca {}", ca_path.display());
@@ -936,12 +936,12 @@ pub async fn handle(cmd: MachineCmd, client: &mut IkataClient, fmt: OutputFormat
         // ── RotateCA ──────────────────────────────────────────────────────────
         MachineCmd::RotateCa { ca_cert, ca_key } => {
             let new_ca_pem =
-                std::fs::read_to_string(&ca_cert).map_err(|e| IkataError::InvalidFile {
+                std::fs::read_to_string(&ca_cert).map_err(|e| KatanaError::InvalidFile {
                     path: ca_cert.clone().into(),
                     reason: e.to_string(),
                 })?;
             let new_ca_key_pem =
-                std::fs::read_to_string(&ca_key).map_err(|e| IkataError::InvalidFile {
+                std::fs::read_to_string(&ca_key).map_err(|e| KatanaError::InvalidFile {
                     path: ca_key.clone().into(),
                     reason: e.to_string(),
                 })?;
@@ -950,12 +950,12 @@ pub async fn handle(cmd: MachineCmd, client: &mut IkataClient, fmt: OutputFormat
 
             let mut stream = client
                 .machine
-                .rotate_ca(ironkata_proto::machine::RotateCaRequest {
+                .rotate_ca(katana_proto::machine::RotateCaRequest {
                     new_ca_pem,
                     new_ca_key_pem,
                 })
                 .await
-                .map_err(IkataError::from)?
+                .map_err(KatanaError::from)?
                 .into_inner();
 
             let ctrl_c = tokio::signal::ctrl_c();
@@ -986,9 +986,9 @@ pub async fn handle(cmd: MachineCmd, client: &mut IkataClient, fmt: OutputFormat
         MachineCmd::Platform => {
             let resp = client
                 .machine
-                .get_platform_info(ironkata_proto::machine::PlatformInfoRequest {})
+                .get_platform_info(katana_proto::machine::PlatformInfoRequest {})
                 .await
-                .map_err(IkataError::from)?
+                .map_err(KatanaError::from)?
                 .into_inner();
 
             output::print(
@@ -1015,9 +1015,9 @@ pub async fn handle(cmd: MachineCmd, client: &mut IkataClient, fmt: OutputFormat
             }
             let resp = client
                 .machine
-                .reset(ironkata_proto::machine::ResetRequest { wipe_data, reason })
+                .reset(katana_proto::machine::ResetRequest { wipe_data, reason })
                 .await
-                .map_err(IkataError::from)?
+                .map_err(KatanaError::from)?
                 .into_inner();
             println!("{}", resp.message);
         }
@@ -1025,12 +1025,12 @@ pub async fn handle(cmd: MachineCmd, client: &mut IkataClient, fmt: OutputFormat
         MachineCmd::Dmesg { tail, follow } => {
             let mut stream = client
                 .machine
-                .dmesg(ironkata_proto::machine::DmesgRequest { tail, follow })
+                .dmesg(katana_proto::machine::DmesgRequest { tail, follow })
                 .await
-                .map_err(IkataError::from)?
+                .map_err(KatanaError::from)?
                 .into_inner();
 
-            while let Some(event) = stream.message().await.map_err(IkataError::from)? {
+            while let Some(event) = stream.message().await.map_err(KatanaError::from)? {
                 println!(
                     "[{:>12}] {}",
                     event.timestamp_ns / 1_000_000_000,
@@ -1042,9 +1042,9 @@ pub async fn handle(cmd: MachineCmd, client: &mut IkataClient, fmt: OutputFormat
         MachineCmd::Mounts => {
             let resp = client
                 .machine
-                .mounts(ironkata_proto::machine::MountsRequest {})
+                .mounts(katana_proto::machine::MountsRequest {})
                 .await
-                .map_err(IkataError::from)?
+                .map_err(KatanaError::from)?
                 .into_inner();
 
             let mut table = output::styled_table(&[
@@ -1070,13 +1070,13 @@ pub async fn handle(cmd: MachineCmd, client: &mut IkataClient, fmt: OutputFormat
         MachineCmd::Df { paths } => {
             let mut stream = client
                 .machine
-                .disk_usage(ironkata_proto::machine::DiskUsageRequest { paths })
+                .disk_usage(katana_proto::machine::DiskUsageRequest { paths })
                 .await
-                .map_err(IkataError::from)?
+                .map_err(KatanaError::from)?
                 .into_inner();
 
             let mut table = output::styled_table(&["PATH", "TOTAL", "USED", "AVAIL", "USE%"]);
-            while let Some(entry) = stream.message().await.map_err(IkataError::from)? {
+            while let Some(entry) = stream.message().await.map_err(KatanaError::from)? {
                 table.add_row([
                     entry.path.as_str(),
                     &human_bytes(entry.total_bytes),
@@ -1091,9 +1091,9 @@ pub async fn handle(cmd: MachineCmd, client: &mut IkataClient, fmt: OutputFormat
         MachineCmd::NetStats => {
             let resp = client
                 .machine
-                .network_stats(ironkata_proto::machine::NetworkStatsRequest {})
+                .network_stats(katana_proto::machine::NetworkStatsRequest {})
                 .await
-                .map_err(IkataError::from)?
+                .map_err(KatanaError::from)?
                 .into_inner();
 
             let mut table = output::styled_table(&[
@@ -1122,9 +1122,9 @@ pub async fn handle(cmd: MachineCmd, client: &mut IkataClient, fmt: OutputFormat
         MachineCmd::ServiceList => {
             let resp = client
                 .machine
-                .service_list(ironkata_proto::machine::ServiceListRequest {})
+                .service_list(katana_proto::machine::ServiceListRequest {})
                 .await
-                .map_err(IkataError::from)?
+                .map_err(KatanaError::from)?
                 .into_inner();
 
             let mut table =
@@ -1148,9 +1148,9 @@ pub async fn handle(cmd: MachineCmd, client: &mut IkataClient, fmt: OutputFormat
         MachineCmd::ServiceStart { service } => {
             let resp = client
                 .machine
-                .service_start(ironkata_proto::machine::ServiceStartRequest { service })
+                .service_start(katana_proto::machine::ServiceStartRequest { service })
                 .await
-                .map_err(IkataError::from)?
+                .map_err(KatanaError::from)?
                 .into_inner();
             println!("{}", resp.message);
         }
@@ -1158,9 +1158,9 @@ pub async fn handle(cmd: MachineCmd, client: &mut IkataClient, fmt: OutputFormat
         MachineCmd::ServiceStop { service } => {
             let resp = client
                 .machine
-                .service_stop(ironkata_proto::machine::ServiceStopRequest { service })
+                .service_stop(katana_proto::machine::ServiceStopRequest { service })
                 .await
-                .map_err(IkataError::from)?
+                .map_err(KatanaError::from)?
                 .into_inner();
             println!("{}", resp.message);
         }
@@ -1168,9 +1168,9 @@ pub async fn handle(cmd: MachineCmd, client: &mut IkataClient, fmt: OutputFormat
         MachineCmd::ServiceRestart { service } => {
             let resp = client
                 .machine
-                .service_restart(ironkata_proto::machine::ServiceRestartRequest { service })
+                .service_restart(katana_proto::machine::ServiceRestartRequest { service })
                 .await
-                .map_err(IkataError::from)?
+                .map_err(KatanaError::from)?
                 .into_inner();
             println!("{}", resp.message);
         }
@@ -1178,9 +1178,9 @@ pub async fn handle(cmd: MachineCmd, client: &mut IkataClient, fmt: OutputFormat
         MachineCmd::Security => {
             let resp = client
                 .machine
-                .get_security_state(ironkata_proto::machine::SecurityStateRequest {})
+                .get_security_state(katana_proto::machine::SecurityStateRequest {})
                 .await
-                .map_err(IkataError::from)?
+                .map_err(KatanaError::from)?
                 .into_inner();
             match fmt {
                 OutputFormat::Json => println!(
@@ -1232,9 +1232,9 @@ pub async fn handle(cmd: MachineCmd, client: &mut IkataClient, fmt: OutputFormat
         MachineCmd::Diagnostics => {
             let resp = client
                 .machine
-                .get_diagnostics(ironkata_proto::machine::DiagnosticsRequest {})
+                .get_diagnostics(katana_proto::machine::DiagnosticsRequest {})
                 .await
-                .map_err(IkataError::from)?
+                .map_err(KatanaError::from)?
                 .into_inner();
             match fmt {
                 OutputFormat::Json => {
@@ -1272,9 +1272,9 @@ pub async fn handle(cmd: MachineCmd, client: &mut IkataClient, fmt: OutputFormat
         MachineCmd::BootStatus => {
             let resp = client
                 .machine
-                .get_boot_status(ironkata_proto::machine::BootStatusRequest {})
+                .get_boot_status(katana_proto::machine::BootStatusRequest {})
                 .await
-                .map_err(IkataError::from)?
+                .map_err(KatanaError::from)?
                 .into_inner();
             match fmt {
                 OutputFormat::Json => println!(
@@ -1306,9 +1306,9 @@ pub async fn handle(cmd: MachineCmd, client: &mut IkataClient, fmt: OutputFormat
         MachineCmd::Sbom => {
             let resp = client
                 .machine
-                .get_sbom(ironkata_proto::machine::SbomRequest {})
+                .get_sbom(katana_proto::machine::SbomRequest {})
                 .await
-                .map_err(IkataError::from)?
+                .map_err(KatanaError::from)?
                 .into_inner();
             match fmt {
                 OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&resp.items.iter().map(|i| serde_json::json!({
@@ -1321,7 +1321,7 @@ pub async fn handle(cmd: MachineCmd, client: &mut IkataClient, fmt: OutputFormat
                     }
                     println!("{table}");
                     if resp.items.is_empty() {
-                        println!("(no SBOM files found — place *.spdx.json in /usr/lib/ironkata/sbom/)");
+                        println!("(no SBOM files found — place *.spdx.json in /usr/lib/katana/sbom/)");
                     }
                 }
             }
@@ -1330,9 +1330,9 @@ pub async fn handle(cmd: MachineCmd, client: &mut IkataClient, fmt: OutputFormat
         MachineCmd::Members => {
             let resp = client
                 .machine
-                .get_cluster_members(ironkata_proto::machine::ClusterMembersRequest {})
+                .get_cluster_members(katana_proto::machine::ClusterMembersRequest {})
                 .await
-                .map_err(IkataError::from)?
+                .map_err(KatanaError::from)?
                 .into_inner();
             match fmt {
                 OutputFormat::Json => println!(
@@ -1365,11 +1365,11 @@ pub async fn handle(cmd: MachineCmd, client: &mut IkataClient, fmt: OutputFormat
         MachineCmd::AuditLog { lines } => {
             let mut stream = client
                 .machine
-                .get_audit_log(ironkata_proto::machine::AuditLogRequest { lines })
+                .get_audit_log(katana_proto::machine::AuditLogRequest { lines })
                 .await
-                .map_err(IkataError::from)?
+                .map_err(KatanaError::from)?
                 .into_inner();
-            while let Some(ev) = stream.message().await.map_err(IkataError::from)? {
+            while let Some(ev) = stream.message().await.map_err(KatanaError::from)? {
                 println!("{} [{}] {:?}", ev.timestamp_unix, ev.event_type, ev.fields);
             }
         }
@@ -1412,7 +1412,7 @@ async fn fetch_ca_cert(node: &str) -> Result<String> {
     let mut stream =
         tokio::net::TcpStream::connect(&addr)
             .await
-            .map_err(|e| IkataError::ConnectionFailed {
+            .map_err(|e| KatanaError::ConnectionFailed {
                 endpoint: addr.clone(),
                 reason: e.to_string(),
             })?;
@@ -1421,7 +1421,7 @@ async fn fetch_ca_cert(node: &str) -> Result<String> {
     stream
         .write_all(request.as_bytes())
         .await
-        .map_err(|e| IkataError::ConnectionFailed {
+        .map_err(|e| KatanaError::ConnectionFailed {
             endpoint: addr.clone(),
             reason: e.to_string(),
         })?;
@@ -1430,7 +1430,7 @@ async fn fetch_ca_cert(node: &str) -> Result<String> {
     stream
         .read_to_end(&mut buf)
         .await
-        .map_err(|e| IkataError::ConnectionFailed {
+        .map_err(|e| KatanaError::ConnectionFailed {
             endpoint: addr.clone(),
             reason: e.to_string(),
         })?;
@@ -1442,14 +1442,14 @@ async fn fetch_ca_cert(node: &str) -> Result<String> {
     } else if let Some(pos) = response.find("\n\n") {
         response[pos + 2..].to_string()
     } else {
-        return Err(IkataError::ConnectionFailed {
+        return Err(KatanaError::ConnectionFailed {
             endpoint: addr.clone(),
             reason: "malformed HTTP response".to_string(),
         });
     };
 
     if body.trim().is_empty() || !body.contains("BEGIN CERTIFICATE") {
-        return Err(IkataError::ConnectionFailed {
+        return Err(KatanaError::ConnectionFailed {
             endpoint: addr,
             reason: "node returned empty or invalid CA cert — is the node fully booted?"
                 .to_string(),
@@ -1485,8 +1485,8 @@ fn sha256_fingerprint(data: &[u8]) -> String {
         .join(":")
 }
 
-fn print_machine_event(event: &ironkata_proto::machine::MachineEvent) {
-    use ironkata_proto::machine::machine_event::Event;
+fn print_machine_event(event: &katana_proto::machine::MachineEvent) {
+    use katana_proto::machine::machine_event::Event;
 
     match &event.event {
         Some(Event::PhaseEvent(e)) => {

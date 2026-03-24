@@ -1,5 +1,5 @@
 #!/bin/sh
-# IronKata OS — Secure Boot signing
+# Katana OS — Secure Boot signing
 # Usage: ./sign.sh <output_dir> <build_dir>
 set -euo pipefail
 
@@ -7,7 +7,7 @@ OUTPUT_DIR="${1:?Usage: sign.sh <output_dir> <build_dir>}"
 BUILD_DIR="${2:?}"
 KEYS_DIR="${BUILD_DIR}/secureboot-keys"
 
-echo "==> Signing IronKata image..."
+echo "==> Signing Katana image..."
 
 # ── Step 1: Generate Secure Boot keys if not present ─────────────────────────
 
@@ -36,13 +36,13 @@ generate_key() {
 }
 
 echo "==> Generating Secure Boot keys..."
-generate_key "PK"  "IronKata Platform Key"
-generate_key "KEK" "IronKata Key Exchange Key"
-generate_key "db"  "IronKata Signature Database"
+generate_key "PK"  "Katana Platform Key"
+generate_key "KEK" "Katana Key Exchange Key"
+generate_key "db"  "Katana Signature Database"
 
 # ── Step 2: Sign EFI binary (kernel) ────────────────────────────────────────
 
-KERNEL_EFI="${BUILD_DIR}/mnt/esp/EFI/ironkata/vmlinuz"
+KERNEL_EFI="${BUILD_DIR}/mnt/esp/EFI/katana/vmlinuz"
 KERNEL_SIGNED="${OUTPUT_DIR}/vmlinuz.signed"
 
 if [ -f "${KERNEL_EFI}" ] && command -v sbsign >/dev/null 2>&1; then
@@ -53,13 +53,13 @@ if [ -f "${KERNEL_EFI}" ] && command -v sbsign >/dev/null 2>&1; then
         --output "${KERNEL_SIGNED}" \
         "${KERNEL_EFI}"
     echo "    Signed: ${KERNEL_SIGNED}"
-elif [ -f "${OUTPUT_DIR}/ironkata.img" ]; then
+elif [ -f "${OUTPUT_DIR}/katana.img" ]; then
     echo "WARN: sbsign not found or kernel not available, skipping EFI signing" >&2
 fi
 
 # ── Step 3: Sign the disk image with SHA256 + GPG ───────────────────────────
 
-IMAGE="${OUTPUT_DIR}/ironkata.img"
+IMAGE="${OUTPUT_DIR}/katana.img"
 
 if [ -f "${IMAGE}" ]; then
     # SHA256 checksum (already computed by image.sh, but regenerate for safety).

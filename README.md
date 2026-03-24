@@ -9,7 +9,7 @@ Iron-Kata-OS is a Talos Linux-inspired immutable operating system designed for r
 - **Multi-Tenancy**: Per-tenant network isolation (netns, VXLAN) and encrypted storage.
 - **Security**: TPM2-based attestation, dm-crypt encrypted storage, and mTLS for API communication. `workload create` is gated behind an attestation policy check — tenants must have at least one policy registered before launching workloads (bypassed in dev mode).
 - **Networking**: High-performance eBPF-based networking (XDP/TC) and L7 proxying.
-- **Init System**: Custom Rust-based PID 1 (`ironkata-init`) with a Ratatui TUI dashboard.
+- **Init System**: Custom Rust-based PID 1 (`katana-init`) with a Ratatui TUI dashboard.
 - **VM Auto-Restart**: `RuntimeManager` supervises workloads and automatically restarts crashed VMs via containerd re-create flow.
 - **Exec Streaming**: `workload exec` streams stdout from kata-agent over AF_VSOCK using a length-prefixed ttrpc framing.
 
@@ -17,15 +17,15 @@ Iron-Kata-OS is a Talos Linux-inspired immutable operating system designed for r
 
 The workspace is divided into several specialized crates:
 
-- **`ikata`**: CLI client for managing the OS.
-- **`ironkata-api`**: The core gRPC server implementing management services.
-- **`ironkata-init`**: The system's PID 1 process, managing mounts and service supervision.
-- **`ironkata-gateway`**: eBPF-based network gateway and L7 proxy.
-- **`ironkata-runtime`**: MicroVM runtime management. Orchestrates Dragonball microVMs via containerd + runtime-rs shim. Communicates with kata-agent over AF_VSOCK. Supports block device hot-plug, VM auto-restart on crash, and exec streaming.
-- **`ironkata-storage`**: Storage lifecycle management (LUKS2, snapshots, NAS).
-- **`ironkata-secrets`**: Attestation and secret management service.
-- **`ironkata-tenant`**: Multi-tenancy and network isolation logic.
-- **`ironkata-proto`**: Generated gRPC client and server stubs.
+- **`katana`**: CLI client for managing the OS.
+- **`katana-api`**: The core gRPC server implementing management services.
+- **`katana-init`**: The system's PID 1 process, managing mounts and service supervision.
+- **`katana-gateway`**: eBPF-based network gateway and L7 proxy.
+- **`katana-runtime`**: MicroVM runtime management. Orchestrates Dragonball microVMs via containerd + runtime-rs shim. Communicates with kata-agent over AF_VSOCK. Supports block device hot-plug, VM auto-restart on crash, and exec streaming.
+- **`katana-storage`**: Storage lifecycle management (LUKS2, snapshots, NAS).
+- **`katana-secrets`**: Attestation and secret management service.
+- **`katana-tenant`**: Multi-tenancy and network isolation logic.
+- **`katana-proto`**: Generated gRPC client and server stubs.
 
 ## Getting Started
 
@@ -59,13 +59,13 @@ make -C build all
 cargo test --workspace
 
 # Run tests for a specific crate
-cargo test -p ironkata-storage
+cargo test -p katana-storage
 ```
 
 ## Architecture
 
 ```
-ikata CLI ──gRPC/mTLS──► ironkata-api ──► manager crates ──► Linux kernel
+katana CLI ──gRPC/mTLS──► katana-api ──► manager crates ──► Linux kernel
                               │
                     ┌─────────┼─────────────┐
                     ▼         ▼             ▼

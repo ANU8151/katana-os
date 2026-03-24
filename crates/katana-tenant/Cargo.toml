@@ -1,0 +1,19 @@
+[package]
+name = "katana-tenant"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+katana-common = { workspace = true }
+katana-crypto = { workspace = true }
+nix = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+anyhow = { workspace = true }
+thiserror = { workspace = true }
+uuid = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+chrono = { workspace = true }
+ipnet = { workspace = true }
+rcgen = { workspace = true }

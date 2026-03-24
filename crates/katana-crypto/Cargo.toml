@@ -1,0 +1,14 @@
+[package]
+name = "katana-crypto"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+katana-common = { workspace = true }
+rustls = { workspace = true }
+rcgen = { workspace = true }
+zeroize = { workspace = true }
+tracing = { workspace = true }
+anyhow = { workspace = true }
+thiserror = { workspace = true }
+time = { workspace = true }

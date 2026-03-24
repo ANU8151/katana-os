@@ -1,5 +1,5 @@
 syntax = "proto3";
-package ironkata.attestation.v1;
+package katana.attestation.v1;
 
 service AttestationService {
   // Verify a TPM2 quote and issue a short-lived attestation token.

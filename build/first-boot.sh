@@ -1,14 +1,14 @@
 #!/bin/sh
-# IronKata OS — First boot provisioning
+# Katana OS — First boot provisioning
 # Runs once from initrd before pivot_root, then marks provisioning complete.
-# This script assumes /mnt/data is the mounted data partition (/var/lib/ironkata).
+# This script assumes /mnt/data is the mounted data partition (/var/lib/katana).
 set -euo pipefail
 
 PROVISIONED_FLAG="/mnt/data/.provisioned"
 PKI_DIR="/mnt/data/pki"
 DATA_DEV="${1:-/dev/sda3}"
 
-echo "[first-boot] IronKata first boot provisioning..."
+echo "[first-boot] Katana first boot provisioning..."
 
 # ── Guard: skip if already provisioned ───────────────────────────────────────
 
@@ -26,12 +26,12 @@ echo "    machine-id: ${MACHINE_ID}"
 
 # ── Step 2: Set hostname from kernel cmdline ─────────────────────────────────
 
-HOSTNAME="ironkata"
+HOSTNAME="katana"
 CMDLINE="$(cat /proc/cmdline)"
 for param in ${CMDLINE}; do
     case "${param}" in
-        ironkata.hostname=*)
-            HOSTNAME="${param#ironkata.hostname=}"
+        katana.hostname=*)
+            HOSTNAME="${param#katana.hostname=}"
             ;;
     esac
 done
@@ -44,10 +44,10 @@ echo "[first-boot] Hostname: ${HOSTNAME}"
 echo "[first-boot] Generating node PKI..."
 mkdir -p "${PKI_DIR}"
 
-# Check if ironkata-crypto binary is available for PKI generation.
+# Check if katana-crypto binary is available for PKI generation.
 # Otherwise, fall back to openssl.
-if command -v ironkata-crypto >/dev/null 2>&1; then
-    ironkata-crypto generate-pki --output "${PKI_DIR}" 2>/dev/null || true
+if command -v katana-crypto >/dev/null 2>&1; then
+    katana-crypto generate-pki --output "${PKI_DIR}" 2>/dev/null || true
 fi
 
 # Fallback: generate self-signed CA + server cert with openssl.
@@ -59,7 +59,7 @@ if [ ! -f "${PKI_DIR}/ca.crt" ]; then
         -out "${PKI_DIR}/ca.crt" \
         -days 3650 \
         -nodes \
-        -subj "/CN=IronKata Node CA/" \
+        -subj "/CN=Katana Node CA/" \
         2>/dev/null
 
     # Server key + CSR
@@ -83,13 +83,13 @@ if [ ! -f "${PKI_DIR}/ca.crt" ]; then
 
     rm -f "${PKI_DIR}/server.csr"
 
-    # Client cert for ikata CLI
+    # Client cert for katana CLI
     openssl req -new \
         -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
         -keyout "${PKI_DIR}/client.key" \
         -out "${PKI_DIR}/client.csr" \
         -nodes \
-        -subj "/CN=ikata-admin/" \
+        -subj "/CN=katana-admin/" \
         2>/dev/null
 
     openssl x509 -req \

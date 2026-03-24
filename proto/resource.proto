@@ -1,6 +1,6 @@
 syntax = "proto3";
 
-package ironkata.resource.v1;
+package katana.resource.v1;
 
 service ResourceService {
     rpc GetNodeResources (NodeResourcesRequest) returns (NodeResourcesResponse);

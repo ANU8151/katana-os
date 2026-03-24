@@ -1,7 +1,7 @@
 use clap::Subcommand;
 
-use crate::client::IkataClient;
-use crate::error::{IkataError, Result};
+use crate::client::KatanaClient;
+use crate::error::{KatanaError, Result};
 use crate::output::OutputFormat;
 
 #[derive(Subcommand)]
@@ -36,7 +36,7 @@ pub enum LogsCmd {
     },
 }
 
-pub async fn handle(cmd: LogsCmd, client: &mut IkataClient, _fmt: OutputFormat) -> Result<()> {
+pub async fn handle(cmd: LogsCmd, client: &mut KatanaClient, _fmt: OutputFormat) -> Result<()> {
     match cmd {
         LogsCmd::Node {
             follow,
@@ -53,13 +53,13 @@ pub async fn handle(cmd: LogsCmd, client: &mut IkataClient, _fmt: OutputFormat) 
 
             let mut stream = client
                 .machine
-                .logs(ironkata_proto::machine::LogsRequest {
+                .logs(katana_proto::machine::LogsRequest {
                     service: String::new(), // all services
                     follow,
                     tail,
                 })
                 .await
-                .map_err(IkataError::from)?
+                .map_err(KatanaError::from)?
                 .into_inner();
 
             let ctrl_c = tokio::signal::ctrl_c();
@@ -107,13 +107,13 @@ pub async fn handle(cmd: LogsCmd, client: &mut IkataClient, _fmt: OutputFormat) 
         LogsCmd::Tenant { name, follow, tail } => {
             let mut stream = client
                 .machine
-                .logs(ironkata_proto::machine::LogsRequest {
+                .logs(katana_proto::machine::LogsRequest {
                     service: format!("tenant:{name}"),
                     follow,
                     tail,
                 })
                 .await
-                .map_err(IkataError::from)?
+                .map_err(KatanaError::from)?
                 .into_inner();
 
             let ctrl_c = tokio::signal::ctrl_c();

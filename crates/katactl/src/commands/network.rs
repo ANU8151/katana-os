@@ -1,8 +1,8 @@
 use clap::Subcommand;
 use serde::Serialize;
 
-use crate::client::IkataClient;
-use crate::error::{IkataError, Result};
+use crate::client::KatanaClient;
+use crate::error::{KatanaError, Result};
 use crate::output::{self, OutputFormat, Printable};
 
 #[derive(Subcommand)]
@@ -119,14 +119,14 @@ impl Printable for WireguardStatus {
     }
 }
 
-pub async fn handle(cmd: NetworkCmd, client: &mut IkataClient, fmt: OutputFormat) -> Result<()> {
+pub async fn handle(cmd: NetworkCmd, client: &mut KatanaClient, fmt: OutputFormat) -> Result<()> {
     match cmd {
         NetworkCmd::List => {
             let resp = client
                 .network
-                .list_interfaces(ironkata_proto::network::ListInterfacesRequest {})
+                .list_interfaces(katana_proto::network::ListInterfacesRequest {})
                 .await
-                .map_err(IkataError::from)?
+                .map_err(KatanaError::from)?
                 .into_inner();
 
             let entries: Vec<InterfaceListEntry> = resp
@@ -154,12 +154,12 @@ pub async fn handle(cmd: NetworkCmd, client: &mut IkataClient, fmt: OutputFormat
         NetworkCmd::SetDns { servers } => {
             client
                 .network
-                .set_dns(ironkata_proto::network::SetDnsRequest {
+                .set_dns(katana_proto::network::SetDnsRequest {
                     nameservers: servers.clone(),
                     search_domains: Vec::new(),
                 })
                 .await
-                .map_err(IkataError::from)?;
+                .map_err(KatanaError::from)?;
 
             println!("DNS servers set to: {}", servers.join(", "));
         }
@@ -168,11 +168,11 @@ pub async fn handle(cmd: NetworkCmd, client: &mut IkataClient, fmt: OutputFormat
             WireguardCmd::Status => {
                 let resp = client
                     .network
-                    .get_wireguard_status(ironkata_proto::network::WireguardStatusRequest {
+                    .get_wireguard_status(katana_proto::network::WireguardStatusRequest {
                         interface: "wg0".to_string(),
                     })
                     .await
-                    .map_err(IkataError::from)?
+                    .map_err(KatanaError::from)?
                     .into_inner();
 
                 let peers: Vec<WgPeerInfo> = resp
@@ -204,7 +204,7 @@ pub async fn handle(cmd: NetworkCmd, client: &mut IkataClient, fmt: OutputFormat
             } => {
                 client
                     .network
-                    .add_wireguard_peer(ironkata_proto::network::AddWireguardPeerRequest {
+                    .add_wireguard_peer(katana_proto::network::AddWireguardPeerRequest {
                         interface: "wg0".to_string(),
                         public_key: pubkey.clone(),
                         endpoint: endpoint.unwrap_or_default(),
@@ -212,7 +212,7 @@ pub async fn handle(cmd: NetworkCmd, client: &mut IkataClient, fmt: OutputFormat
                         preshared_key: String::new(),
                     })
                     .await
-                    .map_err(IkataError::from)?;
+                    .map_err(KatanaError::from)?;
 
                 println!("WireGuard peer added: {pubkey}");
             }
@@ -220,12 +220,12 @@ pub async fn handle(cmd: NetworkCmd, client: &mut IkataClient, fmt: OutputFormat
             WireguardCmd::RemovePeer { pubkey } => {
                 client
                     .network
-                    .remove_wireguard_peer(ironkata_proto::network::RemoveWireguardPeerRequest {
+                    .remove_wireguard_peer(katana_proto::network::RemoveWireguardPeerRequest {
                         interface: "wg0".to_string(),
                         public_key: pubkey.clone(),
                     })
                     .await
-                    .map_err(IkataError::from)?;
+                    .map_err(KatanaError::from)?;
 
                 println!("WireGuard peer removed: {pubkey}");
             }
