@@ -12,7 +12,7 @@ impl MultiNodeClient {
     pub async fn connect_all(nodes: &[String]) -> Result<Self> {
         let mut clients = Vec::new();
         for node in nodes {
-            let client = IkataClient::from_endpoint(node).await?;
+            let client = IkataClient::from_endpoint(node, &crate::client::TlsOverride::none()).await?;
             clients.push(client);
         }
         Ok(Self {

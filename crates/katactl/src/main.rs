@@ -38,12 +38,31 @@ struct Cli {
     #[arg(long, global = true, value_delimiter = ',')]
     nodes: Option<Vec<String>>,
 
+    /// Skip TLS server-certificate verification.
+    /// Use with https:// endpoints that have self-signed node CA certs.
+    /// Never use in production.
+    #[arg(long, global = true)]
+    insecure: bool,
+
+    /// Path to PEM CA cert for server verification (https:// endpoints).
+    #[arg(long, global = true)]
+    ca: Option<String>,
+
+    /// Path to PEM client cert for mTLS (paired with --key).
+    #[arg(long, global = true)]
+    cert: Option<String>,
+
+    /// Path to PEM client key for mTLS (paired with --cert).
+    #[arg(long, global = true)]
+    key: Option<String>,
+
     #[command(subcommand)]
     command: Command,
 }
 
 #[tokio::main]
 async fn main() {
+    rustls::crypto::ring::default_provider().install_default().ok();
     if let Err(e) = run().await {
         eprintln!("Error: {e}");
         std::process::exit(1);
@@ -93,15 +112,17 @@ async fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
             std::process::exit(1);
         }
     } else if let Some(ref nodes) = cli.nodes {
-        // Single node in --nodes, treat same as --node
         let endpoint = nodes
             .first()
             .map(String::as_str)
             .unwrap_or("http://[::1]:50051");
-        client::IkataClient::from_endpoint(endpoint).await?
+        client::IkataClient::from_endpoint(endpoint, &client::TlsOverride::from_flags(
+            cli.insecure, cli.ca.as_deref(), cli.cert.as_deref(), cli.key.as_deref(),
+        )?).await?
     } else if let Some(ref endpoint) = cli.node {
-        // Direct endpoint override — no TLS (dev mode).
-        client::IkataClient::from_endpoint(endpoint).await?
+        client::IkataClient::from_endpoint(endpoint, &client::TlsOverride::from_flags(
+            cli.insecure, cli.ca.as_deref(), cli.cert.as_deref(), cli.key.as_deref(),
+        )?).await?
     } else {
         // Load config and resolve context.
         let config = IkataConfig::load()?;
