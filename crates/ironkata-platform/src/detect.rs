@@ -1,4 +1,7 @@
-use crate::{aws::AwsPlatform, azure::AzurePlatform, gcp::GcpPlatform, metal::BareMetalPlatform, qemu::QemuPlatform, Platform};
+use crate::{
+    aws::AwsPlatform, azure::AzurePlatform, gcp::GcpPlatform, metal::BareMetalPlatform,
+    qemu::QemuPlatform, Platform,
+};
 
 /// Detect the current platform by reading DMI identity files from sysfs.
 ///

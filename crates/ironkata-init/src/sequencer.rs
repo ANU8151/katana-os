@@ -22,14 +22,14 @@ impl Phase {
     /// Total ordering for phase comparison. Higher = later in boot.
     pub fn ordinal(&self) -> u8 {
         match self {
-            Phase::Initialize  => 0,
-            Phase::Install     => 1,
-            Phase::Bootstrap   => 2,
-            Phase::Upgrade     => 3,
-            Phase::Boot        => 4,
+            Phase::Initialize => 0,
+            Phase::Install => 1,
+            Phase::Bootstrap => 2,
+            Phase::Upgrade => 3,
+            Phase::Boot => 4,
             Phase::Maintenance => 4, // parallel to Boot
-            Phase::Running     => 5,
-            Phase::Shutdown    => 6,
+            Phase::Running => 5,
+            Phase::Shutdown => 6,
         }
     }
 
@@ -42,14 +42,14 @@ impl Phase {
 impl std::fmt::Display for Phase {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let s = match self {
-            Phase::Initialize  => "Initialize",
-            Phase::Install     => "Install",
-            Phase::Bootstrap   => "Bootstrap",
-            Phase::Upgrade     => "Upgrade",
-            Phase::Boot        => "Boot",
+            Phase::Initialize => "Initialize",
+            Phase::Install => "Install",
+            Phase::Bootstrap => "Bootstrap",
+            Phase::Upgrade => "Upgrade",
+            Phase::Boot => "Boot",
             Phase::Maintenance => "Maintenance",
-            Phase::Running     => "Running",
-            Phase::Shutdown    => "Shutdown",
+            Phase::Running => "Running",
+            Phase::Shutdown => "Shutdown",
         };
         write!(f, "{s}")
     }

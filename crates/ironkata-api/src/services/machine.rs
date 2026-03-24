@@ -45,7 +45,12 @@ pub struct MachineServiceImpl {
 }
 
 impl MachineServiceImpl {
-    pub fn new(event_bus: Arc<EventBus>, pki_dir: PathBuf, resource_store: Arc<ResourceStore>, fanout_pool: FanOutPool) -> Self {
+    pub fn new(
+        event_bus: Arc<EventBus>,
+        pki_dir: PathBuf,
+        resource_store: Arc<ResourceStore>,
+        fanout_pool: FanOutPool,
+    ) -> Self {
         let active = std::path::Path::new("/run/ironkata/maintenance").exists();
         if active {
             warn!("maintenance mode active (detected /run/ironkata/maintenance)");
@@ -208,7 +213,10 @@ impl MachineService for MachineServiceImpl {
             tokio::fs::write(staged_path, &params.config_yaml)
                 .await
                 .map_err(|e| Status::internal(format!("failed to write staged config: {e}")))?;
-            info!(path = staged_path, "apply_config staged: config queued for next boot");
+            info!(
+                path = staged_path,
+                "apply_config staged: config queued for next boot"
+            );
             self.event_bus
                 .publish_task("apply-config", "staged", "config staged for next boot");
             let diffs = ironkata_common::machine_config::diff(&current_config, &proposed_config);
@@ -239,7 +247,11 @@ impl MachineService for MachineServiceImpl {
         // (hostname, DNS, address, firewall) reconcile live without a reboot.
         if let Ok(spec_json) = serde_json::to_value(&proposed_config.machine) {
             self.resource_store
-                .put(ResourceKey::global("MachineConfig", "current"), "Ready", spec_json)
+                .put(
+                    ResourceKey::global("MachineConfig", "current"),
+                    "Ready",
+                    spec_json,
+                )
                 .await;
             info!("apply_config: MachineConfig pushed to resource store");
         }
@@ -406,8 +418,11 @@ impl MachineService for MachineServiceImpl {
                 return Ok(Response::new(Box::pin(stream) as Self::UpgradeStream));
             }
             info!(image = %params.image, "upgrade staged for next boot");
-            self.event_bus
-                .publish_task("upgrade", "staged", &format!("upgrade staged: {}", params.image));
+            self.event_bus.publish_task(
+                "upgrade",
+                "staged",
+                &format!("upgrade staged: {}", params.image),
+            );
             let stream = async_stream::stream! {
                 yield Ok(UpgradeEvent {
                     phase: "Staged".into(),
@@ -427,7 +442,11 @@ impl MachineService for MachineServiceImpl {
             if let Err(e) = crate::upgrade::perform_upgrade(&image, slot, tx.clone()).await {
                 let _ = tx.send((0, format!("Error: {e}"))).await;
             }
-            bus.publish_task("upgrade", "completed", &format!("upgrade finished: {image}"));
+            bus.publish_task(
+                "upgrade",
+                "completed",
+                &format!("upgrade finished: {image}"),
+            );
         });
 
         let stream = async_stream::stream! {
@@ -587,13 +606,14 @@ impl MachineService for MachineServiceImpl {
 
         tokio::spawn(async move {
             let tx2 = tx.clone();
-            let progress: crate::ca_rotation::ProgressFn = Box::new(move |phase, message, error| {
-                let _ = tx2.try_send(RotateCaEvent {
-                    phase: phase.to_string(),
-                    message: message.to_string(),
-                    error,
+            let progress: crate::ca_rotation::ProgressFn =
+                Box::new(move |phase, message, error| {
+                    let _ = tx2.try_send(RotateCaEvent {
+                        phase: phase.to_string(),
+                        message: message.to_string(),
+                        error,
+                    });
                 });
-            });
 
             if let Err(e) = crate::ca_rotation::rotate_ca(
                 params.new_ca_pem,
@@ -640,21 +660,35 @@ impl MachineService for MachineServiceImpl {
 
         let role = match params.role.as_str() {
             "os:admin" | "os:operator" | "os:reader" => params.role.clone(),
-            other => return Err(Status::invalid_argument(format!(
-                "invalid role '{other}': must be os:admin, os:operator, or os:reader"
-            ))),
+            other => {
+                return Err(Status::invalid_argument(format!(
+                    "invalid role '{other}': must be os:admin, os:operator, or os:reader"
+                )))
+            }
         };
 
-        let validity_days = if params.validity_days == 0 { 365 } else { params.validity_days };
+        let validity_days = if params.validity_days == 0 {
+            365
+        } else {
+            params.validity_days
+        };
 
         let ca_cert_path = self.pki_dir.join("ca.crt");
         let ca_key_path = self.pki_dir.join("ca.key");
 
-        let ca_cert_pem = tokio::fs::read_to_string(&ca_cert_path).await.map_err(|e| {
-            Status::unavailable(format!("CA cert not found at {}: {e}", ca_cert_path.display()))
-        })?;
+        let ca_cert_pem = tokio::fs::read_to_string(&ca_cert_path)
+            .await
+            .map_err(|e| {
+                Status::unavailable(format!(
+                    "CA cert not found at {}: {e}",
+                    ca_cert_path.display()
+                ))
+            })?;
         let ca_key_pem = tokio::fs::read_to_string(&ca_key_path).await.map_err(|e| {
-            Status::unavailable(format!("CA key not found at {}: {e}", ca_key_path.display()))
+            Status::unavailable(format!(
+                "CA key not found at {}: {e}",
+                ca_key_path.display()
+            ))
         })?;
 
         let (client_cert_pem, client_key_pem) =
@@ -698,10 +732,7 @@ impl MachineService for MachineServiceImpl {
 
     // ── Factory reset ─────────────────────────────────────────────────────────
 
-    async fn reset(
-        &self,
-        req: Request<ResetRequest>,
-    ) -> Result<Response<ResetResponse>, Status> {
+    async fn reset(&self, req: Request<ResetRequest>) -> Result<Response<ResetResponse>, Status> {
         require_role(caller_role(&req), Role::Admin)?;
         let reason = req.get_ref().reason.clone();
         let wipe_data = req.get_ref().wipe_data;
@@ -850,8 +881,7 @@ impl MachineService for MachineServiceImpl {
             if parts.len() < 4 {
                 continue;
             }
-            let (device, mount_point, fs_type, options) =
-                (parts[0], parts[1], parts[2], parts[3]);
+            let (device, mount_point, fs_type, options) = (parts[0], parts[1], parts[2], parts[3]);
 
             // Get disk usage via statvfs.
             let (total_bytes, used_bytes, avail_bytes) =
@@ -925,7 +955,9 @@ impl MachineService for MachineServiceImpl {
         // Skip the first two header lines.
         for line in content.lines().skip(2) {
             let line = line.trim();
-            let Some((name_raw, stats_raw)) = line.split_once(':') else { continue };
+            let Some((name_raw, stats_raw)) = line.split_once(':') else {
+                continue;
+            };
             let name = name_raw.trim().to_string();
             let nums: Vec<u64> = stats_raw
                 .split_whitespace()
@@ -963,13 +995,16 @@ impl MachineService for MachineServiceImpl {
         }
         let json = init_ctl_send("list", None).await?;
         let values: Vec<serde_json::Value> = serde_json::from_str(&json).unwrap_or_default();
-        let entries = values.into_iter().map(|v| ServiceEntry {
-            name: v["name"].as_str().unwrap_or("").to_string(),
-            state: v["state"].as_str().unwrap_or("unknown").to_string(),
-            pid: v["pid"].as_u64().unwrap_or(0) as u32,
-            restart_count: v["restart_count"].as_u64().unwrap_or(0) as u32,
-            health: v["health"].as_str().unwrap_or("unknown").to_string(),
-        }).collect();
+        let entries = values
+            .into_iter()
+            .map(|v| ServiceEntry {
+                name: v["name"].as_str().unwrap_or("").to_string(),
+                state: v["state"].as_str().unwrap_or("unknown").to_string(),
+                pid: v["pid"].as_u64().unwrap_or(0) as u32,
+                restart_count: v["restart_count"].as_u64().unwrap_or(0) as u32,
+                health: v["health"].as_str().unwrap_or("unknown").to_string(),
+            })
+            .collect();
         Ok(Response::new(ServiceListResponse { services: entries }))
     }
 
@@ -980,7 +1015,10 @@ impl MachineService for MachineServiceImpl {
         require_role(caller_role(&req), Role::Operator)?;
         let name = req.into_inner().service;
         let resp = init_ctl_send("start", Some(&name)).await?;
-        Ok(Response::new(ServiceStartResponse { ok: true, message: resp }))
+        Ok(Response::new(ServiceStartResponse {
+            ok: true,
+            message: resp,
+        }))
     }
 
     async fn service_stop(
@@ -990,7 +1028,10 @@ impl MachineService for MachineServiceImpl {
         require_role(caller_role(&req), Role::Operator)?;
         let name = req.into_inner().service;
         let resp = init_ctl_send("stop", Some(&name)).await?;
-        Ok(Response::new(ServiceStopResponse { ok: true, message: resp }))
+        Ok(Response::new(ServiceStopResponse {
+            ok: true,
+            message: resp,
+        }))
     }
 
     async fn service_restart(
@@ -1000,7 +1041,10 @@ impl MachineService for MachineServiceImpl {
         require_role(caller_role(&req), Role::Operator)?;
         let name = req.into_inner().service;
         let resp = init_ctl_send("restart", Some(&name)).await?;
-        Ok(Response::new(ServiceRestartResponse { ok: true, message: resp }))
+        Ok(Response::new(ServiceRestartResponse {
+            ok: true,
+            message: resp,
+        }))
     }
 
     // ── Security state ────────────────────────────────────────────────────────
@@ -1038,16 +1082,19 @@ impl MachineService for MachineServiceImpl {
                 .map_err(|e| Status::internal(format!("diagnostics task: {e}")))?
                 .checks
         } else {
-            snapshot.into_iter().map(|(name, state)| DiagnosticCheck {
-                name,
-                status: match state.status {
-                    crate::diagnostics::CheckStatus::Ok => 0,
-                    crate::diagnostics::CheckStatus::Warn => 1,
-                    crate::diagnostics::CheckStatus::Fail => 2,
-                },
-                message: state.message,
-                last_changed_unix: state.last_changed_unix,
-            }).collect()
+            snapshot
+                .into_iter()
+                .map(|(name, state)| DiagnosticCheck {
+                    name,
+                    status: match state.status {
+                        crate::diagnostics::CheckStatus::Ok => 0,
+                        crate::diagnostics::CheckStatus::Warn => 1,
+                        crate::diagnostics::CheckStatus::Fail => 2,
+                    },
+                    message: state.message,
+                    last_changed_unix: state.last_changed_unix,
+                })
+                .collect()
         };
         Ok(Response::new(DiagnosticsResponse { checks }))
     }
@@ -1067,10 +1114,7 @@ impl MachineService for MachineServiceImpl {
 
     // ── SBOM ──────────────────────────────────────────────────────────────────
 
-    async fn get_sbom(
-        &self,
-        req: Request<SbomRequest>,
-    ) -> Result<Response<SbomResponse>, Status> {
+    async fn get_sbom(&self, req: Request<SbomRequest>) -> Result<Response<SbomResponse>, Status> {
         require_role(caller_role(&req), Role::Reader)?;
         let items = tokio::task::spawn_blocking(scan_sbom_files)
             .await
@@ -1257,15 +1301,18 @@ async fn init_ctl_send(cmd: &str, service: Option<&str>) -> Result<String, Statu
         None => format!("{cmd}\n"),
     };
 
-    stream.write_all(req.as_bytes()).await
+    stream
+        .write_all(req.as_bytes())
+        .await
         .map_err(|e| Status::internal(format!("init ctl write: {e}")))?;
 
     let mut buf = Vec::new();
-    stream.read_to_end(&mut buf).await
+    stream
+        .read_to_end(&mut buf)
+        .await
         .map_err(|e| Status::internal(format!("init ctl read: {e}")))?;
 
-    String::from_utf8(buf)
-        .map_err(|_| Status::internal("init ctl: non-UTF8 response"))
+    String::from_utf8(buf).map_err(|_| Status::internal("init ctl: non-UTF8 response"))
 }
 
 /// Generate an Ed25519 client certificate signed by the node CA.
@@ -1303,9 +1350,7 @@ fn issue_client_cert(
     params.is_ca = IsCa::NoCa;
     params.not_before = now;
     params.not_after = not_after;
-    params.key_usages = vec![
-        KeyUsagePurpose::DigitalSignature,
-    ];
+    params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
     params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ClientAuth];
 
     let client_cert = params
@@ -1323,8 +1368,8 @@ fn read_security_state() -> SecurityStateResponse {
     let (secure_boot_enabled, secure_boot_state) = read_secure_boot();
 
     // TPM: check presence of /dev/tpm0 or /dev/tpmrm0.
-    let tpm_present = std::path::Path::new("/dev/tpm0").exists()
-        || std::path::Path::new("/dev/tpmrm0").exists();
+    let tpm_present =
+        std::path::Path::new("/dev/tpm0").exists() || std::path::Path::new("/dev/tpmrm0").exists();
 
     // FIPS: /proc/sys/crypto/fips_enabled contains "1" when enabled.
     let fips_enabled = std::fs::read_to_string("/proc/sys/crypto/fips_enabled")
@@ -1406,26 +1451,57 @@ fn check_cert_expiry(cert_path: &std::path::Path, now_unix: i64) -> DiagnosticCh
     let name = "cert-expiry".to_string();
     let pem = match std::fs::read_to_string(cert_path) {
         Ok(p) => p,
-        Err(_) => return diag(name, DiagnosticStatus::DiagWarn, "cert file not found", now_unix),
+        Err(_) => {
+            return diag(
+                name,
+                DiagnosticStatus::DiagWarn,
+                "cert file not found",
+                now_unix,
+            )
+        }
     };
     // Parse NotAfter from PEM using a simple approach: find the expiry via openssl-like parsing.
     // For simplicity, check mtime of cert file as proxy: if modified > 89 days ago, warn.
     let metadata = match std::fs::metadata(cert_path) {
         Ok(m) => m,
-        Err(_) => return diag(name, DiagnosticStatus::DiagWarn, "cannot stat cert", now_unix),
+        Err(_) => {
+            return diag(
+                name,
+                DiagnosticStatus::DiagWarn,
+                "cannot stat cert",
+                now_unix,
+            )
+        }
     };
-    let mtime = metadata.modified().ok()
+    let mtime = metadata
+        .modified()
+        .ok()
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0);
     let age_days = (now_unix - mtime) / 86400;
     let _ = pem; // cert content available for future full parsing
     if age_days > 89 {
-        diag(name, DiagnosticStatus::DiagFail, &format!("cert is {age_days} days old (may be expired)"), now_unix)
+        diag(
+            name,
+            DiagnosticStatus::DiagFail,
+            &format!("cert is {age_days} days old (may be expired)"),
+            now_unix,
+        )
     } else if age_days > 80 {
-        diag(name, DiagnosticStatus::DiagWarn, &format!("cert is {age_days} days old (approaching expiry)"), now_unix)
+        diag(
+            name,
+            DiagnosticStatus::DiagWarn,
+            &format!("cert is {age_days} days old (approaching expiry)"),
+            now_unix,
+        )
     } else {
-        diag(name, DiagnosticStatus::DiagOk, "cert within validity window", now_unix)
+        diag(
+            name,
+            DiagnosticStatus::DiagOk,
+            "cert within validity window",
+            now_unix,
+        )
     }
 }
 
@@ -1433,53 +1509,111 @@ fn check_gateway_loaded(now_unix: i64) -> DiagnosticCheck {
     let name = "ebpf-gateway".to_string();
     // Gateway writes /run/ironkata/gateway-loaded when eBPF programs are attached.
     if std::path::Path::new("/run/ironkata/gateway-loaded").exists() {
-        diag(name, DiagnosticStatus::DiagOk, "eBPF gateway loaded", now_unix)
+        diag(
+            name,
+            DiagnosticStatus::DiagOk,
+            "eBPF gateway loaded",
+            now_unix,
+        )
     } else {
-        diag(name, DiagnosticStatus::DiagWarn, "eBPF gateway not loaded", now_unix)
+        diag(
+            name,
+            DiagnosticStatus::DiagWarn,
+            "eBPF gateway not loaded",
+            now_unix,
+        )
     }
 }
 
 fn check_service_health(now_unix: i64) -> Vec<DiagnosticCheck> {
-    let content = std::fs::read_to_string("/run/ironkata/service-status.json")
-        .unwrap_or_default();
+    let content = std::fs::read_to_string("/run/ironkata/service-status.json").unwrap_or_default();
     let Ok(map): Result<std::collections::HashMap<String, serde_json::Value>, _> =
-        serde_json::from_str(&content) else { return vec![] };
+        serde_json::from_str(&content)
+    else {
+        return vec![];
+    };
     let critical = ["ironkata-api", "ironkata-gateway", "containerd"];
-    critical.iter().map(|svc| {
-        let state = map.get(*svc)
-            .and_then(|v| v.get("state"))
-            .and_then(|s| s.as_str())
-            .unwrap_or("unknown");
-        let status = if state == "running" { DiagnosticStatus::DiagOk }
-            else if state == "pending" { DiagnosticStatus::DiagWarn }
-            else { DiagnosticStatus::DiagFail };
-        diag(format!("service-{svc}"), status, &format!("state={state}"), now_unix)
-    }).collect()
+    critical
+        .iter()
+        .map(|svc| {
+            let state = map
+                .get(*svc)
+                .and_then(|v| v.get("state"))
+                .and_then(|s| s.as_str())
+                .unwrap_or("unknown");
+            let status = if state == "running" {
+                DiagnosticStatus::DiagOk
+            } else if state == "pending" {
+                DiagnosticStatus::DiagWarn
+            } else {
+                DiagnosticStatus::DiagFail
+            };
+            diag(
+                format!("service-{svc}"),
+                status,
+                &format!("state={state}"),
+                now_unix,
+            )
+        })
+        .collect()
 }
 
 fn check_disk_usage(path: &str, now_unix: i64) -> DiagnosticCheck {
-    let name = format!("disk-usage-{}", path.trim_start_matches('/').replace('/', "-"));
+    let name = format!(
+        "disk-usage-{}",
+        path.trim_start_matches('/').replace('/', "-")
+    );
     match nix::sys::statvfs::statvfs(path) {
         Ok(stat) => {
             let total = stat.blocks() * stat.block_size();
             let free = stat.blocks_free() * stat.block_size();
             if total == 0 {
-                return diag(name, DiagnosticStatus::DiagWarn, "cannot determine disk size", now_unix);
+                return diag(
+                    name,
+                    DiagnosticStatus::DiagWarn,
+                    "cannot determine disk size",
+                    now_unix,
+                );
             }
             let used_pct = ((total - free) * 100 / total) as u32;
             if used_pct >= 95 {
-                diag(name, DiagnosticStatus::DiagFail, &format!("disk {used_pct}% full"), now_unix)
+                diag(
+                    name,
+                    DiagnosticStatus::DiagFail,
+                    &format!("disk {used_pct}% full"),
+                    now_unix,
+                )
             } else if used_pct >= 85 {
-                diag(name, DiagnosticStatus::DiagWarn, &format!("disk {used_pct}% full"), now_unix)
+                diag(
+                    name,
+                    DiagnosticStatus::DiagWarn,
+                    &format!("disk {used_pct}% full"),
+                    now_unix,
+                )
             } else {
-                diag(name, DiagnosticStatus::DiagOk, &format!("disk {used_pct}% used"), now_unix)
+                diag(
+                    name,
+                    DiagnosticStatus::DiagOk,
+                    &format!("disk {used_pct}% used"),
+                    now_unix,
+                )
             }
         }
-        Err(_) => diag(name, DiagnosticStatus::DiagWarn, "statvfs failed (path not mounted?)", now_unix),
+        Err(_) => diag(
+            name,
+            DiagnosticStatus::DiagWarn,
+            "statvfs failed (path not mounted?)",
+            now_unix,
+        ),
     }
 }
 
-fn diag(name: impl Into<String>, status: DiagnosticStatus, msg: &str, now_unix: i64) -> DiagnosticCheck {
+fn diag(
+    name: impl Into<String>,
+    status: DiagnosticStatus,
+    msg: &str,
+    now_unix: i64,
+) -> DiagnosticCheck {
     DiagnosticCheck {
         name: name.into(),
         status: status as i32,
@@ -1495,8 +1629,9 @@ fn read_boot_status() -> BootStatusResponse {
     let confirmed = if efi_available {
         // Check IronKata EFI confirmation variable.
         std::path::Path::new(
-            "/sys/firmware/efi/efivars/IronKataBootConfirmed-7c436110-ab2a-4bbb-a880-fe41995c9f82"
-        ).exists()
+            "/sys/firmware/efi/efivars/IronKataBootConfirmed-7c436110-ab2a-4bbb-a880-fe41995c9f82",
+        )
+        .exists()
     } else {
         std::path::Path::new("/run/ironkata/boot-confirmed").exists()
     };
@@ -1507,36 +1642,65 @@ fn read_boot_status() -> BootStatusResponse {
     let slot = std::fs::read_to_string("/run/ironkata/active-slot")
         .map(|s| s.trim().to_uppercase())
         .unwrap_or_else(|_| "A".to_string());
-    BootStatusResponse { slot, confirmed, attempt_count, efi_available }
+    BootStatusResponse {
+        slot,
+        confirmed,
+        attempt_count,
+        efi_available,
+    }
 }
 
 // ── SBOM helpers ──────────────────────────────────────────────────────────────
 
 fn scan_sbom_files() -> Vec<SbomItem> {
-    let dirs = [
-        "/usr/lib/ironkata/sbom",
-        "/etc/ironkata/extensions.d",
-    ];
+    let dirs = ["/usr/lib/ironkata/sbom", "/etc/ironkata/extensions.d"];
     let mut items = Vec::new();
     for dir in &dirs {
-        let Ok(entries) = std::fs::read_dir(dir) else { continue };
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            continue;
+        };
         for entry in entries.flatten() {
             let path = entry.path();
             if path.extension().and_then(|e| e.to_str()) != Some("json") {
                 continue;
             }
-            let Ok(content) = std::fs::read_to_string(&path) else { continue };
-            let Ok(v): Result<serde_json::Value, _> = serde_json::from_str(&content) else { continue };
+            let Ok(content) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            let Ok(v): Result<serde_json::Value, _> = serde_json::from_str(&content) else {
+                continue;
+            };
             // Parse SPDX JSON minimally.
             if let Some(packages) = v.get("packages").and_then(|p| p.as_array()) {
                 for pkg in packages {
                     items.push(SbomItem {
-                        name: pkg.get("name").and_then(|s| s.as_str()).unwrap_or("").to_string(),
-                        version: pkg.get("versionInfo").and_then(|s| s.as_str()).unwrap_or("").to_string(),
-                        spdx_id: pkg.get("SPDXID").and_then(|s| s.as_str()).unwrap_or("").to_string(),
-                        license: pkg.get("licenseConcluded").and_then(|s| s.as_str()).unwrap_or("NOASSERTION").to_string(),
-                        supplier: pkg.get("supplier").and_then(|s| s.as_str()).unwrap_or("").to_string(),
-                        checksum: pkg.get("checksums")
+                        name: pkg
+                            .get("name")
+                            .and_then(|s| s.as_str())
+                            .unwrap_or("")
+                            .to_string(),
+                        version: pkg
+                            .get("versionInfo")
+                            .and_then(|s| s.as_str())
+                            .unwrap_or("")
+                            .to_string(),
+                        spdx_id: pkg
+                            .get("SPDXID")
+                            .and_then(|s| s.as_str())
+                            .unwrap_or("")
+                            .to_string(),
+                        license: pkg
+                            .get("licenseConcluded")
+                            .and_then(|s| s.as_str())
+                            .unwrap_or("NOASSERTION")
+                            .to_string(),
+                        supplier: pkg
+                            .get("supplier")
+                            .and_then(|s| s.as_str())
+                            .unwrap_or("")
+                            .to_string(),
+                        checksum: pkg
+                            .get("checksums")
                             .and_then(|c| c.as_array())
                             .and_then(|arr| arr.first())
                             .and_then(|c| c.get("checksumValue"))
@@ -1560,18 +1724,32 @@ fn read_cluster_members_from_disk() -> Vec<ClusterMember> {
     let Ok(arr): Result<Vec<serde_json::Value>, _> = serde_json::from_str(&content) else {
         return vec![];
     };
-    arr.into_iter().filter_map(|v| {
-        Some(ClusterMember {
-            node_id: v.get("node_id")?.as_str()?.to_string(),
-            grpc_endpoint: v.get("grpc_endpoint")?.as_str()?.to_string(),
-            vxlan_endpoint: v.get("vxlan_endpoint").and_then(|s| s.as_str()).unwrap_or("").to_string(),
-            labels: v.get("labels")
-                .and_then(|l| l.as_object())
-                .map(|m| m.iter().filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string()))).collect())
-                .unwrap_or_default(),
-            last_seen_unix: v.get("last_seen_unix").and_then(|n| n.as_i64()).unwrap_or(0),
+    arr.into_iter()
+        .filter_map(|v| {
+            Some(ClusterMember {
+                node_id: v.get("node_id")?.as_str()?.to_string(),
+                grpc_endpoint: v.get("grpc_endpoint")?.as_str()?.to_string(),
+                vxlan_endpoint: v
+                    .get("vxlan_endpoint")
+                    .and_then(|s| s.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                labels: v
+                    .get("labels")
+                    .and_then(|l| l.as_object())
+                    .map(|m| {
+                        m.iter()
+                            .filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string())))
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+                last_seen_unix: v
+                    .get("last_seen_unix")
+                    .and_then(|n| n.as_i64())
+                    .unwrap_or(0),
+            })
         })
-    }).collect()
+        .collect()
 }
 
 // ── Audit log helpers ─────────────────────────────────────────────────────────
@@ -1579,7 +1757,8 @@ fn read_cluster_members_from_disk() -> Vec<ClusterMember> {
 fn parse_audit_line(line: &str) -> Option<AuditEvent> {
     // Minimal audit log line parser.
     // Format: type=USER_AUTH msg=audit(1234567890.123:456): key=val ...
-    let event_type = line.split_whitespace()
+    let event_type = line
+        .split_whitespace()
         .find(|t| t.starts_with("type="))
         .and_then(|t| t.strip_prefix("type="))
         .unwrap_or("UNKNOWN")
@@ -1599,5 +1778,9 @@ fn parse_audit_line(line: &str) -> Option<AuditEvent> {
             }
         }
     }
-    Some(AuditEvent { timestamp_unix, event_type, fields })
+    Some(AuditEvent {
+        timestamp_unix,
+        event_type,
+        fields,
+    })
 }

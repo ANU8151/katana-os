@@ -56,10 +56,16 @@ fn cgroup_memory_bytes(path: &std::path::Path) -> u64 {
 /// Returns the score (higher = kill first). Falls back to memory_used_bytes on error.
 fn score_cgroup_cel(expr: &str, name: &str, mem: u64) -> u64 {
     use cel_interpreter::{Context, Program, Value};
-    let Ok(program) = Program::compile(expr) else { return mem; };
+    let Ok(program) = Program::compile(expr) else {
+        return mem;
+    };
     let mut ctx = Context::default();
     ctx.add_variable("memory_used_bytes", Value::UInt(mem)).ok();
-    ctx.add_variable("cgroup_name", Value::String(std::sync::Arc::new(name.to_string()))).ok();
+    ctx.add_variable(
+        "cgroup_name",
+        Value::String(std::sync::Arc::new(name.to_string())),
+    )
+    .ok();
     match program.execute(&ctx) {
         Ok(Value::UInt(v)) => v,
         Ok(Value::Int(v)) => v.max(0) as u64,
@@ -101,7 +107,11 @@ fn kill_worst_cgroup() {
             continue;
         }
         let mem = cgroup_memory_bytes(&path);
-        let name = path.file_name().unwrap_or_default().to_string_lossy().to_string();
+        let name = path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_string();
         let score = if let Some(ref expr) = cel_expr {
             score_cgroup_cel(expr, &name, mem)
         } else {

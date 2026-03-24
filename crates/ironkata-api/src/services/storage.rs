@@ -38,7 +38,14 @@ impl StorageService for StorageServiceImpl {
 
         let volume_id = self
             .manager
-            .create_volume(&r.tenant_id, &r.name, r.size_gib, vol_type, r.encrypted, r.lock_to_state)
+            .create_volume(
+                &r.tenant_id,
+                &r.name,
+                r.size_gib,
+                vol_type,
+                r.encrypted,
+                r.lock_to_state,
+            )
             .await
             .map_err(|e| Status::internal(e.to_string()))?;
 

@@ -161,7 +161,11 @@ async fn main() -> anyhow::Result<()> {
         {
             if let Ok(spec_json) = serde_json::to_value(&machine_spec) {
                 store
-                    .put(ironkata_controller::ResourceKey::global("MachineConfig", "current"), "Ready", spec_json)
+                    .put(
+                        ironkata_controller::ResourceKey::global("MachineConfig", "current"),
+                        "Ready",
+                        spec_json,
+                    )
                     .await;
             }
         }
@@ -249,7 +253,12 @@ async fn main() -> anyhow::Result<()> {
 
     // ── Events sink forwarder (wired after shutdown channel is created below) ─
     let fanout_pool = fanout::FanOutPool::new();
-    let machine_impl = services::machine::MachineServiceImpl::new(Arc::clone(&event_bus), data_root.join("pki"), Arc::clone(&resource_store), fanout_pool.clone());
+    let machine_impl = services::machine::MachineServiceImpl::new(
+        Arc::clone(&event_bus),
+        data_root.join("pki"),
+        Arc::clone(&resource_store),
+        fanout_pool.clone(),
+    );
     let network_impl = services::network::NetworkServiceImpl;
     let workload_impl = services::workload::WorkloadServiceImpl::new(
         Arc::clone(&runtime_manager),
@@ -294,7 +303,8 @@ async fn main() -> anyhow::Result<()> {
     {
         let mc = ironkata_common::machine_config::parse_machine_config(
             &std::fs::read_to_string("/etc/ironkata/config.yaml").unwrap_or_default(),
-        ).unwrap_or_default();
+        )
+        .unwrap_or_default();
         if let Some(sink_cfg) = mc.machine.events_sink {
             let (_, bus_rx) = event_bus.subscribe();
             events_sink::spawn(bus_rx, sink_cfg, shutdown_rx);
@@ -327,7 +337,12 @@ async fn main() -> anyhow::Result<()> {
 
         Server::builder()
             .add_service(MachineServiceServer::new(
-                services::machine::MachineServiceImpl::new(Arc::clone(&event_bus), data_root.join("pki"), Arc::clone(&resource_store), fanout_pool.clone()),
+                services::machine::MachineServiceImpl::new(
+                    Arc::clone(&event_bus),
+                    data_root.join("pki"),
+                    Arc::clone(&resource_store),
+                    fanout_pool.clone(),
+                ),
             ))
             .add_service(NetworkServiceServer::new(
                 services::network::NetworkServiceImpl,
@@ -437,7 +452,10 @@ async fn main() -> anyhow::Result<()> {
         let ca_path = data_root.join("pki/ca.crt");
         let mut ca_shutdown = shutdown_rx3.clone();
         tokio::spawn(async move {
-            serve_ca_bootstrap(ca_path, async move { let _ = ca_shutdown.changed().await; }).await;
+            serve_ca_bootstrap(ca_path, async move {
+                let _ = ca_shutdown.changed().await;
+            })
+            .await;
         });
     }
 

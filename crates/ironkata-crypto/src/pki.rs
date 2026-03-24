@@ -138,7 +138,12 @@ pub fn refresh_leaf_certs(
         &ca_key,
     )?;
 
-    Ok((server_cert_pem, server_key_pem, gateway_cert_pem, gateway_key_pem))
+    Ok((
+        server_cert_pem,
+        server_key_pem,
+        gateway_cert_pem,
+        gateway_key_pem,
+    ))
 }
 
 /// Per-tenant certificate authority for issuing mTLS certificates.

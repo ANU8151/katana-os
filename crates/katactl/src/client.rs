@@ -141,16 +141,21 @@ impl IkataClient {
 
         if endpoint.starts_with("https://") {
             let tls_cfg = tls.build_client_tls()?;
-            ep = ep.tls_config(tls_cfg).map_err(|e| IkataError::ConnectionFailed {
-                endpoint: endpoint.to_string(),
-                reason: format!("TLS config: {e}"),
-            })?;
+            ep = ep
+                .tls_config(tls_cfg)
+                .map_err(|e| IkataError::ConnectionFailed {
+                    endpoint: endpoint.to_string(),
+                    reason: format!("TLS config: {e}"),
+                })?;
         }
 
-        let channel = ep.connect().await.map_err(|e| IkataError::ConnectionFailed {
-            endpoint: endpoint.to_string(),
-            reason: format!("{e}"),
-        })?;
+        let channel = ep
+            .connect()
+            .await
+            .map_err(|e| IkataError::ConnectionFailed {
+                endpoint: endpoint.to_string(),
+                reason: format!("{e}"),
+            })?;
 
         Ok(Self {
             machine: MachineServiceClient::new(channel.clone()),
@@ -182,7 +187,12 @@ pub struct TlsOverride {
 
 impl TlsOverride {
     pub fn none() -> Self {
-        Self { insecure: false, ca_pem: None, client_cert_pem: None, client_key_pem: None }
+        Self {
+            insecure: false,
+            ca_pem: None,
+            client_cert_pem: None,
+            client_key_pem: None,
+        }
     }
 
     /// Build from CLI flags.
@@ -192,13 +202,30 @@ impl TlsOverride {
         cert: Option<&str>,
         key: Option<&str>,
     ) -> crate::error::Result<Self> {
-        let ca_pem = ca.map(std::fs::read_to_string).transpose()
-            .map_err(|e| IkataError::ConnectionFailed { endpoint: String::new(), reason: format!("--ca: {e}") })?;
-        let client_cert_pem = cert.map(std::fs::read_to_string).transpose()
-            .map_err(|e| IkataError::ConnectionFailed { endpoint: String::new(), reason: format!("--cert: {e}") })?;
-        let client_key_pem = key.map(std::fs::read_to_string).transpose()
-            .map_err(|e| IkataError::ConnectionFailed { endpoint: String::new(), reason: format!("--key: {e}") })?;
-        Ok(Self { insecure, ca_pem, client_cert_pem, client_key_pem })
+        let ca_pem = ca.map(std::fs::read_to_string).transpose().map_err(|e| {
+            IkataError::ConnectionFailed {
+                endpoint: String::new(),
+                reason: format!("--ca: {e}"),
+            }
+        })?;
+        let client_cert_pem = cert.map(std::fs::read_to_string).transpose().map_err(|e| {
+            IkataError::ConnectionFailed {
+                endpoint: String::new(),
+                reason: format!("--cert: {e}"),
+            }
+        })?;
+        let client_key_pem = key.map(std::fs::read_to_string).transpose().map_err(|e| {
+            IkataError::ConnectionFailed {
+                endpoint: String::new(),
+                reason: format!("--key: {e}"),
+            }
+        })?;
+        Ok(Self {
+            insecure,
+            ca_pem,
+            client_cert_pem,
+            client_key_pem,
+        })
     }
 
     /// Build a `ClientTlsConfig` from this override.

@@ -44,8 +44,8 @@ async fn main() -> anyhow::Result<()> {
         .await
         .context("failed to load PKI from disk")?;
 
-    let uds = tokio::net::UnixListener::bind(sock_path)
-        .context("failed to bind trustd Unix socket")?;
+    let uds =
+        tokio::net::UnixListener::bind(sock_path).context("failed to bind trustd Unix socket")?;
     let uds_stream = tokio_stream::wrappers::UnixListenerStream::new(uds);
 
     info!(sock = %sock_path.display(), "trustd listening");

@@ -76,7 +76,10 @@ const IRONKATA_EFI_GUID: &str = "7c436110-ab2a-4bbb-a880-fe41995c9f82";
 pub fn confirm_boot(slot: Slot) -> std::io::Result<()> {
     // Write active slot file for GetBootStatus RPC.
     let _ = std::fs::create_dir_all("/run/ironkata");
-    std::fs::write("/run/ironkata/active-slot", format!("{slot}").to_uppercase())?;
+    std::fs::write(
+        "/run/ironkata/active-slot",
+        format!("{slot}").to_uppercase(),
+    )?;
 
     let efi_vars = Path::new("/sys/firmware/efi/efivars");
     if efi_vars.exists() {

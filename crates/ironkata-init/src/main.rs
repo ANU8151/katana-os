@@ -2,8 +2,8 @@
 
 mod audit;
 mod control;
-mod dns_cache;
 mod dashboard;
+mod dns_cache;
 mod event_log;
 mod health;
 mod installer;
@@ -13,12 +13,12 @@ mod log_rotate;
 mod mounts;
 mod oom;
 mod pki;
-mod watchdog;
 mod reaper;
 mod sequencer;
 mod services;
 mod shutdown;
 mod tui;
+mod watchdog;
 
 use serde::Deserialize;
 use tracing::{error, info, warn};
@@ -88,7 +88,10 @@ async fn main() -> anyhow::Result<()> {
     // as a failure. After 3 failures we request a slot swap.
     let boot_failures = check_and_increment_boot_failures();
     if boot_failures >= 3 {
-        warn!(boot_failures, "boot failure limit reached — requesting slot swap");
+        warn!(
+            boot_failures,
+            "boot failure limit reached — requesting slot swap"
+        );
         let bl = ironkata_bootloader::detect();
         if let Err(e) = bl.set_next_slot(ironkata_bootloader::Slot::B).await {
             warn!(error = %e, "bootloader: failed to set next slot");
@@ -210,7 +213,9 @@ async fn main() -> anyhow::Result<()> {
     // ── 5b. Read kernel cmdline flags ─────────────────────────────────────────
     let cmdline = std::fs::read_to_string("/proc/cmdline").unwrap_or_default();
     let dev_mode = cmdline.split_whitespace().any(|t| t == "ironkata.dev=1");
-    let maintenance_mode = cmdline.split_whitespace().any(|t| t == "ironkata.maintenance=1");
+    let maintenance_mode = cmdline
+        .split_whitespace()
+        .any(|t| t == "ironkata.maintenance=1");
 
     seq.transition(sequencer::Phase::Bootstrap);
 
@@ -334,7 +339,10 @@ async fn main() -> anyhow::Result<()> {
     // 3. Reset the consecutive failure counter.
     {
         let bl = ironkata_bootloader::detect();
-        let current_slot = bl.get_active_slot().await.unwrap_or(ironkata_bootloader::Slot::A);
+        let current_slot = bl
+            .get_active_slot()
+            .await
+            .unwrap_or(ironkata_bootloader::Slot::A);
         if let Err(e) = ironkata_bootloader::confirm_boot(current_slot) {
             warn!(error = %e, "boot confirmation write failed");
         }

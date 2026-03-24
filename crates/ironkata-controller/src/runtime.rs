@@ -101,19 +101,28 @@ impl ControllerRuntime {
                         loop {
                             match store_rx.try_recv() {
                                 Ok(event) => {
-                                    match c.reconcile(ReconcileTrigger::StoreEvent(Box::new(event))).await {
+                                    match c
+                                        .reconcile(ReconcileTrigger::StoreEvent(Box::new(event)))
+                                        .await
+                                    {
                                         Ok(ReconcileResult::Ok) => {}
                                         Ok(ReconcileResult::Requeue(d)) => {
                                             tokio::time::sleep(d).await;
                                         }
                                         Ok(ReconcileResult::Terminal) => return,
-                                        Err(e) => warn!(controller = c.name(), error = %e, "store reconcile failed"),
+                                        Err(e) => {
+                                            warn!(controller = c.name(), error = %e, "store reconcile failed")
+                                        }
                                     }
                                 }
                                 Err(broadcast::error::TryRecvError::Empty) => break,
                                 Err(broadcast::error::TryRecvError::Closed) => break,
                                 Err(broadcast::error::TryRecvError::Lagged(n)) => {
-                                    warn!(controller = c.name(), skipped = n, "store event queue lagged");
+                                    warn!(
+                                        controller = c.name(),
+                                        skipped = n,
+                                        "store event queue lagged"
+                                    );
                                     break;
                                 }
                             }

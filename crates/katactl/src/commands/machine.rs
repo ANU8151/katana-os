@@ -185,19 +185,13 @@ pub enum MachineCmd {
     ServiceList,
 
     /// Start a stopped/failed service
-    ServiceStart {
-        service: String,
-    },
+    ServiceStart { service: String },
 
     /// Stop a running service (sends SIGTERM)
-    ServiceStop {
-        service: String,
-    },
+    ServiceStop { service: String },
 
     /// Restart a running service
-    ServiceRestart {
-        service: String,
-    },
+    ServiceRestart { service: String },
 
     /// Show node security state (SecureBoot, TPM, FIPS, PCR values)
     Security,
@@ -510,7 +504,11 @@ pub async fn handle(cmd: MachineCmd, client: &mut IkataClient, fmt: OutputFormat
             println!("Boot phase: {}", resp.phase);
         }
 
-        MachineCmd::Maintenance { enter, exit, reason } => {
+        MachineCmd::Maintenance {
+            enter,
+            exit,
+            reason,
+        } => {
             if enter {
                 let resp = client
                     .machine
@@ -536,7 +534,11 @@ pub async fn handle(cmd: MachineCmd, client: &mut IkataClient, fmt: OutputFormat
                     .into_inner();
                 println!(
                     "Maintenance mode {}: {}",
-                    if resp.active { "still active" } else { "disabled" },
+                    if resp.active {
+                        "still active"
+                    } else {
+                        "disabled"
+                    },
                     resp.message
                 );
             } else {
@@ -559,7 +561,10 @@ pub async fn handle(cmd: MachineCmd, client: &mut IkataClient, fmt: OutputFormat
             preserve,
             stage,
         } => {
-            println!("{} upgrade from: {image}", if stage { "Staging" } else { "Initiating" });
+            println!(
+                "{} upgrade from: {image}",
+                if stage { "Staging" } else { "Initiating" }
+            );
 
             let mut stream = client
                 .machine
@@ -627,7 +632,6 @@ pub async fn handle(cmd: MachineCmd, client: &mut IkataClient, fmt: OutputFormat
         }
 
         // ── Events ────────────────────────────────────────────────────────────
-
         MachineCmd::Events { follow } => {
             let mut stream = client
                 .machine
@@ -657,7 +661,6 @@ pub async fn handle(cmd: MachineCmd, client: &mut IkataClient, fmt: OutputFormat
         }
 
         // ── Bootstrap ─────────────────────────────────────────────────────────
-
         MachineCmd::Bootstrap { node, out } => {
             let out_path = out.unwrap_or_else(|| "node-ca.crt".to_string());
             let ca_pem = fetch_ca_cert(&node).await?;
@@ -685,8 +688,12 @@ pub async fn handle(cmd: MachineCmd, client: &mut IkataClient, fmt: OutputFormat
         }
 
         // ── IssueCert ─────────────────────────────────────────────────────────
-
-        MachineCmd::IssueCert { client_id, role, days, out_dir } => {
+        MachineCmd::IssueCert {
+            client_id,
+            role,
+            days,
+            out_dir,
+        } => {
             let resp = client
                 .machine
                 .issue_certificate(ironkata_proto::machine::IssueCertificateRequest {
@@ -702,7 +709,9 @@ pub async fn handle(cmd: MachineCmd, client: &mut IkataClient, fmt: OutputFormat
                 Some(ref d) => std::path::PathBuf::from(d),
                 None => {
                     let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
-                    std::path::PathBuf::from(home).join(".ikata").join(&client_id)
+                    std::path::PathBuf::from(home)
+                        .join(".ikata")
+                        .join(&client_id)
                 }
             };
             std::fs::create_dir_all(&out).map_err(|e| IkataError::InvalidFile {
@@ -711,16 +720,20 @@ pub async fn handle(cmd: MachineCmd, client: &mut IkataClient, fmt: OutputFormat
             })?;
 
             let cert_path = out.join("client.crt");
-            let key_path  = out.join("client.key");
-            let ca_path   = out.join("ca.crt");
+            let key_path = out.join("client.key");
+            let ca_path = out.join("ca.crt");
 
-            std::fs::write(&cert_path, &resp.client_cert_pem).map_err(|e| IkataError::InvalidFile {
-                path: cert_path.clone(),
-                reason: e.to_string(),
+            std::fs::write(&cert_path, &resp.client_cert_pem).map_err(|e| {
+                IkataError::InvalidFile {
+                    path: cert_path.clone(),
+                    reason: e.to_string(),
+                }
             })?;
-            std::fs::write(&key_path, &resp.client_key_pem).map_err(|e| IkataError::InvalidFile {
-                path: key_path.clone(),
-                reason: e.to_string(),
+            std::fs::write(&key_path, &resp.client_key_pem).map_err(|e| {
+                IkataError::InvalidFile {
+                    path: key_path.clone(),
+                    reason: e.to_string(),
+                }
             })?;
             std::fs::write(&ca_path, &resp.ca_cert_pem).map_err(|e| IkataError::InvalidFile {
                 path: ca_path.clone(),
@@ -734,7 +747,10 @@ pub async fn handle(cmd: MachineCmd, client: &mut IkataClient, fmt: OutputFormat
                 let _ = std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600));
             }
 
-            println!("Certificate issued for '{}' (role: {}, valid: {}d)", resp.client_id, resp.role, days);
+            println!(
+                "Certificate issued for '{}' (role: {}, valid: {}d)",
+                resp.client_id, resp.role, days
+            );
             println!("  cert: {}", cert_path.display());
             println!("  key:  {}", key_path.display());
             println!("  ca:   {}", ca_path.display());
@@ -747,7 +763,6 @@ pub async fn handle(cmd: MachineCmd, client: &mut IkataClient, fmt: OutputFormat
         }
 
         // ── RotateCA ──────────────────────────────────────────────────────────
-
         MachineCmd::RotateCa { ca_cert, ca_key } => {
             let new_ca_pem =
                 std::fs::read_to_string(&ca_cert).map_err(|e| IkataError::InvalidFile {
@@ -797,7 +812,6 @@ pub async fn handle(cmd: MachineCmd, client: &mut IkataClient, fmt: OutputFormat
         }
 
         // ── Platform ─────────────────────────────────────────────────────────
-
         MachineCmd::Platform => {
             let resp = client
                 .machine
@@ -823,7 +837,9 @@ pub async fn handle(cmd: MachineCmd, client: &mut IkataClient, fmt: OutputFormat
 
         MachineCmd::Reset { wipe_data, reason } => {
             if wipe_data {
-                eprintln!("WARNING: --wipe-data will destroy all data volumes. Press Ctrl-C to abort.");
+                eprintln!(
+                    "WARNING: --wipe-data will destroy all data volumes. Press Ctrl-C to abort."
+                );
                 tokio::time::sleep(std::time::Duration::from_secs(3)).await;
             }
             let resp = client
@@ -844,7 +860,11 @@ pub async fn handle(cmd: MachineCmd, client: &mut IkataClient, fmt: OutputFormat
                 .into_inner();
 
             while let Some(event) = stream.message().await.map_err(IkataError::from)? {
-                println!("[{:>12}] {}", event.timestamp_ns / 1_000_000_000, event.message);
+                println!(
+                    "[{:>12}] {}",
+                    event.timestamp_ns / 1_000_000_000,
+                    event.message
+                );
             }
         }
 
@@ -856,7 +876,9 @@ pub async fn handle(cmd: MachineCmd, client: &mut IkataClient, fmt: OutputFormat
                 .map_err(IkataError::from)?
                 .into_inner();
 
-            let mut table = output::styled_table(&["DEVICE", "MOUNT", "FSTYPE", "SIZE", "USED", "AVAIL", "OPTIONS"]);
+            let mut table = output::styled_table(&[
+                "DEVICE", "MOUNT", "FSTYPE", "SIZE", "USED", "AVAIL", "OPTIONS",
+            ]);
             for m in &resp.mounts {
                 let total = m.total_bytes;
                 let used = m.used_bytes;
@@ -904,7 +926,13 @@ pub async fn handle(cmd: MachineCmd, client: &mut IkataClient, fmt: OutputFormat
                 .into_inner();
 
             let mut table = output::styled_table(&[
-                "INTERFACE", "RX BYTES", "RX PKTS", "RX ERR", "TX BYTES", "TX PKTS", "TX ERR",
+                "INTERFACE",
+                "RX BYTES",
+                "RX PKTS",
+                "RX ERR",
+                "TX BYTES",
+                "TX PKTS",
+                "TX ERR",
             ]);
             for iface in &resp.interfaces {
                 table.add_row([
@@ -928,12 +956,17 @@ pub async fn handle(cmd: MachineCmd, client: &mut IkataClient, fmt: OutputFormat
                 .map_err(IkataError::from)?
                 .into_inner();
 
-            let mut table = output::styled_table(&["SERVICE", "STATE", "PID", "RESTARTS", "HEALTH"]);
+            let mut table =
+                output::styled_table(&["SERVICE", "STATE", "PID", "RESTARTS", "HEALTH"]);
             for svc in &resp.services {
                 table.add_row([
                     svc.name.as_str(),
                     svc.state.as_str(),
-                    &if svc.pid > 0 { svc.pid.to_string() } else { "-".into() },
+                    &if svc.pid > 0 {
+                        svc.pid.to_string()
+                    } else {
+                        "-".into()
+                    },
                     &svc.restart_count.to_string(),
                     svc.health.as_str(),
                 ]);
@@ -979,20 +1012,47 @@ pub async fn handle(cmd: MachineCmd, client: &mut IkataClient, fmt: OutputFormat
                 .map_err(IkataError::from)?
                 .into_inner();
             match fmt {
-                OutputFormat::Json => println!("{}", serde_json::json!({
-                    "secure_boot": resp.secure_boot_enabled,
-                    "secure_boot_state": resp.secure_boot_state,
-                    "tpm_present": resp.tpm_present,
-                    "fips_enabled": resp.fips_enabled,
-                    "kernel_modules_signed": resp.kernel_modules_signed,
-                })),
+                OutputFormat::Json => println!(
+                    "{}",
+                    serde_json::json!({
+                        "secure_boot": resp.secure_boot_enabled,
+                        "secure_boot_state": resp.secure_boot_state,
+                        "tpm_present": resp.tpm_present,
+                        "fips_enabled": resp.fips_enabled,
+                        "kernel_modules_signed": resp.kernel_modules_signed,
+                    })
+                ),
                 _ => {
                     let mut table = output::styled_table(&["PROPERTY", "VALUE"]);
-                    table.add_row(vec!["Secure Boot", if resp.secure_boot_enabled { "enabled" } else { "disabled" }]);
+                    table.add_row(vec![
+                        "Secure Boot",
+                        if resp.secure_boot_enabled {
+                            "enabled"
+                        } else {
+                            "disabled"
+                        },
+                    ]);
                     table.add_row(vec!["Secure Boot State", &resp.secure_boot_state]);
-                    table.add_row(vec!["TPM Present", if resp.tpm_present { "yes" } else { "no" }]);
-                    table.add_row(vec!["FIPS Mode", if resp.fips_enabled { "enabled" } else { "disabled" }]);
-                    table.add_row(vec!["Kernel Modules Signed", if resp.kernel_modules_signed { "enforced" } else { "not enforced" }]);
+                    table.add_row(vec![
+                        "TPM Present",
+                        if resp.tpm_present { "yes" } else { "no" },
+                    ]);
+                    table.add_row(vec![
+                        "FIPS Mode",
+                        if resp.fips_enabled {
+                            "enabled"
+                        } else {
+                            "disabled"
+                        },
+                    ]);
+                    table.add_row(vec![
+                        "Kernel Modules Signed",
+                        if resp.kernel_modules_signed {
+                            "enforced"
+                        } else {
+                            "not enforced"
+                        },
+                    ]);
                     println!("{table}");
                 }
             }
@@ -1007,17 +1067,30 @@ pub async fn handle(cmd: MachineCmd, client: &mut IkataClient, fmt: OutputFormat
                 .into_inner();
             match fmt {
                 OutputFormat::Json => {
-                    let checks: Vec<serde_json::Value> = resp.checks.iter().map(|c| serde_json::json!({
-                        "name": c.name,
-                        "status": match c.status { 0 => "OK", 1 => "WARN", _ => "FAIL" },
-                        "message": c.message,
-                    })).collect();
-                    println!("{}", serde_json::to_string_pretty(&checks).unwrap_or_default());
+                    let checks: Vec<serde_json::Value> = resp
+                        .checks
+                        .iter()
+                        .map(|c| {
+                            serde_json::json!({
+                                "name": c.name,
+                                "status": match c.status { 0 => "OK", 1 => "WARN", _ => "FAIL" },
+                                "message": c.message,
+                            })
+                        })
+                        .collect();
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&checks).unwrap_or_default()
+                    );
                 }
                 _ => {
                     let mut table = output::styled_table(&["CHECK", "STATUS", "MESSAGE"]);
                     for c in &resp.checks {
-                        let status = match c.status { 0 => "OK", 1 => "WARN", _ => "FAIL" };
+                        let status = match c.status {
+                            0 => "OK",
+                            1 => "WARN",
+                            _ => "FAIL",
+                        };
                         table.add_row(vec![&c.name, status, &c.message]);
                     }
                     println!("{table}");
@@ -1033,18 +1106,27 @@ pub async fn handle(cmd: MachineCmd, client: &mut IkataClient, fmt: OutputFormat
                 .map_err(IkataError::from)?
                 .into_inner();
             match fmt {
-                OutputFormat::Json => println!("{}", serde_json::json!({
-                    "slot": resp.slot,
-                    "confirmed": resp.confirmed,
-                    "attempt_count": resp.attempt_count,
-                    "efi_available": resp.efi_available,
-                })),
+                OutputFormat::Json => println!(
+                    "{}",
+                    serde_json::json!({
+                        "slot": resp.slot,
+                        "confirmed": resp.confirmed,
+                        "attempt_count": resp.attempt_count,
+                        "efi_available": resp.efi_available,
+                    })
+                ),
                 _ => {
                     let mut table = output::styled_table(&["PROPERTY", "VALUE"]);
                     table.add_row(vec!["Active Slot", &resp.slot]);
-                    table.add_row(vec!["Boot Confirmed", if resp.confirmed { "yes" } else { "no" }]);
+                    table.add_row(vec![
+                        "Boot Confirmed",
+                        if resp.confirmed { "yes" } else { "no" },
+                    ]);
                     table.add_row(vec!["Attempt Count", &resp.attempt_count.to_string()]);
-                    table.add_row(vec!["EFI Available", if resp.efi_available { "yes" } else { "no" }]);
+                    table.add_row(vec![
+                        "EFI Available",
+                        if resp.efi_available { "yes" } else { "no" },
+                    ]);
                     println!("{table}");
                 }
             }
@@ -1082,11 +1164,22 @@ pub async fn handle(cmd: MachineCmd, client: &mut IkataClient, fmt: OutputFormat
                 .map_err(IkataError::from)?
                 .into_inner();
             match fmt {
-                OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&resp.members.iter().map(|m| serde_json::json!({
-                    "node_id": m.node_id, "grpc_endpoint": m.grpc_endpoint,
-                })).collect::<Vec<_>>()).unwrap_or_default()),
+                OutputFormat::Json => println!(
+                    "{}",
+                    serde_json::to_string_pretty(
+                        &resp
+                            .members
+                            .iter()
+                            .map(|m| serde_json::json!({
+                                "node_id": m.node_id, "grpc_endpoint": m.grpc_endpoint,
+                            }))
+                            .collect::<Vec<_>>()
+                    )
+                    .unwrap_or_default()
+                ),
                 _ => {
-                    let mut table = output::styled_table(&["NODE ID", "GRPC ENDPOINT", "VXLAN ENDPOINT"]);
+                    let mut table =
+                        output::styled_table(&["NODE ID", "GRPC ENDPOINT", "VXLAN ENDPOINT"]);
                     for m in &resp.members {
                         table.add_row(vec![&m.node_id, &m.grpc_endpoint, &m.vxlan_endpoint]);
                     }
@@ -1142,19 +1235,31 @@ async fn fetch_ca_cert(node: &str) -> Result<String> {
         .unwrap_or(node);
 
     let addr = format!("{host}:9090");
-    let mut stream = tokio::net::TcpStream::connect(&addr).await.map_err(|e| {
-        IkataError::ConnectionFailed { endpoint: addr.clone(), reason: e.to_string() }
-    })?;
+    let mut stream =
+        tokio::net::TcpStream::connect(&addr)
+            .await
+            .map_err(|e| IkataError::ConnectionFailed {
+                endpoint: addr.clone(),
+                reason: e.to_string(),
+            })?;
 
     let request = format!("GET /ca.crt HTTP/1.0\r\nHost: {host}\r\nConnection: close\r\n\r\n");
-    stream.write_all(request.as_bytes()).await.map_err(|e| {
-        IkataError::ConnectionFailed { endpoint: addr.clone(), reason: e.to_string() }
-    })?;
+    stream
+        .write_all(request.as_bytes())
+        .await
+        .map_err(|e| IkataError::ConnectionFailed {
+            endpoint: addr.clone(),
+            reason: e.to_string(),
+        })?;
 
     let mut buf = Vec::new();
-    stream.read_to_end(&mut buf).await.map_err(|e| {
-        IkataError::ConnectionFailed { endpoint: addr.clone(), reason: e.to_string() }
-    })?;
+    stream
+        .read_to_end(&mut buf)
+        .await
+        .map_err(|e| IkataError::ConnectionFailed {
+            endpoint: addr.clone(),
+            reason: e.to_string(),
+        })?;
 
     // Strip HTTP headers (everything before the blank line).
     let response = String::from_utf8_lossy(&buf);
@@ -1172,7 +1277,8 @@ async fn fetch_ca_cert(node: &str) -> Result<String> {
     if body.trim().is_empty() || !body.contains("BEGIN CERTIFICATE") {
         return Err(IkataError::ConnectionFailed {
             endpoint: addr,
-            reason: "node returned empty or invalid CA cert — is the node fully booted?".to_string(),
+            reason: "node returned empty or invalid CA cert — is the node fully booted?"
+                .to_string(),
         });
     }
 

@@ -41,12 +41,21 @@ fn probe_disk(dev: &str) -> DiskInfo {
         let rotational = fs::read_to_string(format!("/sys/block/{name}/queue/rotational"))
             .map(|s| s.trim() == "1")
             .unwrap_or(true);
-        if rotational { "HDD" } else { "SSD" }
+        if rotational {
+            "HDD"
+        } else {
+            "SSD"
+        }
     } else {
         "block"
     };
 
-    DiskInfo { dev: dev.to_string(), size_gib, model, kind }
+    DiskInfo {
+        dev: dev.to_string(),
+        size_gib,
+        model,
+        kind,
+    }
 }
 
 /// Format `device` as ext4 with label IRONKATA_STATE. Returns true on success.
@@ -174,15 +183,25 @@ pub fn run() -> Option<String> {
 
     println!("\n\x1b[1;34m━━━ IronKata First-Boot Installer ━━━\x1b[0m");
     println!("No STATE disk found. Select a disk to use as persistent storage.\n");
-    println!("  {:<4} {:<16} {:>10}  {:<8}  Model", "#", "Device", "Size", "Type");
+    println!(
+        "  {:<4} {:<16} {:>10}  {:<8}  Model",
+        "#", "Device", "Size", "Type"
+    );
     println!("  {}", "─".repeat(60));
     for (i, d) in disks.iter().enumerate() {
         println!(
             "  [{:<2}] {:<16} {:>9.1} GiB  {:<8}  {}",
-            i + 1, d.dev, d.size_gib, d.kind, d.model
+            i + 1,
+            d.dev,
+            d.size_gib,
+            d.kind,
+            d.model
         );
     }
-    println!("  [{:<2}] Skip — boot with ephemeral storage (data lost on reboot)", 0);
+    println!(
+        "  [{:<2}] Skip — boot with ephemeral storage (data lost on reboot)",
+        0
+    );
     println!();
 
     let choice = loop {
@@ -209,7 +228,10 @@ pub fn run() -> Option<String> {
         return None;
     }
 
-    println!("\n  Formatting {} as ext4 (IRONKATA_STATE)...", selected.dev);
+    println!(
+        "\n  Formatting {} as ext4 (IRONKATA_STATE)...",
+        selected.dev
+    );
     if !format_state_disk(&selected.dev) {
         eprintln!("  ERROR: format failed. Continuing with ephemeral storage.");
         return None;

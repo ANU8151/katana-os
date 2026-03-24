@@ -125,9 +125,7 @@ pub async fn perform_upgrade(
         let _ = meta.write(&record);
     }
 
-    let _ = progress_tx
-        .send((90, "Updating bootloader".into()))
-        .await;
+    let _ = progress_tx.send((90, "Updating bootloader".into())).await;
 
     // Use the Bootloader trait — works for both GRUB and sd-boot.
     let bootloader = ironkata_bootloader::detect();

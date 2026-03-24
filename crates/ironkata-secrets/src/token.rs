@@ -74,10 +74,8 @@ impl TokenSigner {
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::PermissionsExt;
-                    let _ = std::fs::set_permissions(
-                        key_path,
-                        std::fs::Permissions::from_mode(0o600),
-                    );
+                    let _ =
+                        std::fs::set_permissions(key_path, std::fs::Permissions::from_mode(0o600));
                 }
                 info!("regenerated Ed25519 token signing key (replaced corrupted file)");
                 sk

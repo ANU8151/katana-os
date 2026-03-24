@@ -103,10 +103,7 @@ pub fn rotate_if_needed(name: &str) {
 
 /// Spawn a background task that copies lines from a child's stdout/stderr pipe
 /// to the rotating log file, checking rotation every 256 KB of output.
-pub fn spawn_pipe_forwarder(
-    name: String,
-    pipe: tokio::process::ChildStdout,
-) {
+pub fn spawn_pipe_forwarder(name: String, pipe: tokio::process::ChildStdout) {
     tokio::spawn(async move {
         use tokio::io::{AsyncBufReadExt, BufReader};
 
@@ -128,7 +125,11 @@ pub fn spawn_pipe_forwarder(
             bytes_since_rotation += line_bytes;
 
             // Append line.
-            if let Ok(file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+            if let Ok(file) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+            {
                 let mut writer = BufWriter::new(file);
                 let _ = writeln!(writer, "{line}");
             }
@@ -137,7 +138,9 @@ pub fn spawn_pipe_forwarder(
             if bytes_since_rotation >= 256 * 1024 {
                 bytes_since_rotation = 0;
                 let n = name.clone();
-                tokio::task::spawn_blocking(move || rotate_if_needed(&n)).await.ok();
+                tokio::task::spawn_blocking(move || rotate_if_needed(&n))
+                    .await
+                    .ok();
             }
         }
     });

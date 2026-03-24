@@ -412,10 +412,7 @@ pub fn validate(config: &MachineConfig) -> Result<Vec<String>, ConfigError> {
                     "invalid hostname label {label:?} (each label must be 1–63 chars)"
                 )));
             }
-            if !label
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '-')
-            {
+            if !label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
                 return Err(ConfigError::Validation(format!(
                     "invalid hostname label {label:?} (only [a-z0-9-] allowed)"
                 )));
@@ -457,9 +454,7 @@ pub fn validate(config: &MachineConfig) -> Result<Vec<String>, ConfigError> {
     // Nameservers
     for ns in &spec.network.nameservers {
         ns.parse::<std::net::IpAddr>().map_err(|_| {
-            ConfigError::Validation(format!(
-                "nameserver {ns:?} is not a valid IP address"
-            ))
+            ConfigError::Validation(format!("nameserver {ns:?} is not a valid IP address"))
         })?;
     }
 
@@ -517,23 +512,44 @@ pub fn diff(current: &MachineConfig, proposed: &MachineConfig) -> Vec<ConfigDiff
     diffs
 }
 
-fn diff_values(path: &str, a: &serde_json::Value, b: &serde_json::Value, out: &mut Vec<ConfigDiff>) {
+fn diff_values(
+    path: &str,
+    a: &serde_json::Value,
+    b: &serde_json::Value,
+    out: &mut Vec<ConfigDiff>,
+) {
     match (a, b) {
         (serde_json::Value::Object(ma), serde_json::Value::Object(mb)) => {
             let mut all_keys: std::collections::BTreeSet<&String> = ma.keys().collect();
             all_keys.extend(mb.keys());
             for key in all_keys {
-                let child_path = if path.is_empty() { key.clone() } else { format!("{path}.{key}") };
+                let child_path = if path.is_empty() {
+                    key.clone()
+                } else {
+                    format!("{path}.{key}")
+                };
                 match (ma.get(key), mb.get(key)) {
                     (Some(av), Some(bv)) => diff_values(&child_path, av, bv, out),
-                    (Some(av), None) => out.push(ConfigDiff { path: child_path, from: av.to_string(), to: "(removed)".into() }),
-                    (None, Some(bv)) => out.push(ConfigDiff { path: child_path, from: "(absent)".into(), to: bv.to_string() }),
+                    (Some(av), None) => out.push(ConfigDiff {
+                        path: child_path,
+                        from: av.to_string(),
+                        to: "(removed)".into(),
+                    }),
+                    (None, Some(bv)) => out.push(ConfigDiff {
+                        path: child_path,
+                        from: "(absent)".into(),
+                        to: bv.to_string(),
+                    }),
                     (None, None) => {}
                 }
             }
         }
         (av, bv) if av != bv => {
-            out.push(ConfigDiff { path: path.to_string(), from: av.to_string(), to: bv.to_string() });
+            out.push(ConfigDiff {
+                path: path.to_string(),
+                from: av.to_string(),
+                to: bv.to_string(),
+            });
         }
         _ => {}
     }

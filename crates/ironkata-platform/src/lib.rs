@@ -1,15 +1,15 @@
-mod detect;
-mod metal;
-mod qemu;
 mod aws;
 mod azure;
+mod detect;
 mod gcp;
+mod metal;
+mod qemu;
 
 pub mod controllers;
 pub mod firewall;
 
-pub use detect::detect;
 pub use controllers::{AddressController, DnsController, FirewallController, HostnameController};
+pub use detect::detect;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -57,9 +57,15 @@ pub trait Platform: Send + Sync {
         store: std::sync::Arc<ironkata_controller::ResourceStore>,
     ) -> Vec<Box<dyn ironkata_controller::Controller>> {
         vec![
-            Box::new(controllers::AddressController::new(std::sync::Arc::clone(&store))),
-            Box::new(controllers::DnsController::new(std::sync::Arc::clone(&store))),
-            Box::new(controllers::HostnameController::new(std::sync::Arc::clone(&store))),
+            Box::new(controllers::AddressController::new(std::sync::Arc::clone(
+                &store,
+            ))),
+            Box::new(controllers::DnsController::new(std::sync::Arc::clone(
+                &store,
+            ))),
+            Box::new(controllers::HostnameController::new(std::sync::Arc::clone(
+                &store,
+            ))),
             Box::new(controllers::FirewallController::new(store)),
         ]
     }

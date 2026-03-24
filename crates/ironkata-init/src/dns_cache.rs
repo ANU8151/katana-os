@@ -14,7 +14,6 @@ use std::time::{Duration, Instant};
 use tokio::net::UdpSocket;
 use tracing::{debug, info, warn};
 
-
 const MAX_CACHE_ENTRIES: usize = 1024;
 const DEFAULT_TTL: Duration = Duration::from_secs(300);
 
@@ -169,8 +168,7 @@ fn parse_qtype(packet: &[u8]) -> Option<u16> {
 /// Load upstream nameservers from MachineConfig.
 fn load_upstreams() -> Vec<SocketAddr> {
     let yaml = std::fs::read_to_string("/etc/ironkata/config.yaml").unwrap_or_default();
-    let config = ironkata_common::machine_config::parse_machine_config(&yaml)
-        .unwrap_or_default();
+    let config = ironkata_common::machine_config::parse_machine_config(&yaml).unwrap_or_default();
     let nameservers = config.machine.network.nameservers;
     if nameservers.is_empty() {
         // Fallback to Cloudflare DNS.

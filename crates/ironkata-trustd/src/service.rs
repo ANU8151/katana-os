@@ -9,11 +9,8 @@ use tonic::{Request, Response, Status};
 use tracing::{info, warn};
 
 use ironkata_proto::trustd::{
-    trustd_service_server::TrustdService,
-    CertReloadEvent, GetCaCertRequest, GetCaCertResponse,
-    IssueCertRequest, IssueCertResponse,
-    RotateCaPhaseEvent, RotateCaRequest,
-    WatchCertsRequest,
+    trustd_service_server::TrustdService, CertReloadEvent, GetCaCertRequest, GetCaCertResponse,
+    IssueCertRequest, IssueCertResponse, RotateCaPhaseEvent, RotateCaRequest, WatchCertsRequest,
 };
 
 pub struct TrustdServiceImpl {
@@ -70,17 +67,17 @@ impl TrustdService for TrustdServiceImpl {
         request: Request<IssueCertRequest>,
     ) -> Result<Response<IssueCertResponse>, Status> {
         let req = request.into_inner();
-        let validity_days = if req.validity_days == 0 { 365 } else { req.validity_days };
+        let validity_days = if req.validity_days == 0 {
+            365
+        } else {
+            req.validity_days
+        };
 
         let ca_cert_pem = self.ca_cert_pem.read().await.clone();
         let ca_key_pem = self.ca_key_pem.read().await.clone();
 
         // Parse IP SANs
-        let ip_sans: Vec<IpAddr> = req
-            .ip_sans
-            .iter()
-            .filter_map(|s| s.parse().ok())
-            .collect();
+        let ip_sans: Vec<IpAddr> = req.ip_sans.iter().filter_map(|s| s.parse().ok()).collect();
 
         let (cert_pem, key_pem) = ironkata_crypto::pki::issue_client_cert(
             &req.name,
@@ -132,9 +129,8 @@ impl TrustdService for TrustdServiceImpl {
         Ok(Response::new(Box::pin(stream)))
     }
 
-    type RotateCAStream = std::pin::Pin<
-        Box<dyn futures::Stream<Item = Result<RotateCaPhaseEvent, Status>> + Send>,
-    >;
+    type RotateCAStream =
+        std::pin::Pin<Box<dyn futures::Stream<Item = Result<RotateCaPhaseEvent, Status>> + Send>>;
 
     async fn rotate_ca(
         &self,

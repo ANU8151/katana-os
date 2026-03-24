@@ -41,9 +41,12 @@ impl AddressController {
         info!(iface, "starting udhcpc for DHCP");
         let _ = std::process::Command::new("udhcpc")
             .args([
-                "-i", iface,
-                "-s", "/etc/udhcpc/default.script",
-                "-p", &pidfile,
+                "-i",
+                iface,
+                "-s",
+                "/etc/udhcpc/default.script",
+                "-p",
+                &pidfile,
                 "-b", // background after obtaining lease
                 "-q", // quit after lease obtained (one-shot; script handles renew)
             ])

@@ -38,9 +38,9 @@ impl HealthCheckKind {
                 Ok(())
             }
             HealthCheckKind::Tcp { addr } => {
-                let sock_addr: SocketAddr = addr.parse().map_err(|e| {
-                    HealthError::BadAddr(addr.to_string(), format!("{e}"))
-                })?;
+                let sock_addr: SocketAddr = addr
+                    .parse()
+                    .map_err(|e| HealthError::BadAddr(addr.to_string(), format!("{e}")))?;
                 TcpStream::connect(sock_addr).await?;
                 Ok(())
             }

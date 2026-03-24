@@ -62,7 +62,9 @@ struct Cli {
 
 #[tokio::main]
 async fn main() {
-    rustls::crypto::ring::default_provider().install_default().ok();
+    rustls::crypto::ring::default_provider()
+        .install_default()
+        .ok();
     if let Err(e) = run().await {
         eprintln!("Error: {e}");
         std::process::exit(1);
@@ -116,13 +118,27 @@ async fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
             .first()
             .map(String::as_str)
             .unwrap_or("http://[::1]:50051");
-        client::IkataClient::from_endpoint(endpoint, &client::TlsOverride::from_flags(
-            cli.insecure, cli.ca.as_deref(), cli.cert.as_deref(), cli.key.as_deref(),
-        )?).await?
+        client::IkataClient::from_endpoint(
+            endpoint,
+            &client::TlsOverride::from_flags(
+                cli.insecure,
+                cli.ca.as_deref(),
+                cli.cert.as_deref(),
+                cli.key.as_deref(),
+            )?,
+        )
+        .await?
     } else if let Some(ref endpoint) = cli.node {
-        client::IkataClient::from_endpoint(endpoint, &client::TlsOverride::from_flags(
-            cli.insecure, cli.ca.as_deref(), cli.cert.as_deref(), cli.key.as_deref(),
-        )?).await?
+        client::IkataClient::from_endpoint(
+            endpoint,
+            &client::TlsOverride::from_flags(
+                cli.insecure,
+                cli.ca.as_deref(),
+                cli.cert.as_deref(),
+                cli.key.as_deref(),
+            )?,
+        )
+        .await?
     } else {
         // Load config and resolve context.
         let config = IkataConfig::load()?;

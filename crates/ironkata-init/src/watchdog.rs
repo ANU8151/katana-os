@@ -61,7 +61,11 @@ pub fn spawn(timeout_secs: u32) -> tokio::sync::oneshot::Sender<()> {
         }
 
         let feed_interval = Duration::from_secs((timeout_secs / 2).max(1) as u64);
-        info!(timeout_secs, feed_interval_secs = feed_interval.as_secs(), "watchdog: keepalive started");
+        info!(
+            timeout_secs,
+            feed_interval_secs = feed_interval.as_secs(),
+            "watchdog: keepalive started"
+        );
 
         let mut interval = tokio::time::interval(feed_interval);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);

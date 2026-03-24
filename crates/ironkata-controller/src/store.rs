@@ -16,8 +16,16 @@ pub struct ResourceKey {
 }
 
 impl ResourceKey {
-    pub fn new(kind: impl Into<String>, namespace: impl Into<String>, name: impl Into<String>) -> Self {
-        Self { kind: kind.into(), namespace: namespace.into(), name: name.into() }
+    pub fn new(
+        kind: impl Into<String>,
+        namespace: impl Into<String>,
+        name: impl Into<String>,
+    ) -> Self {
+        Self {
+            kind: kind.into(),
+            namespace: namespace.into(),
+            name: name.into(),
+        }
     }
     pub fn global(kind: impl Into<String>, name: impl Into<String>) -> Self {
         Self::new(kind, "", name)
@@ -37,7 +45,10 @@ pub struct ResourceEntry {
 #[derive(Debug, Clone)]
 pub enum ResourceEvent {
     Created(ResourceEntry),
-    Updated { old: ResourceEntry, new: ResourceEntry },
+    Updated {
+        old: ResourceEntry,
+        new: ResourceEntry,
+    },
     Deleted(ResourceEntry),
 }
 
@@ -64,7 +75,10 @@ struct StoreInner {
 
 impl StoreInner {
     fn new() -> Self {
-        Self { entries: HashMap::new(), kind_channels: HashMap::new() }
+        Self {
+            entries: HashMap::new(),
+            kind_channels: HashMap::new(),
+        }
     }
 
     fn channel_for(&mut self, kind: &str) -> broadcast::Sender<ResourceEvent> {
@@ -94,7 +108,9 @@ pub struct ResourceStore {
 
 impl ResourceStore {
     pub fn new() -> Self {
-        Self { inner: Arc::new(RwLock::new(StoreInner::new())) }
+        Self {
+            inner: Arc::new(RwLock::new(StoreInner::new())),
+        }
     }
 
     /// Insert or update a resource. Emits Created or Updated event.
@@ -111,7 +127,12 @@ impl ResourceStore {
             inner.entries.insert(key, new.clone());
             inner.emit(ResourceEvent::Updated { old, new });
         } else {
-            let entry = ResourceEntry { key: key.clone(), phase, generation: 1, spec_json: spec };
+            let entry = ResourceEntry {
+                key: key.clone(),
+                phase,
+                generation: 1,
+                spec_json: spec,
+            };
             inner.entries.insert(key, entry.clone());
             inner.emit(ResourceEvent::Created(entry));
         }
@@ -132,7 +153,11 @@ impl ResourceStore {
 
     /// List all resources of a given kind across all namespaces.
     pub async fn list(&self, kind: &str) -> Vec<ResourceEntry> {
-        self.inner.read().await.entries.values()
+        self.inner
+            .read()
+            .await
+            .entries
+            .values()
             .filter(|e| e.key.kind == kind)
             .cloned()
             .collect()
@@ -140,7 +165,11 @@ impl ResourceStore {
 
     /// List resources of a given kind within a namespace.
     pub async fn list_ns(&self, kind: &str, namespace: &str) -> Vec<ResourceEntry> {
-        self.inner.read().await.entries.values()
+        self.inner
+            .read()
+            .await
+            .entries
+            .values()
             .filter(|e| e.key.kind == kind && e.key.namespace == namespace)
             .cloned()
             .collect()

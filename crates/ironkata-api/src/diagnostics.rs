@@ -83,7 +83,11 @@ fn now_unix() -> i64 {
 /// Spawn the background diagnostics controller.
 pub fn spawn(pki_dir: PathBuf) {
     tokio::spawn(async move {
-        info!("diagnostics controller started (interval={}s, hysteresis={})", CHECK_INTERVAL.as_secs(), HYSTERESIS);
+        info!(
+            "diagnostics controller started (interval={}s, hysteresis={})",
+            CHECK_INTERVAL.as_secs(),
+            HYSTERESIS
+        );
         let mut states: HashMap<String, CheckState> = HashMap::new();
         let mut interval = tokio::time::interval(CHECK_INTERVAL);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -139,15 +143,25 @@ fn check_cert_expiry(pki_dir: &Path) -> (String, CheckStatus, String) {
     let Ok(meta) = std::fs::metadata(&cert_path) else {
         return (name, CheckStatus::Warn, "cert file not found".to_string());
     };
-    let mtime = meta.modified().ok()
+    let mtime = meta
+        .modified()
+        .ok()
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0);
     let age_days = (now_unix() - mtime) / 86400;
     if age_days > 89 {
-        (name, CheckStatus::Fail, format!("cert is {age_days} days old — may be expired"))
+        (
+            name,
+            CheckStatus::Fail,
+            format!("cert is {age_days} days old — may be expired"),
+        )
     } else if age_days > 80 {
-        (name, CheckStatus::Warn, format!("cert is {age_days} days old — renew soon"))
+        (
+            name,
+            CheckStatus::Warn,
+            format!("cert is {age_days} days old — renew soon"),
+        )
     } else {
         (name, CheckStatus::Ok, format!("cert age: {age_days} days"))
     }
@@ -158,13 +172,16 @@ fn check_gateway_loaded() -> (String, CheckStatus, String) {
     if std::path::Path::new("/run/ironkata/gateway-loaded").exists() {
         (name, CheckStatus::Ok, "eBPF gateway loaded".to_string())
     } else {
-        (name, CheckStatus::Warn, "eBPF gateway not loaded (flag absent)".to_string())
+        (
+            name,
+            CheckStatus::Warn,
+            "eBPF gateway not loaded (flag absent)".to_string(),
+        )
     }
 }
 
 fn check_services() -> Vec<(String, CheckStatus, String)> {
-    let content = std::fs::read_to_string("/run/ironkata/service-status.json")
-        .unwrap_or_default();
+    let content = std::fs::read_to_string("/run/ironkata/service-status.json").unwrap_or_default();
     let Ok(map): Result<HashMap<String, serde_json::Value>, _> = serde_json::from_str(&content)
     else {
         return vec![];
@@ -172,18 +189,19 @@ fn check_services() -> Vec<(String, CheckStatus, String)> {
     ["ironkata-api", "ironkata-gateway", "containerd"]
         .iter()
         .map(|svc| {
-            let state = map.get(*svc)
+            let state = map
+                .get(*svc)
                 .and_then(|v| v.get("state"))
                 .and_then(|s| s.as_str())
                 .unwrap_or("unknown");
-            let status = if state == "running" { CheckStatus::Ok }
-                else if state == "pending" { CheckStatus::Warn }
-                else { CheckStatus::Fail };
-            (
-                format!("service-{svc}"),
-                status,
-                format!("state={state}"),
-            )
+            let status = if state == "running" {
+                CheckStatus::Ok
+            } else if state == "pending" {
+                CheckStatus::Warn
+            } else {
+                CheckStatus::Fail
+            };
+            (format!("service-{svc}"), status, format!("state={state}"))
         })
         .collect()
 }
@@ -195,7 +213,11 @@ fn check_disk_usage(path: &str) -> (String, CheckStatus, String) {
             let total = stat.blocks() * stat.block_size();
             let free = stat.blocks_free() * stat.block_size();
             if total == 0 {
-                return (name, CheckStatus::Warn, "cannot determine disk size".to_string());
+                return (
+                    name,
+                    CheckStatus::Warn,
+                    "cannot determine disk size".to_string(),
+                );
             }
             let used_pct = ((total - free) * 100 / total) as u32;
             if used_pct >= 95 {
@@ -206,6 +228,10 @@ fn check_disk_usage(path: &str) -> (String, CheckStatus, String) {
                 (name, CheckStatus::Ok, format!("{path}: {used_pct}% used"))
             }
         }
-        Err(_) => (name, CheckStatus::Warn, format!("{path}: statvfs failed (not mounted?)")),
+        Err(_) => (
+            name,
+            CheckStatus::Warn,
+            format!("{path}: statvfs failed (not mounted?)"),
+        ),
     }
 }

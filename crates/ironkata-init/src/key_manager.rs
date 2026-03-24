@@ -25,7 +25,9 @@ const EFI_ATTR_BYTES: [u8; 4] = [7, 0, 0, 0];
 /// Return `false` if `ironkata.state.encrypt=0` is in the kernel cmdline (default: enabled).
 pub fn is_encryption_enabled() -> bool {
     let cmdline = std::fs::read_to_string("/proc/cmdline").unwrap_or_default();
-    !cmdline.split_whitespace().any(|t| t == "ironkata.state.encrypt=0")
+    !cmdline
+        .split_whitespace()
+        .any(|t| t == "ironkata.state.encrypt=0")
 }
 
 /// Parse `ironkata.state.key=<64 hex chars>` from the kernel cmdline.
@@ -38,7 +40,10 @@ pub fn read_cmdline_key() -> Option<Vec<u8>> {
         .split_whitespace()
         .find_map(|t| t.strip_prefix("ironkata.state.key=").map(str::to_string))?;
     if hex.len() != 64 {
-        warn!(len = hex.len(), "cmdline state key: expected 64 hex chars, ignoring");
+        warn!(
+            len = hex.len(),
+            "cmdline state key: expected 64 hex chars, ignoring"
+        );
         return None;
     }
     (0..32)
@@ -53,7 +58,10 @@ pub fn read_cmdline_key() -> Option<Vec<u8>> {
 pub fn read_efi_key() -> Option<Vec<u8>> {
     let data = std::fs::read(EFI_VAR_PATH).ok()?;
     if data.len() < 36 {
-        warn!(len = data.len(), "EFI state key variable too short (expected ≥36 bytes)");
+        warn!(
+            len = data.len(),
+            "EFI state key variable too short (expected ≥36 bytes)"
+        );
         return None;
     }
     // First 4 bytes = EFI attribute flags; next 32 = key.
@@ -102,7 +110,10 @@ pub fn write_key_to_tmpfs(key: &[u8]) {
     match std::fs::write(path, key) {
         Ok(()) => {
             let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
-            info!(path = KEY_TMPFS_PATH, "STATE encryption key written to tmpfs");
+            info!(
+                path = KEY_TMPFS_PATH,
+                "STATE encryption key written to tmpfs"
+            );
         }
         Err(e) => warn!(path = KEY_TMPFS_PATH, error = %e, "failed to write STATE key to tmpfs"),
     }
@@ -172,7 +183,9 @@ fn pseudo_random_fill(buf: &mut [u8]) {
         .unwrap_or(0xdeadbeef);
     seed ^= std::process::id() as u64;
     for (i, b) in buf.iter_mut().enumerate() {
-        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         *b = ((seed >> (i % 8 * 8)) ^ seed >> 32) as u8;
     }
 }

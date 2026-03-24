@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
-use crate::{Platform, PlatformError, PlatformInfo};
 use crate::qemu::{configure_dhcp, hostname};
+use crate::{Platform, PlatformError, PlatformInfo};
 
 pub struct GcpPlatform;
 
@@ -16,15 +16,12 @@ impl Platform for GcpPlatform {
     }
 
     async fn platform_info(&self) -> Result<PlatformInfo, PlatformError> {
-        let info = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            fetch_gcp_metadata(),
-        )
-        .await
-        .unwrap_or_else(|_| {
-            tracing::warn!("GCP metadata fetch timed out — running without instance metadata");
-            Ok(GcpMetadata::default())
-        })?;
+        let info = tokio::time::timeout(std::time::Duration::from_secs(5), fetch_gcp_metadata())
+            .await
+            .unwrap_or_else(|_| {
+                tracing::warn!("GCP metadata fetch timed out — running without instance metadata");
+                Ok(GcpMetadata::default())
+            })?;
 
         let mut labels = HashMap::new();
         if let Some(ref r) = info.zone {
@@ -49,13 +46,15 @@ impl Platform for GcpPlatform {
             .zone
             .as_deref()
             .map(|z| z.rsplit('/').next().unwrap_or(z).to_string());
-        let region = zone_short.as_deref().and_then(|z| {
-            z.rfind('-').map(|pos| z[..pos].to_string())
-        });
+        let region = zone_short
+            .as_deref()
+            .and_then(|z| z.rfind('-').map(|pos| z[..pos].to_string()));
 
         Ok(PlatformInfo {
             platform: "gcp".to_string(),
-            hostname: info.hostname.unwrap_or_else(|| hostname().unwrap_or_default()),
+            hostname: info
+                .hostname
+                .unwrap_or_else(|| hostname().unwrap_or_default()),
             instance_id: info.instance_id,
             region,
             zone: zone_short,
@@ -83,8 +82,12 @@ async fn fetch_gcp_metadata() -> Result<GcpMetadata, PlatformError> {
         let url = format!("http://metadata.google.internal/computeMetadata/v1/{path}");
         std::process::Command::new("/bin/busybox")
             .args([
-                "wget", "-q", "-O", "-",
-                "--header", "Metadata-Flavor: Google",
+                "wget",
+                "-q",
+                "-O",
+                "-",
+                "--header",
+                "Metadata-Flavor: Google",
                 &url,
             ])
             .output()

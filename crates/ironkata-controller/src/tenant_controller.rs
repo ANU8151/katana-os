@@ -48,16 +48,14 @@ impl Controller for TenantController {
                 let missing = tenants
                     .iter()
                     .filter(|t| {
-                        !std::path::Path::new(&format!("/var/run/netns/{}", t.netns_name))
-                            .exists()
+                        !std::path::Path::new(&format!("/var/run/netns/{}", t.netns_name)).exists()
                     })
                     .count();
 
                 if missing > 0 {
                     warn!(
                         controller = "tenant",
-                        missing,
-                        "netns missing for some tenants — reconciling"
+                        missing, "netns missing for some tenants — reconciling"
                     );
                     self.tenant.reconcile().await;
                 }

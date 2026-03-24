@@ -39,7 +39,9 @@ pub fn spawn(
         // Attempt to connect.
         match try_connect_and_push(&cfg, rx, shutdown).await {
             Ok(n) => info!(events = n, "events sink: connection closed normally"),
-            Err(e) => warn!(error = %e, backoff_secs = backoff.as_secs(), "events sink: connection failed"),
+            Err(e) => {
+                warn!(error = %e, backoff_secs = backoff.as_secs(), "events sink: connection failed")
+            }
         };
         let _ = backoff;
     });
@@ -60,7 +62,9 @@ async fn try_connect_and_push(
 
     info!(endpoint = %cfg.endpoint, "events sink: connected");
 
-    use ironkata_proto::events_sink::{event_sink_service_client::EventSinkServiceClient, EncodedEvent};
+    use ironkata_proto::events_sink::{
+        event_sink_service_client::EventSinkServiceClient, EncodedEvent,
+    };
     use prost::Message as _;
 
     let node_id = std::fs::read_to_string("/run/ironkata/active-slot")

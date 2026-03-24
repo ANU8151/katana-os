@@ -48,15 +48,21 @@ impl Controller for FirewallController {
 
         if !enabled {
             let _ = firewall::flush();
-            return Ok(ReconcileResult::Requeue(std::time::Duration::from_secs(300)));
+            return Ok(ReconcileResult::Requeue(std::time::Duration::from_secs(
+                300,
+            )));
         }
 
-        let spec = FirewallSpec { allowed_management_cidrs: &allowed_cidrs };
+        let spec = FirewallSpec {
+            allowed_management_cidrs: &allowed_cidrs,
+        };
         match firewall::apply_rules(&spec) {
             Ok(()) => info!(allowed_cidrs = ?allowed_cidrs, "host firewall rules applied"),
             Err(e) => warn!(error = %e, "failed to apply host firewall rules"),
         }
 
-        Ok(ReconcileResult::Requeue(std::time::Duration::from_secs(300)))
+        Ok(ReconcileResult::Requeue(std::time::Duration::from_secs(
+            300,
+        )))
     }
 }

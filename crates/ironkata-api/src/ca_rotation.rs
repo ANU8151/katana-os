@@ -147,7 +147,11 @@ pub async fn rotate_ca(
 
     // ── Phase 2: Re-issue leaf certs signed by new CA ─────────────────────────
     if state.phase == RotationPhase::Phase2ReissueLeaf {
-        progress("Phase2ReissueLeaf", "re-issuing server leaf cert with new CA", false);
+        progress(
+            "Phase2ReissueLeaf",
+            "re-issuing server leaf cert with new CA",
+            false,
+        );
         match reissue_server_cert(&state.new_ca_pem, &new_ca_key_pem) {
             Ok(()) => {
                 info!("CA rotation phase 2: leaf certs re-issued with new CA");
@@ -156,7 +160,11 @@ pub async fn rotate_ca(
             }
             Err(e) => {
                 warn!(error = %e, "CA rotation phase 2: leaf cert re-issue failed");
-                progress("Phase2ReissueLeaf", &format!("leaf re-issue failed: {e}"), true);
+                progress(
+                    "Phase2ReissueLeaf",
+                    &format!("leaf re-issue failed: {e}"),
+                    true,
+                );
                 return Err(format!("leaf re-issue failed: {e}"));
             }
         }
@@ -168,8 +176,8 @@ pub async fn rotate_ca(
     if state.phase == RotationPhase::Phase3SwapPrimary {
         progress("Phase3SwapPrimary", "swapping primary CA", false);
         // Read old CA before overwriting.
-        let old_ca_pem = std::fs::read_to_string("/var/lib/ironkata/pki/ca.crt")
-            .unwrap_or_default();
+        let old_ca_pem =
+            std::fs::read_to_string("/var/lib/ironkata/pki/ca.crt").unwrap_or_default();
         // Write new CA as primary.
         if let Err(e) = std::fs::write("/var/lib/ironkata/pki/ca.crt", &state.new_ca_pem) {
             let msg = format!("failed to write new CA: {e}");
@@ -213,8 +221,7 @@ pub async fn rotate_ca(
 fn reissue_server_cert(new_ca_pem: &str, _new_ca_key_pem: &str) -> Result<(), String> {
     // Write the new CA to a staging location; tls_watch will detect the change.
     let staging = "/var/lib/ironkata/pki/ca.crt.new";
-    std::fs::write(staging, new_ca_pem)
-        .map_err(|e| format!("write staging CA: {e}"))?;
+    std::fs::write(staging, new_ca_pem).map_err(|e| format!("write staging CA: {e}"))?;
     // TODO: call rcgen::Certificate::from_params() with the new CA to generate
     //       a new server.crt / server.key signed by it, then atomically swap.
     //       This is left as a stub pending ironkata-crypto crate expansion.
@@ -223,10 +230,7 @@ fn reissue_server_cert(new_ca_pem: &str, _new_ca_key_pem: &str) -> Result<(), St
 
 fn pem_to_der(pem: &str) -> Result<Vec<u8>, String> {
     // Extract the base64 body between BEGIN/END markers and decode manually.
-    let body: String = pem
-        .lines()
-        .filter(|l| !l.starts_with("-----"))
-        .collect();
+    let body: String = pem.lines().filter(|l| !l.starts_with("-----")).collect();
     let alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut table = [0u8; 256];
     for (i, c) in alphabet.bytes().enumerate() {

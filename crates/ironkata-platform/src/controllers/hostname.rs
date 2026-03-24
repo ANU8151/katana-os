@@ -42,7 +42,11 @@ impl Controller for HostnameController {
 
         let hostname = match spec.and_then(|s| s.hostname) {
             Some(h) if !h.is_empty() => h,
-            _ => return Ok(ReconcileResult::Requeue(std::time::Duration::from_secs(300))),
+            _ => {
+                return Ok(ReconcileResult::Requeue(std::time::Duration::from_secs(
+                    300,
+                )))
+            }
         };
 
         let current = std::fs::read_to_string("/proc/sys/kernel/hostname")
@@ -56,6 +60,8 @@ impl Controller for HostnameController {
             }
         }
 
-        Ok(ReconcileResult::Requeue(std::time::Duration::from_secs(300)))
+        Ok(ReconcileResult::Requeue(std::time::Duration::from_secs(
+            300,
+        )))
     }
 }

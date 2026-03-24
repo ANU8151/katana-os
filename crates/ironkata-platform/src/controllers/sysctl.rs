@@ -18,14 +18,16 @@ pub async fn apply(store: &ResourceStore, spec: &MachineSpec) {
     apply_sysctls(&spec.sysctls);
     load_modules(&spec.kernel_modules);
     // Publish state to resource store.
-    let _ = store.put(
-        ResourceKey::global("SysctlState", "applied"),
-        "Applied",
-        serde_json::json!({
-            "sysctls": spec.sysctls,
-            "modules": spec.kernel_modules,
-        }),
-    ).await;
+    let _ = store
+        .put(
+            ResourceKey::global("SysctlState", "applied"),
+            "Applied",
+            serde_json::json!({
+                "sysctls": spec.sysctls,
+                "modules": spec.kernel_modules,
+            }),
+        )
+        .await;
 }
 
 fn apply_sysctls(sysctls: &HashMap<String, String>) {
@@ -56,9 +58,7 @@ fn apply_sysctls(sysctls: &HashMap<String, String>) {
 
 fn load_modules(modules: &[String]) {
     for module in modules {
-        let status = std::process::Command::new("modprobe")
-            .arg(module)
-            .status();
+        let status = std::process::Command::new("modprobe").arg(module).status();
         match status {
             Ok(s) if s.success() => info!(module, "kernel module loaded"),
             Ok(s) => warn!(module, exit_code = ?s.code(), "modprobe failed"),

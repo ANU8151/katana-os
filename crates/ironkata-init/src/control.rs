@@ -57,9 +57,7 @@ fn handle_command(line: &str) -> String {
     let arg = parts.next().map(str::trim);
 
     match cmd {
-        "list" => {
-            std::fs::read_to_string(STATUS_FILE).unwrap_or_else(|_| "[]".into())
-        }
+        "list" => std::fs::read_to_string(STATUS_FILE).unwrap_or_else(|_| "[]".into()),
 
         "restart" | "stop" | "start" => {
             let name = match arg {

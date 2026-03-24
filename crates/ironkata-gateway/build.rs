@@ -63,7 +63,8 @@ fn main() {
         .status();
 
     if let Ok(s) = status {
-        if s.success() && prebuilt.exists() && prebuilt.metadata().map(|m| m.len()).unwrap_or(0) > 0 {
+        if s.success() && prebuilt.exists() && prebuilt.metadata().map(|m| m.len()).unwrap_or(0) > 0
+        {
             std::fs::copy(&prebuilt, &ebpf_out).expect("copy ebpf binary after build");
             return;
         }

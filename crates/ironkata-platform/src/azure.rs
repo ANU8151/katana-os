@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
-use crate::{Platform, PlatformError, PlatformInfo};
 use crate::qemu::{configure_dhcp, hostname};
+use crate::{Platform, PlatformError, PlatformInfo};
 
 pub struct AzurePlatform;
 
@@ -16,15 +16,12 @@ impl Platform for AzurePlatform {
     }
 
     async fn platform_info(&self) -> Result<PlatformInfo, PlatformError> {
-        let info = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            fetch_imds_info(),
-        )
-        .await
-        .unwrap_or_else(|_| {
-            tracing::warn!("Azure IMDS fetch timed out — running without instance metadata");
-            Ok(AzureImdsInfo::default())
-        })?;
+        let info = tokio::time::timeout(std::time::Duration::from_secs(5), fetch_imds_info())
+            .await
+            .unwrap_or_else(|_| {
+                tracing::warn!("Azure IMDS fetch timed out — running without instance metadata");
+                Ok(AzureImdsInfo::default())
+            })?;
 
         let mut labels = HashMap::new();
         labels.insert("ironkata.io/platform".to_string(), "azure".to_string());
@@ -40,7 +37,9 @@ impl Platform for AzurePlatform {
 
         Ok(PlatformInfo {
             platform: "azure".to_string(),
-            hostname: info.hostname.unwrap_or_else(|| hostname().unwrap_or_default()),
+            hostname: info
+                .hostname
+                .unwrap_or_else(|| hostname().unwrap_or_default()),
             instance_id: info.vm_id,
             region: info.location,
             zone: info.zone,
@@ -64,8 +63,12 @@ struct AzureImdsInfo {
 async fn fetch_imds_info() -> Result<AzureImdsInfo, PlatformError> {
     let out = std::process::Command::new("/bin/busybox")
         .args([
-            "wget", "-q", "-O", "-",
-            "--header", "Metadata: true",
+            "wget",
+            "-q",
+            "-O",
+            "-",
+            "--header",
+            "Metadata: true",
             "http://169.254.169.254/metadata/instance?api-version=2021-02-01&format=json",
         ])
         .output()

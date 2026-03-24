@@ -260,8 +260,7 @@ pub struct SnapshotList(pub Vec<SnapshotListEntry>);
 
 impl Printable for SnapshotList {
     fn print_table(&self) {
-        let mut table =
-            output::styled_table(&["SNAPSHOT ID", "VOLUME ID", "NAME", "CREATED AT"]);
+        let mut table = output::styled_table(&["SNAPSHOT ID", "VOLUME ID", "NAME", "CREATED AT"]);
         for s in &self.0 {
             table.add_row(vec![
                 comfy_table::Cell::new(&s.snapshot_id),
@@ -451,7 +450,11 @@ async fn handle_volume(cmd: VolumeCmd, client: &mut IkataClient, fmt: OutputForm
     Ok(())
 }
 
-async fn handle_snapshot(cmd: SnapshotCmd, client: &mut IkataClient, fmt: OutputFormat) -> Result<()> {
+async fn handle_snapshot(
+    cmd: SnapshotCmd,
+    client: &mut IkataClient,
+    fmt: OutputFormat,
+) -> Result<()> {
     match cmd {
         SnapshotCmd::Create {
             vol,

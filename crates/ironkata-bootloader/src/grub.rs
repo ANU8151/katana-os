@@ -13,7 +13,6 @@ impl GrubBootloader {
             env_file: env_file.into(),
         }
     }
-
 }
 
 #[async_trait::async_trait]
@@ -42,9 +41,7 @@ impl Bootloader for GrubBootloader {
                 return match val.trim() {
                     "a" => Ok(Slot::A),
                     "b" => Ok(Slot::B),
-                    other => Err(BootloaderError::Command(format!(
-                        "unknown slot: {other}"
-                    ))),
+                    other => Err(BootloaderError::Command(format!("unknown slot: {other}"))),
                 };
             }
         }

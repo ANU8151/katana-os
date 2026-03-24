@@ -99,9 +99,8 @@ fn configure_static_ip(iface: &str) -> bool {
 pub(crate) fn configure_dhcp() -> Result<(), PlatformError> {
     // Check for static IP configuration first.
     if cmdline_param("ironkata.network.ip=").is_some() {
-        let entries = std::fs::read_dir("/sys/class/net").map_err(|e| {
-            PlatformError::Network(format!("cannot read /sys/class/net: {e}"))
-        })?;
+        let entries = std::fs::read_dir("/sys/class/net")
+            .map_err(|e| PlatformError::Network(format!("cannot read /sys/class/net: {e}")))?;
         let mut ifaces: Vec<String> = entries
             .flatten()
             .map(|e| e.file_name().to_string_lossy().into_owned())
@@ -123,9 +122,8 @@ pub(crate) fn configure_dhcp() -> Result<(), PlatformError> {
         return Ok(());
     }
 
-    let entries = std::fs::read_dir("/sys/class/net").map_err(|e| {
-        PlatformError::Network(format!("cannot read /sys/class/net: {e}"))
-    })?;
+    let entries = std::fs::read_dir("/sys/class/net")
+        .map_err(|e| PlatformError::Network(format!("cannot read /sys/class/net: {e}")))?;
 
     let mut ifaces: Vec<String> = entries
         .flatten()

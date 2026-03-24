@@ -21,11 +21,9 @@ fn is_mounted(path: &str) -> bool {
     let Ok(contents) = std::fs::read_to_string("/proc/mounts") else {
         return false;
     };
-    contents.lines().any(|line| {
-        line.split_whitespace()
-            .nth(1)
-            .is_some_and(|mp| mp == path)
-    })
+    contents
+        .lines()
+        .any(|line| line.split_whitespace().nth(1).is_some_and(|mp| mp == path))
 }
 
 #[async_trait]
@@ -80,9 +78,7 @@ impl Controller for VolumeController {
                             let exists = vol
                                 .dm_name
                                 .as_ref()
-                                .map(|n| {
-                                    std::path::Path::new(&format!("/dev/mapper/{n}")).exists()
-                                })
+                                .map(|n| std::path::Path::new(&format!("/dev/mapper/{n}")).exists())
                                 .unwrap_or(false);
 
                             if !exists {

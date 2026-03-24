@@ -196,9 +196,7 @@ const STATE_SUBDIRS: &[&str] = &[
 
 /// Directories on the read-only squashfs rootfs that need writable backing
 /// from the STATE partition. Each tuple is (state_subdir, target_mountpoint).
-const WRITABLE_BIND_MOUNTS: &[(&str, &str)] = &[
-    ("containerd", "/var/lib/containerd"),
-];
+const WRITABLE_BIND_MOUNTS: &[(&str, &str)] = &[("containerd", "/var/lib/containerd")];
 
 /// Enumerate all storage block devices from `/sys/block/`.
 ///
@@ -342,12 +340,11 @@ fn find_gpt_partition_named(disk_dev: &str, target_name: &str) -> Option<String>
         // Construct partition device path.
         // NVMe and MMC use a "p" separator: nvme0n1 → nvme0n1p1.
         let disk_base = disk_dev.trim_start_matches("/dev/");
-        let part_dev =
-            if disk_base.contains("nvme") || disk_base.contains("mmcblk") {
-                format!("/dev/{}p{part_number}", disk_base)
-            } else {
-                format!("/dev/{}{part_number}", disk_base)
-            };
+        let part_dev = if disk_base.contains("nvme") || disk_base.contains("mmcblk") {
+            format!("/dev/{}p{part_number}", disk_base)
+        } else {
+            format!("/dev/{}{part_number}", disk_base)
+        };
 
         info!(
             target: "mounts",
@@ -424,10 +421,7 @@ fn detect_state_device() -> Option<String> {
         }
 
         // Track the first existing virtio whole disk for the blank-disk fallback.
-        if virtio_fallback.is_none()
-            && dev.starts_with("/dev/vd")
-            && is_whole_disk
-        {
+        if virtio_fallback.is_none() && dev.starts_with("/dev/vd") && is_whole_disk {
             virtio_fallback = Some(dev.clone());
         }
     }
@@ -490,9 +484,11 @@ pub fn format_luks2_state(device: &str, key_file: &str) -> bool {
     let fmt = std::process::Command::new("cryptsetup")
         .args([
             "luksFormat",
-            "--type", "luks2",
+            "--type",
+            "luks2",
             "--batch-mode",
-            "--key-file", key_file,
+            "--key-file",
+            key_file,
             device,
         ])
         .output();
@@ -521,12 +517,7 @@ pub fn format_luks2_state(device: &str, key_file: &str) -> bool {
 
     // luksOpen → /dev/mapper/ironkata-state
     let open = std::process::Command::new("cryptsetup")
-        .args([
-            "luksOpen",
-            "--key-file", key_file,
-            device,
-            "ironkata-state",
-        ])
+        .args(["luksOpen", "--key-file", key_file, device, "ironkata-state"])
         .status();
     match open {
         Ok(s) if s.success() => info!(target: "mounts", "LUKS2 device opened as ironkata-state"),
@@ -571,12 +562,7 @@ pub fn open_luks_state(device: &str, key_file: &str) -> Option<String> {
     }
 
     let status = std::process::Command::new("cryptsetup")
-        .args([
-            "luksOpen",
-            "--key-file", key_file,
-            device,
-            "ironkata-state",
-        ])
+        .args(["luksOpen", "--key-file", key_file, device, "ironkata-state"])
         .status();
 
     match status {
@@ -774,8 +760,12 @@ pub fn mount_state() -> bool {
             MsFlags::MS_BIND,
             None::<&str>,
         ) {
-            Ok(()) => info!(target: "mounts", source = %source, mount = target, "bind-mounted writable dir"),
-            Err(e) => warn!(target: "mounts", source = %source, mount = target, error = %e, "bind-mount failed"),
+            Ok(()) => {
+                info!(target: "mounts", source = %source, mount = target, "bind-mounted writable dir")
+            }
+            Err(e) => {
+                warn!(target: "mounts", source = %source, mount = target, error = %e, "bind-mount failed")
+            }
         }
     }
 

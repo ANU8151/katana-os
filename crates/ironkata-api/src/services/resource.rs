@@ -4,8 +4,8 @@ use std::sync::Arc;
 use futures::Stream;
 use tonic::{Request, Response, Status};
 
-use ironkata_controller::{ResourceEntry, ResourceStore};
 use ironkata_controller::DependencyEdge;
+use ironkata_controller::{ResourceEntry, ResourceStore};
 use ironkata_proto::resource::resource_service_server::ResourceService;
 use ironkata_proto::resource::*;
 use ironkata_runtime::RuntimeManager;
@@ -285,8 +285,7 @@ impl ResourceService for ResourceServiceImpl {
         Ok(Response::new(InspectDepsResponse { edges }))
     }
 
-    type WatchResourcesStream =
-        Pin<Box<dyn Stream<Item = Result<ResourceEvent, Status>> + Send>>;
+    type WatchResourcesStream = Pin<Box<dyn Stream<Item = Result<ResourceEvent, Status>> + Send>>;
 
     async fn watch_resources(
         &self,

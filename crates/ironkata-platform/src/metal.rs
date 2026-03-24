@@ -1,5 +1,5 @@
-use crate::{Platform, PlatformError, PlatformInfo};
 use crate::qemu::{configure_dhcp, hostname};
+use crate::{Platform, PlatformError, PlatformInfo};
 
 pub struct BareMetalPlatform;
 

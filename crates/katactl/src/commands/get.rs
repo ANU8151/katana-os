@@ -47,8 +47,7 @@ pub struct ResourceList(pub Vec<ResourceEntry>);
 
 impl Printable for ResourceList {
     fn print_table(&self) {
-        let mut table =
-            output::styled_table(&["TYPE", "ID", "NAME", "PHASE", "NS", "GEN"]);
+        let mut table = output::styled_table(&["TYPE", "ID", "NAME", "PHASE", "NS", "GEN"]);
         for r in &self.0 {
             table.add_row(vec![
                 comfy_table::Cell::new(&r.r#type),

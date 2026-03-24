@@ -58,9 +58,7 @@ fn audit_loop() {
     let mut rate_window_start = std::time::Instant::now();
 
     loop {
-        let n = unsafe {
-            libc::recv(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len(), 0)
-        };
+        let n = unsafe { libc::recv(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len(), 0) };
         if n <= 0 {
             break;
         }
@@ -115,7 +113,11 @@ fn audit_loop() {
         };
 
         use std::io::Write;
-        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(log_path) {
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(log_path)
+        {
             let _ = f.write_all(line.as_bytes());
         }
     }
@@ -219,7 +221,10 @@ fn enable_audit(fd: RawFd) -> Result<(), String> {
         )
     };
     if ret < 0 {
-        return Err(format!("sendto AUDIT_SET: {}", std::io::Error::last_os_error()));
+        return Err(format!(
+            "sendto AUDIT_SET: {}",
+            std::io::Error::last_os_error()
+        ));
     }
     Ok(())
 }

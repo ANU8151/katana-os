@@ -32,9 +32,8 @@ use tracing::{debug, warn};
 
 use ironkata_proto::machine::machine_service_client::MachineServiceClient;
 use ironkata_proto::machine::{
-    DiagnosticsRequest, DiagnosticsResponse, DiagnosticCheck,
-    ServiceListRequest, ServiceListResponse, ServiceEntry,
-    VersionRequest, VersionResponse,
+    DiagnosticCheck, DiagnosticsRequest, DiagnosticsResponse, ServiceEntry, ServiceListRequest,
+    ServiceListResponse, VersionRequest, VersionResponse,
 };
 
 const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -84,7 +83,10 @@ impl FanOutPool {
 
         pool.insert(
             endpoint.to_string(),
-            PoolEntry { channel: channel.clone(), last_used: Instant::now() },
+            PoolEntry {
+                channel: channel.clone(),
+                last_used: Instant::now(),
+            },
         );
         Some(channel)
     }
@@ -145,10 +147,7 @@ pub async fn fan_out_version(
 /// Fan out `GetDiagnostics` to all listed nodes.
 /// Returns a merged `DiagnosticsResponse` with each check name prefixed by
 /// `<node_endpoint>::`.
-pub async fn fan_out_diagnostics(
-    nodes: &[String],
-    pool: &FanOutPool,
-) -> DiagnosticsResponse {
+pub async fn fan_out_diagnostics(nodes: &[String], pool: &FanOutPool) -> DiagnosticsResponse {
     let futures: Vec<_> = nodes
         .iter()
         .map(|node| {
@@ -200,10 +199,7 @@ pub async fn fan_out_diagnostics(
 /// Fan out `ServiceList` to all listed nodes.
 /// Returns a merged `ServiceListResponse` with each service name prefixed by
 /// `<node_endpoint>::`.
-pub async fn fan_out_service_list(
-    nodes: &[String],
-    pool: &FanOutPool,
-) -> ServiceListResponse {
+pub async fn fan_out_service_list(nodes: &[String], pool: &FanOutPool) -> ServiceListResponse {
     let futures: Vec<_> = nodes
         .iter()
         .map(|node| {
@@ -249,5 +245,7 @@ pub async fn fan_out_service_list(
         .flatten()
         .collect();
 
-    ServiceListResponse { services: all_services }
+    ServiceListResponse {
+        services: all_services,
+    }
 }

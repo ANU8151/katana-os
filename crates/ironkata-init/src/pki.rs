@@ -65,8 +65,7 @@ pub fn bootstrap() -> Result<bool, PkiError> {
     } else {
         // CA stays — only regenerate leaf certs so the SAN reflects the current IP.
         // Also check if existing certs are expiring within 30 days.
-        let server_cert_pem =
-            fs::read_to_string(pki_dir.join("server.crt")).unwrap_or_default();
+        let server_cert_pem = fs::read_to_string(pki_dir.join("server.crt")).unwrap_or_default();
         let days_left = ironkata_crypto::pki::cert_expiry_days(&server_cert_pem).unwrap_or(0);
         if days_left < 30 {
             info!(
@@ -82,16 +81,23 @@ pub fn bootstrap() -> Result<bool, PkiError> {
             days_left,
             "refreshing leaf certs with current node IPs"
         );
-        let ca_cert_pem = fs::read_to_string(pki_dir.join("ca.crt")).map_err(|e| PkiError::Write {
-            path: pki_dir.join("ca.crt").display().to_string(),
-            source: e,
-        })?;
-        let ca_key_pem = fs::read_to_string(pki_dir.join("ca.key")).map_err(|e| PkiError::Write {
-            path: pki_dir.join("ca.key").display().to_string(),
-            source: e,
-        })?;
+        let ca_cert_pem =
+            fs::read_to_string(pki_dir.join("ca.crt")).map_err(|e| PkiError::Write {
+                path: pki_dir.join("ca.crt").display().to_string(),
+                source: e,
+            })?;
+        let ca_key_pem =
+            fs::read_to_string(pki_dir.join("ca.key")).map_err(|e| PkiError::Write {
+                path: pki_dir.join("ca.key").display().to_string(),
+                source: e,
+            })?;
         let (server_cert_pem, server_key_pem, gateway_cert_pem, gateway_key_pem) =
-            ironkata_crypto::pki::refresh_leaf_certs(&hostname, &node_ips, &ca_cert_pem, &ca_key_pem)?;
+            ironkata_crypto::pki::refresh_leaf_certs(
+                &hostname,
+                &node_ips,
+                &ca_cert_pem,
+                &ca_key_pem,
+            )?;
         write_cert(pki_dir.join("server.crt"), &server_cert_pem)?;
         write_key(pki_dir.join("server.key"), &server_key_pem)?;
         write_cert(pki_dir.join("gateway.crt"), &gateway_cert_pem)?;
