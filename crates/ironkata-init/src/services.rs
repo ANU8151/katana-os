@@ -29,16 +29,24 @@ pub struct ExtensionServiceSpec {
     pub depends_on: Vec<String>,
 }
 
-fn default_restart() -> String { "always".to_string() }
+fn default_restart() -> String {
+    "always".to_string()
+}
 
 /// Scan `dir` for `*.yaml` extension service specs and spawn each one.
 pub fn load_extension_services(dir: &str) -> Vec<ExtensionServiceSpec> {
-    let Ok(entries) = std::fs::read_dir(dir) else { return vec![] };
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return vec![];
+    };
     let mut specs = Vec::new();
     for entry in entries.flatten() {
         let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) != Some("yaml") { continue; }
-        let Ok(content) = std::fs::read_to_string(&path) else { continue };
+        if path.extension().and_then(|e| e.to_str()) != Some("yaml") {
+            continue;
+        }
+        let Ok(content) = std::fs::read_to_string(&path) else {
+            continue;
+        };
         match serde_yaml::from_str::<ExtensionServiceSpec>(&content) {
             Ok(spec) => {
                 info!(name = %spec.name, bin = %spec.bin, "extension service loaded");
@@ -120,6 +128,27 @@ pub struct ServiceEvent {
 
 /// The ordered list of services that PID 1 supervises.
 pub const SERVICE_TABLE: &[ServiceEntry] = &[
+    // ntpd: NTP time sync via busybox.  Starts first for accurate timestamps.
+    ServiceEntry {
+        name: "ntpd",
+        bin_path: "/bin/ntpd",
+        args: &[
+            "-n",
+            "-N",
+            "-p",
+            "0.pool.ntp.org",
+            "-p",
+            "1.pool.ntp.org",
+            "-p",
+            "2.pool.ntp.org",
+            "-p",
+            "3.pool.ntp.org",
+        ],
+        restart_policy: RestartPolicy::Always,
+        depends_on: &[],
+        health_check: None,
+        health_timeout: Duration::from_secs(5),
+    },
     // containerd: OCI runtime for Kata/Dragonball microVMs.
     ServiceEntry {
         name: "containerd",
@@ -152,7 +181,9 @@ pub const SERVICE_TABLE: &[ServiceEntry] = &[
         args: &[],
         restart_policy: RestartPolicy::Always,
         depends_on: &["containerd", "ironkata-trustd"],
-        health_check: Some(HealthCheckKind::Tcp { addr: "[::1]:50051" }),
+        health_check: Some(HealthCheckKind::Tcp {
+            addr: "[::1]:50051",
+        }),
         health_timeout: Duration::from_secs(5),
     },
     // ironkata-gateway: eBPF/XDP network gateway and L7 proxy.
@@ -238,9 +269,7 @@ impl ServiceManager {
             reaper_rx,
             stop_requested: false,
             health_state: Arc::new(RwLock::new(HashMap::new())),
-            boot_deadline: Some(
-                tokio::time::Instant::now() + Duration::from_secs(300),
-            ),
+            boot_deadline: Some(tokio::time::Instant::now() + Duration::from_secs(300)),
         }
     }
 
@@ -257,13 +286,15 @@ impl ServiceManager {
             let name: &'static str = Box::leak(spec.name.into_boxed_str());
             let bin: &'static str = Box::leak(spec.bin.into_boxed_str());
             let args: &'static [&'static str] = Box::leak(
-                spec.args.into_iter()
+                spec.args
+                    .into_iter()
                     .map(|a| -> &'static str { Box::leak(a.into_boxed_str()) })
                     .collect::<Vec<_>>()
                     .into_boxed_slice(),
             );
             let depends: &'static [&'static str] = Box::leak(
-                spec.depends_on.into_iter()
+                spec.depends_on
+                    .into_iter()
                     .map(|d| -> &'static str { Box::leak(d.into_boxed_str()) })
                     .collect::<Vec<_>>()
                     .into_boxed_slice(),
@@ -365,7 +396,10 @@ impl ServiceManager {
         let mut transition: Option<(ServiceState, ServiceState)> = None;
         for svc in &mut self.services {
             if svc.entry.name == name {
-                if matches!(svc.state, ServiceState::Stopped { .. } | ServiceState::Failed { .. }) {
+                if matches!(
+                    svc.state,
+                    ServiceState::Stopped { .. } | ServiceState::Failed { .. }
+                ) {
                     info!(service = name, "start requested via control socket");
                     let old = svc.state.clone();
                     svc.state = ServiceState::Restarting {
@@ -493,12 +527,7 @@ impl ServiceManager {
     }
 
     /// Spawn a background task that polls `hc` every 5 s and updates `health_state`.
-    fn start_health_watcher(
-        &self,
-        name: &'static str,
-        hc: HealthCheckKind,
-        timeout: Duration,
-    ) {
+    fn start_health_watcher(&self, name: &'static str, hc: HealthCheckKind, timeout: Duration) {
         let health_state = Arc::clone(&self.health_state);
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_secs(5));
@@ -639,9 +668,10 @@ impl ServiceManager {
                         let delay = backoff_duration(svc.restart_attempt);
                         let next =
                             Utc::now() + chrono::Duration::from_std(delay).unwrap_or_default();
-                        svc.event_log.push(ServiceHistoryEvent::new(EventKind::Restarted {
-                            attempt: svc.restart_attempt,
-                        }));
+                        svc.event_log
+                            .push(ServiceHistoryEvent::new(EventKind::Restarted {
+                                attempt: svc.restart_attempt,
+                            }));
                         svc.state = ServiceState::Restarting {
                             attempt: svc.restart_attempt,
                             next_restart_at: next,
@@ -653,9 +683,10 @@ impl ServiceManager {
                             "scheduling restart"
                         );
                     } else {
-                        svc.event_log.push(ServiceHistoryEvent::new(EventKind::Stopped {
-                            exit_code: code,
-                        }));
+                        svc.event_log
+                            .push(ServiceHistoryEvent::new(EventKind::Stopped {
+                                exit_code: code,
+                            }));
                         svc.state = ServiceState::Stopped { exit_code: code };
                     }
 
@@ -750,7 +781,9 @@ impl ServiceManager {
             if !cmd_dir.exists() {
                 continue;
             }
-            let Ok(entries) = std::fs::read_dir(&cmd_dir) else { continue };
+            let Ok(entries) = std::fs::read_dir(&cmd_dir) else {
+                continue;
+            };
             for entry in entries.flatten() {
                 let service_name = entry.file_name().to_string_lossy().to_string();
                 match *cmd_name {

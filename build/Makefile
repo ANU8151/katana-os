@@ -6,7 +6,7 @@ SHELL := /bin/sh
 # ── Configuration ────────────────────────────────────────────────────────────
 
 ARCH           ?= x86_64
-KERNEL_VERSION ?= 7.0
+KERNEL_VERSION ?= 6.12.47
 RUST_TARGET    ?= x86_64-unknown-linux-musl
 OUTPUT_DIR     ?= dist
 BUILD_DIR      ?= _build

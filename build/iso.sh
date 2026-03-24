@@ -399,7 +399,7 @@ if [ -z "${BUSYBOX}" ]; then
     echo "WARN: busybox-static not found — shell and network tools will be missing from rootfs" >&2
 else
     cp "${BUSYBOX}" "${ROOTFS_DIR}/bin/busybox"
-    for tool in sh ip insmod modprobe blkid switch_root mount umount; do
+    for tool in sh ip insmod modprobe blkid switch_root mount umount ntpd udhcpc; do
         ln -sf busybox "${ROOTFS_DIR}/bin/${tool}"
     done
     # udhcpc DHCP client script — configures IP/route after lease
@@ -542,6 +542,44 @@ table inet ironkata {
 }
 NFTEOF
 echo "  /etc/nftables/base.nft: default ruleset"
+
+# Default MachineConfig — production defaults shipped with the ISO.
+if [ "${IK_DEV_ISO}" = "1" ]; then
+    _IK_DEV_MODE="true"
+    _IK_FIREWALL="false"
+else
+    _IK_DEV_MODE="false"
+    _IK_FIREWALL="true"
+fi
+cat > "${ROOTFS_DIR}/etc/ironkata/config.yaml" << MACHCFGEOF
+apiVersion: ironkata.io/v1alpha1
+kind: MachineConfig
+machine:
+  network:
+    nameservers:
+      - 1.1.1.1
+      - 8.8.8.8
+    search_domains: []
+  time:
+    servers:
+      - 0.pool.ntp.org
+      - 1.pool.ntp.org
+      - 2.pool.ntp.org
+      - 3.pool.ntp.org
+    disabled: false
+  firewall:
+    enabled: ${_IK_FIREWALL}
+    allowed_management_cidrs: []
+  security:
+    tpm_enabled: false
+  logging:
+    level: info
+    format: text
+  features:
+    dev_mode: ${_IK_DEV_MODE}
+    disable_tui: false
+MACHCFGEOF
+echo "  /etc/ironkata/config.yaml: default MachineConfig (firewall=${_IK_FIREWALL}, dev=${_IK_DEV_MODE})"
 
 # Kernel modules — bundle into rootfs /lib/modules/<kver>/.
 # The mini-initrd loads loop+squashfs itself; everything else (vxlan, kvm, …)
@@ -823,6 +861,75 @@ for f in "${ROOTFS_DIR}/usr/local/bin"/* "${ROOTFS_DIR}/usr/sbin"/* "${ROOTFS_DI
             || true
     fi
 done
+
+# ── SBOM generation (SPDX 2.3 JSON) ──────────────────────────────────────────
+
+# External component versions (match Makefile pins).
+CONTAINERD_VERSION="${CONTAINERD_VERSION:-1.7.22}"
+VIRTIOFSD_VERSION="${VIRTIOFSD_VERSION:-1.11.0}"
+KATA_VERSION="${KATA_VERSION:-3.10.0}"
+
+echo "==> Generating SBOM..."
+SBOM_DIR="${ROOTFS_DIR}/usr/lib/ironkata/sbom"
+mkdir -p "${SBOM_DIR}"
+
+# Helper: emit one SPDX package JSON object.
+#   spdx_pkg <name> <version> <license> <binary_path>
+spdx_pkg() {
+    _spkg_name="$1"; _spkg_ver="$2"; _spkg_lic="$3"; _spkg_bin="$4"
+    _spkg_sha=""
+    if [ -f "${_spkg_bin}" ]; then
+        _spkg_sha="$(sha256sum "${_spkg_bin}" | awk '{print $1}')"
+    fi
+    cat <<SPKG
+    {
+      "name": "${_spkg_name}",
+      "SPDXID": "SPDXRef-${_spkg_name}",
+      "versionInfo": "${_spkg_ver}",
+      "licenseConcluded": "${_spkg_lic}",
+      "supplier": "Organization: IronKata",
+      "downloadLocation": "NOASSERTION",
+      "checksums": [{"algorithm": "SHA256", "checksumValue": "${_spkg_sha}"}]
+    }
+SPKG
+}
+
+# Detect busybox version from binary.
+_BB_VER="unknown"
+if [ -f "${ROOTFS_DIR}/bin/busybox" ]; then
+    _BB_VER="$("${ROOTFS_DIR}/bin/busybox" --help 2>&1 | head -1 | grep -oP 'v[\d.]+' || echo 'unknown')"
+fi
+
+# Collect all package entries (comma-separated).
+_SBOM_PKGS=""
+_SBOM_PKGS="${_SBOM_PKGS}$(spdx_pkg ironkata-init "${VERSION}" Apache-2.0 "${ROOTFS_DIR}/usr/local/bin/ironkata-init"),"
+_SBOM_PKGS="${_SBOM_PKGS}$(spdx_pkg ironkata-api "${VERSION}" Apache-2.0 "${ROOTFS_DIR}/usr/local/bin/ironkata-api"),"
+_SBOM_PKGS="${_SBOM_PKGS}$(spdx_pkg ironkata-gateway "${VERSION}" Apache-2.0 "${ROOTFS_DIR}/usr/local/bin/ironkata-gateway"),"
+_SBOM_PKGS="${_SBOM_PKGS}$(spdx_pkg ironkata-trustd "${VERSION}" Apache-2.0 "${ROOTFS_DIR}/usr/local/bin/ironkata-trustd"),"
+_SBOM_PKGS="${_SBOM_PKGS}$(spdx_pkg katactl "${VERSION}" Apache-2.0 "${ROOTFS_DIR}/usr/local/bin/katactl"),"
+_SBOM_PKGS="${_SBOM_PKGS}$(spdx_pkg containerd "${CONTAINERD_VERSION}" Apache-2.0 "${ROOTFS_DIR}/usr/local/bin/containerd"),"
+_SBOM_PKGS="${_SBOM_PKGS}$(spdx_pkg virtiofsd "${VIRTIOFSD_VERSION}" "Apache-2.0 OR BSD-3-Clause" "${ROOTFS_DIR}/usr/local/bin/virtiofsd"),"
+_SBOM_PKGS="${_SBOM_PKGS}$(spdx_pkg kata-runtime-rs "${KATA_VERSION}" Apache-2.0 "${ROOTFS_DIR}/usr/local/bin/containerd-shim-kata-v2"),"
+_SBOM_PKGS="${_SBOM_PKGS}$(spdx_pkg busybox "${_BB_VER}" GPL-2.0-only "${ROOTFS_DIR}/bin/busybox"),"
+_SBOM_PKGS="${_SBOM_PKGS}$(spdx_pkg linux-kernel "${HOST_KVER}" GPL-2.0-only "${KERNEL}")"
+
+cat > "${SBOM_DIR}/ironkata-os.spdx.json" <<SPDXEOF
+{
+  "spdxVersion": "SPDX-2.3",
+  "dataLicense": "CC0-1.0",
+  "SPDXID": "SPDXRef-DOCUMENT",
+  "name": "ironkata-os",
+  "documentNamespace": "https://ironkata.io/spdx/ironkata-os-${VERSION}-${GIT_SHA}",
+  "creationInfo": {
+    "created": "$(date -u +%Y-%m-%dT%H:%M:%SZ)",
+    "creators": ["Tool: ironkata-iso-builder"]
+  },
+  "packages": [
+${_SBOM_PKGS}
+  ]
+}
+SPDXEOF
+echo "  SBOM: ${SBOM_DIR}/ironkata-os.spdx.json ($(grep -c '"SPDXID"' "${SBOM_DIR}/ironkata-os.spdx.json" || echo 0) packages)"
 
 # Pack rootfs as squashfs.
 echo "==> Packing squashfs rootfs..."
