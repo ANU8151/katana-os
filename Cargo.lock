@@ -1657,6 +1657,7 @@ dependencies = [
  "libc",
  "nix",
  "ratatui",
+ "rustls",
  "serde",
  "serde_json",
  "serde_yaml",

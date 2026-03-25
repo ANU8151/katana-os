@@ -59,6 +59,13 @@ fn execute_staged_upgrade(record: &StagedUpgradeRecord) -> anyhow::Result<()> {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    // ── 0. Install ring as the default rustls crypto provider ─────────────
+    // katana-crypto pulls in rustls with both ring + aws-lc-rs enabled.
+    // Without this, any TLS operation panics with "no crypto provider".
+    // Also prevents aws-lc-rs assembly from executing unsupported CPU
+    // instructions (AVX/AES-NI) on older bare-metal hardware → segfault.
+    let _ = rustls::crypto::ring::default_provider().install_default();
+
     // ── 1. Verify we are PID 1 ──────────────────────────────────────────────
     let pid = nix::unistd::getpid();
     if pid.as_raw() != 1 {
