@@ -8,7 +8,7 @@ Katana OS is a Talos Linux-inspired immutable operating system designed for runn
 - **Workload Isolation**: Runs workloads in Kata/Dragonball microVMs via runtime-rs (Rust-based Kata shim). Block devices (dm-crypt LUKS2 volumes) are hot-plugged into VMs via OCI spec bind mounts and cgroup device allowlist entries.
 - **Multi-Tenancy**: Per-tenant network isolation (netns, VXLAN) and encrypted storage.
 - **Security**: mTLS mandatory in production (hard-fail if certs missing), TPM2-based attestation, dm-crypt encrypted STATE disk (key from EFI NVRAM or kernel cmdline), zero-downtime 4-phase CA rotation. `workload create` is gated behind an attestation policy check. Dev mode requires explicit `katana.dev=1` on the kernel cmdline.
-- **Networking**: High-performance eBPF-based networking (XDP/TC) and L7 proxying.
+- **Networking**: High-performance eBPF-based networking (XDP/TC) and L7 proxying. `NetworkService` gRPC API: interface listing (with CIDR addresses), DNS configuration (`set_dns` → `/etc/resolv.conf`), and WireGuard peer management (`add`/`remove`/`status`) via the kernel UAPI socket — no external `wg` binary required.
 - **Init System**: Custom Rust PID 1 (`katana-init`) with service supervision, LUKS2 STATE disk mount, PKI bootstrap, and NTP sync. A separate `katana-dashboard` binary renders a Ratatui TUI on the VGA console.
 - **VM Auto-Restart**: `RuntimeManager` supervises workloads and automatically restarts crashed VMs via containerd re-create flow.
 - **Exec Streaming**: `workload exec` streams stdout from kata-agent over AF_VSOCK using a length-prefixed ttrpc framing.

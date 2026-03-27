@@ -71,7 +71,7 @@ katana-init (standalone PID 1, no gRPC dependency)
 
 ### Key Crates
 
-- **katana-api** — gRPC server with 9 services. `main.rs` initializes all managers, builds TLS config, registers services with an auth interceptor, and runs `serve_with_shutdown`. **mTLS is mandatory**: `build_tls_config()` returns `Err` (not `Ok(None)`) if cert files are missing — the server refuses to start. Dev mode requires `katana.dev=1` on the kernel cmdline and emits a `WARN` log for every unauthenticated request. `WorkloadServiceImpl` holds `policy_store` + `dev_mode` fields: `create_workload` returns `FailedPrecondition` if the tenant has no attestation policies (bypassed in dev mode). `exec_in_workload` streams stdout from kata-agent over vsock using `async_stream`. CA rotation is a 4-phase state machine in `ca_rotation.rs`; `reissue_server_cert()` generates real ECDSA P-256 leaf certs (not a stub).
+- **katana-api** — gRPC server with 9 services. `main.rs` initializes all managers, builds TLS config, registers services with an auth interceptor, and runs `serve_with_shutdown`. **mTLS is mandatory**: `build_tls_config()` returns `Err` (not `Ok(None)`) if cert files are missing — the server refuses to start. Dev mode requires `katana.dev=1` on the kernel cmdline and emits a `WARN` log for every unauthenticated request. `WorkloadServiceImpl` holds `policy_store` + `dev_mode` fields: `create_workload` returns `FailedPrecondition` if the tenant has no attestation policies (bypassed in dev mode). `exec_in_workload` streams stdout from kata-agent over vsock using `async_stream`. CA rotation is a 4-phase state machine in `ca_rotation.rs`; `reissue_server_cert()` generates real ECDSA P-256 leaf certs (not a stub). `NetworkService` is fully implemented: `set_dns` writes `/etc/resolv.conf` atomically; WireGuard (`get_status`/`add_peer`/`remove_peer`) communicates via the kernel UAPI socket at `/var/run/wireguard/<iface>.sock` (line-oriented key=value protocol, keys as base64 in gRPC / hex on the wire); `list_interfaces` populates `addresses` via `nix::ifaddrs` in CIDR notation.
 
 - **katana-proto** — Generated code only. Each proto gets its own module (`machine`, `network`, `workload`, `gateway`, `tenant`, `resource`, `storage`, `attestation`, `secret`). Client and server stubs are both generated.
 
@@ -111,21 +111,18 @@ katana-init (standalone PID 1, no gRPC dependency)
 
 ### Dev Mode Testing
 
+**Note:** mTLS is now mandatory — `katana-api` hard-fails if cert files are absent AND `katana.dev=1` is not in `/proc/cmdline`. `/proc/cmdline` is kernel-managed and cannot be written from userspace. For local testing, the recommended path is the QEMU dev-ISO below. Alternatively, generate self-signed certs and place them at the paths in `/etc/katana/api.yaml`, then start the server normally.
+
 ```bash
-# Start API in dev mode — katana.dev=1 must be in /proc/cmdline for the server
-# to skip mTLS. On a dev workstation simulate it via:
-sudo sh -c 'echo "katana.dev=1" >> /proc/cmdline' 2>/dev/null || true
-sudo env KATANA_DATA_DIR=/tmp/katana ./target/debug/katana-api &
-
-# Test with CLI
-./target/debug/katactl --node http://[::1]:50051 machine version
-./target/debug/katactl --node http://[::1]:50051 secret list --tenant alpha
-./target/debug/katactl --node http://[::1]:50051 attestation policy list --tenant alpha
-
 # WSL2 prerequisites (if cgroup is read-only)
 sudo mount -o remount,rw /sys/fs/cgroup
 sudo mkdir -p /sys/fs/cgroup/katana /var/lib/katana /run/katana
 sudo chown -R $(whoami) /sys/fs/cgroup/katana /var/lib/katana /run/katana
+
+# Test with CLI (against QEMU dev-ISO on port 15054)
+./target/debug/katactl --node http://localhost:15054 machine version
+./target/debug/katactl --node http://localhost:15054 secret list --tenant alpha
+./target/debug/katactl --node http://localhost:15054 attestation policy list --tenant alpha
 ```
 
 ### QEMU Testing (ISO)
