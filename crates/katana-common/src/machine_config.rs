@@ -109,6 +109,8 @@ pub struct NetworkSpec {
     pub nameservers: Vec<String>,
     /// DNS search domain suffixes.
     pub search_domains: Vec<String>,
+    /// Policy routing rules (source-based routing).
+    pub routing_rules: Vec<RoutingRuleSpec>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -126,6 +128,13 @@ pub struct InterfaceSpec {
     pub dhcp: bool,
     /// MTU override in bytes.
     pub mtu: Option<u32>,
+    /// Bond configuration (makes this interface a bond master).
+    pub bond: Option<BondSpec>,
+    /// VLAN sub-interfaces on this parent.
+    #[serde(default)]
+    pub vlans: Vec<VlanSpec>,
+    /// Virtual IP for HA (Layer 2 floating IP).
+    pub vip: Option<VipSpec>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -136,6 +145,40 @@ pub struct RouteSpec {
     pub gateway: String,
     /// Route metric (lower = higher priority).
     pub metric: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct BondSpec {
+    /// Bond mode (e.g. "802.3ad", "active-backup", "balance-rr").
+    pub mode: Option<String>,
+    /// Member interfaces to enslave.
+    #[serde(default)]
+    pub interfaces: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VlanSpec {
+    /// VLAN ID (1-4094).
+    pub id: u16,
+    /// Optional addresses to assign to the VLAN sub-interface.
+    #[serde(default)]
+    pub addresses: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VipSpec {
+    /// Virtual IP address (without prefix length).
+    pub ip: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RoutingRuleSpec {
+    /// Source network (CIDR, e.g. "10.0.0.0/24").
+    pub from: String,
+    /// Routing table number.
+    pub table: u32,
+    /// Rule priority (lower = higher precedence).
+    pub priority: Option<u32>,
 }
 
 // ── Time ───────────────────────────────────────────────────────────────────────
@@ -633,6 +676,9 @@ machine:
             routes: vec![],
             dhcp: false,
             mtu: None,
+            bond: None,
+            vlans: vec![],
+            vip: None,
         });
         assert!(validate(&cfg).is_err());
     }

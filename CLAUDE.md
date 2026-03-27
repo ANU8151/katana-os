@@ -36,7 +36,7 @@ cargo fmt --check && cargo clippy --workspace -- -D warnings && cargo test --wor
 make -C build all
 ```
 
-**Binaries produced:** `katana-init` (PID 1), `katana-api` (gRPC server), `katana-gateway` (eBPF), `katactl` (CLI)
+**Binaries produced:** `katana-init` (PID 1), `katana-api` (gRPC server), `katana-gateway` (eBPF), `katana-dashboard` (TUI), `katana-trustd` (PKI daemon), `katactl` (CLI)
 
 **Proto compilation:** `crates/katana-proto/build.rs` compiles all 9 `.proto` files from `proto/` via `tonic_build`. Adding a new proto requires updating both `build.rs` (add to `protos` array) and `crates/katana-proto/src/lib.rs` (add `tonic::include_proto!` module).
 
@@ -71,7 +71,7 @@ katana-init (standalone PID 1, no gRPC dependency)
 
 ### Key Crates
 
-- **katana-api** — gRPC server with 9 services. `main.rs` initializes all managers, builds TLS config, registers services with an auth interceptor, and runs `serve_with_shutdown`. Dev mode: if TLS certs don't exist, runs without mTLS and the interceptor auto-injects a `dev-client` identity. `WorkloadServiceImpl` holds `policy_store` + `dev_mode` fields: `create_workload` returns `FailedPrecondition` if the tenant has no attestation policies (bypassed in dev mode). `exec_in_workload` streams stdout from kata-agent over vsock using `async_stream`.
+- **katana-api** — gRPC server with 9 services. `main.rs` initializes all managers, builds TLS config, registers services with an auth interceptor, and runs `serve_with_shutdown`. **mTLS is mandatory**: `build_tls_config()` returns `Err` (not `Ok(None)`) if cert files are missing — the server refuses to start. Dev mode requires `katana.dev=1` on the kernel cmdline and emits a `WARN` log for every unauthenticated request. `WorkloadServiceImpl` holds `policy_store` + `dev_mode` fields: `create_workload` returns `FailedPrecondition` if the tenant has no attestation policies (bypassed in dev mode). `exec_in_workload` streams stdout from kata-agent over vsock using `async_stream`. CA rotation is a 4-phase state machine in `ca_rotation.rs`; `reissue_server_cert()` generates real ECDSA P-256 leaf certs (not a stub).
 
 - **katana-proto** — Generated code only. Each proto gets its own module (`machine`, `network`, `workload`, `gateway`, `tenant`, `resource`, `storage`, `attestation`, `secret`). Client and server stubs are both generated.
 
@@ -83,7 +83,11 @@ katana-init (standalone PID 1, no gRPC dependency)
 
 - **katana-gateway** — eBPF programs (XDP ingress, TC egress) loaded via aya. Contains an embedded `ebpf/` subcrate compiled to BPF bytecode. The L7 proxy uses hyper+rustls.
 
-- **katana-init** — PID 1 process with ratatui TUI dashboard. Manages system mounts, service supervision with exponential backoff restart, SIGCHLD reaping, and graceful shutdown.
+- **katana-init** — PID 1 process. Manages system mounts, LUKS2 STATE disk encryption (key from EFI NVRAM or cmdline; hard-fails if `/dev/urandom` unavailable), PKI bootstrap (hard-fails on error — no silent dev mode fallback), service supervision with exponential backoff restart, SIGCHLD reaping, and graceful shutdown. Spawns `katana-dashboard` as a child process with stdout redirected to `/dev/tty0`, and suppresses kernel printk to level 3 while the dashboard is running. On `katana.dev=1` cmdline: skips PKI bootstrap and services run without mTLS.
+
+- **katana-dashboard** — Standalone Ratatui TUI binary. Spawned by `katana-init` with inherited `/dev/tty0` stdout. Polls `/run/katana/service-status.json` every 2 s for service state. Writes `/run/katana/shutdown-requested` when the user presses `q`; `katana-init` polls this file to trigger graceful shutdown. Exits cleanly if stdout is not a TTY (headless mode).
+
+- **katana-trustd** — PKI daemon. CA private key lives only in memory (never written to disk after load). Issues leaf certs over a Unix socket (`/run/katana/trustd.sock`). Started by `katana-init` before `katana-api`. In maintenance mode both trustd and api start (gateway/containerd skipped). Exposes CA cert publicly via `katana-api` HTTP on port 9090 (`GET /ca.crt`).
 
 - **katactl** — CLI with 12 subcommand groups. `KatanaClient` aggregates all 9 gRPC service stubs. `--node http://[::1]:50051` bypasses mTLS for dev testing. Output supports table/json/yaml via the `Printable` trait.
 
@@ -91,7 +95,7 @@ katana-init (standalone PID 1, no gRPC dependency)
 
 - **Error handling:** `thiserror` for all domain errors, never `Box<dyn Error>`. Each crate defines its own `Error` enum and `Result<T>` alias. API services convert domain errors to `tonic::Status`.
 
-- **Unsafe code:** `#![deny(unsafe_code)]` is the default. Only 3 crates opt out: `katana-init` (signal handling), `katana-gateway` (eBPF), `katana-runtime` (AF_VSOCK). Never add `allow(unsafe_code)` to other crates.
+- **Unsafe code:** `#![deny(unsafe_code)]` is the default. Only 4 crates opt out: `katana-init` (signal handling + libc dup2), `katana-dashboard` (libc isatty/setenv), `katana-gateway` (eBPF), `katana-runtime` (AF_VSOCK). Never add `allow(unsafe_code)` to other crates.
 
 - **Async:** All async code uses tokio. Manager structs are wrapped in `Arc<>` and shared across services. Internal state uses `tokio::sync::RwLock` (not `std::sync`).
 
@@ -108,8 +112,10 @@ katana-init (standalone PID 1, no gRPC dependency)
 ### Dev Mode Testing
 
 ```bash
-# Start API server without mTLS (auto-detects missing certs)
-./target/debug/katana-api &
+# Start API in dev mode — katana.dev=1 must be in /proc/cmdline for the server
+# to skip mTLS. On a dev workstation simulate it via:
+sudo sh -c 'echo "katana.dev=1" >> /proc/cmdline' 2>/dev/null || true
+sudo env KATANA_DATA_DIR=/tmp/katana ./target/debug/katana-api &
 
 # Test with CLI
 ./target/debug/katactl --node http://[::1]:50051 machine version

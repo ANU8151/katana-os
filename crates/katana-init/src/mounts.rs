@@ -655,7 +655,13 @@ pub fn mount_state() -> bool {
 
     // ── LUKS2 encryption path ─────────────────────────────────────────────────
     let mount_device: String = if crate::key_manager::is_encryption_enabled() {
-        let key = crate::key_manager::load_or_generate_key();
+        let key = match crate::key_manager::load_or_generate_key() {
+            Ok(k) => k,
+            Err(e) => {
+                tracing::error!(error = %e, "/dev/urandom unavailable — cannot generate STATE encryption key; aborting mount");
+                return false;
+            }
+        };
         crate::key_manager::write_key_to_tmpfs(&key);
         let key_file = "/run/katana/state.key";
 

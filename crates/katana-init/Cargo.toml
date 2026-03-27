@@ -21,6 +21,3 @@ anyhow = { workspace = true }
 thiserror = { workspace = true }
 nix = { workspace = true }
 chrono = { workspace = true }
-ratatui = { workspace = true }
-crossterm = { workspace = true }
-sysinfo = { workspace = true }

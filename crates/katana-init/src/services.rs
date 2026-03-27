@@ -117,6 +117,7 @@ impl std::fmt::Display for ServiceState {
 
 /// A broadcast event emitted whenever a service changes state.
 #[derive(Debug, Clone)]
+#[allow(dead_code)]
 pub struct ServiceEvent {
     pub name: String,
     pub old_state: ServiceState,
@@ -313,23 +314,10 @@ impl ServiceManager {
         }
     }
 
-    /// Subscribe to service state-change events (used by the TUI dashboard).
-    pub fn subscribe(&self) -> broadcast::Receiver<ServiceEvent> {
-        self.event_tx.subscribe()
-    }
-
     /// Get an `Arc` clone of the event sender (to hand off to other tasks).
     #[allow(dead_code)]
     pub fn event_sender(&self) -> broadcast::Sender<ServiceEvent> {
         self.event_tx.clone()
-    }
-
-    /// Get a snapshot of all service states (name, state).
-    pub fn snapshot(&self) -> Vec<(String, ServiceState)> {
-        self.services
-            .iter()
-            .map(|s| (s.entry.name.to_string(), s.state.clone()))
-            .collect()
     }
 
     /// Launch all services respecting dependency order, then enter the supervision loop.

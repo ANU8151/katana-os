@@ -2,7 +2,6 @@
 
 mod audit;
 mod control;
-mod dashboard;
 mod dns_cache;
 mod event_log;
 mod health;
@@ -279,7 +278,10 @@ async fn main() -> anyhow::Result<()> {
         match pki::bootstrap() {
             Ok(true) => info!("PKI bootstrapped — mTLS enabled for all services"),
             Ok(false) => info!("PKI already present — mTLS active"),
-            Err(e) => warn!(error = %e, "PKI bootstrap failed — services will run in dev mode"),
+            Err(e) => {
+                error!(error = %e, "PKI bootstrap failed — cannot start without mTLS in production mode");
+                return Err(anyhow::anyhow!("PKI bootstrap failed: {e}"));
+            }
         }
     }
 
@@ -332,8 +334,6 @@ async fn main() -> anyhow::Result<()> {
 
     let mut manager = services::ServiceManager::new(reaper_rx, maintenance_mode);
     manager.add_extension_services(extension_specs);
-    let events_rx = manager.subscribe();
-    let service_snapshot = manager.snapshot();
 
     // ── 8. Start system info collector + control socket ──────────────────────
     control::spawn();
@@ -362,31 +362,19 @@ async fn main() -> anyhow::Result<()> {
         let _ = std::fs::write("/run/katana/boot-attempts", "0");
     }
 
-    let sys_info = dashboard::system_info::SystemInfo::new();
-
-    // ── 9. Race supervision loop, dashboard, and shutdown signal ─────────────
-    //
-    // TUI detection — Talos-style: prefer /dev/tty0 (VGA) over /dev/console.
+    // ── 9. Redirect stdin/stdout to VGA console if available ─────────────────
     //
     // On real hardware the kernel cmdline has `console=ttyS0,115200 console=tty0`
-    // so /dev/console = tty0 (VGA) and the TUI shows on the monitor.  On headless
-    // QEMU (-nographic) /dev/console = ttyS0 and /dev/tty0 does not exist →
-    // headless mode.  On a developer terminal /proc/self/fd/1 resolves to a pts
-    // device → TUI enabled.
-    //
-    // Priority:
-    //   1. /dev/tty0 exists and is writable  → VGA display present → show TUI
-    //   2. stdout is a non-serial TTY         → dev terminal        → show TUI
-    //   3. otherwise                          → headless            → no TUI
-    let is_interactive_tty = if std::fs::OpenOptions::new()
+    // so PID 1's stdin/stdout point to /dev/console (= ttyS0 serial).
+    // Redirect both to /dev/tty0 so that katana-dashboard (a child process that
+    // inherits these fds) renders its TUI on the monitor instead of the serial
+    // console.  On headless QEMU /dev/tty0 does not exist → no redirect.
+    let has_vga = if let Ok(fd) = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
         .open("/dev/tty0")
-        .is_ok()
     {
-        // PID 1's stdin/stdout point to /dev/console (= ttyS0 with our cmdline).
-        // Redirect both to /dev/tty0 so crossterm reads keyboard from VGA and
-        // renders to the VGA display instead of the serial console.
+        drop(fd); // close the test handle; reopen via libc below
         let tty0 = c"/dev/tty0";
         let fd = unsafe { libc::open(tty0.as_ptr(), libc::O_RDWR | libc::O_NOCTTY) };
         if fd >= 0 {
@@ -395,80 +383,85 @@ async fn main() -> anyhow::Result<()> {
                 libc::dup2(fd, libc::STDOUT_FILENO);
                 libc::close(fd);
             }
-            info!("VGA console detected — stdin/stdout redirected to /dev/tty0, TUI enabled");
-        } else {
-            info!("VGA console detected (/dev/tty0) — TUI enabled");
+            info!("VGA console detected — stdin/stdout redirected to /dev/tty0");
         }
         true
     } else {
-        let is_tty = unsafe { libc::isatty(libc::STDOUT_FILENO) } == 1;
-        if is_tty {
-            let dev_path = std::fs::read_link("/proc/self/fd/1")
-                .unwrap_or_default()
-                .to_string_lossy()
-                .into_owned();
-            let is_serial = dev_path.contains("ttyS")
-                || dev_path.contains("ttyUSB")
-                || dev_path.contains("ttyAMA");
-            !is_serial
-        } else {
-            false
-        }
+        false
     };
 
-    if is_interactive_tty {
-        // Dashboard runs in a separate task so that if it crashes or exits
-        // (crossterm error, user closes terminal, etc.) the service manager
-        // and shutdown handler keep running.  Only a user 'q' press or an
-        // explicit shutdown signal should bring down PID 1.
-        let dashboard_task = tokio::spawn(async move {
-            match dashboard::run(events_rx, sys_info, service_snapshot).await {
-                Ok(true) => {
-                    info!("dashboard: user requested shutdown");
-                    true
-                }
-                Ok(false) => {
-                    info!("dashboard: event channel closed — continuing headless");
-                    false
-                }
-                Err(e) => {
-                    error!(error = %e, "dashboard exited with error — continuing headless");
-                    false
-                }
-            }
-        });
+    // ── Spawn katana-dashboard as a supervised child process ─────────────────
+    //
+    // katana-dashboard inherits stdin/stdout (which now point at /dev/tty0 when
+    // VGA is present) and renders its ratatui TUI there.  If no TTY is available
+    // the binary exits immediately.  PID 1 stays alive regardless.
+    //
+    // Before spawning: suppress kernel printk to the console so that
+    // INFO/NOTICE messages (USB events, NIC probe, etc.) don't overwrite the
+    // TUI on /dev/tty0.  Only KERN_ERR (level < 3) still appears.
+    // /proc/sys/kernel/printk format: "current default minimum boot-time-default"
+    if has_vga {
+        let _ = std::fs::write("/proc/sys/kernel/printk", "3 4 1 4\n");
+        info!("kernel console log level set to 3 (errors only) — TUI owns tty0");
+    }
 
-        tokio::select! {
-            result = manager.run() => {
-                if let Err(e) = result {
-                    error!(error = %e, "service manager exited with error");
-                }
+    let dashboard_child = std::sync::Arc::new(tokio::sync::Mutex::new({
+        match tokio::process::Command::new("/usr/local/bin/katana-dashboard")
+            .stdin(std::process::Stdio::inherit())
+            .stdout(std::process::Stdio::inherit())
+            .stderr(std::process::Stdio::null())
+            // crossterm needs TERM to know the terminal capabilities.
+            .env("TERM", "linux")
+            .env("COLORTERM", "truecolor")
+            .spawn()
+        {
+            Ok(child) => {
+                info!("katana-dashboard spawned (pid={})", child.id().unwrap_or(0));
+                Some(child)
             }
-            // Only exit if dashboard explicitly returned true (user pressed 'q').
-            Ok(true) = dashboard_task => {
-                info!("dashboard requested shutdown");
-            }
-            result = shutdown::wait_for_signal() => {
-                if let Err(e) = result {
-                    error!(error = %e, "shutdown signal handler failed");
+            Err(e) => {
+                warn!(error = %e, "katana-dashboard spawn failed — running headless");
+                // Restore full log level so messages appear on console.
+                if has_vga {
+                    let _ = std::fs::write("/proc/sys/kernel/printk", "7 4 1 7\n");
                 }
+                None
             }
         }
-    } else {
-        info!("no interactive TTY detected — running headless (TUI disabled)");
-        tokio::select! {
-            result = manager.run() => {
-                if let Err(e) = result {
-                    error!(error = %e, "service manager exited with error");
-                }
+    }));
+    let dashboard_child_shutdown = dashboard_child.clone();
+
+    // ── 10. Race supervision loop, dashboard shutdown signal, OS shutdown ─────
+    tokio::select! {
+        result = manager.run() => {
+            if let Err(e) = result {
+                error!(error = %e, "service manager exited with error");
             }
-            result = shutdown::wait_for_signal() => {
-                if let Err(e) = result {
-                    error!(error = %e, "shutdown signal handler failed");
-                }
+        }
+        // Watch for the shutdown-requested file that katana-dashboard writes
+        // when the user presses 'q'.
+        _ = watch_dashboard_shutdown() => {
+            info!("dashboard requested shutdown");
+        }
+        result = shutdown::wait_for_signal() => {
+            if let Err(e) = result {
+                error!(error = %e, "shutdown signal handler failed");
             }
         }
     }
+
+    // Kill the dashboard process on shutdown so crossterm can restore the
+    // terminal before we start printing shutdown messages to tty0.
+    {
+        let mut guard = dashboard_child_shutdown.lock().await;
+        if let Some(child) = guard.as_mut() {
+            let _ = child.kill().await;
+            // Give crossterm a moment to run its LeaveAlternateScreen cleanup.
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    }
+    // Restore full kernel log level so shutdown messages are visible on console.
+    let _ = std::fs::write("/proc/sys/kernel/printk", "7 4 1 7\n");
 
     // ── 10. Graceful shutdown sequence ───────────────────────────────────────
     seq.transition(sequencer::Phase::Shutdown);
@@ -542,6 +535,22 @@ async fn main() -> anyhow::Result<()> {
 /// The counter is reset to 0 in `main()` after a successful `Running` transition.
 /// Because `/run` is on tmpfs it resets on every power cycle, but that is correct:
 /// we only want to count *consecutive* failures within a session.
+/// Poll `/run/katana/shutdown-requested` until it appears.
+///
+/// katana-dashboard writes this file when the user presses 'q', signalling
+/// that PID 1 should initiate a graceful shutdown.
+async fn watch_dashboard_shutdown() {
+    let path = std::path::Path::new("/run/katana/shutdown-requested");
+    let mut interval = tokio::time::interval(std::time::Duration::from_millis(500));
+    loop {
+        interval.tick().await;
+        if path.exists() {
+            let _ = std::fs::remove_file(path);
+            return;
+        }
+    }
+}
+
 fn check_and_increment_boot_failures() -> u32 {
     let path = "/run/katana/boot-attempts";
     let current: u32 = std::fs::read_to_string(path)

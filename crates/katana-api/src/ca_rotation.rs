@@ -212,18 +212,141 @@ pub async fn rotate_ca(
     Ok(())
 }
 
-/// Re-issue the server TLS leaf certificate using the provided CA.
+/// Re-issue the server and gateway TLS leaf certificates using the new CA.
 ///
-/// In production this would call into katana-crypto::pki. For now we write
-/// the new CA pem to a staging path and let tls_watch reload on its next cycle.
-/// A full implementation would use rcgen or openssl to generate a new leaf cert.
-fn reissue_server_cert(new_ca_pem: &str, _new_ca_key_pem: &str) -> Result<(), String> {
-    // Write the new CA to a staging location; tls_watch will detect the change.
-    let staging = "/var/lib/katana/pki/ca.crt.new";
-    std::fs::write(staging, new_ca_pem).map_err(|e| format!("write staging CA: {e}"))?;
-    // TODO: call rcgen::Certificate::from_params() with the new CA to generate
-    //       a new server.crt / server.key signed by it, then atomically swap.
-    //       This is left as a stub pending katana-crypto crate expansion.
+/// Generates fresh ECDSA P-256 leaf certs signed by the provided CA, with the
+/// current hostname and non-loopback IPs in the SAN.  Writes are atomic
+/// (`.new` temporary file → `rename`) so a crash mid-rotation leaves the old
+/// certs in place rather than a partially-written file.
+///
+/// After this returns `Ok(())` the caller signals `/run/katana/tls-reload` so
+/// `tls_watch` hot-reloads the new certs without restarting katana-api.
+fn reissue_server_cert(new_ca_pem: &str, new_ca_key_pem: &str) -> Result<(), String> {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+    use std::os::unix::fs::PermissionsExt;
+
+    use nix::sys::socket::SockaddrLike;
+    use rcgen::{CertificateParams, DnType, ExtendedKeyUsagePurpose, KeyPair, SanType};
+
+    const PKI_DIR: &str = "/var/lib/katana/pki";
+
+    // ── Parse the new CA so we can sign leaf certs with it ───────────────────
+    let ca_key = KeyPair::from_pem(new_ca_key_pem)
+        .map_err(|e| format!("parse new CA key: {e}"))?;
+    let ca_params = CertificateParams::from_ca_cert_pem(new_ca_pem)
+        .map_err(|e| format!("parse new CA cert: {e}"))?;
+    let ca_cert = ca_params
+        .self_signed(&ca_key)
+        .map_err(|e| format!("reconstruct CA cert: {e}"))?;
+
+    // ── Collect hostname + non-loopback IPs for the server cert SAN ──────────
+    let hostname = std::fs::read_to_string("/proc/sys/kernel/hostname")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "katana-node".to_string());
+
+    let mut server_ips: Vec<IpAddr> = vec![
+        IpAddr::V4(Ipv4Addr::LOCALHOST),
+        IpAddr::V6(Ipv6Addr::LOCALHOST),
+    ];
+    if let Ok(addrs) = nix::ifaddrs::getifaddrs() {
+        for ifaddr in addrs {
+            if ifaddr
+                .flags
+                .contains(nix::net::if_::InterfaceFlags::IFF_LOOPBACK)
+            {
+                continue;
+            }
+            if let Some(addr) = ifaddr.address {
+                match addr.family() {
+                    Some(nix::sys::socket::AddressFamily::Inet) => {
+                        if let Some(s) = addr.as_sockaddr_in() {
+                            let ip = IpAddr::V4(s.ip());
+                            if !server_ips.contains(&ip) {
+                                server_ips.push(ip);
+                            }
+                        }
+                    }
+                    Some(nix::sys::socket::AddressFamily::Inet6) => {
+                        if let Some(s) = addr.as_sockaddr_in6() {
+                            let raw = s.ip();
+                            if !raw.is_loopback() && (raw.segments()[0] & 0xffc0 != 0xfe80) {
+                                let ip = IpAddr::V6(raw);
+                                if !server_ips.contains(&ip) {
+                                    server_ips.push(ip);
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    let now = time::OffsetDateTime::now_utc();
+
+    // ── Helper: build and sign a server-auth cert ─────────────────────────────
+    let make_server_cert = |cn: &str,
+                             dns_names: &[&str],
+                             ips: &[IpAddr]|
+     -> Result<(String, String), String> {
+        let mut params = CertificateParams::default();
+        params.distinguished_name.push(DnType::CommonName, cn);
+        params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+        params.not_before = now;
+        params.not_after = now + time::Duration::days(90);
+        for name in dns_names {
+            if let Ok(ia5) = rcgen::Ia5String::try_from(*name) {
+                params.subject_alt_names.push(SanType::DnsName(ia5));
+            }
+        }
+        for ip in ips {
+            params.subject_alt_names.push(SanType::IpAddress(*ip));
+        }
+        let key = KeyPair::generate().map_err(|e| format!("generate key for {cn}: {e}"))?;
+        let cert = params
+            .signed_by(&key, &ca_cert, &ca_key)
+            .map_err(|e| format!("sign cert for {cn}: {e}"))?;
+        Ok((cert.pem(), key.serialize_pem()))
+    };
+
+    let (server_cert_pem, server_key_pem) =
+        make_server_cert("katana-api", &[hostname.as_str(), "localhost"], &server_ips)?;
+
+    let gw_ips = [
+        IpAddr::V4(Ipv4Addr::LOCALHOST),
+        IpAddr::V6(Ipv6Addr::LOCALHOST),
+    ];
+    let (gateway_cert_pem, gateway_key_pem) =
+        make_server_cert("katana-gateway", &["localhost"], &gw_ips)?;
+
+    // ── Atomic write: temp file → rename ─────────────────────────────────────
+    let pki = std::path::Path::new(PKI_DIR);
+    let write_atomic = |stem: &str, pem: &str, mode: u32| -> Result<(), String> {
+        let tmp = pki.join(format!("{stem}.new"));
+        let dst = pki.join(stem);
+        std::fs::write(&tmp, pem.as_bytes())
+            .map_err(|e| format!("write {}: {e}", tmp.display()))?;
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode))
+            .map_err(|e| format!("chmod {}: {e}", tmp.display()))?;
+        std::fs::rename(&tmp, &dst).map_err(|e| {
+            format!("rename {} → {}: {e}", tmp.display(), dst.display())
+        })?;
+        Ok(())
+    };
+
+    write_atomic("server.crt", &server_cert_pem, 0o644)?;
+    write_atomic("server.key", &server_key_pem, 0o600)?;
+    write_atomic("gateway.crt", &gateway_cert_pem, 0o644)?;
+    write_atomic("gateway.key", &gateway_key_pem, 0o600)?;
+
+    info!(
+        hostname,
+        ip_count = server_ips.len(),
+        "CA rotation phase 2: new server + gateway leaf certs written (90-day validity)"
+    );
     Ok(())
 }
 

@@ -11,6 +11,7 @@ members = [
     "crates/katana-storage",
     "crates/katana-gateway",
     "crates/katana-init",
+    "crates/katana-dashboard",
     "crates/katana-secrets",
     "crates/katana-controller",
     "crates/katana-platform",

@@ -69,7 +69,7 @@ async fn main() -> anyhow::Result<()> {
     };
 
     // ── Auth interceptor ─────────────────────────────────────────────────
-    let dev_mode = tls.is_none();
+    let dev_mode = cmdline_dev;
     let auth_interceptor =
         interceptor::make_auth_interceptor(cfg.allowed_client_cns.clone(), dev_mode);
 
@@ -543,14 +543,16 @@ async fn build_tls_config(cfg: &config::ApiConfig) -> anyhow::Result<Option<Serv
     let key_path = &cfg.tls_key_path;
     let ca_path = &cfg.ca_cert_path;
 
-    // In development, TLS files may not exist — run without mTLS.
+    // TLS cert/key are mandatory in production.  Missing files means PKI
+    // bootstrap failed or the state disk is wrong — fail loudly.
     if !cert_path.exists() || !key_path.exists() {
-        tracing::warn!(
-            ?cert_path,
-            ?key_path,
-            "TLS cert/key not found — running WITHOUT mTLS (dev mode only)"
-        );
-        return Ok(None);
+        return Err(anyhow::anyhow!(
+            "TLS cert/key not found (cert={}, key={}) — \
+             PKI bootstrap must complete before katana-api starts. \
+             Use katana.dev=1 on the kernel cmdline to run without mTLS.",
+            cert_path.display(),
+            key_path.display(),
+        ));
     }
 
     let cert_pem = tokio::fs::read(cert_path)

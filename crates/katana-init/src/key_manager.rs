@@ -125,22 +125,26 @@ pub fn write_key_to_tmpfs(key: &[u8]) {
 ///   1. Kernel cmdline `katana.state.key=<hex64>`
 ///   2. EFI NVRAM variable
 ///   3. Auto-generate (random) and attempt to persist in EFI NVRAM
-pub fn load_or_generate_key() -> Vec<u8> {
+///
+/// Returns an error if `/dev/urandom` is unavailable when key generation is
+/// required.  A predictable encryption key would defeat at-rest protection, so
+/// we hard-fail rather than silently falling back to a deterministic fill.
+pub fn load_or_generate_key() -> std::io::Result<Vec<u8>> {
     // 1. Kernel cmdline.
     if let Some(key) = read_cmdline_key() {
         info!("STATE encryption key: loaded from kernel cmdline");
-        return key;
+        return Ok(key);
     }
 
     // 2. EFI NVRAM.
     if let Some(key) = read_efi_key() {
         info!("STATE encryption key: loaded from EFI NVRAM");
-        return key;
+        return Ok(key);
     }
 
-    // 3. Generate a new random key.
+    // 3. Generate a new random key — hard-fail if /dev/urandom is unavailable.
     let mut key = vec![0u8; 32];
-    fill_random(&mut key);
+    fill_random(&mut key)?;
     info!("STATE encryption key: generated new random key (ephemeral unless EFI available)");
 
     // Attempt to persist in EFI NVRAM for future reboots.
@@ -154,38 +158,14 @@ pub fn load_or_generate_key() -> Vec<u8> {
         );
     }
 
-    key
+    Ok(key)
 }
 
 /// Fill `buf` with random bytes from `/dev/urandom`.
-fn fill_random(buf: &mut [u8]) {
+///
+/// Returns an error rather than falling back to a deterministic fill — a
+/// predictable key would silently defeat at-rest encryption.
+fn fill_random(buf: &mut [u8]) -> std::io::Result<()> {
     use std::io::Read;
-    match std::fs::File::open("/dev/urandom") {
-        Ok(mut f) => {
-            if f.read_exact(buf).is_err() {
-                warn!("failed to read /dev/urandom — falling back to deterministic fill");
-                pseudo_random_fill(buf);
-            }
-        }
-        Err(e) => {
-            warn!(error = %e, "/dev/urandom not available — falling back to deterministic fill");
-            pseudo_random_fill(buf);
-        }
-    }
-}
-
-/// Pseudo-random fill using time + PID as entropy (last-resort fallback).
-fn pseudo_random_fill(buf: &mut [u8]) {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    let mut seed = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos() as u64)
-        .unwrap_or(0xdeadbeef);
-    seed ^= std::process::id() as u64;
-    for (i, b) in buf.iter_mut().enumerate() {
-        seed = seed
-            .wrapping_mul(6364136223846793005)
-            .wrapping_add(1442695040888963407);
-        *b = ((seed >> (i % 8 * 8)) ^ seed >> 32) as u8;
-    }
+    std::fs::File::open("/dev/urandom")?.read_exact(buf)
 }

@@ -19,28 +19,28 @@ impl NetworkService for NetworkServiceImpl {
         &self,
         _req: Request<SetDnsRequest>,
     ) -> Result<Response<SetDnsResponse>, Status> {
-        Err(Status::unimplemented("set_dns coming in part 6"))
+        Err(Status::unimplemented("set_dns is not yet implemented"))
     }
 
     async fn get_wireguard_status(
         &self,
         _req: Request<WireguardStatusRequest>,
     ) -> Result<Response<WireguardStatusResponse>, Status> {
-        Err(Status::unimplemented("wireguard coming in part 8"))
+        Err(Status::unimplemented("wireguard is not yet implemented"))
     }
 
     async fn add_wireguard_peer(
         &self,
         _req: Request<AddWireguardPeerRequest>,
     ) -> Result<Response<AddWireguardPeerResponse>, Status> {
-        Err(Status::unimplemented("wireguard coming in part 8"))
+        Err(Status::unimplemented("wireguard is not yet implemented"))
     }
 
     async fn remove_wireguard_peer(
         &self,
         _req: Request<RemoveWireguardPeerRequest>,
     ) -> Result<Response<RemoveWireguardPeerResponse>, Status> {
-        Err(Status::unimplemented("wireguard coming in part 8"))
+        Err(Status::unimplemented("wireguard is not yet implemented"))
     }
 }
 

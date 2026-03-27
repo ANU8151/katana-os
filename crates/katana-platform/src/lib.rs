@@ -1,14 +1,29 @@
 mod aws;
 mod azure;
 mod detect;
+mod digitalocean;
 mod gcp;
+mod hetzner;
 mod metal;
+mod nocloud;
 mod qemu;
+mod vmware;
 
 pub mod controllers;
 pub mod firewall;
 
-pub use controllers::{AddressController, DnsController, FirewallController, HostnameController};
+pub use controllers::{
+    AddressController, BondController, ClusterConfigController, ClusterEndpointController,
+    CpuController, CpuPerfController, DeviceController, DiagnosticsController, DiscoveryController,
+    DnsController, EtcFileController, EventsSinkController, ExtensionStatusController,
+    FirewallController, HostnameController, KernelModuleController, KernelParamController,
+    KmsgLogController, LinkController, LocalAffiliateController, MachineStatusController,
+    MemberController, MemoryController, MemoryPerfController, MountController, NftablesController,
+    NodeAddressController, NodeIdentityController, PciController, ProbeController, RouteController,
+    RoutingRuleController, SecureBootController, SecurityStateController, SmbiosController,
+    SystemDiskController, TimeServerController, TimeSyncController, UniqueTokenController,
+    VipController, VlanController, VolumeConfigController, WatchdogController,
+};
 pub use detect::detect;
 
 use serde::{Deserialize, Serialize};
@@ -67,6 +82,145 @@ pub trait Platform: Send + Sync {
                 &store,
             ))),
             Box::new(controllers::FirewallController::new(store)),
+        ]
+    }
+
+    /// Return block device controllers for disk discovery and mount management.
+    fn block_controllers(
+        &self,
+        store: std::sync::Arc<katana_controller::ResourceStore>,
+    ) -> Vec<Box<dyn katana_controller::Controller>> {
+        vec![
+            Box::new(controllers::DeviceController::new(std::sync::Arc::clone(
+                &store,
+            ))),
+            Box::new(controllers::DiscoveryController::new(
+                std::sync::Arc::clone(&store),
+            )),
+            Box::new(controllers::SystemDiskController::new(
+                std::sync::Arc::clone(&store),
+            )),
+            Box::new(controllers::VolumeConfigController::new(
+                std::sync::Arc::clone(&store),
+            )),
+            Box::new(controllers::MountController::new(store)),
+        ]
+    }
+
+    /// Return hardware detection controllers.
+    fn hardware_controllers(
+        &self,
+        store: std::sync::Arc<katana_controller::ResourceStore>,
+    ) -> Vec<Box<dyn katana_controller::Controller>> {
+        vec![
+            Box::new(controllers::SmbiosController::new(std::sync::Arc::clone(
+                &store,
+            ))),
+            Box::new(controllers::PciController::new(std::sync::Arc::clone(
+                &store,
+            ))),
+            Box::new(controllers::CpuController::new(std::sync::Arc::clone(
+                &store,
+            ))),
+            Box::new(controllers::MemoryController::new(store)),
+        ]
+    }
+
+    /// Return runtime controllers (kernel modules, sysctls, status, diagnostics, watchdog).
+    fn runtime_controllers(
+        &self,
+        store: std::sync::Arc<katana_controller::ResourceStore>,
+    ) -> Vec<Box<dyn katana_controller::Controller>> {
+        vec![
+            Box::new(controllers::KernelModuleController::new(
+                std::sync::Arc::clone(&store),
+            )),
+            Box::new(controllers::KernelParamController::new(
+                std::sync::Arc::clone(&store),
+            )),
+            Box::new(controllers::MachineStatusController::new(
+                std::sync::Arc::clone(&store),
+            )),
+            Box::new(controllers::DiagnosticsController::new(
+                std::sync::Arc::clone(&store),
+            )),
+            Box::new(controllers::WatchdogController::new(std::sync::Arc::clone(
+                &store,
+            ))),
+            Box::new(controllers::ExtensionStatusController::new(
+                std::sync::Arc::clone(&store),
+            )),
+            Box::new(controllers::KmsgLogController::new(std::sync::Arc::clone(
+                &store,
+            ))),
+            Box::new(controllers::EventsSinkController::new(
+                std::sync::Arc::clone(&store),
+            )),
+            Box::new(controllers::UniqueTokenController::new(store)),
+        ]
+    }
+
+    /// Return security controllers (Secure Boot detection, security posture).
+    fn security_controllers(
+        &self,
+        store: std::sync::Arc<katana_controller::ResourceStore>,
+    ) -> Vec<Box<dyn katana_controller::Controller>> {
+        vec![
+            Box::new(controllers::SecureBootController::new(
+                std::sync::Arc::clone(&store),
+            )),
+            Box::new(controllers::SecurityStateController::new(store)),
+        ]
+    }
+
+    /// Return /etc file generation controllers.
+    fn files_controllers(
+        &self,
+        store: std::sync::Arc<katana_controller::ResourceStore>,
+    ) -> Vec<Box<dyn katana_controller::Controller>> {
+        vec![Box::new(controllers::EtcFileController::new(store))]
+    }
+
+    /// Return time sync controllers.
+    fn time_controllers(
+        &self,
+        store: std::sync::Arc<katana_controller::ResourceStore>,
+    ) -> Vec<Box<dyn katana_controller::Controller>> {
+        vec![Box::new(controllers::TimeSyncController::new(store))]
+    }
+
+    /// Return performance monitoring controllers.
+    fn perf_controllers(
+        &self,
+        store: std::sync::Arc<katana_controller::ResourceStore>,
+    ) -> Vec<Box<dyn katana_controller::Controller>> {
+        vec![
+            Box::new(controllers::CpuPerfController::new(std::sync::Arc::clone(
+                &store,
+            ))),
+            Box::new(controllers::MemoryPerfController::new(store)),
+        ]
+    }
+
+    /// Return cluster controllers (node identity, discovery, membership).
+    fn cluster_controllers(
+        &self,
+        store: std::sync::Arc<katana_controller::ResourceStore>,
+    ) -> Vec<Box<dyn katana_controller::Controller>> {
+        vec![
+            Box::new(controllers::NodeIdentityController::new(
+                std::sync::Arc::clone(&store),
+            )),
+            Box::new(controllers::ClusterConfigController::new(
+                std::sync::Arc::clone(&store),
+            )),
+            Box::new(controllers::LocalAffiliateController::new(
+                std::sync::Arc::clone(&store),
+            )),
+            Box::new(controllers::MemberController::new(std::sync::Arc::clone(
+                &store,
+            ))),
+            Box::new(controllers::ClusterEndpointController::new(store)),
         ]
     }
 }

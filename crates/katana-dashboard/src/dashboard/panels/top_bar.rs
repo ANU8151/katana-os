@@ -1,0 +1,58 @@
+use ratatui::layout::Rect;
+use ratatui::style::{Color, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::Paragraph;
+use ratatui::Frame;
+
+use crate::system_info::SystemInfoData;
+
+fn format_uptime(secs: u64) -> String {
+    let days = secs / 86400;
+    let hours = (secs % 86400) / 3600;
+    let mins = (secs % 3600) / 60;
+
+    if days > 0 {
+        format!("{days}d {hours}h {mins}m")
+    } else if hours > 0 {
+        format!("{hours}h {mins}m")
+    } else {
+        format!("{mins}m")
+    }
+}
+
+pub fn render(frame: &mut Frame, area: Rect, info: &SystemInfoData) {
+    let uptime = format_uptime(info.uptime_secs);
+    let freq = if info.cpu_freq_mhz > 0 {
+        format!("{}x{}MHz", info.cpu_count, info.cpu_freq_mhz)
+    } else {
+        format!("{}x CPU", info.cpu_count)
+    };
+
+    let ram_total = format!("{:.1} GiB RAM", info.total_ram_gib);
+    let procs = format!("PROCS {}", info.process_count);
+    let cpu_pct = format!("CPU {:.1}%", info.cpu_usage_pct);
+    let ram_pct = if info.total_ram_gib > 0.0 {
+        format!(
+            "RAM {:.1}%",
+            (info.used_ram_gib / info.total_ram_gib) * 100.0
+        )
+    } else {
+        "RAM 0.0%".into()
+    };
+
+    let bar_style = Style::default().bg(Color::DarkGray).fg(Color::White);
+    let accent = Style::default().bg(Color::DarkGray).fg(Color::Cyan);
+
+    let line = Line::from(vec![
+        Span::styled(" Katana", accent),
+        Span::styled(format!("  up {uptime}"), bar_style),
+        Span::styled(format!("  {freq}"), bar_style),
+        Span::styled(format!("  {ram_total}"), bar_style),
+        Span::styled(format!("  {procs}"), bar_style),
+        Span::styled(format!("  {cpu_pct}"), bar_style),
+        Span::styled(format!("  {ram_pct}  "), bar_style),
+    ]);
+
+    let widget = Paragraph::new(line).style(bar_style);
+    frame.render_widget(widget, area);
+}

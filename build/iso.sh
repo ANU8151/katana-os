@@ -190,7 +190,7 @@ echo "==> Kernel: ${KERNEL} (${HOST_KVER})"
 
 # ── Step B: Verify Katana binaries ─────────────────────────────────────────
 
-REQUIRED_BINS="katana-init katana-api katana-gateway katana-trustd"
+REQUIRED_BINS="katana-init katana-api katana-gateway katana-trustd katana-dashboard"
 for bin in ${REQUIRED_BINS}; do
     if [ ! -f "${CARGO_RELEASE}/${bin}" ]; then
         echo "ERROR: Missing binary: ${CARGO_RELEASE}/${bin}" >&2
@@ -240,7 +240,7 @@ chmod 1777 "${ROOTFS_DIR}/tmp"
 ln -sfn /run "${ROOTFS_DIR}/var/run"
 
 # Katana service binaries.
-for bin in katana-init katana-api katana-gateway katana-trustd; do
+for bin in katana-init katana-api katana-gateway katana-trustd katana-dashboard; do
     cp "${CARGO_RELEASE}/${bin}" "${ROOTFS_DIR}/usr/local/bin/${bin}"
 done
 # Optional extras.
@@ -906,6 +906,7 @@ _SBOM_PKGS="${_SBOM_PKGS}$(spdx_pkg katana-init "${VERSION}" Apache-2.0 "${ROOTF
 _SBOM_PKGS="${_SBOM_PKGS}$(spdx_pkg katana-api "${VERSION}" Apache-2.0 "${ROOTFS_DIR}/usr/local/bin/katana-api"),"
 _SBOM_PKGS="${_SBOM_PKGS}$(spdx_pkg katana-gateway "${VERSION}" Apache-2.0 "${ROOTFS_DIR}/usr/local/bin/katana-gateway"),"
 _SBOM_PKGS="${_SBOM_PKGS}$(spdx_pkg katana-trustd "${VERSION}" Apache-2.0 "${ROOTFS_DIR}/usr/local/bin/katana-trustd"),"
+_SBOM_PKGS="${_SBOM_PKGS}$(spdx_pkg katana-dashboard "${VERSION}" Apache-2.0 "${ROOTFS_DIR}/usr/local/bin/katana-dashboard"),"
 _SBOM_PKGS="${_SBOM_PKGS}$(spdx_pkg katactl "${VERSION}" Apache-2.0 "${ROOTFS_DIR}/usr/local/bin/katactl"),"
 _SBOM_PKGS="${_SBOM_PKGS}$(spdx_pkg containerd "${CONTAINERD_VERSION}" Apache-2.0 "${ROOTFS_DIR}/usr/local/bin/containerd"),"
 _SBOM_PKGS="${_SBOM_PKGS}$(spdx_pkg virtiofsd "${VIRTIOFSD_VERSION}" "Apache-2.0 OR BSD-3-Clause" "${ROOTFS_DIR}/usr/local/bin/virtiofsd"),"
@@ -1338,7 +1339,7 @@ VERITY_PARAM=""
 if [ -n "${VERITY_ROOT_HASH}" ]; then
     VERITY_PARAM=" katana.verity_root=${VERITY_ROOT_HASH}"
 fi
-BASE_OPTS="console=tty0 console=ttyS0,115200 katana.squashfs=/dev/sr0${VERITY_PARAM} KATANA_CGROUP_DIR=/sys/fs/cgroup/katana panic=10 loglevel=7"
+BASE_OPTS="console=ttyS0,115200 console=tty0 katana.squashfs=/dev/sr0${VERITY_PARAM} KATANA_CGROUP_DIR=/sys/fs/cgroup/katana panic=10 loglevel=3"
 
 # Locate systemd-boot EFI binary.
 SDBOOT_EFI=""
@@ -1415,7 +1416,7 @@ if [ -f "${SQUASHFS}.verity" ]; then
 fi
 
 # GRUB config — used for the BIOS El Torito path and grub-mkrescue fallback.
-BASE_CMDLINE="console=tty0 console=ttyS0,115200 katana.squashfs=/dev/sr0"
+BASE_CMDLINE="console=ttyS0,115200 console=tty0 katana.squashfs=/dev/sr0 loglevel=3"
 if [ -n "${VERITY_ROOT_HASH}" ]; then
     BASE_CMDLINE="${BASE_CMDLINE} katana.verity_root=${VERITY_ROOT_HASH}"
 fi

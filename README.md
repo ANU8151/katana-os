@@ -1,40 +1,49 @@
-# Iron-Kata-OS
+# Katana OS
 
-Iron-Kata-OS is a Talos Linux-inspired immutable operating system designed for running secure workloads. It focuses on API-driven management, microVM isolation, and eBPF-based networking.
+Katana OS is a Talos Linux-inspired immutable operating system designed for running secure workloads. Everything is API-driven — no SSH, no shell. The system runs workloads in Kata/Dragonball microVMs with per-tenant network isolation, dm-crypt encrypted storage, and eBPF-based networking.
 
 ## Features
 
-- **Immutable Design**: No SSH, no shell — everything is managed via a gRPC API.
+- **Immutable Design**: No SSH, no shell — everything is managed via a gRPC API with mTLS.
 - **Workload Isolation**: Runs workloads in Kata/Dragonball microVMs via runtime-rs (Rust-based Kata shim). Block devices (dm-crypt LUKS2 volumes) are hot-plugged into VMs via OCI spec bind mounts and cgroup device allowlist entries.
 - **Multi-Tenancy**: Per-tenant network isolation (netns, VXLAN) and encrypted storage.
-- **Security**: TPM2-based attestation, dm-crypt encrypted storage, and mTLS for API communication. `workload create` is gated behind an attestation policy check — tenants must have at least one policy registered before launching workloads (bypassed in dev mode).
+- **Security**: mTLS mandatory in production (hard-fail if certs missing), TPM2-based attestation, dm-crypt encrypted STATE disk (key from EFI NVRAM or kernel cmdline), zero-downtime 4-phase CA rotation. `workload create` is gated behind an attestation policy check. Dev mode requires explicit `katana.dev=1` on the kernel cmdline.
 - **Networking**: High-performance eBPF-based networking (XDP/TC) and L7 proxying.
-- **Init System**: Custom Rust-based PID 1 (`katana-init`) with a Ratatui TUI dashboard.
+- **Init System**: Custom Rust PID 1 (`katana-init`) with service supervision, LUKS2 STATE disk mount, PKI bootstrap, and NTP sync. A separate `katana-dashboard` binary renders a Ratatui TUI on the VGA console.
 - **VM Auto-Restart**: `RuntimeManager` supervises workloads and automatically restarts crashed VMs via containerd re-create flow.
 - **Exec Streaming**: `workload exec` streams stdout from kata-agent over AF_VSOCK using a length-prefixed ttrpc framing.
 
 ## Project Structure
 
-The workspace is divided into several specialized crates:
+The workspace is divided into specialized crates:
 
-- **`katana`**: CLI client for managing the OS.
-- **`katana-api`**: The core gRPC server implementing management services.
-- **`katana-init`**: The system's PID 1 process, managing mounts and service supervision.
-- **`katana-gateway`**: eBPF-based network gateway and L7 proxy.
-- **`katana-runtime`**: MicroVM runtime management. Orchestrates Dragonball microVMs via containerd + runtime-rs shim. Communicates with kata-agent over AF_VSOCK. Supports block device hot-plug, VM auto-restart on crash, and exec streaming.
-- **`katana-storage`**: Storage lifecycle management (LUKS2, snapshots, NAS).
-- **`katana-secrets`**: Attestation and secret management service.
-- **`katana-tenant`**: Multi-tenancy and network isolation logic.
-- **`katana-proto`**: Generated gRPC client and server stubs.
+| Crate | Role |
+|-------|------|
+| `katactl` | CLI client for managing the OS |
+| `katana-api` | Core gRPC server (9 services) |
+| `katana-init` | PID 1: mounts, PKI bootstrap, service supervision, graceful shutdown |
+| `katana-dashboard` | Standalone TUI daemon — spawned by katana-init, renders on VGA console |
+| `katana-gateway` | eBPF network gateway (XDP/TC) and L7 proxy |
+| `katana-runtime` | MicroVM lifecycle via containerd + runtime-rs shim |
+| `katana-storage` | Volume lifecycle (LUKS2, snapshots, NAS) |
+| `katana-secrets` | TPM2 attestation and secret management |
+| `katana-tenant` | Multi-tenancy: netns, VXLAN, per-tenant PKI |
+| `katana-trustd` | PKI daemon: CA key in memory, issues leaf certs over Unix socket |
+| `katana-controller` | COSI-style controller/reconciler runtime |
+| `katana-platform` | Cloud/hypervisor detection (QEMU, Hetzner, DigitalOcean, VMware, nocloud) |
+| `katana-scheduler` | Resource scheduling and cgroup management |
+| `katana-crypto` | PKI primitives: rcgen-based cert generation, mTLS helpers |
+| `katana-common` | Shared types: MachineConfig schema, machine_config deep-merge |
+| `katana-bootloader` | A/B slot management (GRUB env) |
+| `katana-proto` | Generated gRPC stubs (9 proto files) |
 
 ## Getting Started
 
 ### Prerequisites
 
-- Rust (latest stable)
+- Rust (latest stable) with `x86_64-unknown-linux-musl` target
 - Docker (for building the OS image)
-- `musl-tools` (for static compilation)
-- `protoc` — if not installed system-wide, download to `/tmp/protoc/` and prefix commands: `PROTOC=/tmp/protoc/bin/protoc cargo ...`
+- `protoc` available at `/usr/bin/protoc`
 
 ### Build Commands
 
@@ -48,8 +57,14 @@ cargo build --workspace
 # Build release binaries (static musl)
 cargo build --workspace --release --target x86_64-unknown-linux-musl
 
-# Build the full OS image (requires Docker)
-make -C build all
+# Lint (CI enforces zero warnings)
+cargo clippy --workspace -- -D warnings
+
+# Build the full OS image
+make -C build iso
+
+# Build dev ISO (katana.dev=1 GRUB entry is default)
+make -C build dev-iso
 ```
 
 ### Testing
@@ -62,10 +77,39 @@ cargo test --workspace
 cargo test -p katana-storage
 ```
 
+### Dev Mode (local, no ISO)
+
+```bash
+# Start API without mTLS (requires katana.dev=1 — simulated via env here)
+KATANA_DATA_DIR=/tmp/katana ./target/debug/katana-api &
+
+# Test CLI
+./target/debug/katactl --node http://[::1]:50051 machine version
+./target/debug/katactl --node http://[::1]:50051 tenant list
+```
+
+### QEMU Testing (ISO)
+
+```bash
+# Reset state disk and boot
+dd if=/dev/zero of=build/dist/state.img bs=1M count=512 status=none && \
+    mkfs.ext4 -L KATANA_STATE -F build/dist/state.img -q
+
+qemu-system-x86_64 -m 2G -smp 2 -enable-kvm -cpu host \
+  -cdrom build/dist/katana.iso \
+  -drive file=build/dist/state.img,if=virtio,format=raw \
+  -netdev user,id=net0,hostfwd=tcp::15054-:50051 \
+  -device virtio-net-pci,netdev=net0 \
+  -nographic -no-reboot
+
+# Test API (after ~30s boot)
+./target/x86_64-unknown-linux-musl/release/katactl --node http://localhost:15054 machine version
+```
+
 ## Architecture
 
 ```
-katana CLI ──gRPC/mTLS──► katana-api ──► manager crates ──► Linux kernel
+katactl CLI ──gRPC/mTLS──► katana-api ──► manager crates ──► Linux kernel
                               │
                     ┌─────────┼─────────────┐
                     ▼         ▼             ▼
@@ -82,7 +126,16 @@ katana CLI ──gRPC/mTLS──► katana-api ──► manager crates ──�
                                       Linux 6.12 guest + kata-agent
 ```
 
-**Workload runtime flow:** `RuntimeManager` sends OCI specs with Dragonball annotations to containerd. containerd invokes `containerd-shim-kata-v2` (runtime-rs, statically linked Rust binary). The shim boots a Dragonball microVM with the pre-built Dragonball-experimental kernel (6.12.47) and kata-alpine initrd. kata-agent runs as PID 1 inside the guest and is reachable over AF_VSOCK (port 1024). dm-crypt volumes are passed as block device bind mounts in the OCI spec. `supervise()` detects VM crashes and triggers `restart_workload()` automatically. `exec_in_workload` streams command output via AF_VSOCK using `ExecStream::read_chunk()`.
+**Boot sequence:**
+1. GRUB → kernel + initrd → `/init` (busybox)
+2. `katana-init` (PID 1): mounts proc/sys/dev/cgroup, STATE disk (LUKS2), PKI bootstrap
+3. `katana-trustd` started (CA key in memory, issues certs over Unix socket)
+4. `katana-api`, `katana-gateway`, `containerd`, `ntpd` started and supervised
+5. `katana-dashboard` spawned with stdout redirected to `/dev/tty0` (VGA console)
+
+**Security model:** mTLS is mandatory — `build_tls_config()` hard-fails if certs are absent. Dev mode (`katana.dev=1` on kernel cmdline) is the only bypass and emits a `WARN` log per request. PKI bootstrap failure halts boot. STATE disk encryption key sourced from kernel cmdline → EFI NVRAM → generated via `/dev/urandom` (no fallback).
+
+**CA rotation:** 4-phase zero-downtime rotation (AddNewCA → ReissueLeaf → SwapPrimary → RemoveOld). State persisted to `/var/lib/katana/pki/ca-rotation.json` for crash recovery. `reissue_server_cert()` generates fresh ECDSA P-256 leaf certs signed by the new CA with atomic rename semantics.
 
 ## License
 

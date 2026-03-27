@@ -37,6 +37,9 @@ pub fn make_auth_interceptor(
         if cn.is_empty() {
             if dev_mode {
                 // Dev mode: no TLS — grant full admin access automatically.
+                // Emit a warning so every unauthenticated request is visible in logs.
+                let peer = peer_addr_str(&req);
+                warn!(peer, "DEV MODE: granting Admin to unauthenticated request (katana.dev=1)");
                 req.extensions_mut().insert(CallerIdentity {
                     common_name: "dev-client".to_string(),
                     role: Some(Role::Admin),
