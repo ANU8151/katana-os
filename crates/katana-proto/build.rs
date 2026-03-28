@@ -11,6 +11,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "../../proto/secret.proto",
         "../../proto/trustd.proto",
         "../../proto/events_sink.proto",
+        "../../proto/maintenance.proto",
     ];
 
     tonic_build::configure()

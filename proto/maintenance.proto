@@ -1,0 +1,35 @@
+syntax = "proto3";
+
+package katana.maintenance.v1;
+
+// MaintenanceService is exposed on port 50000 without TLS — analogous to
+// Talos's machined maintenance API.  It is the only API reachable by an
+// operator before mTLS client certificates have been issued.
+service MaintenanceService {
+    // ApplyConfig accepts a MachineConfig YAML document and applies it to the
+    // node.  Only accepted while the node is in maintenance mode; returns
+    // FAILED_PRECONDITION otherwise.
+    rpc ApplyConfig (ApplyConfigRequest) returns (ApplyConfigResponse);
+
+    // GetCACert returns the node's CA certificate in PEM form so the operator
+    // can verify the SHA-256 fingerprint out-of-band before trusting the node.
+    // Available at any time (not restricted to maintenance mode).
+    rpc GetCACert (GetCACertRequest) returns (GetCACertResponse);
+}
+
+message ApplyConfigRequest {
+    // Raw MachineConfig YAML (UTF-8, may be a multi-document stream).
+    bytes data = 1;
+}
+
+message ApplyConfigResponse {
+    // Non-fatal validation warnings (config was applied despite these).
+    repeated string warnings = 1;
+}
+
+message GetCACertRequest {}
+
+message GetCACertResponse {
+    // PEM-encoded CA certificate.
+    bytes ca = 1;
+}

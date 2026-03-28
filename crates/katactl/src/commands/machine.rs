@@ -1432,147 +1432,77 @@ fn human_bytes(bytes: u64) -> String {
     }
 }
 
-/// POST machineconfig YAML to the node's plain HTTP bootstrap endpoint.
-///
-/// Only accepted while the node is in maintenance mode.  On success the
-/// server returns HTTP 200 `{"status":"applied"}`.
-async fn apply_config_insecure(node: &str, yaml: &str) -> Result<()> {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
+/// Build an insecure (plain gRPC, no TLS) channel to the node's maintenance
+/// API on port 50000.  Analogous to Talos's `--insecure` flag.
+async fn maintenance_channel(node: &str) -> Result<tonic::transport::Channel> {
     let host = node
         .trim_start_matches("https://")
         .trim_start_matches("http://")
         .split(':')
         .next()
         .unwrap_or(node);
-
-    let addr = format!("{host}:9090");
-    let mut stream =
-        tokio::net::TcpStream::connect(&addr)
-            .await
-            .map_err(|e| KatanaError::ConnectionFailed {
-                endpoint: addr.clone(),
-                reason: format!("cannot reach bootstrap endpoint: {e}"),
-            })?;
-
-    let request = format!(
-        "POST /config HTTP/1.0\r\nHost: {host}\r\nContent-Type: application/yaml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-        yaml.len(),
-        yaml
-    );
-    stream
-        .write_all(request.as_bytes())
+    let endpoint = format!("http://{host}:50000");
+    tonic::transport::Channel::from_shared(endpoint.clone())
+        .map_err(|e| KatanaError::ConnectionFailed {
+            endpoint: endpoint.clone(),
+            reason: e.to_string(),
+        })?
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .connect()
         .await
         .map_err(|e| KatanaError::ConnectionFailed {
-            endpoint: addr.clone(),
-            reason: e.to_string(),
-        })?;
-
-    let mut response = String::new();
-    stream
-        .read_to_string(&mut response)
-        .await
-        .map_err(|e| KatanaError::ConnectionFailed {
-            endpoint: addr.clone(),
-            reason: e.to_string(),
-        })?;
-
-    // Extract HTTP status code from first line.
-    let status_line = response.lines().next().unwrap_or("");
-    let status_code: u16 = status_line
-        .split_whitespace()
-        .nth(1)
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(0);
-
-    // Extract JSON body (after blank line).
-    let body = if let Some(pos) = response.find("\r\n\r\n") {
-        response[pos + 4..].trim()
-    } else if let Some(pos) = response.find("\n\n") {
-        response[pos + 2..].trim()
-    } else {
-        ""
-    };
-
-    if status_code == 200 {
-        Ok(())
-    } else {
-        // Extract reason from JSON if present.
-        let reason = body
-            .find("\"reason\":\"")
-            .and_then(|i| {
-                let rest = &body[i + 10..];
-                rest.find('"').map(|j| rest[..j].to_string())
-            })
-            .unwrap_or_else(|| format!("HTTP {status_code}"));
-        Err(KatanaError::ConnectionFailed {
-            endpoint: addr,
-            reason,
+            endpoint: endpoint.clone(),
+            reason: format!("cannot reach maintenance API (port 50000): {e}"),
         })
-    }
 }
 
-/// Fetch the CA cert PEM from the node's plain HTTP bootstrap endpoint.
+/// Send machineconfig YAML to the node's maintenance gRPC API (port 50000).
+///
+/// Only accepted while the node is in maintenance mode — returns
+/// `FAILED_PRECONDITION` otherwise.
+async fn apply_config_insecure(node: &str, yaml: &str) -> Result<()> {
+    use katana_proto::maintenance::maintenance_service_client::MaintenanceServiceClient;
+    use katana_proto::maintenance::ApplyConfigRequest;
+
+    let channel = maintenance_channel(node).await?;
+    let mut client = MaintenanceServiceClient::new(channel);
+    client
+        .apply_config(ApplyConfigRequest {
+            data: yaml.as_bytes().to_vec(),
+        })
+        .await
+        .map_err(|s| KatanaError::ConnectionFailed {
+            endpoint: node.to_string(),
+            reason: s.message().to_string(),
+        })?;
+    Ok(())
+}
+
+/// Fetch the CA cert PEM from the node's maintenance gRPC API (port 50000).
 async fn fetch_ca_cert(node: &str) -> Result<String> {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use katana_proto::maintenance::maintenance_service_client::MaintenanceServiceClient;
+    use katana_proto::maintenance::GetCaCertRequest;
 
-    // Strip any scheme the user might have passed (e.g. "https://192.168.1.10")
-    let host = node
-        .trim_start_matches("https://")
-        .trim_start_matches("http://")
-        .split(':')
-        .next()
-        .unwrap_or(node);
-
-    let addr = format!("{host}:9090");
-    let mut stream =
-        tokio::net::TcpStream::connect(&addr)
-            .await
-            .map_err(|e| KatanaError::ConnectionFailed {
-                endpoint: addr.clone(),
-                reason: e.to_string(),
-            })?;
-
-    let request = format!("GET /ca.crt HTTP/1.0\r\nHost: {host}\r\nConnection: close\r\n\r\n");
-    stream
-        .write_all(request.as_bytes())
-        .await
-        .map_err(|e| KatanaError::ConnectionFailed {
-            endpoint: addr.clone(),
-            reason: e.to_string(),
+    let channel = maintenance_channel(node).await?;
+    let mut client = MaintenanceServiceClient::new(channel);
+    let resp = client.get_ca_cert(GetCaCertRequest {}).await.map_err(|s| {
+        KatanaError::ConnectionFailed {
+            endpoint: node.to_string(),
+            reason: s.message().to_string(),
+        }
+    })?;
+    let pem =
+        String::from_utf8(resp.into_inner().ca).map_err(|_| KatanaError::ConnectionFailed {
+            endpoint: node.to_string(),
+            reason: "CA cert returned by node is not valid UTF-8".to_string(),
         })?;
-
-    let mut buf = Vec::new();
-    stream
-        .read_to_end(&mut buf)
-        .await
-        .map_err(|e| KatanaError::ConnectionFailed {
-            endpoint: addr.clone(),
-            reason: e.to_string(),
-        })?;
-
-    // Strip HTTP headers (everything before the blank line).
-    let response = String::from_utf8_lossy(&buf);
-    let body = if let Some(pos) = response.find("\r\n\r\n") {
-        response[pos + 4..].to_string()
-    } else if let Some(pos) = response.find("\n\n") {
-        response[pos + 2..].to_string()
-    } else {
+    if pem.trim().is_empty() || !pem.contains("BEGIN CERTIFICATE") {
         return Err(KatanaError::ConnectionFailed {
-            endpoint: addr.clone(),
-            reason: "malformed HTTP response".to_string(),
-        });
-    };
-
-    if body.trim().is_empty() || !body.contains("BEGIN CERTIFICATE") {
-        return Err(KatanaError::ConnectionFailed {
-            endpoint: addr,
-            reason: "node returned empty or invalid CA cert — is the node fully booted?"
-                .to_string(),
+            endpoint: node.to_string(),
+            reason: "node returned empty or invalid CA cert — is it fully booted?".to_string(),
         });
     }
-
-    Ok(body)
+    Ok(pem)
 }
 
 /// Compute the SHA-256 fingerprint of a PEM certificate.

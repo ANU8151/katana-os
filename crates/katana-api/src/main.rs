@@ -7,6 +7,7 @@ mod events;
 mod events_sink;
 mod fanout;
 mod interceptor;
+mod maintenance;
 mod rbac;
 mod services;
 mod tls_watch;
@@ -20,6 +21,7 @@ use tracing::info;
 use katana_proto::attestation::attestation_service_server::AttestationServiceServer;
 use katana_proto::gateway::gateway_service_server::GatewayServiceServer;
 use katana_proto::machine::machine_service_server::MachineServiceServer;
+use katana_proto::maintenance::maintenance_service_server::MaintenanceServiceServer;
 use katana_proto::network::network_service_server::NetworkServiceServer;
 use katana_proto::resource::resource_service_server::ResourceServiceServer;
 use katana_proto::secret::secret_service_server::SecretServiceServer;
@@ -439,28 +441,29 @@ async fn main() -> anyhow::Result<()> {
             })
     };
 
-    // ── CA bootstrap HTTP endpoint (:9090) ───────────────────────────────
-    // Serves two plain-HTTP endpoints so a remote operator can bootstrap a
-    // fresh node without prior mTLS credentials:
-    //
-    //   GET  /ca.crt     → public CA cert for trust pinning
-    //   POST /config     → apply machineconfig.yaml (maintenance mode only)
-    //
-    // Only the public CA cert and the config write path are exposed.
-    // Private key material is never served here.
-    {
+    // ── Maintenance gRPC endpoint (:50000, plain gRPC — no TLS) ─────────────
+    // Analogous to Talos's machined maintenance API.  Exposes two RPCs:
+    //   GetCACert   → public CA cert for out-of-band fingerprint verification
+    //   ApplyConfig → write machineconfig.yaml (maintenance mode only)
+    // No TLS — this is the pre-bootstrap surface; the operator has no certs yet.
+    let maintenance_fut = {
         let ca_path = data_root.join("pki/ca.crt");
         let config_path = std::path::PathBuf::from("/etc/katana/config.yaml");
-        let mut ca_shutdown = shutdown_rx3.clone();
-        tokio::spawn(async move {
-            serve_ca_bootstrap(ca_path, config_path, async move {
-                let _ = ca_shutdown.changed().await;
+        let maint_impl = maintenance::MaintenanceServiceImpl::new(ca_path, config_path);
+        let maint_addr: std::net::SocketAddr = "[::]:50000".parse().unwrap();
+        let mut maint_shutdown = shutdown_rx3.clone();
+        info!(
+            addr = "[::]:50000",
+            "maintenance gRPC server starting (plain gRPC, no TLS)"
+        );
+        Server::builder()
+            .add_service(MaintenanceServiceServer::new(maint_impl))
+            .serve_with_shutdown(maint_addr, async move {
+                maint_shutdown.changed().await.ok();
             })
-            .await;
-        });
-    }
+    };
 
-    // Run both servers concurrently.
+    // Run all three servers concurrently.
     tokio::try_join!(
         async {
             internal_fut
@@ -472,6 +475,11 @@ async fn main() -> anyhow::Result<()> {
                 .await
                 .map_err(|e| anyhow::anyhow!("external server: {e}"))
         },
+        async {
+            maintenance_fut
+                .await
+                .map_err(|e| anyhow::anyhow!("maintenance server: {e}"))
+        },
     )?;
 
     // Signal events sink to drain and stop.
@@ -479,236 +487,6 @@ async fn main() -> anyhow::Result<()> {
 
     info!("katana-api stopped");
     Ok(())
-}
-
-/// Bootstrap HTTP server on port 9090.
-///
-/// Routes (plain HTTP — no TLS):
-///   `GET  /ca.crt`  → PEM CA cert for trust pinning.
-///   `POST /config`  → Write machineconfig.yaml (maintenance mode only).
-///                     Body: raw YAML.  Response: JSON `{"status":"applied"}`.
-///
-/// Only the public CA cert is served; key material is never exposed.
-/// The config write endpoint is guarded by the maintenance mode flag so it
-/// is disabled once the node is in normal operation.
-async fn serve_ca_bootstrap(
-    ca_path: std::path::PathBuf,
-    config_path: std::path::PathBuf,
-    shutdown: impl std::future::Future<Output = ()> + Send + 'static,
-) {
-    let addr: std::net::SocketAddr = "[::]:9090".parse().unwrap();
-    let listener = match tokio::net::TcpListener::bind(addr).await {
-        Ok(l) => l,
-        Err(e) => {
-            tracing::warn!(error = %e, "CA bootstrap HTTP listener failed to bind :9090");
-            return;
-        }
-    };
-    tracing::info!("bootstrap HTTP: GET /ca.crt  POST /config (maintenance mode only)");
-
-    let shutdown = std::pin::pin!(shutdown);
-    tokio::pin!(shutdown);
-
-    loop {
-        tokio::select! {
-            accept = listener.accept() => {
-                match accept {
-                    Ok((stream, peer)) => {
-                        let ca_path = ca_path.clone();
-                        let config_path = config_path.clone();
-                        tokio::spawn(async move {
-                            handle_bootstrap_request(stream, peer, ca_path, config_path).await;
-                        });
-                    }
-                    Err(e) => tracing::warn!(error = %e, "CA bootstrap accept error"),
-                }
-            }
-            _ = &mut shutdown => break,
-        }
-    }
-}
-
-async fn handle_bootstrap_request(
-    stream: tokio::net::TcpStream,
-    peer: std::net::SocketAddr,
-    ca_path: std::path::PathBuf,
-    config_path: std::path::PathBuf,
-) {
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-
-    let mut buf_reader = BufReader::new(stream);
-
-    // Read the request line.
-    let mut request_line = String::new();
-    if buf_reader.read_line(&mut request_line).await.is_err() {
-        return;
-    }
-    let request_line = request_line.trim();
-
-    // Parse method + path.
-    let mut parts = request_line.splitn(3, ' ');
-    let method = parts.next().unwrap_or("").to_uppercase();
-    let path = parts.next().unwrap_or("/");
-
-    // Read remaining headers, looking for Content-Length.
-    let mut content_length: usize = 0;
-    loop {
-        let mut header_line = String::new();
-        match buf_reader.read_line(&mut header_line).await {
-            Ok(0) | Err(_) => break,
-            Ok(_) => {}
-        }
-        let header_line = header_line.trim();
-        if header_line.is_empty() {
-            break; // end of headers
-        }
-        let lower = header_line.to_lowercase();
-        if let Some(rest) = lower.strip_prefix("content-length:") {
-            content_length = rest.trim().parse().unwrap_or(0);
-        }
-    }
-
-    let stream = buf_reader.into_inner();
-
-    match (method.as_str(), path) {
-        ("GET", "/ca.crt") | ("GET", "/") => {
-            serve_ca_cert(stream, &ca_path).await;
-        }
-        ("POST", "/config") => {
-            serve_apply_config(stream, &config_path, content_length, peer).await;
-        }
-        _ => {
-            let mut stream = stream;
-            let _ = stream
-                .write_all(
-                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                )
-                .await;
-        }
-    }
-}
-
-async fn serve_ca_cert(mut stream: tokio::net::TcpStream, ca_path: &std::path::Path) {
-    use tokio::io::AsyncWriteExt;
-    let ca_pem = match tokio::fs::read_to_string(ca_path).await {
-        Ok(s) => s,
-        Err(_) => {
-            let _ = stream
-                .write_all(
-                    b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                )
-                .await;
-            return;
-        }
-    };
-    let response = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: application/x-pem-file\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-        ca_pem.len(),
-        ca_pem
-    );
-    let _ = stream.write_all(response.as_bytes()).await;
-}
-
-async fn serve_apply_config(
-    mut stream: tokio::net::TcpStream,
-    config_path: &std::path::Path,
-    content_length: usize,
-    peer: std::net::SocketAddr,
-) {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-    // Only accept in maintenance mode.
-    if !std::path::Path::new("/run/katana/maintenance").exists() {
-        let body = r#"{"status":"rejected","reason":"node is not in maintenance mode"}"#;
-        let _ = stream
-            .write_all(
-                format!(
-                    "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    body.len(),
-                    body
-                )
-                .as_bytes(),
-            )
-            .await;
-        return;
-    }
-
-    // Guard against absurdly large bodies (max 1 MiB).
-    const MAX_BODY: usize = 1024 * 1024;
-    let read_len = content_length.min(MAX_BODY);
-    let mut body_buf = vec![0u8; read_len];
-    if read_len > 0 && stream.read_exact(&mut body_buf).await.is_err() {
-        let _ = stream
-            .write_all(
-                b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-            )
-            .await;
-        return;
-    }
-
-    let yaml = String::from_utf8_lossy(&body_buf);
-
-    // Validate the config YAML.
-    match katana_common::machine_config::parse_machine_config(&yaml) {
-        Ok(cfg) => {
-            // Atomically write to /etc/katana/config.yaml.
-            let tmp_path = config_path.with_extension("yaml.tmp");
-            if let Some(parent) = config_path.parent() {
-                let _ = tokio::fs::create_dir_all(parent).await;
-            }
-            if tokio::fs::write(&tmp_path, body_buf).await.is_err()
-                || tokio::fs::rename(&tmp_path, config_path).await.is_err()
-            {
-                let body = r#"{"status":"error","reason":"failed to write config file"}"#;
-                let _ = stream
-                    .write_all(
-                        format!(
-                            "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                            body.len(),
-                            body
-                        )
-                        .as_bytes(),
-                    )
-                    .await;
-                return;
-            }
-            // If machine.install.disk is set, signal katana-init to run the disk installer.
-            if let Some(disk) = cfg.machine.install.disk {
-                let _ = std::fs::write("/run/katana/install-pending", &disk);
-                tracing::info!(
-                    peer = %peer,
-                    disk = %disk,
-                    "install.disk set — disk installer triggered"
-                );
-            }
-            tracing::info!(peer = %peer, config = %config_path.display(), "config applied via bootstrap endpoint");
-            let body = r#"{"status":"applied"}"#;
-            let _ = stream
-                .write_all(
-                    format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                        body.len(),
-                        body
-                    )
-                    .as_bytes(),
-                )
-                .await;
-        }
-        Err(e) => {
-            let reason = e.to_string().replace('"', "'");
-            let body = format!(r#"{{"status":"rejected","reason":"{reason}"}}"#);
-            let _ = stream
-                .write_all(
-                    format!(
-                        "HTTP/1.1 422 Unprocessable Entity\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                        body.len(),
-                        body
-                    )
-                    .as_bytes(),
-                )
-                .await;
-        }
-    }
 }
 
 /// Load TLS certificates and build ServerTlsConfig.

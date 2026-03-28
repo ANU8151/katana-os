@@ -43,3 +43,7 @@ pub mod trustd {
 pub mod events_sink {
     tonic::include_proto!("katana.events_sink.v1");
 }
+
+pub mod maintenance {
+    tonic::include_proto!("katana.maintenance.v1");
+}
