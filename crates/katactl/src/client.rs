@@ -17,9 +17,9 @@ use katana_proto::workload::workload_service_client::WorkloadServiceClient;
 
 /// Build a gRPC channel with mTLS from a node context.
 pub async fn build_channel(ctx: &NodeContext) -> Result<Channel> {
-    let cert_pem = ctx.read_client_cert()?;
-    let key_pem = ctx.read_client_key()?;
-    let ca_pem = ctx.read_ca_cert()?;
+    let cert_pem = ctx.read_crt()?;
+    let key_pem = ctx.read_key()?;
+    let ca_pem = ctx.read_ca()?;
 
     let identity = tonic::transport::Identity::from_pem(cert_pem, key_pem);
     let ca = tonic::transport::Certificate::from_pem(ca_pem);
@@ -28,21 +28,22 @@ pub async fn build_channel(ctx: &NodeContext) -> Result<Channel> {
         .identity(identity)
         .ca_certificate(ca);
 
-    let channel = Channel::from_shared(ctx.endpoint.clone())
+    let endpoint = ctx.primary_endpoint().to_string();
+    let channel = Channel::from_shared(endpoint.clone())
         .map_err(|e| KatanaError::ConnectionFailed {
-            endpoint: ctx.endpoint.clone(),
+            endpoint: endpoint.clone(),
             reason: format!("invalid endpoint: {e}"),
         })?
         .tls_config(tls)
         .map_err(|e| KatanaError::ConnectionFailed {
-            endpoint: ctx.endpoint.clone(),
+            endpoint: endpoint.clone(),
             reason: format!("TLS config: {e}"),
         })?
         .connect_timeout(std::time::Duration::from_secs(10))
         .connect()
         .await
         .map_err(|e| KatanaError::ConnectionFailed {
-            endpoint: ctx.endpoint.clone(),
+            endpoint: endpoint.clone(),
             reason: format!("{e}"),
         })?;
 
