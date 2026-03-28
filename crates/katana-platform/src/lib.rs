@@ -10,6 +10,7 @@ mod qemu;
 mod vmware;
 
 pub mod controllers;
+pub mod dhcp;
 pub mod firewall;
 
 pub use controllers::{

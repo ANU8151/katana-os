@@ -260,6 +260,7 @@ async fn main() -> anyhow::Result<()> {
         Arc::clone(&storage_manager),
         Arc::clone(&policy_store),
         dev_mode,
+        Arc::clone(&resource_scheduler),
     );
     let tenant_impl = services::tenant::TenantServiceImpl::new(Arc::clone(&tenant_manager));
     let resource_impl = services::resource::ResourceServiceImpl::new(
@@ -348,6 +349,7 @@ async fn main() -> anyhow::Result<()> {
                     Arc::clone(&storage_manager),
                     Arc::clone(&policy_store),
                     dev_mode,
+                    Arc::clone(&resource_scheduler),
                 ),
             ))
             .add_service(TenantServiceServer::new(

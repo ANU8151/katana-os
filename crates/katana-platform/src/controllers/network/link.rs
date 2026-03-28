@@ -91,6 +91,49 @@ fn get_addresses(iface: &str) -> Vec<String> {
     }
 }
 
+/// Apply a DHCP lease: configure the IP address and default route.
+///
+/// Uses `ip addr add` and `ip route add default` — the same tools already
+/// used elsewhere in the platform controllers.  Writing DNS to
+/// `/etc/resolv.conf` is handled separately by `DnsController` when the
+/// MachineConfig is updated with the lease's nameservers.
+fn apply_dhcp_lease(iface: &str, lease: &crate::dhcp::DhcpLease) {
+    let cidr = format!("{}/{}", lease.ip, lease.prefix_len);
+    let _ = std::process::Command::new("ip")
+        .args(["addr", "add", &cidr, "dev", iface])
+        .output();
+    info!(iface, addr = %cidr, "DHCP: address configured");
+
+    if let Some(gw) = lease.gateway {
+        let _ = std::process::Command::new("ip")
+            .args([
+                "route",
+                "add",
+                "default",
+                "via",
+                &gw.to_string(),
+                "dev",
+                iface,
+            ])
+            .output();
+        info!(iface, gateway = %gw, "DHCP: default route configured");
+    }
+
+    // Write /etc/resolv.conf if DNS servers were provided.
+    if !lease.dns_servers.is_empty() {
+        let content = lease
+            .dns_servers
+            .iter()
+            .map(|ip| format!("nameserver {ip}\n"))
+            .collect::<String>();
+        let tmp = "/etc/resolv.conf.dhcp.tmp";
+        if std::fs::write(tmp, &content).is_ok() {
+            let _ = std::fs::rename(tmp, "/etc/resolv.conf");
+            info!(iface, servers = ?lease.dns_servers, "DHCP: /etc/resolv.conf written");
+        }
+    }
+}
+
 fn set_mtu(iface: &str, mtu: u32) {
     let _ = std::process::Command::new("ip")
         .args(["link", "set", iface, "mtu", &mtu.to_string()])
@@ -148,6 +191,20 @@ impl Controller for LinkController {
                                 info!(iface = %link.name, mtu = desired_mtu, "setting MTU");
                                 set_mtu(&link.name, desired_mtu);
                             }
+                        }
+                        // Spawn DHCP acquisition task if requested.
+                        if iface_cfg.dhcp {
+                            let iface_name = link.name.clone();
+                            tokio::spawn(async move {
+                                match crate::dhcp::dhcp_acquire(&iface_name).await {
+                                    Ok(lease) => {
+                                        apply_dhcp_lease(&iface_name, &lease);
+                                    }
+                                    Err(e) => {
+                                        warn!(iface = %iface_name, error = %e, "DHCP acquisition failed");
+                                    }
+                                }
+                            });
                         }
                     }
                 }

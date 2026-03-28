@@ -31,6 +31,58 @@ type ServiceListStream = Pin<Box<dyn Stream<Item = Result<ServiceEntry, Status>>
 use rcgen::{CertificateParams, DistinguishedName, DnType, IsCa, KeyPair, KeyUsagePurpose};
 use time::OffsetDateTime;
 
+/// Two-sample CPU utilisation snapshot from `/proc/stat`.
+#[derive(Clone)]
+struct CpuSnapshot {
+    user: u64,
+    nice: u64,
+    system: u64,
+    idle: u64,
+    iowait: u64,
+    irq: u64,
+    softirq: u64,
+    steal: u64,
+}
+
+impl CpuSnapshot {
+    fn total(&self) -> u64 {
+        self.user
+            + self.nice
+            + self.system
+            + self.idle
+            + self.iowait
+            + self.irq
+            + self.softirq
+            + self.steal
+    }
+
+    fn busy(&self) -> u64 {
+        self.total() - self.idle - self.iowait
+    }
+}
+
+fn read_proc_stat_cpu() -> Option<CpuSnapshot> {
+    let content = std::fs::read_to_string("/proc/stat").ok()?;
+    let line = content.lines().next()?;
+    // "cpu  user nice system idle iowait irq softirq steal ..."
+    let mut parts = line.split_whitespace();
+    parts.next(); // skip "cpu"
+    let mut vals = [0u64; 8];
+    for v in &mut vals {
+        *v = parts.next()?.parse().ok()?;
+    }
+    Some(CpuSnapshot {
+        user: vals[0],
+        nice: vals[1],
+        system: vals[2],
+        idle: vals[3],
+        iowait: vals[4],
+        irq: vals[5],
+        softirq: vals[6],
+        steal: vals[7],
+    })
+}
+
 pub struct MachineServiceImpl {
     pub maintenance: Arc<AtomicBool>,
     pub event_bus: Arc<EventBus>,
@@ -42,6 +94,8 @@ pub struct MachineServiceImpl {
     pub resource_store: Arc<ResourceStore>,
     /// Fan-out connection pool for `x-katana-nodes` header support.
     pub fanout_pool: FanOutPool,
+    /// Previous CPU snapshot for delta-based utilisation calculation.
+    prev_cpu: Arc<tokio::sync::Mutex<Option<CpuSnapshot>>>,
 }
 
 impl MachineServiceImpl {
@@ -67,6 +121,7 @@ impl MachineServiceImpl {
             data_root,
             resource_store,
             fanout_pool,
+            prev_cpu: Arc::new(tokio::sync::Mutex::new(None)),
         }
     }
 }
@@ -348,7 +403,7 @@ impl MachineService for MachineServiceImpl {
             .rev()
             .collect();
 
-        let now_ns = now_ns();
+        let historical_ts = now_ns();
 
         let stream = async_stream::stream! {
             for line in &lines {
@@ -357,15 +412,37 @@ impl MachineService for MachineServiceImpl {
                     service: service_name.clone(),
                     level,
                     message: line.clone(),
-                    timestamp_ns: now_ns,
+                    timestamp_ns: historical_ts,
                 });
             }
             if follow {
-                // In a full implementation: tail the log file using inotify.
-                // Placeholder: just hold the stream open until cancelled.
-                let mut interval = tokio::time::interval(Duration::from_secs(60));
-                loop {
-                    interval.tick().await;
+                use tokio::io::{AsyncReadExt, AsyncSeekExt};
+                if let Ok(mut file) = tokio::fs::File::open(&log_path).await {
+                    let _ = file.seek(std::io::SeekFrom::End(0)).await;
+                    let mut partial = String::new();
+                    let mut poll_interval = tokio::time::interval(Duration::from_millis(250));
+                    loop {
+                        poll_interval.tick().await;
+                        let mut chunk = vec![0u8; 4096];
+                        match file.read(&mut chunk).await {
+                            Ok(0) => continue,
+                            Ok(n) => {
+                                partial.push_str(&String::from_utf8_lossy(&chunk[..n]));
+                                while let Some(pos) = partial.find('\n') {
+                                    let line = partial[..pos].to_string();
+                                    partial = partial[pos + 1..].to_string();
+                                    let level = parse_log_level(&line);
+                                    yield Ok(LogEvent {
+                                        service: service_name.clone(),
+                                        level,
+                                        message: line,
+                                        timestamp_ns: now_ns(),
+                                    });
+                                }
+                            }
+                            Err(_) => break,
+                        }
+                    }
                 }
             }
         };
@@ -519,6 +596,7 @@ impl MachineService for MachineServiceImpl {
         req: Request<StatsRequest>,
     ) -> Result<Response<Self::StatsStream>, Status> {
         let interval_ms = req.into_inner().interval_ms.max(500);
+        let prev_cpu_arc = Arc::clone(&self.prev_cpu);
 
         let stream = async_stream::stream! {
             let mut interval = tokio::time::interval(Duration::from_millis(interval_ms as u64));
@@ -532,8 +610,23 @@ impl MachineService for MachineServiceImpl {
                     .unwrap_or_default()
                     .as_nanos() as u64;
 
+                let cpu_pct = {
+                    let cur = read_proc_stat_cpu();
+                    let mut guard = prev_cpu_arc.lock().await;
+                    let pct = match (&*guard, &cur) {
+                        (Some(prev), Some(cur)) => {
+                            let td = cur.total().saturating_sub(prev.total());
+                            let bd = cur.busy().saturating_sub(prev.busy());
+                            if td > 0 { (bd as f64 / td as f64) * 100.0 } else { 0.0 }
+                        }
+                        _ => 0.0,
+                    };
+                    *guard = cur;
+                    pct
+                };
+
                 yield Ok(StatsEvent {
-                    cpu_usage_pct: 0.0,
+                    cpu_usage_pct: cpu_pct as f32,
                     ram_used_gib: used_gib,
                     ram_total_gib: total_gib,
                     uptime_secs: uptime,

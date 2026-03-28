@@ -166,13 +166,15 @@ impl ResourceService for ResourceServiceImpl {
             }
         }
 
+        let (io_some_avg10, _) = read_psi_io();
+
         Ok(Response::new(ResourcePressureResponse {
             cpu_pressure: pct_to_level(cpu_pct),
             memory_pressure: pct_to_level(mem_pct),
-            io_pressure: 0,
+            io_pressure: pct_to_level(io_some_avg10),
             cpu_some_avg10: cpu_pct as f32,
             memory_some_avg10: mem_pct as f32,
-            io_some_avg10: 0.0,
+            io_some_avg10: io_some_avg10 as f32,
         }))
     }
 
@@ -356,6 +358,34 @@ impl ResourceService for ResourceServiceImpl {
 
         Ok(Response::new(Box::pin(stream)))
     }
+}
+
+/// Read IO PSI avg10 values from `/proc/pressure/io`.
+/// Returns `(some_avg10, full_avg10)`.  Graceful fallback to `(0.0, 0.0)` on
+/// pre-4.20 kernels or if the file doesn't exist.
+fn read_psi_io() -> (f64, f64) {
+    let content = match std::fs::read_to_string("/proc/pressure/io") {
+        Ok(c) => c,
+        Err(_) => return (0.0, 0.0),
+    };
+    let extract_avg10 = |line: &str| -> f64 {
+        for token in line.split_whitespace() {
+            if let Some(v) = token.strip_prefix("avg10=") {
+                return v.parse().unwrap_or(0.0);
+            }
+        }
+        0.0
+    };
+    let mut some = 0.0f64;
+    let mut full = 0.0f64;
+    for line in content.lines() {
+        if line.starts_with("some") {
+            some = extract_avg10(line);
+        } else if line.starts_with("full") {
+            full = extract_avg10(line);
+        }
+    }
+    (some, full)
 }
 
 fn pct_to_level(pct: f64) -> i32 {

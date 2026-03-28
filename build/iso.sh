@@ -399,27 +399,11 @@ if [ -z "${BUSYBOX}" ]; then
     echo "WARN: busybox-static not found — shell and network tools will be missing from rootfs" >&2
 else
     cp "${BUSYBOX}" "${ROOTFS_DIR}/bin/busybox"
-    for tool in sh ip insmod modprobe blkid switch_root mount umount ntpd udhcpc; do
+    # udhcpc removed: DHCP is now handled by the native Rust client in katana-platform.
+    for tool in sh ip insmod modprobe blkid switch_root mount umount ntpd; do
         ln -sf busybox "${ROOTFS_DIR}/bin/${tool}"
     done
-    # udhcpc DHCP client script — configures IP/route after lease
-    mkdir -p "${ROOTFS_DIR}/etc/udhcpc"
-    cat > "${ROOTFS_DIR}/etc/udhcpc/default.script" << 'UDHCPCEOF'
-#!/bin/sh
-# Minimal udhcpc script for Katana.  Called by busybox udhcpc.
-case "$1" in
-    bound|renew)
-        ip addr flush dev "$interface" 2>/dev/null
-        ip addr add "${ip}/${mask}" dev "$interface"
-        [ -n "$router" ] && ip route add default via "$router" dev "$interface"
-        ;;
-    deconfig)
-        ip addr flush dev "$interface" 2>/dev/null
-        ;;
-esac
-UDHCPCEOF
-    chmod +x "${ROOTFS_DIR}/etc/udhcpc/default.script"
-    echo "  bundled: busybox (static) with symlinks + udhcpc script"
+    echo "  bundled: busybox (static) with symlinks (no udhcpc — Rust DHCP client used)"
 fi
 
 # TLS CA certificates.

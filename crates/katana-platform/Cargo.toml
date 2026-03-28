@@ -13,4 +13,7 @@ async-trait = "0.1"
 nix = { workspace = true }
 katana-controller = { workspace = true }
 katana-common = { workspace = true }
+dhcproto = { workspace = true }
+anyhow = { workspace = true }
+libc = "0.2"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }

@@ -68,6 +68,7 @@ uuid = { version = "1.11", features = ["v4", "serde"] }
 ipnet = { version = "2.10", features = ["serde"] }
 rtnetlink = "0.14"
 netlink-packet-route = "0.21"
+dhcproto = "0.12"
 
 # Crypto / TLS / RNG
 rustls = { version = "0.23", features = ["ring"] }

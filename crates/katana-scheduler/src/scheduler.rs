@@ -219,6 +219,12 @@ impl ResourceScheduler {
         })
     }
 
+    /// Get cumulative IO bytes for a workload's cgroup.
+    pub async fn get_workload_io(&self, workload_id: &str) -> Option<(u64, u64)> {
+        let state = self.state.get(workload_id).await?;
+        Some(cgroup::get_io_stat(&state.cgroup_path))
+    }
+
     /// List resources under pressure.
     pub async fn list_pressure(&self) -> Vec<PressureReport> {
         self.admission.list_pressure().await

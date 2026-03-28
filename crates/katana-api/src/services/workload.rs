@@ -12,6 +12,7 @@ use katana_proto::workload::workload_service_server::WorkloadService;
 use katana_proto::workload::*;
 use katana_runtime::runtime::{RuntimeManager, WorkloadSummary};
 use katana_runtime::vm::BlockDevice;
+use katana_scheduler::ResourceScheduler;
 use katana_secrets::policy::PolicyStore;
 use katana_storage::StorageManager;
 use katana_tenant::TenantManager;
@@ -25,6 +26,7 @@ pub struct WorkloadServiceImpl {
     storage: Arc<StorageManager>,
     policy_store: Arc<PolicyStore>,
     dev_mode: bool,
+    scheduler: Arc<ResourceScheduler>,
 }
 
 impl WorkloadServiceImpl {
@@ -34,6 +36,7 @@ impl WorkloadServiceImpl {
         storage: Arc<StorageManager>,
         policy_store: Arc<PolicyStore>,
         dev_mode: bool,
+        scheduler: Arc<ResourceScheduler>,
     ) -> Self {
         Self {
             runtime,
@@ -41,6 +44,7 @@ impl WorkloadServiceImpl {
             storage,
             policy_store,
             dev_mode,
+            scheduler,
         }
     }
 }
@@ -217,7 +221,9 @@ impl WorkloadService for WorkloadServiceImpl {
             1000
         };
 
+        let scheduler = Arc::clone(&self.scheduler);
         let s = stream! {
+            let mut prev_cpu: Option<(u64, std::time::Instant)> = None;
             loop {
                 tokio::time::sleep(Duration::from_millis(interval_ms as u64)).await;
 
@@ -226,14 +232,42 @@ impl WorkloadService for WorkloadServiceImpl {
                     .unwrap_or_default()
                     .as_nanos() as u64;
 
-                // Placeholder stats — real implementation would read cgroup files.
+                let usage = scheduler.get_workload_usage(&workload_id).await;
+
+                let cpu_pct = if let Ok(ref u) = usage {
+                    let now = std::time::Instant::now();
+                    let pct = prev_cpu.map(|(p, t)| {
+                        let elapsed_us = now.duration_since(t).as_micros() as u64;
+                        let delta = u.cpu_usage_usec.saturating_sub(p);
+                        if elapsed_us > 0 {
+                            (delta as f32 / elapsed_us as f32) * 100.0
+                        } else {
+                            0.0
+                        }
+                    }).unwrap_or(0.0);
+                    prev_cpu = Some((u.cpu_usage_usec, now));
+                    pct
+                } else {
+                    0.0
+                };
+
+                let (memory_used_mb, memory_limit_mb) = usage.as_ref().map(|u| {
+                    (
+                        u.memory_current_bytes / (1024 * 1024),
+                        u.memory_peak_bytes / (1024 * 1024),
+                    )
+                }).unwrap_or((0, 0));
+
+                let (disk_read_bytes, disk_write_bytes) =
+                    scheduler.get_workload_io(&workload_id).await.unwrap_or((0, 0));
+
                 yield Ok(WorkloadStatsEvent {
                     workload_id: workload_id.clone(),
-                    cpu_usage_pct: 0.0,
-                    memory_used_mb: 0,
-                    memory_limit_mb: 0,
-                    disk_read_bytes: 0,
-                    disk_write_bytes: 0,
+                    cpu_usage_pct: cpu_pct,
+                    memory_used_mb,
+                    memory_limit_mb,
+                    disk_read_bytes,
+                    disk_write_bytes,
                     net_rx_bytes: 0,
                     net_tx_bytes: 0,
                     timestamp_ns: ts_ns,

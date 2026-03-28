@@ -195,3 +195,39 @@ pub fn get_memory_peak(cg: &CgroupPath) -> Result<u64> {
             reason: format!("parse: {e}"),
         })
 }
+
+/// Read cumulative rbytes/wbytes from cgroup v2 `io.stat`.
+/// Returns `(read_bytes, write_bytes)`; gracefully returns `(0, 0)` if the
+/// file is absent or the cgroup has no IO accounting.
+pub fn get_io_stat(cg: &CgroupPath) -> (u64, u64) {
+    let stat = match cg.read("io.stat") {
+        Ok(s) => s,
+        Err(_) => return (0, 0),
+    };
+    let (mut rb, mut wb) = (0u64, 0u64);
+    for line in stat.lines() {
+        for token in line.split_whitespace() {
+            if let Some(v) = token.strip_prefix("rbytes=") {
+                rb += v.parse::<u64>().unwrap_or(0);
+            } else if let Some(v) = token.strip_prefix("wbytes=") {
+                wb += v.parse::<u64>().unwrap_or(0);
+            }
+        }
+    }
+    (rb, wb)
+}
+
+/// Read `memory.max`; returns `u64::MAX` when the file contains `"max"`.
+pub fn get_memory_max(cg: &CgroupPath) -> u64 {
+    cg.read("memory.max")
+        .ok()
+        .and_then(|s| {
+            let s = s.trim();
+            if s == "max" {
+                None
+            } else {
+                s.parse().ok()
+            }
+        })
+        .unwrap_or(u64::MAX)
+}
