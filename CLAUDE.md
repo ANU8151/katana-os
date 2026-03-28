@@ -87,7 +87,7 @@ katana-init (standalone PID 1, no gRPC dependency)
 
 - **katana-dashboard** — Standalone Ratatui TUI binary. Spawned by `katana-init` with inherited `/dev/tty0` stdout. Polls `/run/katana/service-status.json` every 2 s for service state. Writes `/run/katana/shutdown-requested` when the user presses `q`; `katana-init` polls this file to trigger graceful shutdown. Exits cleanly if stdout is not a TTY (headless mode).
 
-- **katana-trustd** — PKI daemon. CA private key lives only in memory (never written to disk after load). Issues leaf certs over a Unix socket (`/run/katana/trustd.sock`). Started by `katana-init` before `katana-api`. In maintenance mode both trustd and api start (gateway/containerd skipped). Exposes CA cert publicly via `katana-api` HTTP on port 9090 (`GET /ca.crt`).
+- **katana-trustd** — PKI daemon. CA private key lives only in memory (never written to disk after load). Issues leaf certs over a Unix socket (`/run/katana/trustd.sock`). Started by `katana-init` before `katana-api`. In maintenance mode both trustd and api start (gateway/containerd skipped). Exposes `GetCaCert` RPC via `MaintenanceService` plain gRPC on port 50000.
 
 - **katactl** — CLI with 12 subcommand groups. `KatanaClient` aggregates all 9 gRPC service stubs. `--node http://[::1]:50051` bypasses mTLS for dev testing. Output supports table/json/yaml via the `Printable` trait.
 

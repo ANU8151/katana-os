@@ -1139,7 +1139,7 @@ mkdir -p \
 if [ -n "${BUSYBOX}" ]; then
     cp "${BUSYBOX}" "${MINI_INITRD_DIR}/bin/busybox"
     for tool in sh mount umount switch_root insmod modprobe blkid grep awk \
-                find cat echo ls mkdir mknod sleep uname ip udhcpc; do
+                find cat echo ls mkdir mknod sleep uname ip udhcpc losetup od dd; do
         ln -sf busybox "${MINI_INITRD_DIR}/bin/${tool}"
     done
 else
@@ -1210,13 +1210,15 @@ for mod in loop squashfs isofs; do
 done
 
 # Give udev / devtmpfs a moment to populate block device nodes.
-sleep 1
+# USB optical drives (sr*) can take 6-8 seconds to settle after devtmpfs.
+sleep 8
 
 # ── Find the squashfs source ──────────────────────────────────────────────────
 #
 # Priority:
 #   1. katana.squashfs=<device> kernel cmdline param
-#   2. ISO device detected via blkid -L KATANA  or /dev/sr0
+#   2. ISO device detected by scanning all block devices for rootfs.squashfs
+#      (blkid label scan + explicit /dev/sd*, /dev/nvme*, /dev/vd*, optical)
 #   3. /rootfs.squashfs embedded directly in this initrd (fallback)
 
 SQUASHFS_DEV=""
@@ -1233,35 +1235,120 @@ done
 
 if [ -n "${SQUASHFS_DEV}" ] && [ -b "${SQUASHFS_DEV}" ]; then
     log "mounting ISO from cmdline device: ${SQUASHFS_DEV}"
-    mount -o ro "${SQUASHFS_DEV}" /mnt/iso 2>/dev/null && \
+    mount -t iso9660 -o ro "${SQUASHFS_DEV}" /mnt/iso 2>/dev/null && \
         SQUASHFS_PATH="/mnt/iso/rootfs.squashfs"
 fi
 
-# Auto-detect ISO by label or well-known optical/loop devices.
+# Auto-detect ISO by scanning all block devices.
+# Use explicit -t iso9660 — busybox mount auto-detection is unreliable.
+# Also scan /dev/sd*, /dev/nvme* etc. for USB boot (blkid can't read ISO labels).
 if [ -z "${SQUASHFS_PATH}" ] || [ ! -f "${SQUASHFS_PATH}" ]; then
     log "auto-detecting ISO device..."
+    # Show all block devices present so failures are diagnosable.
+    log "block devices: $(ls /dev/sd* /dev/nvme* /dev/vd* /dev/sr* /dev/mmcblk* 2>/dev/null | tr '\n' ' ' || echo none)"
+    BLKID_HIT="$(blkid -L KATANA 2>/dev/null || true)"
+    BLKID_HIT_A="$(blkid -L KATANA_BOOT_A 2>/dev/null || true)"
+    BLKID_HIT_B="$(blkid -L KATANA_BOOT_B 2>/dev/null || true)"
     for candidate in \
-        "$(blkid -L KATANA 2>/dev/null || true)" \
-        "$(blkid -L KATANA_BOOT_A 2>/dev/null || true)" \
-        "$(blkid -L KATANA_BOOT_B 2>/dev/null || true)" \
-        /dev/sr0 /dev/sr1 /dev/cdrom /dev/dvd; do
-        if [ -n "${candidate}" ] && [ -b "${candidate}" ]; then
-            umount /mnt/iso 2>/dev/null || true
-            if mount -o ro "${candidate}" /mnt/iso 2>/dev/null; then
-                if [ -f "/mnt/iso/rootfs.squashfs" ]; then
-                    log "ISO mounted from ${candidate}"
-                    SQUASHFS_PATH="/mnt/iso/rootfs.squashfs"
-                    break
-                else
-                    umount /mnt/iso 2>/dev/null || true
-                fi
+        ${BLKID_HIT} ${BLKID_HIT_A} ${BLKID_HIT_B} \
+        /dev/sr0 /dev/sr1 /dev/sr2 /dev/sr3 /dev/sr4 \
+        /dev/sr5 /dev/sr6 /dev/sr7 /dev/sr8 /dev/sr9 \
+        /dev/cdrom /dev/dvd \
+        /dev/sda  /dev/sda1 \
+        /dev/sdb  /dev/sdb1 \
+        /dev/sdc  /dev/sdc1 \
+        /dev/sdd  /dev/sdd1 \
+        /dev/vda  /dev/vda1 \
+        /dev/vdb  /dev/vdb1 \
+        /dev/nvme0n1 /dev/nvme1n1 \
+        /dev/mmcblk0 /dev/mmcblk0p1; do
+        [ -n "${candidate}" ] && [ -b "${candidate}" ] || continue
+        umount /mnt/iso 2>/dev/null || true
+        # Retry up to 3 times with 3s gap — optical/USB drives can be slow to open.
+        _retries=3
+        _mounted=0
+        while [ "${_retries}" -gt 0 ]; do
+            log "trying ${candidate} (attempts left: ${_retries})..."
+            if mount -t iso9660 -o ro "${candidate}" /mnt/iso 2>/dev/null; then
+                _mounted=1
+                break
             fi
+            _retries=$((_retries - 1))
+            [ "${_retries}" -gt 0 ] && sleep 3
+        done
+        if [ "${_mounted}" = "1" ]; then
+            if [ -f "/mnt/iso/rootfs.squashfs" ]; then
+                log "ISO mounted from ${candidate}"
+                SQUASHFS_PATH="/mnt/iso/rootfs.squashfs"
+                break
+            else
+                log "${candidate}: mounted but no rootfs.squashfs"
+                umount /mnt/iso 2>/dev/null || true
+            fi
+        else
+            log "${candidate}: mount -t iso9660 failed after retries"
+        fi
+    done
+fi
+
+# ── Direct squashfs mount (bypass iso9660) ────────────────────────────────────
+#
+# If iso9660 mount failed (GPT+ISO hybrid confuses kernel whole-disk mount),
+# parse the ISO9660 directory from the raw block device via dd+od and mount
+# squashfs via losetup.  squashfs and loop are both builtin in the kernel.
+ROOTFS_DIRECT_MOUNTED=0
+if [ -z "${SQUASHFS_PATH}" ] || [ ! -f "${SQUASHFS_PATH}" ]; then
+    log "iso9660 mount failed — trying direct squashfs losetup..."
+    for _dev in /dev/sr0 /dev/sr1 /dev/sr2 /dev/sr3 /dev/sr4 /dev/sr5 /dev/sr6 /dev/sr7 /dev/sr8 /dev/sr9 \
+               /dev/sda /dev/sdb /dev/sdc /dev/vda /dev/nvme0n1 /dev/nvme1n1; do
+        [ -b "${_dev}" ] || continue
+        # Verify ISO9660 PVD: "CD001" at byte 32769 = hex 4344303031
+        _magic=$(dd if="${_dev}" bs=1 skip=32769 count=5 2>/dev/null | od -An -tx1 | tr -d ' \n')
+        [ "${_magic}" = "4344303031" ] || continue
+        log "${_dev}: ISO9660 found, parsing root directory..."
+        # Root dir LBA: u32 LE at PVD+158 = byte 32926
+        _root_lba=$(dd if="${_dev}" bs=1 skip=32926 count=4 2>/dev/null | od -An -tu4 | tr -d ' \n')
+        _root_lba=$((_root_lba + 0))
+        [ "${_root_lba}" -gt 0 ] 2>/dev/null || continue
+        # Dump root directory to temp file
+        _tmpf="/tmp/rd$$"
+        dd if="${_dev}" bs=2048 skip="${_root_lba}" count=1 of="${_tmpf}" 2>/dev/null || continue
+        # Walk directory records to find ROOTFS.SQUASHFS
+        _pos=0; _sqfs_lba=0; _sqfs_size=0
+        while [ "${_pos}" -lt 2048 ]; do
+            _dr=$(dd if="${_tmpf}" bs=1 skip="${_pos}" count=1 2>/dev/null | od -An -tu1 | tr -d ' \n')
+            [ -z "${_dr}" ] || [ "${_dr}" -le 1 ] 2>/dev/null && break
+            _nl=$(dd if="${_tmpf}" bs=1 skip=$((_pos+32)) count=1 2>/dev/null | od -An -tu1 | tr -d ' \n')
+            if [ -n "${_nl}" ] && [ "${_nl}" -gt 0 ] 2>/dev/null; then
+                _name=$(dd if="${_tmpf}" bs=1 skip=$((_pos+33)) count="${_nl}" 2>/dev/null | od -An -tc | tr -d ' \n' | tr '[:lower:]' '[:upper:]')
+                case "${_name}" in
+                    ROOTFS*SQUASHFS*)
+                        _sqfs_lba=$(dd if="${_tmpf}" bs=1 skip=$((_pos+2))  count=4 2>/dev/null | od -An -tu4 | tr -d ' \n')
+                        _sqfs_size=$(dd if="${_tmpf}" bs=1 skip=$((_pos+10)) count=4 2>/dev/null | od -An -tu4 | tr -d ' \n')
+                        break ;;
+                esac
+            fi
+            _pos=$((_pos+_dr))
+        done
+        rm -f "${_tmpf}" 2>/dev/null
+        [ "${_sqfs_lba}" -gt 0 ] 2>/dev/null || continue
+        _offset=$((_sqfs_lba * 2048))
+        log "${_dev}: squashfs lba=${_sqfs_lba} offset=${_offset} size=${_sqfs_size}"
+        losetup -d /dev/loop0 2>/dev/null || true
+        if losetup -o "${_offset}" --sizelimit "${_sqfs_size}" /dev/loop0 "${_dev}" 2>/dev/null \
+           || losetup -o "${_offset}" /dev/loop0 "${_dev}" 2>/dev/null; then
+            if mount -t squashfs -o ro /dev/loop0 /mnt/root 2>/dev/null; then
+                log "squashfs mounted via losetup on ${_dev}"
+                ROOTFS_DIRECT_MOUNTED=1
+                break
+            fi
+            losetup -d /dev/loop0 2>/dev/null || true
         fi
     done
 fi
 
 # Fallback: squashfs embedded directly in the initrd.
-if [ -z "${SQUASHFS_PATH}" ] || [ ! -f "${SQUASHFS_PATH}" ]; then
+if [ "${ROOTFS_DIRECT_MOUNTED}" = "0" ] && { [ -z "${SQUASHFS_PATH}" ] || [ ! -f "${SQUASHFS_PATH}" ]; }; then
     if [ -f "/rootfs.squashfs" ]; then
         log "using embedded /rootfs.squashfs fallback"
         SQUASHFS_PATH="/rootfs.squashfs"
@@ -1271,9 +1358,11 @@ if [ -z "${SQUASHFS_PATH}" ] || [ ! -f "${SQUASHFS_PATH}" ]; then
     fi
 fi
 
-log "mounting squashfs from ${SQUASHFS_PATH}"
-mount -o ro,loop "${SQUASHFS_PATH}" /mnt/root 2>/dev/null || \
-    mount -t squashfs -o ro,loop "${SQUASHFS_PATH}" /mnt/root
+if [ "${ROOTFS_DIRECT_MOUNTED}" = "0" ]; then
+    log "mounting squashfs from ${SQUASHFS_PATH}"
+    mount -o ro,loop "${SQUASHFS_PATH}" /mnt/root 2>/dev/null || \
+        mount -t squashfs -o ro,loop "${SQUASHFS_PATH}" /mnt/root
+fi
 
 if [ ! -f "/mnt/root/usr/local/bin/katana-init" ]; then
     log "FATAL: squashfs mounted but katana-init not found — dropping to shell"
@@ -1385,7 +1474,7 @@ VERITY_PARAM=""
 if [ -n "${VERITY_ROOT_HASH}" ]; then
     VERITY_PARAM=" katana.verity_root=${VERITY_ROOT_HASH}"
 fi
-BASE_OPTS="console=ttyS0,115200 console=tty0 katana.squashfs=/dev/sr0${VERITY_PARAM} KATANA_CGROUP_DIR=/sys/fs/cgroup/katana panic=10 loglevel=3"
+BASE_OPTS="console=ttyS0,115200 console=tty0${VERITY_PARAM} KATANA_CGROUP_DIR=/sys/fs/cgroup/katana panic=10 loglevel=3"
 
 # Locate systemd-boot EFI binary.
 SDBOOT_EFI=""
@@ -1462,7 +1551,7 @@ if [ -f "${SQUASHFS}.verity" ]; then
 fi
 
 # GRUB config — used for the BIOS El Torito path and grub-mkrescue fallback.
-BASE_CMDLINE="console=ttyS0,115200 console=tty0 katana.squashfs=/dev/sr0 loglevel=3"
+BASE_CMDLINE="console=ttyS0,115200 console=tty0 loglevel=3"
 if [ -n "${VERITY_ROOT_HASH}" ]; then
     BASE_CMDLINE="${BASE_CMDLINE} katana.verity_root=${VERITY_ROOT_HASH}"
 fi
@@ -1557,7 +1646,7 @@ if [ "${ESP_BUILT}" = true ] && command -v xorriso >/dev/null 2>&1; then
         XORRISO_CMD="${XORRISO_CMD} -b boot/grub/bios-eltorito.img"
         XORRISO_CMD="${XORRISO_CMD} -no-emul-boot -boot-load-size 4 -boot-info-table"
         if [ -n "${HYBRID_MBR}" ]; then
-            XORRISO_CMD="${XORRISO_CMD} --embedded-boot ${HYBRID_MBR} -partition_offset 16"
+            XORRISO_CMD="${XORRISO_CMD} --embedded-boot ${HYBRID_MBR}"
         fi
         XORRISO_CMD="${XORRISO_CMD} -eltorito-alt-boot"
         XORRISO_CMD="${XORRISO_CMD} --efi-boot boot/esp.img -efi-boot-part --efi-boot-image"
