@@ -916,6 +916,54 @@ ${_SBOM_PKGS}
 SPDXEOF
 echo "  SBOM: ${SBOM_DIR}/katana-os.spdx.json ($(grep -c '"SPDXID"' "${SBOM_DIR}/katana-os.spdx.json" || echo 0) packages)"
 
+# ── Installer artifacts: embed kernel + systemd-boot EFI in squashfs ─────────
+#
+# katana-init's disk installer reads these from the running squashfs so it
+# can copy them to the target ESP without needing to access the ISO device
+# (which is no longer accessible after switch_root).
+echo "==> Embedding installer artifacts in rootfs..."
+mkdir -p "${ROOTFS_DIR}/usr/lib/katana/kernel"
+cp "${KERNEL}" "${ROOTFS_DIR}/usr/lib/katana/kernel/vmlinuz"
+echo "  embedded: vmlinuz ($(du -sh "${KERNEL}" | awk '{print $1}'))"
+
+# systemd-boot EFI binary (for disk installer to populate ESP).
+# We look for it in the same candidates as Step F.
+_SDBOOT_SRC=""
+for _sb_candidate in \
+    /usr/lib/systemd/boot/efi/systemd-bootx64.efi \
+    /usr/lib/sd-boot/systemd-bootx64.efi \
+    /usr/share/systemd/systemd-bootx64.efi; do
+    if [ -f "${_sb_candidate}" ]; then
+        _SDBOOT_SRC="${_sb_candidate}"
+        break
+    fi
+done
+if [ -n "${_SDBOOT_SRC}" ]; then
+    mkdir -p "${ROOTFS_DIR}/usr/lib/katana/efi"
+    cp "${_SDBOOT_SRC}" "${ROOTFS_DIR}/usr/lib/katana/efi/systemd-bootx64.efi"
+    echo "  embedded: systemd-bootx64.efi"
+else
+    echo "  WARN: systemd-bootx64.efi not found — disk installer EFI boot unavailable" >&2
+fi
+
+# Installer tools: sfdisk (GPT partitioning) + mkfs.fat (ESP formatting).
+for sfdisk_candidate in /usr/sbin/sfdisk /sbin/sfdisk /usr/bin/sfdisk; do
+    if [ -x "${sfdisk_candidate}" ]; then
+        copy_elf "${sfdisk_candidate}" 2>/dev/null && echo "  bundled: sfdisk" || true
+        break
+    fi
+done
+for mkfat_candidate in /usr/sbin/mkfs.fat /sbin/mkfs.fat /usr/bin/mkfs.fat \
+                       /usr/sbin/mkdosfs /sbin/mkdosfs; do
+    if [ -x "${mkfat_candidate}" ]; then
+        copy_elf "${mkfat_candidate}" 2>/dev/null && echo "  bundled: mkfs.fat / mkdosfs" || true
+        # Create mkfs.fat symlink if only mkdosfs was found.
+        [ -f "${ROOTFS_DIR}/usr/sbin/mkdosfs" ] && \
+            ln -sf mkdosfs "${ROOTFS_DIR}/usr/sbin/mkfs.fat" 2>/dev/null || true
+        break
+    fi
+done
+
 # Pack rootfs as squashfs.
 echo "==> Packing squashfs rootfs..."
 rm -f "${SQUASHFS}"
@@ -1194,6 +1242,8 @@ if [ -z "${SQUASHFS_PATH}" ] || [ ! -f "${SQUASHFS_PATH}" ]; then
     log "auto-detecting ISO device..."
     for candidate in \
         "$(blkid -L KATANA 2>/dev/null || true)" \
+        "$(blkid -L KATANA_BOOT_A 2>/dev/null || true)" \
+        "$(blkid -L KATANA_BOOT_B 2>/dev/null || true)" \
         /dev/sr0 /dev/sr1 /dev/cdrom /dev/dvd; do
         if [ -n "${candidate}" ] && [ -b "${candidate}" ]; then
             umount /mnt/iso 2>/dev/null || true
@@ -1275,6 +1325,18 @@ for _iface in eth0 ens3 ens4 ens5 enp0s3 enp1s0 enp2s0 enp3s0 enp4s0; do
     fi
 done
 [ "${_net_up}" -eq 0 ] && log "WARN: DHCP failed on all interfaces — network unavailable"
+
+# Save installer artifacts so the disk installer can copy them to the target
+# ESP without needing to re-mount the ISO after switch_root.
+if [ -d /mnt/iso ]; then
+    mkdir -p /mnt/root/run/katana/installer
+    [ -f /mnt/iso/boot/vmlinuz ] && \
+        cp /mnt/iso/boot/vmlinuz /mnt/root/run/katana/installer/vmlinuz 2>/dev/null && \
+        log "installer: saved vmlinuz" || true
+    [ -f /mnt/iso/boot/katana.initrd ] && \
+        cp /mnt/iso/boot/katana.initrd /mnt/root/run/katana/installer/initrd 2>/dev/null && \
+        log "installer: saved initrd" || true
+fi
 
 log "switch_root -> /mnt/root /usr/local/bin/katana-init"
 exec switch_root /mnt/root /usr/local/bin/katana-init

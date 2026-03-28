@@ -650,7 +650,7 @@ async fn serve_apply_config(
 
     // Validate the config YAML.
     match katana_common::machine_config::parse_machine_config(&yaml) {
-        Ok(_cfg) => {
+        Ok(cfg) => {
             // Atomically write to /etc/katana/config.yaml.
             let tmp_path = config_path.with_extension("yaml.tmp");
             if let Some(parent) = config_path.parent() {
@@ -671,6 +671,15 @@ async fn serve_apply_config(
                     )
                     .await;
                 return;
+            }
+            // If machine.install.disk is set, signal katana-init to run the disk installer.
+            if let Some(disk) = cfg.machine.install.disk {
+                let _ = std::fs::write("/run/katana/install-pending", &disk);
+                tracing::info!(
+                    peer = %peer,
+                    disk = %disk,
+                    "install.disk set — disk installer triggered"
+                );
             }
             tracing::info!(peer = %peer, config = %config_path.display(), "config applied via bootstrap endpoint");
             let body = r#"{"status":"applied"}"#;

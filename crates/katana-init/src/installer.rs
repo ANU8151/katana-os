@@ -1,14 +1,28 @@
-//! Interactive disk installer — runs on first boot when no STATE disk is found.
+//! Disk installer — runs on first boot when no STATE disk is found, or when
+//! triggered by `POST /config` with an `install.disk` field.
 //!
-//! Works on both VGA and serial consoles. Uses plain stdout/stdin (no ratatui)
-//! so it operates correctly over ttyS0 without raw-mode issues.
+//! ## Modes
+//! - **STATE-only** (legacy): formats a single disk as ext4 KATANA_STATE.
+//!   Used when the node boots from ISO and the user only wants persistent
+//!   storage without installing the OS to disk.
+//!
+//! - **Full install**: partitions the target disk into 4 GPT partitions
+//!   (EFI, BOOT-A, BOOT-B, STATE), copies the running squashfs + bootloader
+//!   files, and returns `Ok(true)` to signal the caller to reboot.
+//!
+//! The full install requires the following artifacts in the running squashfs:
+//! - `/run/katana/installer/vmlinuz`     — kernel (saved by mini-initrd init)
+//! - `/run/katana/installer/initrd`      — initrd (saved by mini-initrd init)
+//! - `/usr/lib/katana/efi/systemd-bootx64.efi` — EFI binary (bundled by iso.sh)
 
 use std::fs;
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, BufWriter, Read, Write};
+use std::path::Path;
+use std::process::Command;
 
 use tracing::{info, warn};
 
-use crate::mounts::enumerate_storage_devices;
+// ── Disk info helpers ─────────────────────────────────────────────────────────
 
 struct DiskInfo {
     dev: String,
@@ -17,7 +31,6 @@ struct DiskInfo {
     kind: &'static str,
 }
 
-/// Read basic disk information from sysfs.
 fn probe_disk(dev: &str) -> DiskInfo {
     let name = dev.trim_start_matches("/dev/");
 
@@ -58,10 +71,71 @@ fn probe_disk(dev: &str) -> DiskInfo {
     }
 }
 
+fn prompt(msg: &str) -> String {
+    print!("{msg}");
+    let _ = io::stdout().flush();
+    let stdin = io::stdin();
+    let mut line = String::new();
+    stdin.lock().read_line(&mut line).unwrap_or(0);
+    line.trim().to_string()
+}
+
+// ── Partition helpers ─────────────────────────────────────────────────────────
+
+/// Return the partition device path for partition number `n` on `disk`.
+///
+/// NVMe / eMMC use a `p` separator: `/dev/nvme0n1` → `/dev/nvme0n1p1`.
+/// All other devices append the number directly: `/dev/sda` → `/dev/sda1`.
+pub fn partition_dev(disk: &str, n: u8) -> String {
+    if disk.contains("nvme") || disk.contains("mmcblk") {
+        format!("{disk}p{n}")
+    } else {
+        format!("{disk}{n}")
+    }
+}
+
+/// Find the loop device that backs the running squashfs rootfs by inspecting
+/// `/proc/mounts`. Returns e.g. `"/dev/loop0"`.
+fn find_squashfs_loop_device() -> Option<String> {
+    let mounts = fs::read_to_string("/proc/mounts").ok()?;
+    for line in mounts.lines() {
+        let mut parts = line.split_whitespace();
+        let dev = parts.next()?;
+        let mountpoint = parts.next()?;
+        let fstype = parts.next()?;
+        if mountpoint == "/" && fstype == "squashfs" && dev.starts_with("/dev/loop") {
+            return Some(dev.to_string());
+        }
+    }
+    None
+}
+
+/// Copy a block device (or regular file) to `dst_path`, reading in 4 MiB chunks.
+/// Used to stream the squashfs from a loop device to a file on BOOT-A.
+fn copy_to_file(src: &str, dst: &str) -> anyhow::Result<u64> {
+    let mut src_file = fs::File::open(src)?;
+    let dst_file = fs::File::create(dst)?;
+    let mut writer = BufWriter::with_capacity(4 * 1024 * 1024, dst_file);
+    let mut buf = vec![0u8; 4 * 1024 * 1024];
+    let mut total: u64 = 0;
+    loop {
+        let n = src_file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        writer.write_all(&buf[..n])?;
+        total += n as u64;
+    }
+    writer.flush()?;
+    Ok(total)
+}
+
+// ── STATE-only (legacy) installer ─────────────────────────────────────────────
+
 /// Format `device` as ext4 with label KATANA_STATE. Returns true on success.
 fn format_state_disk(device: &str) -> bool {
     for cmd in &["mkfs.ext4", "mke2fs"] {
-        match std::process::Command::new(cmd)
+        match Command::new(cmd)
             .args(["-L", "KATANA_STATE", "-F", device])
             .output()
         {
@@ -88,22 +162,275 @@ fn format_state_disk(device: &str) -> bool {
     false
 }
 
-fn prompt(msg: &str) -> String {
-    print!("{msg}");
-    let _ = io::stdout().flush();
-    let stdin = io::stdin();
-    let mut line = String::new();
-    stdin.lock().read_line(&mut line).unwrap_or(0);
-    line.trim().to_string()
+// ── Full disk installer ───────────────────────────────────────────────────────
+
+/// Create a GPT on `disk` with 4 partitions:
+///
+/// | # | Label          | Size    | Type |
+/// |---|----------------|---------|------|
+/// | 1 | KATANA_EFI     | 512 MiB | EFI  |
+/// | 2 | KATANA_BOOT_A  | 3 GiB   | ext4 |
+/// | 3 | KATANA_BOOT_B  | 3 GiB   | ext4 |
+/// | 4 | KATANA_STATE   | rest    | ext4 |
+fn partition_disk(disk: &str) -> anyhow::Result<()> {
+    // Wipe any existing partition table first.
+    let _ = Command::new("dd")
+        .args(["if=/dev/zero", &format!("of={disk}"), "bs=1M", "count=2"])
+        .output();
+
+    let script = "label: gpt\n\
+                  size=512M, type=U, name=KATANA_EFI\n\
+                  size=3G,   type=L, name=KATANA_BOOT_A\n\
+                  size=3G,   type=L, name=KATANA_BOOT_B\n\
+                  name=KATANA_STATE\n";
+
+    let mut child = Command::new("sfdisk")
+        .arg("--no-reread")
+        .arg("--force")
+        .arg(disk)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| anyhow::anyhow!("cannot run sfdisk: {e}"))?;
+
+    child.stdin.as_mut().unwrap().write_all(script.as_bytes())?;
+    let out = child.wait_with_output()?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        anyhow::bail!("sfdisk failed: {stderr}");
+    }
+
+    // Ask kernel to re-read the new partition table.
+    let _ = Command::new("blockdev")
+        .arg("--rereadpt")
+        .arg(disk)
+        .output();
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    Ok(())
 }
+
+/// Format all 4 partitions on `disk`.
+fn format_partitions(disk: &str) -> anyhow::Result<()> {
+    let esp = partition_dev(disk, 1);
+    let boot_a = partition_dev(disk, 2);
+    let boot_b = partition_dev(disk, 3);
+    let state = partition_dev(disk, 4);
+
+    // EFI → FAT32
+    let out = Command::new("mkfs.fat")
+        .args(["-F", "32", "-n", "KATANA_EFI", &esp])
+        .output()
+        .or_else(|_| {
+            Command::new("mkdosfs")
+                .args(["-F", "32", "-n", "KATANA_EFI", &esp])
+                .output()
+        })
+        .map_err(|e| anyhow::anyhow!("mkfs.fat not found: {e}"))?;
+    if !out.status.success() {
+        anyhow::bail!(
+            "mkfs.fat ESP failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    for (label, dev) in [
+        ("KATANA_BOOT_A", &boot_a),
+        ("KATANA_BOOT_B", &boot_b),
+        ("KATANA_STATE", &state),
+    ] {
+        let out = Command::new("mkfs.ext4")
+            .args(["-L", label, "-F", dev])
+            .output()?;
+        if !out.status.success() {
+            anyhow::bail!(
+                "mkfs.ext4 {label} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+
+    Ok(())
+}
+
+/// Install the EFI bootloader, kernel, initrd, and loader entries to the ESP.
+fn install_efi(
+    esp_dev: &str,
+    boot_a_dev: &str,
+    boot_b_dev: &str,
+    state_dev: &str,
+    extra_kernel_args: &[String],
+) -> anyhow::Result<()> {
+    const MNT: &str = "/mnt/katana-efi";
+    fs::create_dir_all(MNT)?;
+
+    nix::mount::mount(
+        Some(esp_dev),
+        MNT,
+        Some("vfat"),
+        nix::mount::MsFlags::empty(),
+        None::<&str>,
+    )
+    .map_err(|e| anyhow::anyhow!("mount ESP {esp_dev}: {e}"))?;
+
+    // Directory structure.
+    for dir in &["EFI/BOOT", "EFI/systemd", "loader/entries", "katana"] {
+        fs::create_dir_all(format!("{MNT}/{dir}"))?;
+    }
+
+    // systemd-boot EFI binary.
+    let sdboot = "/usr/lib/katana/efi/systemd-bootx64.efi";
+    if Path::new(sdboot).exists() {
+        fs::copy(sdboot, format!("{MNT}/EFI/BOOT/BOOTX64.EFI"))?;
+        fs::copy(sdboot, format!("{MNT}/EFI/systemd/systemd-bootx64.efi"))?;
+        info!("EFI: systemd-boot installed");
+    } else {
+        warn!("systemd-bootx64.efi not found — UEFI boot will not work");
+    }
+
+    // Kernel + initrd (saved by mini-initrd before switch_root).
+    let vmlinuz_src = "/run/katana/installer/vmlinuz";
+    let initrd_src = "/run/katana/installer/initrd";
+
+    if Path::new(vmlinuz_src).exists() {
+        fs::copy(vmlinuz_src, format!("{MNT}/katana/vmlinuz"))?;
+        info!("EFI: vmlinuz copied");
+    } else {
+        anyhow::bail!("installer artifact missing: {vmlinuz_src} — boot from ISO to install");
+    }
+    if Path::new(initrd_src).exists() {
+        fs::copy(initrd_src, format!("{MNT}/katana/initrd"))?;
+        info!("EFI: initrd copied");
+    } else {
+        anyhow::bail!("installer artifact missing: {initrd_src} — boot from ISO to install");
+    }
+
+    // loader.conf
+    fs::write(
+        format!("{MNT}/loader/loader.conf"),
+        "default        katana-slot-a.conf\ntimeout        3\neditor         yes\n",
+    )?;
+
+    // Build base kernel cmdline.
+    let extra = if extra_kernel_args.is_empty() {
+        String::new()
+    } else {
+        format!(" {}", extra_kernel_args.join(" "))
+    };
+    let base_a = format!(
+        "console=ttyS0,115200 console=tty0 katana.squashfs={boot_a_dev} \
+         katana.state={state_dev} KATANA_CGROUP_DIR=/sys/fs/cgroup/katana \
+         panic=10 loglevel=3{extra}"
+    );
+    let base_b = format!(
+        "console=ttyS0,115200 console=tty0 katana.squashfs={boot_b_dev} \
+         katana.state={state_dev} KATANA_CGROUP_DIR=/sys/fs/cgroup/katana \
+         panic=10 loglevel=3{extra}"
+    );
+
+    // Slot-A entry (default).
+    fs::write(
+        format!("{MNT}/loader/entries/katana-slot-a.conf"),
+        format!("title   Katana OS [slot-a]\nlinux   /katana/vmlinuz\ninitrd  /katana/initrd\noptions {base_a} katana.slot=a\n"),
+    )?;
+
+    // Slot-B entry.
+    fs::write(
+        format!("{MNT}/loader/entries/katana-slot-b.conf"),
+        format!("title   Katana OS [slot-b]\nlinux   /katana/vmlinuz\ninitrd  /katana/initrd\noptions {base_b} katana.slot=b\n"),
+    )?;
+
+    let _ = nix::mount::umount(MNT);
+    Ok(())
+}
+
+/// Copy the running squashfs (via its loop device) to `/rootfs.squashfs` on
+/// the BOOT-A ext4 partition.
+fn install_squashfs(boot_a_dev: &str) -> anyhow::Result<()> {
+    const MNT: &str = "/mnt/katana-boot-a";
+    fs::create_dir_all(MNT)?;
+
+    nix::mount::mount(
+        Some(boot_a_dev),
+        MNT,
+        Some("ext4"),
+        nix::mount::MsFlags::empty(),
+        None::<&str>,
+    )
+    .map_err(|e| anyhow::anyhow!("mount BOOT-A {boot_a_dev}: {e}"))?;
+
+    let loop_dev = find_squashfs_loop_device()
+        .ok_or_else(|| anyhow::anyhow!("cannot find squashfs loop device in /proc/mounts"))?;
+
+    info!(src = %loop_dev, dst = %boot_a_dev, "copying squashfs");
+    let bytes = copy_to_file(&loop_dev, &format!("{MNT}/rootfs.squashfs"))?;
+    info!(
+        bytes,
+        "squashfs copied ({:.1} MiB)",
+        bytes as f64 / 1_048_576.0
+    );
+
+    let _ = nix::mount::umount(MNT);
+    Ok(())
+}
+
+// ── Public interface ──────────────────────────────────────────────────────────
+
+/// Run the full OS installation to `disk`.
+///
+/// Returns `Ok(())` on success; the caller should then reboot.
+/// Errors are printed and returned; the caller should NOT reboot on error.
+pub fn run_full_install(disk: &str, extra_kernel_args: &[String]) -> anyhow::Result<()> {
+    let info = probe_disk(disk);
+
+    println!("\n\x1b[1;33m━━━ Katana Disk Installer ━━━\x1b[0m");
+    println!(
+        "  Target : {} ({:.1} GiB, {}, {})",
+        info.dev, info.size_gib, info.kind, info.model
+    );
+    println!("  Layout : EFI(512M) + BOOT-A(3G) + BOOT-B(3G) + STATE(rest)");
+    println!();
+
+    println!("[1/4] Partitioning {}...", disk);
+    partition_disk(disk)?;
+    info!(disk, "GPT partitioned");
+
+    println!("[2/4] Formatting partitions...");
+    format_partitions(disk)?;
+    info!(disk, "partitions formatted");
+
+    let esp_dev = partition_dev(disk, 1);
+    let boot_a_dev = partition_dev(disk, 2);
+    let boot_b_dev = partition_dev(disk, 3);
+    let state_dev = partition_dev(disk, 4);
+
+    println!("[3/4] Installing bootloader to {}...", esp_dev);
+    install_efi(
+        &esp_dev,
+        &boot_a_dev,
+        &boot_b_dev,
+        &state_dev,
+        extra_kernel_args,
+    )?;
+    info!(esp_dev, "EFI bootloader installed");
+
+    println!("[4/4] Copying OS image to {}...", boot_a_dev);
+    install_squashfs(&boot_a_dev)?;
+
+    nix::unistd::sync();
+    println!("\n  \x1b[1;32m✓\x1b[0m Installation complete — rebooting...\n");
+    info!(disk, "full install complete");
+    Ok(())
+}
+
+// ── Legacy STATE-only installer (interactive / unattended) ────────────────────
 
 /// Run the unattended installer using the disk specified in the kernel cmdline.
 ///
 /// Called when `katana.install.disk=<dev>` is present. No prompts — formats
 /// immediately. Returns the device path on success.
-#[allow(dead_code)]
 pub fn run_unattended(disk: &str) -> Option<String> {
-    if !std::path::Path::new(disk).exists() {
+    if !Path::new(disk).exists() {
         warn!(device = %disk, "unattended install: device not found");
         return None;
     }
@@ -124,10 +451,6 @@ pub fn run_unattended(disk: &str) -> Option<String> {
 
 /// Run the auto-select installer: picks the first available disk with a 10s
 /// countdown warning, then formats it.
-///
-/// Called when `katana.install.unattended=1` is present in the kernel cmdline.
-/// Returns the device path on success.
-#[allow(dead_code)]
 pub fn run_autoselect() -> Option<String> {
     let disks: Vec<DiskInfo> = crate::mounts::enumerate_storage_devices()
         .into_iter()
@@ -149,11 +472,7 @@ pub fn run_autoselect() -> Option<String> {
         std::thread::sleep(std::time::Duration::from_secs(1));
     }
 
-    info!(
-        device = %first.dev,
-        size_gib = first.size_gib,
-        "auto-select install: formatting"
-    );
+    info!(device = %first.dev, size_gib = first.size_gib, "auto-select install: formatting");
     if !format_state_disk(&first.dev) {
         warn!(device = %first.dev, "auto-select install: format failed");
         return None;
@@ -168,8 +487,7 @@ pub fn run_autoselect() -> Option<String> {
 /// formats it as ext4 with label `KATANA_STATE`, and returns its path.
 /// Returns `None` if the user skips installation.
 pub fn run() -> Option<String> {
-    // Collect whole disks only (skip partitions — last char digit means partition).
-    let disks: Vec<DiskInfo> = enumerate_storage_devices()
+    let disks: Vec<DiskInfo> = crate::mounts::enumerate_storage_devices()
         .into_iter()
         .filter(|dev| !dev.chars().next_back().is_some_and(|c| c.is_ascii_digit()))
         .map(|dev| probe_disk(&dev))

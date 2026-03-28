@@ -454,22 +454,63 @@ async fn main() -> anyhow::Result<()> {
     let dashboard_child_shutdown = dashboard_child.clone();
 
     // ── 10. Race supervision loop, dashboard shutdown signal, OS shutdown ─────
-    tokio::select! {
+    let install_triggered = tokio::select! {
         result = manager.run() => {
             if let Err(e) = result {
                 error!(error = %e, "service manager exited with error");
             }
+            false
         }
         // Watch for the shutdown-requested file that katana-dashboard writes
         // when the user presses 'q'.
         _ = watch_dashboard_shutdown() => {
             info!("dashboard requested shutdown");
+            false
         }
         result = shutdown::wait_for_signal() => {
             if let Err(e) = result {
                 error!(error = %e, "shutdown signal handler failed");
             }
+            false
         }
+        disk = watch_install_pending() => {
+            info!(disk = %disk, "disk install triggered by config");
+            // Stop services gracefully before writing to disk.
+            manager.stop_all();
+            manager.sigterm_all();
+            tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+            manager.poll_children();
+            manager.sigkill_all();
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            manager.poll_children();
+
+            // Parse extra_kernel_args from config (best-effort).
+            let extra_args: Vec<String> = katana_common::machine_config::parse_machine_config(
+                &std::fs::read_to_string("/etc/katana/config.yaml").unwrap_or_default(),
+            )
+            .ok()
+            .map(|c| c.machine.install.extra_kernel_args)
+            .unwrap_or_default();
+
+            match installer::run_full_install(&disk, &extra_args) {
+                Ok(()) => {
+                    info!("disk install complete — rebooting");
+                    true
+                }
+                Err(e) => {
+                    error!(error = %e, "disk install failed");
+                    let _ = std::fs::write("/run/katana/install-error", e.to_string());
+                    false
+                }
+            }
+        }
+    };
+
+    // If a disk install completed, reboot immediately (bypass normal shutdown).
+    if install_triggered {
+        nix::unistd::sync();
+        unsafe { libc::reboot(libc::LINUX_REBOOT_CMD_RESTART) };
+        return Ok(()); // unreachable, but satisfies the compiler
     }
 
     // Kill the dashboard process on shutdown so crossterm can restore the
@@ -569,6 +610,23 @@ async fn watch_dashboard_shutdown() {
         if path.exists() {
             let _ = std::fs::remove_file(path);
             return;
+        }
+    }
+}
+
+/// Poll `/run/katana/install-pending` until it appears. Returns the disk path
+/// written into the file by the `POST /config` handler when `install.disk` is set.
+async fn watch_install_pending() -> String {
+    let path = std::path::Path::new("/run/katana/install-pending");
+    let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
+    loop {
+        interval.tick().await;
+        if let Ok(disk) = std::fs::read_to_string(path) {
+            let disk = disk.trim().to_string();
+            if !disk.is_empty() {
+                let _ = std::fs::remove_file(path);
+                return disk;
+            }
         }
     }
 }
