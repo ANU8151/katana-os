@@ -272,18 +272,34 @@ async fn main() -> anyhow::Result<()> {
     // Runs AFTER DHCP so the real node IP is included in the server cert SAN.
     // Skip PKI bootstrap when `katana.dev=1` is present in the kernel cmdline.
     // This allows the API to start in plaintext dev mode for testing.
-    if dev_mode {
+    //
+    // On first boot, pki::bootstrap() writes /run/katana/first-boot which
+    // causes automatic maintenance mode below (defers containerd/gateway until
+    // the admin runs `katactl machine bootstrap` and exits maintenance mode).
+    let first_boot_pki = if dev_mode {
         warn!("katana.dev=1 — skipping PKI bootstrap, services will run WITHOUT mTLS");
+        false
     } else {
         match pki::bootstrap() {
-            Ok(true) => info!("PKI bootstrapped — mTLS enabled for all services"),
-            Ok(false) => info!("PKI already present — mTLS active"),
+            Ok(first_boot) => {
+                if first_boot {
+                    info!("PKI bootstrapped — first boot — auto-entering maintenance mode");
+                } else {
+                    info!("PKI already present — mTLS active");
+                }
+                first_boot
+            }
             Err(e) => {
-                error!(error = %e, "PKI bootstrap failed — cannot start without mTLS in production mode");
-                return Err(anyhow::anyhow!("PKI bootstrap failed: {e}"));
+                error!(error = %e, "PKI bootstrap failed — entering emergency maintenance mode");
+                let _ = std::fs::create_dir_all("/run/katana");
+                let _ = std::fs::write("/run/katana/maintenance", "1");
+                let _ = std::fs::write("/run/katana/pki-error", e.to_string());
+                // Do not halt — allow services to start in maintenance mode so
+                // the operator can connect via the internal Unix socket to diagnose.
+                false
             }
         }
-    }
+    };
 
     // ── 6. Install zombie reaper ─────────────────────────────────────────────
     let reaper_rx = reaper::install().map_err(|e| {
@@ -292,10 +308,16 @@ async fn main() -> anyhow::Result<()> {
     })?;
 
     // ── 7. Create service manager and launch all services ────────────────────
-    if maintenance_mode {
+    // first_boot_pki: pki.rs wrote /run/katana/first-boot — ServiceManager
+    // will detect this and defer non-essential services (containerd, gateway).
+    let effective_maintenance = maintenance_mode || first_boot_pki;
+    if effective_maintenance {
         seq.transition(sequencer::Phase::Maintenance);
-        warn!("katana.maintenance=1 — entering maintenance mode; only katana-api will start");
-        // Write flag file so katana-api can read it and block non-Machine services.
+        if maintenance_mode {
+            warn!("katana.maintenance=1 — entering maintenance mode; only katana-api will start");
+        }
+        // Ensure the flag file exists (pki.rs writes it on first boot; write
+        // it here for the katana.maintenance=1 cmdline path too).
         let _ = std::fs::create_dir_all("/run/katana");
         let _ = std::fs::write("/run/katana/maintenance", "1");
     } else {
@@ -332,7 +354,7 @@ async fn main() -> anyhow::Result<()> {
     .unwrap_or_else(|| "/etc/katana/extensions.d".to_string());
     let extension_specs = services::load_extension_services(&extensions_dir);
 
-    let mut manager = services::ServiceManager::new(reaper_rx, maintenance_mode);
+    let mut manager = services::ServiceManager::new(reaper_rx, effective_maintenance);
     manager.add_extension_services(extension_specs);
 
     // ── 8. Start system info collector + control socket ──────────────────────

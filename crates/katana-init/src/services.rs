@@ -237,6 +237,9 @@ impl ManagedService {
 /// Supervises all Katana services: spawns, monitors, restarts, and stops them.
 pub struct ServiceManager {
     services: Vec<ManagedService>,
+    /// Services deferred during maintenance mode; activated when the
+    /// `/run/katana/maintenance` file is removed (operator exits maintenance).
+    deferred: Vec<ManagedService>,
     event_tx: broadcast::Sender<ServiceEvent>,
     _event_rx: broadcast::Receiver<ServiceEvent>,
     reaper_rx: reaper::Receiver,
@@ -253,18 +256,22 @@ impl ServiceManager {
     ///
     /// `reaper_rx` is the notification channel from the SIGCHLD handler.
     /// `maintenance_mode` — when true, only `katana-trustd` and `katana-api` are started
-    ///   (containerd and gateway are skipped so the system starts quickly for recovery).
+    ///   immediately; remaining services are deferred and spawned automatically when
+    ///   `/run/katana/maintenance` is removed (e.g. after `katactl machine maintenance --exit`).
     pub fn new(reaper_rx: reaper::Receiver, maintenance_mode: bool) -> Self {
         let (event_tx, _event_rx) = broadcast::channel::<ServiceEvent>(256);
-        let services = SERVICE_TABLE
+
+        let (services, deferred): (Vec<_>, Vec<_>) = SERVICE_TABLE
             .iter()
             .copied()
-            .filter(|e| !maintenance_mode || matches!(e.name, "katana-trustd" | "katana-api"))
             .map(ManagedService::new)
-            .collect();
+            .partition(|s| {
+                !maintenance_mode || matches!(s.entry.name, "katana-trustd" | "katana-api")
+            });
 
         Self {
             services,
+            deferred,
             event_tx,
             _event_rx,
             reaper_rx,
@@ -607,8 +614,37 @@ impl ServiceManager {
             // Drain any start/stop/restart commands written by the control socket.
             self.drain_control_cmds();
 
+            // If maintenance mode was exited (flag file removed), move deferred
+            // services into the active list so handle_restarts() spawns them.
+            self.check_maintenance_exit().await;
+
             // Handle pending restarts.
             self.handle_restarts().await;
+        }
+    }
+
+    /// Detect when the operator has exited maintenance mode and activate deferred services.
+    async fn check_maintenance_exit(&mut self) {
+        if self.deferred.is_empty() {
+            return;
+        }
+        if std::path::Path::new("/run/katana/maintenance").exists() {
+            return;
+        }
+        // Maintenance flag removed — promote deferred services to active list.
+        let count = self.deferred.len();
+        info!(
+            count,
+            "maintenance mode exited — activating deferred services"
+        );
+        // Remove the first-boot marker so subsequent reboots skip auto-maintenance.
+        let _ = std::fs::remove_file("/run/katana/first-boot");
+        let deferred = std::mem::take(&mut self.deferred);
+        for mut svc in deferred {
+            // Set to Pending so handle_restarts() picks it up immediately.
+            svc.state = ServiceState::Pending;
+            info!(service = svc.entry.name, "activating deferred service");
+            self.services.push(svc);
         }
     }
 
