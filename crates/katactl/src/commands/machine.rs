@@ -529,6 +529,79 @@ contexts:
     Ok(())
 }
 
+/// Bootstrap trust with a new node: fetch its CA cert, print fingerprint,
+/// and write the base64-encoded CA into the active kataconfig context.
+pub async fn handle_bootstrap(node: &str, out: Option<&str>) -> Result<()> {
+    let out_path = out.unwrap_or("node-ca.crt");
+    let ca_pem = fetch_ca_cert(node).await?;
+
+    std::fs::write(out_path, ca_pem.as_bytes()).map_err(|e| KatanaError::InvalidFile {
+        path: out_path.into(),
+        reason: e.to_string(),
+    })?;
+
+    let fingerprint = sha256_fingerprint(ca_pem.as_bytes());
+    println!("CA cert saved to: {out_path}");
+    println!("SHA-256 fingerprint: {fingerprint}");
+    println!();
+    println!("SECURITY: verify this fingerprint matches the one shown in the");
+    println!("node dashboard before trusting it.");
+
+    // Update kataconfig with the CA cert as base64.
+    let ca_b64 = crate::config::base64_encode(ca_pem.as_bytes());
+    let kataconfig_path = crate::config::KatanaConfig::config_path();
+    if let Ok(mut cfg) = crate::config::KatanaConfig::load_from(&kataconfig_path) {
+        // Prefer a context whose primary endpoint matches the node's gRPC URL.
+        let node_host = node
+            .trim_start_matches("http://")
+            .trim_start_matches("https://")
+            .split(':')
+            .next()
+            .unwrap_or(node);
+        let grpc_url = format!("https://{node_host}:50051");
+        let ctx_name = cfg
+            .contexts
+            .iter()
+            .find(|(_, c)| c.primary_endpoint() == grpc_url)
+            .map(|(n, _)| n.clone())
+            .unwrap_or_else(|| cfg.active_context.clone());
+        if let Some(ctx) = cfg.contexts.get_mut(&ctx_name) {
+            ctx.ca = ca_b64;
+            if let Err(e) = cfg.save_to(&kataconfig_path) {
+                eprintln!("WARN: could not update kataconfig: {e}");
+            } else {
+                println!("CA cert written to kataconfig context '{ctx_name}'.");
+            }
+        }
+    }
+
+    println!();
+    println!("Next steps:");
+    println!("  # Issue a client cert (run on the node via --internal):");
+    println!("  katactl --internal machine issue-cert --client-id ops --role os:admin");
+    Ok(())
+}
+
+/// Push machineconfig.yaml to a fresh node via the maintenance gRPC endpoint.
+pub async fn handle_apply_config(node: &str, file: &str) -> Result<()> {
+    let yaml = std::fs::read_to_string(file).map_err(|e| KatanaError::InvalidFile {
+        path: file.into(),
+        reason: e.to_string(),
+    })?;
+    apply_config_insecure(node, &yaml).await?;
+    println!("Config applied to {node}.");
+    println!();
+    println!("Next: fetch the CA cert and verify the fingerprint:");
+    let node_host = node
+        .trim_start_matches("http://")
+        .trim_start_matches("https://")
+        .split(':')
+        .next()
+        .unwrap_or(node);
+    println!("  katactl machine bootstrap --node {node_host}");
+    Ok(())
+}
+
 #[derive(Debug, Serialize)]
 pub struct VersionInfo {
     pub version: String,
@@ -860,64 +933,8 @@ pub async fn handle(cmd: MachineCmd, client: &mut KatanaClient, fmt: OutputForma
             }
         }
 
-        // ── Bootstrap ─────────────────────────────────────────────────────────
-        MachineCmd::Bootstrap { node, out } => {
-            let out_path = out.unwrap_or_else(|| "node-ca.crt".to_string());
-            let ca_pem = fetch_ca_cert(&node).await?;
-
-            std::fs::write(&out_path, ca_pem.as_bytes()).map_err(|e| KatanaError::InvalidFile {
-                path: out_path.clone().into(),
-                reason: e.to_string(),
-            })?;
-
-            // Print SHA-256 fingerprint so operator can verify out-of-band.
-            let fingerprint = sha256_fingerprint(ca_pem.as_bytes());
-            println!("CA cert saved to: {out_path}");
-            println!("SHA-256 fingerprint: {fingerprint}");
-            println!();
-            println!("SECURITY: verify this fingerprint matches the one shown in the");
-            println!("node dashboard before adding it to a context.");
-
-            // Update kataconfig: write base64 CA into the matching context.
-            let ca_b64 = crate::config::base64_encode(ca_pem.as_bytes());
-            let kataconfig_path = crate::config::KatanaConfig::config_path();
-            if let Ok(mut cfg) = crate::config::KatanaConfig::load_from(&kataconfig_path) {
-                let endpoint = format!("https://{node}:50051");
-                // Find a context whose primary endpoint matches, or the active one.
-                let ctx_name = cfg
-                    .contexts
-                    .iter()
-                    .find(|(_, c)| c.primary_endpoint() == endpoint)
-                    .map(|(n, _)| n.clone())
-                    .unwrap_or_else(|| cfg.active_context.clone());
-                if let Some(ctx) = cfg.contexts.get_mut(&ctx_name) {
-                    ctx.ca = ca_b64;
-                    if let Err(e) = cfg.save_to(&kataconfig_path) {
-                        eprintln!("WARN: could not update kataconfig: {e}");
-                    } else {
-                        println!("CA cert written to kataconfig context '{ctx_name}'.");
-                    }
-                }
-            }
-
-            println!();
-            println!("Next steps:");
-            println!("  # Issue a client cert (run on the node via --internal):");
-            println!("  katactl --internal machine issue-cert --client-id ops --role os:admin");
-        }
-
-        // ── ApplyConfig (insecure bootstrap endpoint) ─────────────────────────
-        MachineCmd::ApplyConfig { node, file } => {
-            let yaml = std::fs::read_to_string(&file).map_err(|e| KatanaError::InvalidFile {
-                path: file.clone().into(),
-                reason: e.to_string(),
-            })?;
-            apply_config_insecure(&node, &yaml).await?;
-            println!("Config applied to {node}.");
-            println!();
-            println!("Next: fetch the CA cert and verify the fingerprint:");
-            println!("  katactl machine bootstrap --node {node}");
-        }
+        // ── Bootstrap / ApplyConfig — handled in main.rs before client build ──
+        MachineCmd::Bootstrap { .. } | MachineCmd::ApplyConfig { .. } => unreachable!(),
 
         // ── IssueCert ─────────────────────────────────────────────────────────
         MachineCmd::IssueCert {
@@ -1488,13 +1505,15 @@ fn human_bytes(bytes: u64) -> String {
 /// Build an insecure (plain gRPC, no TLS) channel to the node's maintenance
 /// API on port 50000.  Analogous to Talos's `--insecure` flag.
 async fn maintenance_channel(node: &str) -> Result<tonic::transport::Channel> {
-    let host = node
-        .trim_start_matches("https://")
-        .trim_start_matches("http://")
-        .split(':')
-        .next()
-        .unwrap_or(node);
-    let endpoint = format!("http://{host}:50000");
+    // Accept full URLs (http://host:port), host:port, or bare host.
+    // Default port is 50000; explicit port overrides (useful for QEMU NAT).
+    let endpoint = if node.starts_with("http://") || node.starts_with("https://") {
+        node.to_string()
+    } else if let Some((host, port)) = node.split_once(':') {
+        format!("http://{host}:{port}")
+    } else {
+        format!("http://{node}:50000")
+    };
     tonic::transport::Channel::from_shared(endpoint.clone())
         .map_err(|e| KatanaError::ConnectionFailed {
             endpoint: endpoint.clone(),

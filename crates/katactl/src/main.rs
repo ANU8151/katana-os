@@ -75,7 +75,7 @@ async fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
     let fmt = cli.output;
 
-    // Context, completion, and gen-config commands don't need a gRPC connection.
+    // Context, completion, gen-config, bootstrap, and apply-config don't need a gRPC connection.
     match cli.command {
         Command::Ctx(cmd) => {
             commands::ctx::handle(cmd, fmt)?;
@@ -100,6 +100,14 @@ async fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
                 install_disk,
                 hostname.as_deref(),
             )?;
+            return Ok(());
+        }
+        Command::Machine(commands::machine::MachineCmd::Bootstrap { ref node, ref out }) => {
+            commands::machine::handle_bootstrap(node, out.as_deref()).await?;
+            return Ok(());
+        }
+        Command::Machine(commands::machine::MachineCmd::ApplyConfig { ref node, ref file }) => {
+            commands::machine::handle_apply_config(node, file).await?;
             return Ok(());
         }
         _ => {}
