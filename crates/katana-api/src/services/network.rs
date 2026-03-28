@@ -24,7 +24,9 @@ impl NetworkService for NetworkServiceImpl {
     ) -> Result<Response<SetDnsResponse>, Status> {
         let r = req.into_inner();
         if r.nameservers.is_empty() {
-            return Err(Status::invalid_argument("at least one nameserver is required"));
+            return Err(Status::invalid_argument(
+                "at least one nameserver is required",
+            ));
         }
         write_resolv_conf(&r.nameservers, &r.search_domains)
             .map_err(|e| Status::internal(format!("write /etc/resolv.conf: {e}")))?;
@@ -68,7 +70,11 @@ impl NetworkService for NetworkServiceImpl {
                 warn!(iface = r.interface, peer = r.public_key, error = %e, "WireGuard add_peer failed");
                 Status::internal(format!("wireguard set peer on {}: {e}", r.interface))
             })?;
-        info!(iface = r.interface, peer = r.public_key, "WireGuard peer added");
+        info!(
+            iface = r.interface,
+            peer = r.public_key,
+            "WireGuard peer added"
+        );
         Ok(Response::new(AddWireguardPeerResponse {}))
     }
 
@@ -87,7 +93,11 @@ impl NetworkService for NetworkServiceImpl {
             warn!(iface = r.interface, peer = r.public_key, error = %e, "WireGuard remove_peer failed");
             Status::internal(format!("wireguard remove peer on {}: {e}", r.interface))
         })?;
-        info!(iface = r.interface, peer = r.public_key, "WireGuard peer removed");
+        info!(
+            iface = r.interface,
+            peer = r.public_key,
+            "WireGuard peer removed"
+        );
         Ok(Response::new(RemoveWireguardPeerResponse {}))
     }
 }
@@ -227,8 +237,8 @@ fn parse_wg_get(iface: &str, response: &str) -> WireguardStatusResponse {
             "last_handshake_time_sec" => {
                 if let Some(p) = current.as_mut() {
                     let secs: u64 = val.trim().parse().unwrap_or(0);
-                    p.last_handshake_ns = secs.saturating_mul(1_000_000_000)
-                        + p.last_handshake_ns % 1_000_000_000;
+                    p.last_handshake_ns =
+                        secs.saturating_mul(1_000_000_000) + p.last_handshake_ns % 1_000_000_000;
                 }
             }
             "last_handshake_time_nsec" => {
@@ -456,18 +466,14 @@ fn collect_interface_addrs() -> std::collections::HashMap<String, Vec<String>> {
     for ifaddr in addrs {
         let Some(addr) = ifaddr.address else { continue };
         let cidr: Option<String> = match addr.family() {
-            Some(nix::sys::socket::AddressFamily::Inet) => {
-                addr.as_sockaddr_in().map(|s| {
-                    let prefix = netmask_to_prefix_v4(ifaddr.netmask);
-                    format!("{}/{prefix}", IpAddr::V4(s.ip()))
-                })
-            }
-            Some(nix::sys::socket::AddressFamily::Inet6) => {
-                addr.as_sockaddr_in6().map(|s| {
-                    let prefix = netmask_to_prefix_v6(ifaddr.netmask);
-                    format!("{}/{prefix}", IpAddr::V6(s.ip()))
-                })
-            }
+            Some(nix::sys::socket::AddressFamily::Inet) => addr.as_sockaddr_in().map(|s| {
+                let prefix = netmask_to_prefix_v4(ifaddr.netmask);
+                format!("{}/{prefix}", IpAddr::V4(s.ip()))
+            }),
+            Some(nix::sys::socket::AddressFamily::Inet6) => addr.as_sockaddr_in6().map(|s| {
+                let prefix = netmask_to_prefix_v6(ifaddr.netmask);
+                format!("{}/{prefix}", IpAddr::V6(s.ip()))
+            }),
             _ => None,
         };
         if let Some(c) = cidr {

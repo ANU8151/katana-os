@@ -129,6 +129,29 @@ pub enum MachineCmd {
         out: Option<String>,
     },
 
+    /// Push machineconfig.yaml to a fresh node (no client cert required).
+    ///
+    /// Connects to the plain HTTP bootstrap endpoint (port 9090) and POSTs the
+    /// config file.  Only works while the node is in maintenance mode (first boot
+    /// or katana.maintenance=1 cmdline).
+    ///
+    /// Flow:
+    ///   1. katactl machine gen-config cluster https://IP:50051 --install-disk /dev/sda
+    ///   2. katactl machine apply-config --node IP -f machineconfig.yaml
+    ///   3. katactl machine bootstrap --node IP          (fetch + verify CA)
+    ///   4. katactl --internal machine issue-cert ...    (get client cert)
+    ///   5. katactl machine maintenance --exit           (start all services)
+    #[command(name = "apply-config")]
+    ApplyConfig {
+        /// Node IP or hostname (connects to http://<node>:9090/config)
+        #[arg(long)]
+        node: String,
+
+        /// Path to machineconfig YAML file
+        #[arg(short, long)]
+        file: String,
+    },
+
     /// Issue a client certificate for mTLS access (requires --internal, no mTLS needed)
     IssueCert {
         /// Certificate subject identifier (e.g., "alice", "ops-laptop")
@@ -858,6 +881,19 @@ pub async fn handle(cmd: MachineCmd, client: &mut KatanaClient, fmt: OutputForma
             println!("    --cert ./creds/client.crt --key ./creds/client.key --ca {out_path}");
         }
 
+        // ── ApplyConfig (insecure bootstrap endpoint) ─────────────────────────
+        MachineCmd::ApplyConfig { node, file } => {
+            let yaml = std::fs::read_to_string(&file).map_err(|e| KatanaError::InvalidFile {
+                path: file.clone().into(),
+                reason: e.to_string(),
+            })?;
+            apply_config_insecure(&node, &yaml).await?;
+            println!("Config applied to {node}.");
+            println!();
+            println!("Next: fetch the CA cert and verify the fingerprint:");
+            println!("  katactl machine bootstrap --node {node}");
+        }
+
         // ── IssueCert ─────────────────────────────────────────────────────────
         MachineCmd::IssueCert {
             client_id,
@@ -1393,6 +1429,86 @@ fn human_bytes(bytes: u64) -> String {
         format!("{:.1}K", bytes as f64 / KB as f64)
     } else {
         format!("{bytes}B")
+    }
+}
+
+/// POST machineconfig YAML to the node's plain HTTP bootstrap endpoint.
+///
+/// Only accepted while the node is in maintenance mode.  On success the
+/// server returns HTTP 200 `{"status":"applied"}`.
+async fn apply_config_insecure(node: &str, yaml: &str) -> Result<()> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let host = node
+        .trim_start_matches("https://")
+        .trim_start_matches("http://")
+        .split(':')
+        .next()
+        .unwrap_or(node);
+
+    let addr = format!("{host}:9090");
+    let mut stream =
+        tokio::net::TcpStream::connect(&addr)
+            .await
+            .map_err(|e| KatanaError::ConnectionFailed {
+                endpoint: addr.clone(),
+                reason: format!("cannot reach bootstrap endpoint: {e}"),
+            })?;
+
+    let request = format!(
+        "POST /config HTTP/1.0\r\nHost: {host}\r\nContent-Type: application/yaml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        yaml.len(),
+        yaml
+    );
+    stream
+        .write_all(request.as_bytes())
+        .await
+        .map_err(|e| KatanaError::ConnectionFailed {
+            endpoint: addr.clone(),
+            reason: e.to_string(),
+        })?;
+
+    let mut response = String::new();
+    stream
+        .read_to_string(&mut response)
+        .await
+        .map_err(|e| KatanaError::ConnectionFailed {
+            endpoint: addr.clone(),
+            reason: e.to_string(),
+        })?;
+
+    // Extract HTTP status code from first line.
+    let status_line = response.lines().next().unwrap_or("");
+    let status_code: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+
+    // Extract JSON body (after blank line).
+    let body = if let Some(pos) = response.find("\r\n\r\n") {
+        response[pos + 4..].trim()
+    } else if let Some(pos) = response.find("\n\n") {
+        response[pos + 2..].trim()
+    } else {
+        ""
+    };
+
+    if status_code == 200 {
+        Ok(())
+    } else {
+        // Extract reason from JSON if present.
+        let reason = body
+            .find("\"reason\":\"")
+            .and_then(|i| {
+                let rest = &body[i + 10..];
+                rest.find('"').map(|j| rest[..j].to_string())
+            })
+            .unwrap_or_else(|| format!("HTTP {status_code}"));
+        Err(KatanaError::ConnectionFailed {
+            endpoint: addr,
+            reason,
+        })
     }
 }
 

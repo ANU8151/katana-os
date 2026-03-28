@@ -58,9 +58,7 @@ pub fn render_left(
         &info.uuid
     };
 
-    let all_running = services
-        .iter()
-        .all(|s| s.kind() == StateKind::Running);
+    let all_running = services.iter().all(|s| s.kind() == StateKind::Running);
 
     let stage_span = match info.stage {
         MachineStage::Running => val_green("Running"),

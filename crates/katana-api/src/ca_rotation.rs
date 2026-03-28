@@ -231,8 +231,7 @@ fn reissue_server_cert(new_ca_pem: &str, new_ca_key_pem: &str) -> Result<(), Str
     const PKI_DIR: &str = "/var/lib/katana/pki";
 
     // ── Parse the new CA so we can sign leaf certs with it ───────────────────
-    let ca_key = KeyPair::from_pem(new_ca_key_pem)
-        .map_err(|e| format!("parse new CA key: {e}"))?;
+    let ca_key = KeyPair::from_pem(new_ca_key_pem).map_err(|e| format!("parse new CA key: {e}"))?;
     let ca_params = CertificateParams::from_ca_cert_pem(new_ca_pem)
         .map_err(|e| format!("parse new CA cert: {e}"))?;
     let ca_cert = ca_params
@@ -288,29 +287,27 @@ fn reissue_server_cert(new_ca_pem: &str, new_ca_key_pem: &str) -> Result<(), Str
     let now = time::OffsetDateTime::now_utc();
 
     // ── Helper: build and sign a server-auth cert ─────────────────────────────
-    let make_server_cert = |cn: &str,
-                             dns_names: &[&str],
-                             ips: &[IpAddr]|
-     -> Result<(String, String), String> {
-        let mut params = CertificateParams::default();
-        params.distinguished_name.push(DnType::CommonName, cn);
-        params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
-        params.not_before = now;
-        params.not_after = now + time::Duration::days(90);
-        for name in dns_names {
-            if let Ok(ia5) = rcgen::Ia5String::try_from(*name) {
-                params.subject_alt_names.push(SanType::DnsName(ia5));
+    let make_server_cert =
+        |cn: &str, dns_names: &[&str], ips: &[IpAddr]| -> Result<(String, String), String> {
+            let mut params = CertificateParams::default();
+            params.distinguished_name.push(DnType::CommonName, cn);
+            params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+            params.not_before = now;
+            params.not_after = now + time::Duration::days(90);
+            for name in dns_names {
+                if let Ok(ia5) = rcgen::Ia5String::try_from(*name) {
+                    params.subject_alt_names.push(SanType::DnsName(ia5));
+                }
             }
-        }
-        for ip in ips {
-            params.subject_alt_names.push(SanType::IpAddress(*ip));
-        }
-        let key = KeyPair::generate().map_err(|e| format!("generate key for {cn}: {e}"))?;
-        let cert = params
-            .signed_by(&key, &ca_cert, &ca_key)
-            .map_err(|e| format!("sign cert for {cn}: {e}"))?;
-        Ok((cert.pem(), key.serialize_pem()))
-    };
+            for ip in ips {
+                params.subject_alt_names.push(SanType::IpAddress(*ip));
+            }
+            let key = KeyPair::generate().map_err(|e| format!("generate key for {cn}: {e}"))?;
+            let cert = params
+                .signed_by(&key, &ca_cert, &ca_key)
+                .map_err(|e| format!("sign cert for {cn}: {e}"))?;
+            Ok((cert.pem(), key.serialize_pem()))
+        };
 
     let (server_cert_pem, server_key_pem) =
         make_server_cert("katana-api", &[hostname.as_str(), "localhost"], &server_ips)?;
@@ -331,9 +328,8 @@ fn reissue_server_cert(new_ca_pem: &str, new_ca_key_pem: &str) -> Result<(), Str
             .map_err(|e| format!("write {}: {e}", tmp.display()))?;
         std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode))
             .map_err(|e| format!("chmod {}: {e}", tmp.display()))?;
-        std::fs::rename(&tmp, &dst).map_err(|e| {
-            format!("rename {} → {}: {e}", tmp.display(), dst.display())
-        })?;
+        std::fs::rename(&tmp, &dst)
+            .map_err(|e| format!("rename {} → {}: {e}", tmp.display(), dst.display()))?;
         Ok(())
     };
 
