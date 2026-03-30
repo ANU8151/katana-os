@@ -1311,17 +1311,29 @@ if [ -z "${SQUASHFS_PATH}" ] || [ ! -f "${SQUASHFS_PATH}" ]; then
         /dev/sr0 /dev/sr1 /dev/sr2 /dev/sr3 /dev/sr4 \
         /dev/sr5 /dev/sr6 /dev/sr7 /dev/sr8 /dev/sr9; do
         [ -b "${_dev}" ] || continue
-        # Verify ISO9660 PVD: bytes 32769-32773 must equal ASCII "CD001".
-        # Direct string comparison avoids od hex formatting differences across
-        # busybox versions.
-        _pvdid=$(dd if="${_dev}" bs=1 skip=32769 count=5 2>/dev/null)
-        [ "${_pvdid}" = "CD001" ] || continue
+        log "Phase2: probing ${_dev}..."
+        # Read the entire PVD sector (sector 16, 2048 bytes) in ONE aligned read.
+        # bs=1 skip=32769 required 32769 single-byte seeks — far too slow on USB
+        # and unreliable on some firmware.  bs=2048 skip=16 is a single seek+read.
+        _pvd_tmp="/tmp/pvd$$"
+        if ! dd if="${_dev}" bs=2048 skip=16 count=1 of="${_pvd_tmp}" 2>/dev/null; then
+            log "${_dev}: cannot read PVD sector, skipping"
+            rm -f "${_pvd_tmp}"
+            continue
+        fi
+        # Bytes 1-5 of the PVD sector are the standard identifier "CD001".
+        _pvdid=$(dd if="${_pvd_tmp}" bs=1 skip=1 count=5 2>/dev/null)
+        if [ "${_pvdid}" != "CD001" ]; then
+            log "${_dev}: no ISO9660 (got: ${_pvdid:-<empty>}), skipping"
+            rm -f "${_pvd_tmp}"
+            continue
+        fi
         log "${_dev}: ISO9660 signature found, locating rootfs.squashfs..."
 
-        # Root directory LBA: little-endian u32 at PVD offset 158 = byte 32926.
-        # od -An -tu4 outputs a decimal integer; tr strips whitespace.
-        _root_lba=$(dd if="${_dev}" bs=1 skip=32926 count=4 2>/dev/null \
+        # Root directory LBA: little-endian u32 at PVD byte 158 (PVD-relative).
+        _root_lba=$(dd if="${_pvd_tmp}" bs=1 skip=158 count=4 2>/dev/null \
                     | od -An -tu4 | tr -d ' \n')
+        rm -f "${_pvd_tmp}"
         _root_lba=$((_root_lba + 0))
         [ "${_root_lba}" -gt 0 ] 2>/dev/null || { log "${_dev}: root LBA=0, skipping"; continue; }
 
