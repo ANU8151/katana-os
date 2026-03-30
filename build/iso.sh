@@ -1303,6 +1303,16 @@ fi
 ROOTFS_DIRECT_MOUNTED=0
 if [ -z "${SQUASHFS_PATH}" ] || [ ! -f "${SQUASHFS_PATH}" ]; then
     log "trying direct squashfs losetup (USB/SATA/NVMe whole-disk)..."
+    # Retry loop: USB storage can take >8s to enumerate on real hardware.
+    # We try up to 5 times with 8s gaps (total up to ~40s extra wait).
+    _phase2_try=0
+    while [ "${ROOTFS_DIRECT_MOUNTED}" = "0" ] && [ "${_phase2_try}" -lt 5 ]; do
+        _phase2_try=$((_phase2_try + 1))
+        if [ "${_phase2_try}" -gt 1 ]; then
+            log "Phase2 attempt ${_phase2_try}/5 — waiting 8s for USB to enumerate..."
+            sleep 8
+        fi
+        log "Phase2 devices: $(ls /dev/sd* /dev/vd* /dev/nvme* /dev/mmcblk* 2>/dev/null | tr '\n' ' ' || echo none)"
     for _dev in \
         /dev/sda /dev/sdb /dev/sdc /dev/sdd /dev/sde /dev/sdf \
         /dev/vda /dev/vdb /dev/vdc \
@@ -1392,6 +1402,7 @@ if [ -z "${SQUASHFS_PATH}" ] || [ ! -f "${SQUASHFS_PATH}" ]; then
             log "${_dev}: losetup failed"
         fi
     done
+    done  # end Phase2 retry while loop
 fi
 
 # Fallback: squashfs embedded directly in the initrd.
@@ -1765,3 +1776,5 @@ echo "      -nographic -no-reboot"
 echo ""
 echo "==> Write to USB (hybrid MBR — boots on both BIOS and UEFI):"
 echo "    sudo dd if=${ISO_OUT} of=/dev/sdX bs=4M status=progress && sync"
+echo "    # IMPORTANT: fix backup GPT so kernel accepts partition table on larger USB:"
+echo "    sudo sgdisk -e /dev/sdX   # relocates backup GPT to end of USB"
