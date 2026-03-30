@@ -1239,13 +1239,21 @@ if [ -n "${SQUASHFS_DEV}" ] && [ -b "${SQUASHFS_DEV}" ]; then
         SQUASHFS_PATH="/mnt/iso/rootfs.squashfs"
 fi
 
-# Auto-detect ISO by scanning all block devices.
-# Use explicit -t iso9660 — busybox mount auto-detection is unreliable.
-# Also scan /dev/sd*, /dev/nvme* etc. for USB boot (blkid can't read ISO labels).
+# Auto-detect ISO by scanning block devices.
+#
+# Strategy:
+#   1. blkid label match  → iso9660 mount  (fastest, works when udev ran)
+#   2. Optical drives     → iso9660 mount  (always whole-device, retries OK)
+#   3. USB/SATA/NVMe      → losetup direct (GPT+ISO hybrid confuses iso9660;
+#                           read raw bytes at known offset, bypass VFS entirely)
+#
+# Partitions (/dev/sda1, /dev/nvme0n1p1 …) are NEVER tried for iso9660 — they
+# are GPT partitions (ESP, slots) and will never contain the full ISO image.
 if [ -z "${SQUASHFS_PATH}" ] || [ ! -f "${SQUASHFS_PATH}" ]; then
     log "auto-detecting ISO device..."
-    # Show all block devices present so failures are diagnosable.
     log "block devices: $(ls /dev/sd* /dev/nvme* /dev/vd* /dev/sr* /dev/mmcblk* 2>/dev/null | tr '\n' ' ' || echo none)"
+
+    # ── Phase 1: blkid label + optical drives via iso9660 mount ─────────────
     BLKID_HIT="$(blkid -L KATANA 2>/dev/null || true)"
     BLKID_HIT_A="$(blkid -L KATANA_BOOT_A 2>/dev/null || true)"
     BLKID_HIT_B="$(blkid -L KATANA_BOOT_B 2>/dev/null || true)"
@@ -1253,18 +1261,10 @@ if [ -z "${SQUASHFS_PATH}" ] || [ ! -f "${SQUASHFS_PATH}" ]; then
         ${BLKID_HIT} ${BLKID_HIT_A} ${BLKID_HIT_B} \
         /dev/sr0 /dev/sr1 /dev/sr2 /dev/sr3 /dev/sr4 \
         /dev/sr5 /dev/sr6 /dev/sr7 /dev/sr8 /dev/sr9 \
-        /dev/cdrom /dev/dvd \
-        /dev/sda  /dev/sda1 \
-        /dev/sdb  /dev/sdb1 \
-        /dev/sdc  /dev/sdc1 \
-        /dev/sdd  /dev/sdd1 \
-        /dev/vda  /dev/vda1 \
-        /dev/vdb  /dev/vdb1 \
-        /dev/nvme0n1 /dev/nvme1n1 \
-        /dev/mmcblk0 /dev/mmcblk0p1; do
+        /dev/cdrom /dev/dvd; do
         [ -n "${candidate}" ] && [ -b "${candidate}" ] || continue
         umount /mnt/iso 2>/dev/null || true
-        # Retry up to 3 times with 3s gap — optical/USB drives can be slow to open.
+        # Retry up to 3 times with 3s gap — optical drives can be slow to open.
         _retries=3
         _mounted=0
         while [ "${_retries}" -gt 0 ]; do
@@ -1291,58 +1291,93 @@ if [ -z "${SQUASHFS_PATH}" ] || [ ! -f "${SQUASHFS_PATH}" ]; then
     done
 fi
 
-# ── Direct squashfs mount (bypass iso9660) ────────────────────────────────────
+# ── Direct squashfs mount (losetup — primary path for USB/SATA/NVMe) ─────────
 #
-# If iso9660 mount failed (GPT+ISO hybrid confuses kernel whole-disk mount),
-# parse the ISO9660 directory from the raw block device via dd+od and mount
-# squashfs via losetup.  squashfs and loop are both builtin in the kernel.
+# GPT+ISO hybrid written with dd: the kernel sees the GPT at sector 0 and
+# refuses to mount the whole disk as iso9660.  We bypass the VFS entirely:
+# parse the ISO9660 PVD from raw bytes (dd+od), compute the squashfs LBA,
+# and map it directly with losetup.
+#
+# This runs for ALL whole-disk block devices — optical drives were already
+# handled above, so only USB/SATA/NVMe/virtio/mmcblk reach this path.
 ROOTFS_DIRECT_MOUNTED=0
 if [ -z "${SQUASHFS_PATH}" ] || [ ! -f "${SQUASHFS_PATH}" ]; then
-    log "iso9660 mount failed — trying direct squashfs losetup..."
-    for _dev in /dev/sr0 /dev/sr1 /dev/sr2 /dev/sr3 /dev/sr4 /dev/sr5 /dev/sr6 /dev/sr7 /dev/sr8 /dev/sr9 \
-               /dev/sda /dev/sdb /dev/sdc /dev/vda /dev/nvme0n1 /dev/nvme1n1; do
+    log "trying direct squashfs losetup (USB/SATA/NVMe whole-disk)..."
+    for _dev in \
+        /dev/sda /dev/sdb /dev/sdc /dev/sdd /dev/sde /dev/sdf \
+        /dev/vda /dev/vdb /dev/vdc \
+        /dev/nvme0n1 /dev/nvme1n1 /dev/nvme2n1 \
+        /dev/mmcblk0 /dev/mmcblk1 \
+        /dev/sr0 /dev/sr1 /dev/sr2 /dev/sr3 /dev/sr4 \
+        /dev/sr5 /dev/sr6 /dev/sr7 /dev/sr8 /dev/sr9; do
         [ -b "${_dev}" ] || continue
-        # Verify ISO9660 PVD: "CD001" at byte 32769 = hex 4344303031
-        _magic=$(dd if="${_dev}" bs=1 skip=32769 count=5 2>/dev/null | od -An -tx1 | tr -d ' \n')
-        [ "${_magic}" = "4344303031" ] || continue
-        log "${_dev}: ISO9660 found, parsing root directory..."
-        # Root dir LBA: u32 LE at PVD+158 = byte 32926
-        _root_lba=$(dd if="${_dev}" bs=1 skip=32926 count=4 2>/dev/null | od -An -tu4 | tr -d ' \n')
+        # Verify ISO9660 PVD: bytes 32769-32773 must equal ASCII "CD001".
+        # Direct string comparison avoids od hex formatting differences across
+        # busybox versions.
+        _pvdid=$(dd if="${_dev}" bs=1 skip=32769 count=5 2>/dev/null)
+        [ "${_pvdid}" = "CD001" ] || continue
+        log "${_dev}: ISO9660 signature found, locating rootfs.squashfs..."
+
+        # Root directory LBA: little-endian u32 at PVD offset 158 = byte 32926.
+        # od -An -tu4 outputs a decimal integer; tr strips whitespace.
+        _root_lba=$(dd if="${_dev}" bs=1 skip=32926 count=4 2>/dev/null \
+                    | od -An -tu4 | tr -d ' \n')
         _root_lba=$((_root_lba + 0))
-        [ "${_root_lba}" -gt 0 ] 2>/dev/null || continue
-        # Dump root directory to temp file
+        [ "${_root_lba}" -gt 0 ] 2>/dev/null || { log "${_dev}: root LBA=0, skipping"; continue; }
+
+        # Dump the root directory sector (2048 bytes) to a temp file.
         _tmpf="/tmp/rd$$"
-        dd if="${_dev}" bs=2048 skip="${_root_lba}" count=1 of="${_tmpf}" 2>/dev/null || continue
-        # Walk directory records to find ROOTFS.SQUASHFS
+        dd if="${_dev}" bs=2048 skip="${_root_lba}" count=1 of="${_tmpf}" 2>/dev/null \
+            || { log "${_dev}: cannot read root dir sector"; continue; }
+
+        # Walk ISO9660 directory records to find ROOTFS.SQUASHFS (or ROOTFS.SQUASHFS;1).
+        # Each record: byte 0 = record length, +2 = LBA (u32 LE), +10 = size (u32 LE),
+        #              +32 = name length, +33 = name.
+        # We read the name as raw ASCII — ISO9660 filenames are printable ASCII.
         _pos=0; _sqfs_lba=0; _sqfs_size=0
         while [ "${_pos}" -lt 2048 ]; do
-            _dr=$(dd if="${_tmpf}" bs=1 skip="${_pos}" count=1 2>/dev/null | od -An -tu1 | tr -d ' \n')
+            _dr=$(dd if="${_tmpf}" bs=1 skip="${_pos}" count=1 2>/dev/null \
+                  | od -An -tu1 | tr -d ' \n')
             [ -z "${_dr}" ] || [ "${_dr}" -le 1 ] 2>/dev/null && break
-            _nl=$(dd if="${_tmpf}" bs=1 skip=$((_pos+32)) count=1 2>/dev/null | od -An -tu1 | tr -d ' \n')
+            _nl=$(dd if="${_tmpf}" bs=1 skip=$((_pos+32)) count=1 2>/dev/null \
+                  | od -An -tu1 | tr -d ' \n')
             if [ -n "${_nl}" ] && [ "${_nl}" -gt 0 ] 2>/dev/null; then
-                _name=$(dd if="${_tmpf}" bs=1 skip=$((_pos+33)) count="${_nl}" 2>/dev/null | od -An -tc | tr -d ' \n' | tr '[:lower:]' '[:upper:]')
+                # Read raw ASCII name — no od needed, ISO9660 names are printable.
+                _name=$(dd if="${_tmpf}" bs=1 skip=$((_pos+33)) count="${_nl}" 2>/dev/null \
+                        | tr '[:lower:]' '[:upper:]')
                 case "${_name}" in
-                    ROOTFS*SQUASHFS*)
-                        _sqfs_lba=$(dd if="${_tmpf}" bs=1 skip=$((_pos+2))  count=4 2>/dev/null | od -An -tu4 | tr -d ' \n')
-                        _sqfs_size=$(dd if="${_tmpf}" bs=1 skip=$((_pos+10)) count=4 2>/dev/null | od -An -tu4 | tr -d ' \n')
+                    ROOTFS.SQUASHFS*)
+                        _sqfs_lba=$(dd if="${_tmpf}" bs=1 skip=$((_pos+2))  count=4 2>/dev/null \
+                                    | od -An -tu4 | tr -d ' \n')
+                        _sqfs_size=$(dd if="${_tmpf}" bs=1 skip=$((_pos+10)) count=4 2>/dev/null \
+                                     | od -An -tu4 | tr -d ' \n')
                         break ;;
                 esac
             fi
             _pos=$((_pos+_dr))
         done
         rm -f "${_tmpf}" 2>/dev/null
-        [ "${_sqfs_lba}" -gt 0 ] 2>/dev/null || continue
+
+        [ "${_sqfs_lba}" -gt 0 ] 2>/dev/null \
+            || { log "${_dev}: ROOTFS.SQUASHFS not found in root dir"; continue; }
+
         _offset=$((_sqfs_lba * 2048))
-        log "${_dev}: squashfs lba=${_sqfs_lba} offset=${_offset} size=${_sqfs_size}"
-        losetup -d /dev/loop0 2>/dev/null || true
-        if losetup -o "${_offset}" --sizelimit "${_sqfs_size}" /dev/loop0 "${_dev}" 2>/dev/null \
-           || losetup -o "${_offset}" /dev/loop0 "${_dev}" 2>/dev/null; then
-            if mount -t squashfs -o ro /dev/loop0 /mnt/root 2>/dev/null; then
-                log "squashfs mounted via losetup on ${_dev}"
+        log "${_dev}: squashfs at lba=${_sqfs_lba} offset=${_offset} size=${_sqfs_size}"
+
+        # Map squashfs slice with losetup, then mount.
+        # Use losetup -f to find the first free loop device (avoids loop0 conflicts).
+        _lodev=$(losetup -f 2>/dev/null || echo /dev/loop0)
+        losetup -d "${_lodev}" 2>/dev/null || true
+        if losetup -o "${_offset}" --sizelimit "${_sqfs_size}" "${_lodev}" "${_dev}" 2>/dev/null \
+           || losetup -o "${_offset}" "${_lodev}" "${_dev}" 2>/dev/null; then
+            if mount -t squashfs -o ro "${_lodev}" /mnt/root 2>/dev/null; then
+                log "squashfs mounted via losetup on ${_dev} (${_lodev})"
                 ROOTFS_DIRECT_MOUNTED=1
                 break
             fi
-            losetup -d /dev/loop0 2>/dev/null || true
+            losetup -d "${_lodev}" 2>/dev/null || true
+        else
+            log "${_dev}: losetup failed"
         fi
     done
 fi
