@@ -10,6 +10,7 @@ members = [
     "crates/katana-scheduler",
     "crates/katana-storage",
     "crates/katana-gateway",
+    "crates/katana-mini-init",
     "crates/katana-init",
     "crates/katana-dashboard",
     "crates/katana-secrets",

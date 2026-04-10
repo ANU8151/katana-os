@@ -19,7 +19,8 @@
 #   - grub-efi-amd64-bin   (grub-mkrescue fallback)
 #   - mtools               (mmd/mcopy for FAT ESP image — apt install mtools)
 #   - squashfs-tools       (mksquashfs)
-#   - busybox-static
+#   - busybox-static       (rootfs only — mini-initrd uses katana-mini-init Rust binary)
+#   - zstd                 (initrd compression — apt install zstd)
 #   - systemd-boot         (systemd-bootx64.efi — apt install systemd-boot)
 #   - veritysetup          (optional, from cryptsetup-bin)
 #   - ovmf                 (optional, for UEFI QEMU testing)
@@ -140,6 +141,23 @@ if [ ! -f "${KERNEL_EXTRACTED}" ]; then
     else
         echo "  WARN: kernel deb not found for ${HOST_KVER} — falling back to host kernel" >&2
     fi
+fi
+
+# Download linux-modules (dm-mod, dm-bufio, loop, squashfs, etc. — core kernel modules).
+# CRITICAL: dm_mod and dm_bufio live here, NOT in linux-modules-extra.
+# Without this package in KERNEL_CACHE, the dm-verity module copy loop finds nothing
+# and the initrd boots without DM support → ENXIO on /dev/mapper/control.
+MODULES_DEB_GLOB="${BUILD_DIR}/external/linux-modules-${HOST_KVER}_"*.deb
+if ! ls ${MODULES_DEB_GLOB} 2>/dev/null | head -1 | grep -q .; then
+    echo "==> Downloading linux-modules-${HOST_KVER} (dm_mod, dm_bufio, loop, squashfs)..."
+    ( cd "${BUILD_DIR}/external" && \
+      apt-get download "linux-modules-${HOST_KVER}" 2>/dev/null ) || \
+      echo "  WARN: linux-modules not available for ${HOST_KVER}" >&2
+fi
+MODULES_DEB="$(ls ${MODULES_DEB_GLOB} 2>/dev/null | head -1 || true)"
+if [ -f "${MODULES_DEB:-}" ] && [ -d "${KERNEL_CACHE}" ]; then
+    dpkg-deb -x "${MODULES_DEB}" "${KERNEL_CACHE}" 2>/dev/null && \
+        echo "  linux-modules merged into kernel cache" || true
 fi
 
 # Download linux-modules-extra for broader hardware driver coverage
@@ -566,8 +584,8 @@ MACHCFGEOF
 echo "  /etc/katana/config.yaml: default MachineConfig (firewall=${_IK_FIREWALL}, dev=${_IK_DEV_MODE})"
 
 # Kernel modules — bundle into rootfs /lib/modules/<kver>/.
-# The mini-initrd loads loop+squashfs itself; everything else (vxlan, kvm, …)
-# is loaded from the rootfs after switch_root, by katana-init.
+# The mini-initrd loads only loop+squashfs (squashfs is embedded in initrd).
+# Everything else (vxlan, kvm, usb_storage, …) is loaded from the rootfs after switch_root.
 #
 # If the kernel was extracted from a deb (KERNEL_CACHE), use `modprobe -b` so
 # module resolution uses the extracted modules dir instead of the host's
@@ -591,7 +609,7 @@ fi
 #   plus virtio for QEMU/KVM guests.
 # Storage: ahci (SATA), nvme, virtio-blk/scsi, sd_mod (SCSI disk).
 # USB: xhci for USB3 keyboards/storage at boot.
-KMODS="loop squashfs isofs overlay udp_tunnel ip6_udp_tunnel vxlan irqbypass kvm kvm_intel kvm_amd virtio virtio_pci virtio_ring virtio_net virtio_blk virtio_scsi e1000 e1000e igb igbvf ixgbe ixgbevf i40e r8169 tg3 bnxt_en bnx2 vmxnet3 vmw_pvscsi ena mlx4_core mlx4_en mlx5_core be2net ahci libahci nvme nvme_core nvme_pci sd_mod xhci_hcd xhci_pci efivarfs thermal fan button acpi_power_meter"
+KMODS="loop squashfs isofs overlay udp_tunnel ip6_udp_tunnel vxlan irqbypass kvm kvm_intel kvm_amd virtio virtio_pci virtio_ring virtio_net virtio_blk virtio_scsi e1000 e1000e igb igbvf ixgbe ixgbevf i40e r8169 tg3 bnxt_en bnx2 vmxnet3 vmw_pvscsi ena mlx4_core mlx4_en mlx5_core be2net ahci libahci nvme nvme_core nvme_pci sd_mod xhci_hcd xhci_pci usb_storage uas efivarfs thermal fan button acpi_power_meter"
 
 # Build a set of modules that are compiled into the kernel (not loadable).
 # These show up in modules.builtin — skip them without a WARN.
@@ -1082,43 +1100,61 @@ else
     echo "  SecureBoot: optional tools missing — production ISOs will work with SecureBoot disabled"
 fi
 
-# ── Step D: Generate dm-verity hash ──────────────────────────────────────────
+# ── Step D: Generate dm-verity hash (mandatory) ───────────────────────────────
 #
-# Produces a companion .verity hash device image and embeds the root hash in
-# the kernel cmdline so the mini-initrd can set up dm-verity before mounting.
-# Gracefully skipped if veritysetup is not installed.
+# Talos-style: dm-verity is always on. The hash tree + params are embedded in
+# the initrd alongside rootfs.squashfs so katana-mini-init can set up the
+# dm-verity device before mounting. Root hash is also baked into the kernel
+# cmdline and UKI cmdline as katana.verity_root=<hash> for verification.
+#
+# Requires: veritysetup (apt install cryptsetup-bin)
 
 VERITY_ROOT_HASH=""
-# Find veritysetup: prefer cached extracted binary, then system PATH.
+VERITY_DATA_BLOCKS=""
+VERITY_HASH_START=""
+VERITY_SALT=""
+
 VERITY_CMD=""
 for vcand in "${BUILD_DIR}/external/veritysetup" "$(command -v veritysetup 2>/dev/null)"; do
     [ -n "${vcand}" ] && [ -x "${vcand}" ] && VERITY_CMD="${vcand}" && break
 done
-if [ -n "${VERITY_CMD}" ]; then
-    echo "==> Generating dm-verity hash tree..."
-    VERITY_IMG="${SQUASHFS}.verity"
-    VERITY_INFO="${SQUASHFS}.verity.info"
-    rm -f "${VERITY_IMG}" "${VERITY_INFO}"
-    "${VERITY_CMD}" format "${SQUASHFS}" "${VERITY_IMG}" > "${VERITY_INFO}" 2>&1 || true
-    if [ -f "${VERITY_INFO}" ]; then
-        VERITY_ROOT_HASH="$(grep "Root hash:" "${VERITY_INFO}" | awk '{print $NF}')"
-        if [ -n "${VERITY_ROOT_HASH}" ]; then
-            echo "  dm-verity root hash: ${VERITY_ROOT_HASH}"
-        fi
-    fi
-else
-    echo "  WARN: veritysetup not found — dm-verity skipped (install cryptsetup-bin for production use)" >&2
+if [ -z "${VERITY_CMD}" ]; then
+    echo "ERROR: veritysetup not found — dm-verity is mandatory." >&2
+    echo "       Install: sudo apt install cryptsetup-bin" >&2
+    exit 1
 fi
+
+echo "==> Generating dm-verity hash tree (mandatory)..."
+VERITY_IMG="${SQUASHFS}.verity"
+VERITY_INFO="${SQUASHFS}.verity.info"
+rm -f "${VERITY_IMG}" "${VERITY_INFO}"
+"${VERITY_CMD}" format "${SQUASHFS}" "${VERITY_IMG}" > "${VERITY_INFO}" 2>&1
+if [ ! -f "${VERITY_INFO}" ]; then
+    echo "ERROR: veritysetup format failed" >&2; exit 1
+fi
+VERITY_ROOT_HASH="$(grep "Root hash:"    "${VERITY_INFO}" | awk '{print $NF}')"
+VERITY_DATA_BLOCKS="$(grep "Data blocks:" "${VERITY_INFO}" | awk '{print $NF}')"
+VERITY_SALT="$(grep "Salt:"          "${VERITY_INFO}" | awk '{print $NF}')"
+# Hash start block: veritysetup always places the superblock at block 0,
+# actual hash tree at block 1. Encode as "1" (standard for v1 format).
+VERITY_HASH_START="1"
+
+if [ -z "${VERITY_ROOT_HASH}" ] || [ -z "${VERITY_DATA_BLOCKS}" ]; then
+    echo "ERROR: could not parse veritysetup output" >&2; exit 1
+fi
+echo "  dm-verity root hash:  ${VERITY_ROOT_HASH}"
+echo "  dm-verity data blocks: ${VERITY_DATA_BLOCKS}"
+echo "  dm-verity hash image:  $(du -sh "${VERITY_IMG}" | awk '{print $1}')"
 
 # ── Step E: Build mini-initrd ─────────────────────────────────────────────────
 #
-# The mini-initrd is intentionally tiny: busybox + /init script that:
+# Talos-style: rootfs.squashfs is embedded directly in this initrd (cpio.gz).
+# The /init script mounts it via losetup — no device scanning, no Phase 1/2.
+# Boot works identically on USB, optical, QEMU virtio, or any other medium.
+#
 #   1. Mounts proc/sys/dev
 #   2. Loads loop + squashfs kernel modules
-#   3. Finds the ISO (reads katana.squashfs= from cmdline, falls back to /dev/sr0)
-#   4. Mounts the ISO, then mounts rootfs.squashfs from it
-#   5. Falls back to an embedded /rootfs.squashfs if the ISO cannot be found
-#   6. exec switch_root into the squashfs rootfs
+#   3. losetup -r /rootfs.squashfs → mount squashfs → switch_root
 
 echo "==> Building mini-initrd..."
 
@@ -1126,391 +1162,201 @@ if [ -e "${MINI_INITRD_DIR}" ]; then
     chmod -R u+w "${MINI_INITRD_DIR}" 2>/dev/null || true
     rm -rf "${MINI_INITRD_DIR}" 2>/dev/null || sudo rm -rf "${MINI_INITRD_DIR}"
 fi
+# Talos-style initrd: just mount points + embedded squashfs + one Rust binary as /init.
+# No busybox, no shell, no kernel modules — the Rust binary handles everything.
 mkdir -p \
-    "${MINI_INITRD_DIR}/bin" \
-    "${MINI_INITRD_DIR}/mnt/iso" \
     "${MINI_INITRD_DIR}/mnt/root" \
     "${MINI_INITRD_DIR}/proc" \
     "${MINI_INITRD_DIR}/sys" \
-    "${MINI_INITRD_DIR}/dev" \
-    "${MINI_INITRD_DIR}/tmp"
+    "${MINI_INITRD_DIR}/dev"
 
-# Copy busybox into mini-initrd.
-if [ -n "${BUSYBOX}" ]; then
-    cp "${BUSYBOX}" "${MINI_INITRD_DIR}/bin/busybox"
-    for tool in sh mount umount switch_root insmod modprobe blkid grep awk \
-                find cat echo ls mkdir mknod sleep uname ip udhcpc losetup od dd; do
-        ln -sf busybox "${MINI_INITRD_DIR}/bin/${tool}"
-    done
-else
-    echo "ERROR: busybox-static required for mini-initrd" >&2
-    exit 1
-fi
-
-# Copy loop and squashfs kernel modules into mini-initrd so /init can load them
-# before the full rootfs squashfs is accessible.
-MINI_KMOD_DIR="${MINI_INITRD_DIR}/lib/modules/${HOST_KVER}"
-mkdir -p "${MINI_KMOD_DIR}"
-for early_mod in loop squashfs isofs; do
-    # Try to reuse already-decompressed modules from the rootfs build.
-    src_find=$(find "${KMOD_DIR}" -name "${early_mod}.ko" 2>/dev/null | head -1)
-    if [ -n "${src_find}" ]; then
-        cp "${src_find}" "${MINI_KMOD_DIR}/${early_mod}.ko"
-        echo "  mini-initrd module: ${early_mod}.ko (from rootfs build)"
-    else
-        # Fall back to host modules path.
-        raw_path="$(modprobe --show-depends "${early_mod}" 2>/dev/null | grep "^insmod" | tail -1 | awk '{print $2}')" || true
-        if [ -n "${raw_path}" ] && [ -f "${raw_path}" ]; then
-            dest="${MINI_KMOD_DIR}/${early_mod}.ko"
-            case "${raw_path}" in
-                *.zst) zstd -d -q "${raw_path}" -o "${dest}" 2>/dev/null || cp "${raw_path}" "${dest}" ;;
-                *.xz)  xz -d -k "${raw_path}" -c > "${dest}" 2>/dev/null || cp "${raw_path}" "${dest}" ;;
-                *.gz)  gunzip -c "${raw_path}" > "${dest}" 2>/dev/null || cp "${raw_path}" "${dest}" ;;
-                *)     cp "${raw_path}" "${dest}" ;;
-            esac
-            echo "  mini-initrd module: ${early_mod}.ko (from host)"
-        else
-            if _is_builtin "${early_mod}"; then
-                echo "  mini-initrd module: ${early_mod} (builtin — no .ko needed)"
-            else
-                echo "  WARN: mini-initrd: ${early_mod}.ko not found — switch_root may fail" >&2
-            fi
-        fi
-    fi
-done
-
-# Write the mini-initrd /init script.
-cat > "${MINI_INITRD_DIR}/init" << 'MINI_INIT_EOF'
-#!/bin/sh
-# Katana mini-initrd /init
-# Loads squashfs, finds the ISO, mounts the rootfs squashfs, switch_root.
-
-log() { echo "katana-init: $*" >/dev/console 2>/dev/null || true; }
-
-# Mount essential pseudo-filesystems.
-mount -t proc proc /proc 2>/dev/null || true
-mount -t sysfs sysfs /sys 2>/dev/null || true
-mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
-mkdir -p /dev/pts
-mount -t devpts devpts /dev/pts 2>/dev/null || true
-
-KVER=$(uname -r)
-
-# Load loop, squashfs, and isofs (iso9660) modules.
-# isofs is needed to mount the ISO CD-ROM (/dev/sr0) in UEFI boot mode.
-for mod in loop squashfs isofs; do
-    modpath="/lib/modules/${KVER}/${mod}.ko"
-    if [ -f "${modpath}" ]; then
-        insmod "${modpath}" 2>/dev/null \
-            && log "insmod ${mod}: ok" \
-            || log "insmod ${mod}: already loaded or failed (continuing)"
-    else
-        log "WARN: ${modpath} not found in mini-initrd"
-    fi
-done
-
-# Give udev / devtmpfs a moment to populate block device nodes.
-# USB optical drives (sr*) can take 6-8 seconds to settle after devtmpfs.
-sleep 8
-
-# ── Find the squashfs source ──────────────────────────────────────────────────
-#
-# Priority:
-#   1. katana.squashfs=<device> kernel cmdline param
-#   2. ISO device detected by scanning all block devices for rootfs.squashfs
-#      (blkid label scan + explicit /dev/sd*, /dev/nvme*, /dev/vd*, optical)
-#   3. /rootfs.squashfs embedded directly in this initrd (fallback)
-
-SQUASHFS_DEV=""
-SQUASHFS_PATH=""
-
-# Parse kernel cmdline for katana.squashfs=<dev> and katana.verity_root=<hash>.
-CMDLINE=$(cat /proc/cmdline 2>/dev/null || true)
-for param in ${CMDLINE}; do
-    case "${param}" in
-        katana.squashfs=*) SQUASHFS_DEV="${param#katana.squashfs=}" ;;
-        katana.verity_root=*) VERITY_ROOT="${param#katana.verity_root=}" ;;
-    esac
-done
-
-if [ -n "${SQUASHFS_DEV}" ] && [ -b "${SQUASHFS_DEV}" ]; then
-    log "mounting ISO from cmdline device: ${SQUASHFS_DEV}"
-    mount -t iso9660 -o ro "${SQUASHFS_DEV}" /mnt/iso 2>/dev/null && \
-        SQUASHFS_PATH="/mnt/iso/rootfs.squashfs"
-fi
-
-# Auto-detect ISO by scanning block devices.
-#
-# Strategy:
-#   1. blkid label match  → iso9660 mount  (fastest, works when udev ran)
-#   2. Optical drives     → iso9660 mount  (always whole-device, retries OK)
-#   3. USB/SATA/NVMe      → losetup direct (GPT+ISO hybrid confuses iso9660;
-#                           read raw bytes at known offset, bypass VFS entirely)
-#
-# Partitions (/dev/sda1, /dev/nvme0n1p1 …) are NEVER tried for iso9660 — they
-# are GPT partitions (ESP, slots) and will never contain the full ISO image.
-if [ -z "${SQUASHFS_PATH}" ] || [ ! -f "${SQUASHFS_PATH}" ]; then
-    log "auto-detecting ISO device..."
-    log "block devices: $(ls /dev/sd* /dev/nvme* /dev/vd* /dev/sr* /dev/mmcblk* 2>/dev/null | tr '\n' ' ' || echo none)"
-
-    # ── Phase 1: blkid label + optical drives via iso9660 mount ─────────────
-    BLKID_HIT="$(blkid -L KATANA 2>/dev/null || true)"
-    BLKID_HIT_A="$(blkid -L KATANA_BOOT_A 2>/dev/null || true)"
-    BLKID_HIT_B="$(blkid -L KATANA_BOOT_B 2>/dev/null || true)"
-    for candidate in \
-        ${BLKID_HIT} ${BLKID_HIT_A} ${BLKID_HIT_B} \
-        /dev/sr0 /dev/sr1 /dev/sr2 /dev/sr3 /dev/sr4 \
-        /dev/sr5 /dev/sr6 /dev/sr7 /dev/sr8 /dev/sr9 \
-        /dev/cdrom /dev/dvd; do
-        [ -n "${candidate}" ] && [ -b "${candidate}" ] || continue
-        umount /mnt/iso 2>/dev/null || true
-        # Retry up to 3 times with 3s gap — optical drives can be slow to open.
-        _retries=3
-        _mounted=0
-        while [ "${_retries}" -gt 0 ]; do
-            log "trying ${candidate} (attempts left: ${_retries})..."
-            if mount -t iso9660 -o ro "${candidate}" /mnt/iso 2>/dev/null; then
-                _mounted=1
-                break
-            fi
-            _retries=$((_retries - 1))
-            [ "${_retries}" -gt 0 ] && sleep 3
-        done
-        if [ "${_mounted}" = "1" ]; then
-            if [ -f "/mnt/iso/rootfs.squashfs" ]; then
-                log "ISO mounted from ${candidate}"
-                SQUASHFS_PATH="/mnt/iso/rootfs.squashfs"
-                break
-            else
-                log "${candidate}: mounted but no rootfs.squashfs"
-                umount /mnt/iso 2>/dev/null || true
-            fi
-        else
-            log "${candidate}: mount -t iso9660 failed after retries"
-        fi
-    done
-fi
-
-# ── Direct squashfs mount (losetup — primary path for USB/SATA/NVMe) ─────────
-#
-# GPT+ISO hybrid written with dd: the kernel sees the GPT at sector 0 and
-# refuses to mount the whole disk as iso9660.  We bypass the VFS entirely:
-# parse the ISO9660 PVD from raw bytes (dd+od), compute the squashfs LBA,
-# and map it directly with losetup.
-#
-# This runs for ALL whole-disk block devices — optical drives were already
-# handled above, so only USB/SATA/NVMe/virtio/mmcblk reach this path.
-ROOTFS_DIRECT_MOUNTED=0
-if [ -z "${SQUASHFS_PATH}" ] || [ ! -f "${SQUASHFS_PATH}" ]; then
-    log "trying direct squashfs losetup (USB/SATA/NVMe whole-disk)..."
-    # Retry loop: USB storage can take >8s to enumerate on real hardware.
-    # We try up to 5 times with 8s gaps (total up to ~40s extra wait).
-    _phase2_try=0
-    while [ "${ROOTFS_DIRECT_MOUNTED}" = "0" ] && [ "${_phase2_try}" -lt 5 ]; do
-        _phase2_try=$((_phase2_try + 1))
-        if [ "${_phase2_try}" -gt 1 ]; then
-            log "Phase2 attempt ${_phase2_try}/5 — waiting 8s for USB to enumerate..."
-            sleep 8
-        fi
-        log "Phase2 devices: $(ls /dev/sd* /dev/vd* /dev/nvme* /dev/mmcblk* 2>/dev/null | tr '\n' ' ' || echo none)"
-    for _dev in \
-        /dev/sda /dev/sdb /dev/sdc /dev/sdd /dev/sde /dev/sdf \
-        /dev/vda /dev/vdb /dev/vdc \
-        /dev/nvme0n1 /dev/nvme1n1 /dev/nvme2n1 \
-        /dev/mmcblk0 /dev/mmcblk1 \
-        /dev/sr0 /dev/sr1 /dev/sr2 /dev/sr3 /dev/sr4 \
-        /dev/sr5 /dev/sr6 /dev/sr7 /dev/sr8 /dev/sr9; do
-        [ -b "${_dev}" ] || continue
-        log "Phase2: probing ${_dev}..."
-        # Read the entire PVD sector (sector 16, 2048 bytes) in ONE aligned read.
-        # bs=1 skip=32769 required 32769 single-byte seeks — far too slow on USB
-        # and unreliable on some firmware.  bs=2048 skip=16 is a single seek+read.
-        _pvd_tmp="/tmp/pvd$$"
-        if ! dd if="${_dev}" bs=2048 skip=16 count=1 of="${_pvd_tmp}" 2>/dev/null; then
-            log "${_dev}: cannot read PVD sector, skipping"
-            rm -f "${_pvd_tmp}"
-            continue
-        fi
-        # Bytes 1-5 of the PVD sector are the standard identifier "CD001".
-        _pvdid=$(dd if="${_pvd_tmp}" bs=1 skip=1 count=5 2>/dev/null)
-        if [ "${_pvdid}" != "CD001" ]; then
-            log "${_dev}: no ISO9660 (got: ${_pvdid:-<empty>}), skipping"
-            rm -f "${_pvd_tmp}"
-            continue
-        fi
-        log "${_dev}: ISO9660 signature found, locating rootfs.squashfs..."
-
-        # Root directory LBA: little-endian u32 at PVD byte 158 (PVD-relative).
-        _root_lba=$(dd if="${_pvd_tmp}" bs=1 skip=158 count=4 2>/dev/null \
-                    | od -An -tu4 | tr -d ' \n')
-        rm -f "${_pvd_tmp}"
-        _root_lba=$((_root_lba + 0))
-        [ "${_root_lba}" -gt 0 ] 2>/dev/null || { log "${_dev}: root LBA=0, skipping"; continue; }
-
-        # Dump the root directory sector (2048 bytes) to a temp file.
-        _tmpf="/tmp/rd$$"
-        dd if="${_dev}" bs=2048 skip="${_root_lba}" count=1 of="${_tmpf}" 2>/dev/null \
-            || { log "${_dev}: cannot read root dir sector"; continue; }
-
-        # Walk ISO9660 directory records to find ROOTFS.SQUASHFS (or ROOTFS.SQUASHFS;1).
-        # Each record: byte 0 = record length, +2 = LBA (u32 LE), +10 = size (u32 LE),
-        #              +32 = name length, +33 = name.
-        # We read the name as raw ASCII — ISO9660 filenames are printable ASCII.
-        _pos=0; _sqfs_lba=0; _sqfs_size=0
-        while [ "${_pos}" -lt 2048 ]; do
-            _dr=$(dd if="${_tmpf}" bs=1 skip="${_pos}" count=1 2>/dev/null \
-                  | od -An -tu1 | tr -d ' \n')
-            [ -z "${_dr}" ] || [ "${_dr}" -le 1 ] 2>/dev/null && break
-            _nl=$(dd if="${_tmpf}" bs=1 skip=$((_pos+32)) count=1 2>/dev/null \
-                  | od -An -tu1 | tr -d ' \n')
-            if [ -n "${_nl}" ] && [ "${_nl}" -gt 0 ] 2>/dev/null; then
-                # Read raw ASCII name — no od needed, ISO9660 names are printable.
-                _name=$(dd if="${_tmpf}" bs=1 skip=$((_pos+33)) count="${_nl}" 2>/dev/null \
-                        | tr '[:lower:]' '[:upper:]')
-                case "${_name}" in
-                    ROOTFS.SQUASHFS*)
-                        _sqfs_lba=$(dd if="${_tmpf}" bs=1 skip=$((_pos+2))  count=4 2>/dev/null \
-                                    | od -An -tu4 | tr -d ' \n')
-                        _sqfs_size=$(dd if="${_tmpf}" bs=1 skip=$((_pos+10)) count=4 2>/dev/null \
-                                     | od -An -tu4 | tr -d ' \n')
-                        break ;;
-                esac
-            fi
-            _pos=$((_pos+_dr))
-        done
-        rm -f "${_tmpf}" 2>/dev/null
-
-        [ "${_sqfs_lba}" -gt 0 ] 2>/dev/null \
-            || { log "${_dev}: ROOTFS.SQUASHFS not found in root dir"; continue; }
-
-        _offset=$((_sqfs_lba * 2048))
-        log "${_dev}: squashfs at lba=${_sqfs_lba} offset=${_offset} size=${_sqfs_size}"
-
-        # Map squashfs slice with losetup, then mount.
-        # Use losetup -f to find the first free loop device (avoids loop0 conflicts).
-        _lodev=$(losetup -f 2>/dev/null || echo /dev/loop0)
-        losetup -d "${_lodev}" 2>/dev/null || true
-        if losetup -o "${_offset}" --sizelimit "${_sqfs_size}" "${_lodev}" "${_dev}" 2>/dev/null \
-           || losetup -o "${_offset}" "${_lodev}" "${_dev}" 2>/dev/null; then
-            if mount -t squashfs -o ro "${_lodev}" /mnt/root 2>/dev/null; then
-                log "squashfs mounted via losetup on ${_dev} (${_lodev})"
-                ROOTFS_DIRECT_MOUNTED=1
-                break
-            fi
-            losetup -d "${_lodev}" 2>/dev/null || true
-        else
-            log "${_dev}: losetup failed"
-        fi
-    done
-    done  # end Phase2 retry while loop
-fi
-
-# Fallback: squashfs embedded directly in the initrd.
-if [ "${ROOTFS_DIRECT_MOUNTED}" = "0" ] && { [ -z "${SQUASHFS_PATH}" ] || [ ! -f "${SQUASHFS_PATH}" ]; }; then
-    if [ -f "/rootfs.squashfs" ]; then
-        log "using embedded /rootfs.squashfs fallback"
-        SQUASHFS_PATH="/rootfs.squashfs"
-    else
-        log "FATAL: cannot find rootfs.squashfs — dropping to emergency shell"
-        exec /bin/sh
-    fi
-fi
-
-if [ "${ROOTFS_DIRECT_MOUNTED}" = "0" ]; then
-    log "mounting squashfs from ${SQUASHFS_PATH}"
-    mount -o ro,loop "${SQUASHFS_PATH}" /mnt/root 2>/dev/null || \
-        mount -t squashfs -o ro,loop "${SQUASHFS_PATH}" /mnt/root
-fi
-
-if [ ! -f "/mnt/root/usr/local/bin/katana-init" ]; then
-    log "FATAL: squashfs mounted but katana-init not found — dropping to shell"
-    exec /bin/sh
-fi
-
-# Load additional modules from the rootfs before switch_root.
-# irqbypass must be loaded before kvm (kvm depends on it).
-for mod in overlay udp_tunnel ip6_udp_tunnel vxlan irqbypass kvm; do
-    modpath="$(find /mnt/root/lib/modules/${KVER} -name "${mod}.ko" 2>/dev/null | head -1)"
-    if [ -n "${modpath}" ]; then
-        insmod "${modpath}" 2>/dev/null \
-            && log "insmod ${mod}: ok" \
-            || log "insmod ${mod}: already loaded or skipped"
-    fi
-done
-# Load CPU-specific KVM module (Intel or AMD only — skip the wrong one silently).
-if grep -q "^flags.*\bvmx\b" /proc/cpuinfo 2>/dev/null; then
-    modpath="$(find /mnt/root/lib/modules/${KVER} -name "kvm_intel.ko" 2>/dev/null | head -1)"
-    [ -n "${modpath}" ] && insmod "${modpath}" 2>/dev/null && log "insmod kvm_intel: ok" || true
-elif grep -q "^flags.*\bsvm\b" /proc/cpuinfo 2>/dev/null; then
-    modpath="$(find /mnt/root/lib/modules/${KVER} -name "kvm_amd.ko" 2>/dev/null | head -1)"
-    [ -n "${modpath}" ] && insmod "${modpath}" 2>/dev/null && log "insmod kvm_amd: ok" || true
-else
-    log "WARN: no VMX/SVM in CPU flags — KVM unavailable, using TCG"
-fi
-
-# KVM device node fallback.
-if [ ! -c /dev/kvm ]; then
-    mknod /dev/kvm c 10 232 2>/dev/null \
-        && log "/dev/kvm created via mknod" \
-        || log "/dev/kvm not available (TCG fallback)"
-fi
-
-# Bring up loopback.
-/bin/ip link set lo up 2>/dev/null || true
-
-# Configure network via DHCP — tries all common ethernet interface names.
-# Works on physical hardware (enp3s0, ens3, …) and QEMU (eth0, virtio-net).
-_net_up=0
-for _iface in eth0 ens3 ens4 ens5 enp0s3 enp1s0 enp2s0 enp3s0 enp4s0; do
-    /bin/ip link show "${_iface}" >/dev/null 2>&1 || continue
-    /bin/ip link set "${_iface}" up 2>/dev/null || continue
-    log "DHCP: trying ${_iface}..."
-    if /bin/udhcpc -i "${_iface}" -s /etc/udhcpc/default.script -q -t 5 2>/dev/null; then
-        log "DHCP on ${_iface}: ok"
-        _net_up=1
-        break
-    fi
-done
-[ "${_net_up}" -eq 0 ] && log "WARN: DHCP failed on all interfaces — network unavailable"
-
-# Save installer artifacts so the disk installer can copy them to the target
-# ESP without needing to re-mount the ISO after switch_root.
-if [ -d /mnt/iso ]; then
-    mkdir -p /mnt/root/run/katana/installer
-    [ -f /mnt/iso/boot/vmlinuz ] && \
-        cp /mnt/iso/boot/vmlinuz /mnt/root/run/katana/installer/vmlinuz 2>/dev/null && \
-        log "installer: saved vmlinuz" || true
-    [ -f /mnt/iso/boot/katana.initrd ] && \
-        cp /mnt/iso/boot/katana.initrd /mnt/root/run/katana/installer/initrd 2>/dev/null && \
-        log "installer: saved initrd" || true
-fi
-
-log "switch_root -> /mnt/root /usr/local/bin/katana-init"
-exec switch_root /mnt/root /usr/local/bin/katana-init
-MINI_INIT_EOF
+# /init = katana-init (Talos-style single binary: same binary as PID 1).
+# At boot it detects /rootfs.squashfs → runs initrd phase → switch_root → exec itself.
+cp "${CARGO_RELEASE}/katana-init" "${MINI_INITRD_DIR}/init"
 chmod +x "${MINI_INITRD_DIR}/init"
+echo "  /init: katana-init ($(du -sh "${MINI_INITRD_DIR}/init" | awk '{print $1}'))"
 
-# udhcpc script needed inside mini-initrd for DHCP to configure the interface.
-mkdir -p "${MINI_INITRD_DIR}/etc/udhcpc"
-cat > "${MINI_INITRD_DIR}/etc/udhcpc/default.script" << 'MINI_UDHCPC_EOF'
-#!/bin/sh
-case "$1" in
-    bound|renew)
-        ip addr flush dev "$interface" 2>/dev/null
-        ip addr add "${ip}/${mask}" dev "$interface"
-        [ -n "$router" ] && ip route add default via "$router" dev "$interface"
-        ;;
-    deconfig)
-        ip addr flush dev "$interface" 2>/dev/null
-        ;;
-esac
-MINI_UDHCPC_EOF
-chmod +x "${MINI_INITRD_DIR}/etc/udhcpc/default.script"
+# Embed rootfs.squashfs + verity hash tree + params (Talos-style: all in initrd).
+echo "==> Embedding rootfs.squashfs + dm-verity into mini-initrd..."
+cp "${SQUASHFS}" "${MINI_INITRD_DIR}/rootfs.squashfs"
+cp "${VERITY_IMG}" "${MINI_INITRD_DIR}/rootfs.squashfs.verity"
+# verity.params: "data_blocks hash_start root_hash salt" — read by katana-mini-init.
+printf '%s %s %s %s\n' \
+    "${VERITY_DATA_BLOCKS}" "${VERITY_HASH_START}" \
+    "${VERITY_ROOT_HASH}" "${VERITY_SALT}" \
+    > "${MINI_INITRD_DIR}/verity.params"
+echo "  rootfs.squashfs:       $(du -sh "${MINI_INITRD_DIR}/rootfs.squashfs" | awk '{print $1}')"
+echo "  rootfs.squashfs.verity: $(du -sh "${MINI_INITRD_DIR}/rootfs.squashfs.verity" | awk '{print $1}')"
+echo "  verity.params:         ${VERITY_DATA_BLOCKS} blocks / root=$(printf '%s' "${VERITY_ROOT_HASH}" | cut -c1-16)..."
 
-# Pack mini-initrd as cpio.gz.
-echo "==> Packing mini-initrd..."
-( cd "${MINI_INITRD_DIR}" && find . | cpio -o -H newc --quiet | gzip -9 > "${INITRD}" )
+# ── Copy essential kernel modules into initrd ─────────────────────────────────
+# With the Katana custom kernel (CONFIG_MODULES is not set), all critical
+# drivers (dm_mod, dm_bufio, dm_verity, loop, squashfs) are built-in (=y).
+# No modules need to be copied — initrd.rs detects their absence and assumes
+# they are built-in, which is correct.
+#
+# With an Ubuntu generic kernel, these are =m and MUST be in the initrd.
+# iso.sh copies them from the linux-modules-${HOST_KVER}.deb cache.
+#
+# Detect monolithic kernel: if kernel.config says "# CONFIG_MODULES is not set",
+# skip the module copy and just log each as built-in.
+_KATANA_KCONFIG="${WORKSPACE_ROOT}/build/kernel.config"
+_KERNEL_IS_MONOLITHIC=false
+if grep -q "^# CONFIG_MODULES is not set" "${_KATANA_KCONFIG}" 2>/dev/null; then
+    # Custom Katana kernel: monolithic — all dm-verity / squashfs / loop are =y.
+    # Only use this shortcut when the custom vmlinuz is actually what we're booting.
+    if [ -n "${KERNEL:-}" ] && [ "${KERNEL}" = "${BUILD_DIR}/vmlinuz" ]; then
+        _KERNEL_IS_MONOLITHIC=true
+    fi
+fi
+
+echo "==> Kernel modules into initrd..."
+if [ "${_KERNEL_IS_MONOLITHIC}" = "true" ]; then
+    echo "  Custom Katana kernel (monolithic): dm_mod, dm_bufio, dm_verity, loop, squashfs — all built-in (=y)"
+    echo "  Skipping .ko copy — no module loading needed at boot."
+else
+echo "==> Copying dm-verity modules into initrd (${HOST_KVER})..."
+_mods_dir="${MINI_INITRD_DIR}/lib/modules/${HOST_KVER}"
+mkdir -p "${_mods_dir}"
+_mods_ok=0
+for _mod in loop squashfs dm_mod dm_bufio dm_verity; do
+    # Linux module files may use dashes instead of underscores (e.g. dm-verity.ko).
+    _mod_dash="$(printf '%s' "${_mod}" | tr '_' '-')"
+    _found=false
+    for _ext in ko ko.zst ko.xz; do
+        # Use || true to prevent pipefail from killing the script when find
+        # exits 1 on a non-existent directory.
+        _ko="$(find "${KERNEL_CACHE}/lib/modules/${HOST_KVER}" \
+            \( -name "${_mod}.${_ext}" -o -name "${_mod_dash}.${_ext}" \) \
+            2>/dev/null | head -1 || true)"
+        # Fallback: host /lib/modules/ (build machine has same kernel installed).
+        if [ -z "${_ko}" ]; then
+            _ko="$(find "/lib/modules/${HOST_KVER}" \
+                \( -name "${_mod}.${_ext}" -o -name "${_mod_dash}.${_ext}" \) \
+                2>/dev/null | head -1 || true)"
+        fi
+        [ -z "${_ko}" ] && continue
+        _rel="${_ko#${KERNEL_CACHE}/lib/modules/${HOST_KVER}/}"
+        _rel="${_rel#/lib/modules/${HOST_KVER}/}"
+        _subdir="${_mods_dir}/$(dirname "${_rel}")"
+        mkdir -p "${_subdir}"
+        _dest="${_subdir}/${_mod}.ko"
+        if [ "${_ext}" = "ko.zst" ]; then
+            zstd -d -q "${_ko}" -o "${_dest}" 2>/dev/null && _found=true && break || true
+        elif [ "${_ext}" = "ko.xz" ]; then
+            xz -dk --stdout "${_ko}" > "${_dest}" 2>/dev/null && _found=true && break || true
+        else
+            cp "${_ko}" "${_dest}" && _found=true && break || true
+        fi
+    done
+    if [ "${_found}" = true ]; then
+        echo "  ${_mod}: ok (module)"
+        _mods_ok=$((_mods_ok + 1))
+    else
+        # Verify it's actually built into the kernel before silently continuing.
+        # CONFIG name: underscores → uppercase, dm_mod → BLK_DEV_DM (special case).
+        case "${_mod}" in
+            dm_mod)   _cfg="CONFIG_BLK_DEV_DM" ;;
+            loop)     _cfg="CONFIG_BLK_DEV_LOOP" ;;
+            squashfs) _cfg="CONFIG_SQUASHFS" ;;
+            *)        _cfg="CONFIG_$(printf '%s' "${_mod}" | tr 'a-z' 'A-Z')" ;;
+        esac
+        _kconfig="/boot/config-${HOST_KVER}"
+        if grep -q "^${_cfg}=y" "${_kconfig}" 2>/dev/null; then
+            echo "  ${_mod}: built-in (${_cfg}=y)"
+        else
+            echo "  WARN: ${_mod} not found as .ko and not confirmed built-in — dm-verity may fail at boot" >&2
+        fi
+    fi
+done
+depmod -b "${MINI_INITRD_DIR}" "${HOST_KVER}" 2>/dev/null && \
+    echo "  depmod: ${_mods_ok} modules indexed for initrd" || true
+fi  # end of Ubuntu-kernel module copy branch
+
+# Pack as cpio + zstd (faster decompression than gzip; Ubuntu kernels have CONFIG_RD_ZSTD=y).
+echo "==> Packing mini-initrd (zstd)..."
+if command -v zstd >/dev/null 2>&1; then
+    ( cd "${MINI_INITRD_DIR}" && find . | LC_ALL=C sort | cpio -o -H newc --quiet | zstd -c -T0 -19 > "${INITRD}" )
+else
+    echo "  WARN: zstd not found — falling back to gzip (install: apt install zstd)" >&2
+    ( cd "${MINI_INITRD_DIR}" && find . | LC_ALL=C sort | cpio -o -H newc --quiet | gzip -9 > "${INITRD}" )
+fi
 echo "==> Mini-initrd size: $(du -sh "${INITRD}" | awk '{print $1}')"
+
+# BASE_OPTS — shared by UKI cmdlines, ESP loader entries, and GRUB config.
+VERITY_PARAM=""
+if [ -n "${VERITY_ROOT_HASH}" ]; then
+    VERITY_PARAM=" katana.verity_root=${VERITY_ROOT_HASH}"
+fi
+BASE_OPTS="earlycon=uart8250,io,0x3f8,115200 console=tty0 console=ttyS0,115200${VERITY_PARAM} KATANA_CGROUP_DIR=/sys/fs/cgroup/katana panic=10 loglevel=7"
+
+# ── Step E2: Build UKI (Unified Kernel Images) ────────────────────────────────
+#
+# Talos-style: one .efi per boot personality, containing kernel + initrd +
+# cmdline baked in as PE sections.  UEFI firmware or systemd-boot loads the
+# .efi directly — no separate kernel/initrd files needed for UEFI boot.
+# SecureBoot: sign the .efi with sbsign after this step (not done here yet).
+#
+# Tools: objcopy (binutils) + linuxx64.efi.stub (systemd-boot-efi)
+# Output: dist/katana.efi (production), dist/katana-dev.efi (dev mode)
+
+echo "==> Building UKI (Unified Kernel Images)..."
+
+UKI_DIR="${BUILD_DIR}/uki"
+UKI_BUILT=false
+UKI_PROD="${UKI_DIR}/katana.efi"
+UKI_DEV="${UKI_DIR}/katana-dev.efi"
+
+EFISTUB=""
+for _s in \
+    /usr/lib/systemd/boot/efi/linuxx64.efi.stub \
+    /usr/lib/gummiboot/linuxx64.efi.stub \
+    /usr/lib/efi/linuxx64.efi.stub; do
+    [ -f "${_s}" ] && EFISTUB="${_s}" && break
+done
+
+if [ -z "${EFISTUB}" ]; then
+    echo "  WARN: linuxx64.efi.stub not found — UKI skipped" >&2
+    echo "        Install: sudo apt install systemd-boot-efi" >&2
+elif ! command -v objcopy >/dev/null 2>&1; then
+    echo "  WARN: objcopy not found — UKI skipped (install: apt install binutils)" >&2
+else
+    rm -rf "${UKI_DIR}"; mkdir -p "${UKI_DIR}"
+
+    # os-release embedded in each UKI.
+    _OSREL=$(mktemp /tmp/katana-osrel-XXXXXX)
+    printf 'NAME="Katana OS"\nID=katana\nVERSION="%s"\nBUILD_ID="%s"\nPRETTY_NAME="Katana OS %s (%s)"\n' \
+        "${VERSION}" "${GIT_SHA}" "${VERSION}" "${GIT_SHA}" > "${_OSREL}"
+
+    # Build one UKI per boot personality.
+    _make_uki() {
+        local _label="$1" _cmdline="$2" _out="$3"
+        local _cl; _cl=$(mktemp /tmp/katana-cl-XXXXXX)
+        printf '%s' "${_cmdline}" > "${_cl}"
+        objcopy \
+            --add-section .osrel="${_OSREL}"  --change-section-vma .osrel=0x20000 \
+            --add-section .cmdline="${_cl}"   --change-section-vma .cmdline=0x30000 \
+            --add-section .linux="${KERNEL}"  --change-section-vma .linux=0x40000 \
+            --add-section .initrd="${INITRD}" --change-section-vma .initrd=0x3000000 \
+            "${EFISTUB}" "${_out}" 2>/dev/null \
+            && echo "  UKI [${_label}]: $(du -sh "${_out}" | awk '{print $1}')" \
+            || echo "  WARN: objcopy failed for ${_label}" >&2
+        rm -f "${_cl}"
+    }
+
+    _BASE="${BASE_OPTS}"
+    _make_uki "production" "${_BASE} panic=10"          "${UKI_PROD}"
+    _make_uki "dev"        "${_BASE} katana.dev=1 panic=60" "${UKI_DEV}"
+
+    rm -f "${_OSREL}"
+
+    if [ -f "${UKI_PROD}" ]; then
+        cp "${UKI_PROD}" "${UKI_OUT}"
+        cp "${UKI_DEV}"  "${OUTPUT_DIR}/katana-dev.efi" 2>/dev/null || true
+        UKI_BUILT=true
+        echo "  → dist/katana.efi (production), dist/katana-dev.efi"
+    fi
+fi
 
 # ── Step F: Build systemd-boot ESP (FAT32 image for UEFI El Torito) ──────────
 #
@@ -1528,12 +1374,6 @@ echo "==> Mini-initrd size: $(du -sh "${INITRD}" | awk '{print $1}')"
 ESP_IMG="${BUILD_DIR}/esp.img"
 ESP_BUILT=false
 
-VERITY_PARAM=""
-if [ -n "${VERITY_ROOT_HASH}" ]; then
-    VERITY_PARAM=" katana.verity_root=${VERITY_ROOT_HASH}"
-fi
-BASE_OPTS="console=ttyS0,115200 console=tty0${VERITY_PARAM} KATANA_CGROUP_DIR=/sys/fs/cgroup/katana panic=10 loglevel=3"
-
 # Locate systemd-boot EFI binary.
 SDBOOT_EFI=""
 for candidate in \
@@ -1550,8 +1390,11 @@ echo "==> Building systemd-boot ESP..."
 if [ -n "${SDBOOT_EFI}" ]; then
     KERNEL_MB="$(( ($(stat -c%s "${KERNEL}") + 1048575) / 1048576 ))"
     INITRD_MB="$(( ($(stat -c%s "${INITRD}") + 1048575) / 1048576 ))"
-    ESP_MB="$(( KERNEL_MB + INITRD_MB + 16 ))"
-    [ "${ESP_MB}" -lt 48 ] && ESP_MB=48
+    # ESP holds: systemd-boot + vmlinuz + initrd + loader entries. UKIs are NOT
+    # embedded here — they are generated as standalone dist/ artifacts to avoid
+    # tripling the ISO size (each UKI ≈ kernel+initrd ≈ 130 MiB).
+    ESP_MB="$(( KERNEL_MB + INITRD_MB + 32 ))"
+    [ "${ESP_MB}" -lt 64 ] && ESP_MB=64
 
     rm -f "${ESP_IMG}"
     dd if=/dev/zero of="${ESP_IMG}" bs=1M count="${ESP_MB}" status=none
@@ -1567,27 +1410,34 @@ if [ -n "${SDBOOT_EFI}" ]; then
     IK_LOADER_CONF="$(mktemp /tmp/ik-loader-XXXXXX.conf)"
     IK_ENTRY_CONF="$(mktemp /tmp/ik-entry-XXXXXX.conf)"
 
-    printf 'default        katana-slot-a.conf\ntimeout        3\neditor         yes\nauto-firmware  yes\nconsole-mode   keep\n' \
+    printf 'default        katana.conf\ntimeout        3\neditor         yes\nauto-firmware  yes\nconsole-mode   keep\n' \
         > "${IK_LOADER_CONF}"
     mcopy -i "${ESP_IMG}" "${IK_LOADER_CONF}" ::/loader/loader.conf
 
-    printf 'title   Katana %s [slot-a] (%s)\nlinux   /katana/vmlinuz\ninitrd  /katana/initrd\noptions %s katana.slot=a\n' \
-        "${VERSION}" "${GIT_SHA}" "${BASE_OPTS}" > "${IK_ENTRY_CONF}"
-    mcopy -i "${ESP_IMG}" "${IK_ENTRY_CONF}" ::/loader/entries/katana-slot-a.conf
+    # Production entry — slot is tracked internally by katactl upgrade, not shown to user.
+    printf 'title   Katana OS\nlinux   /katana/vmlinuz\ninitrd  /katana/initrd\noptions %s\n' \
+        "${BASE_OPTS}" > "${IK_ENTRY_CONF}"
+    mcopy -i "${ESP_IMG}" "${IK_ENTRY_CONF}" ::/loader/entries/katana.conf
 
-    printf 'title   Katana %s [slot-b]\nlinux   /katana/vmlinuz\ninitrd  /katana/initrd\noptions %s katana.slot=b\n' \
-        "${VERSION}" "${BASE_OPTS}" > "${IK_ENTRY_CONF}"
-    mcopy -i "${ESP_IMG}" "${IK_ENTRY_CONF}" ::/loader/entries/katana-slot-b.conf
-
-    printf 'title   Katana %s — DEV MODE (no mTLS)\nlinux   /katana/vmlinuz\ninitrd  /katana/initrd\noptions %s katana.dev=1 panic=60\n' \
-        "${VERSION}" "${BASE_OPTS}" > "${IK_ENTRY_CONF}"
+    # Dev mode entry — plain gRPC, no mTLS (for testing/recovery).
+    printf 'title   Katana OS — DEV\nlinux   /katana/vmlinuz\ninitrd  /katana/initrd\noptions %s katana.dev=1 panic=60\n' \
+        "${BASE_OPTS}" > "${IK_ENTRY_CONF}"
     mcopy -i "${ESP_IMG}" "${IK_ENTRY_CONF}" ::/loader/entries/katana-dev.conf
 
     mcopy -i "${ESP_IMG}" "${KERNEL}" ::/katana/vmlinuz
     mcopy -i "${ESP_IMG}" "${INITRD}" ::/katana/initrd
 
+    # UKIs are NOT embedded in the ESP to keep the ISO manageable.
+    # Each UKI (kernel + initrd) ≈ 130 MiB; 3 UKIs would add ~390 MiB.
+    # They are available as standalone dist/ artifacts (dist/katana.efi etc.)
+    # for use on dedicated UEFI USB sticks or Secure Boot deployments.
+    # systemd-boot uses the loader/entries/*.conf + /katana/{vmlinuz,initrd} instead.
+    if [ "${UKI_BUILT}" = true ]; then
+        echo "  UKIs: dist/katana.efi / katana-dev.efi (standalone, not in ISO ESP)"
+    fi
+
     ESP_BUILT=true
-    echo "  systemd-boot ESP: ${ESP_IMG} (${ESP_MB} MiB) — entries: slot-a, slot-b, dev"
+    echo "  systemd-boot ESP: ${ESP_IMG} (${ESP_MB} MiB) — entries: Katana OS, Katana OS DEV"
 else
     echo "  WARN: systemd-bootx64.efi not found — EFI will fall back to GRUB" >&2
     echo "        (install: apt install systemd-boot)" >&2
@@ -1601,27 +1451,23 @@ mkdir -p "${ISO_ROOT}/boot/grub"
 
 cp "${KERNEL}"   "${ISO_ROOT}/boot/vmlinuz"
 cp "${INITRD}"   "${ISO_ROOT}/boot/katana.initrd"
-cp "${SQUASHFS}" "${ISO_ROOT}/rootfs.squashfs"
-
-if [ -f "${SQUASHFS}.verity" ]; then
-    cp "${SQUASHFS}.verity" "${ISO_ROOT}/rootfs.squashfs.verity"
-    echo "  included: dm-verity hash image"
-fi
+# rootfs.squashfs is embedded inside katana.initrd (Talos-style) — not a separate file.
 
 # GRUB config — used for the BIOS El Torito path and grub-mkrescue fallback.
-BASE_CMDLINE="console=ttyS0,115200 console=tty0 loglevel=3"
+# GRUB cmdline mirrors BASE_OPTS (earlycon + loglevel=7) — verity hash appended below.
+BASE_CMDLINE="earlycon=uart8250,io,0x3f8,115200 console=tty0 console=ttyS0,115200 loglevel=7"
 if [ -n "${VERITY_ROOT_HASH}" ]; then
     BASE_CMDLINE="${BASE_CMDLINE} katana.verity_root=${VERITY_ROOT_HASH}"
 fi
 
-# Production ISO boots Slot-A by default.  IK_DEV_ISO=1 switches to DEV MODE.
+# IK_DEV_ISO=1 → GRUB defaults to DEV MODE (for testing).
 if [ "${IK_DEV_ISO}" = "1" ]; then
-    GRUB_DEFAULT=2   # DEV MODE entry index (0-based)
-    GRUB_TIMEOUT=10
+    GRUB_DEFAULT=1
+    GRUB_TIMEOUT=5
     echo "  WARN: IK_DEV_ISO=1 — GRUB will default to DEV MODE (no mTLS)" >&2
 else
-    GRUB_DEFAULT=0   # Slot-A (production)
-    GRUB_TIMEOUT=5
+    GRUB_DEFAULT=0
+    GRUB_TIMEOUT=3
 fi
 
 cat > "${ISO_ROOT}/boot/grub/grub.cfg" << GRUBCFG
@@ -1632,23 +1478,25 @@ terminal_output serial console
 set default=${GRUB_DEFAULT}
 set timeout=${GRUB_TIMEOUT}
 
-menuentry "Katana ${VERSION} [slot-a] (${GIT_SHA})" {
-    linux  /boot/vmlinuz ${BASE_CMDLINE} KATANA_CGROUP_DIR=/sys/fs/cgroup/katana katana.slot=a panic=10 loglevel=7
+menuentry "Katana OS" {
+    linux  /boot/vmlinuz ${BASE_CMDLINE} KATANA_CGROUP_DIR=/sys/fs/cgroup/katana panic=10
     initrd /boot/katana.initrd
 }
-menuentry "Katana ${VERSION} [slot-b]" {
-    linux  /boot/vmlinuz ${BASE_CMDLINE} KATANA_CGROUP_DIR=/sys/fs/cgroup/katana katana.slot=b panic=10 loglevel=7
-    initrd /boot/katana.initrd
-}
-menuentry "Katana ${VERSION} — DEV MODE (no mTLS, plain gRPC)" {
-    linux  /boot/vmlinuz ${BASE_CMDLINE} KATANA_CGROUP_DIR=/sys/fs/cgroup/katana katana.dev=1 panic=60 loglevel=7
-    initrd /boot/katana.initrd
-}
-menuentry "Katana ${VERSION} — debug console (verbose)" {
-    linux  /boot/vmlinuz ${BASE_CMDLINE} KATANA_CGROUP_DIR=/sys/fs/cgroup/katana panic=60
+menuentry "Katana OS — DEV" {
+    linux  /boot/vmlinuz ${BASE_CMDLINE} KATANA_CGROUP_DIR=/sys/fs/cgroup/katana katana.dev=1 panic=60
     initrd /boot/katana.initrd
 }
 GRUBCFG
+
+# Populate /EFI/BOOT in the ISO root so xorriso doesn't warn about the missing
+# directory and Windows USB tools (Rufus, etc.) can find the EFI loader directly.
+# UKIs stay only inside the ESP image to avoid doubling the ISO size.
+if [ -n "${SDBOOT_EFI:-}" ] && [ -f "${SDBOOT_EFI}" ]; then
+    mkdir -p "${ISO_ROOT}/EFI/BOOT" "${ISO_ROOT}/EFI/systemd"
+    cp "${SDBOOT_EFI}" "${ISO_ROOT}/EFI/BOOT/BOOTX64.EFI"
+    cp "${SDBOOT_EFI}" "${ISO_ROOT}/EFI/systemd/systemd-bootx64.efi"
+    echo "  EFI/BOOT/BOOTX64.EFI added to ISO root (xorriso warning suppressed)"
+fi
 
 # ── Step H: Build ISO ─────────────────────────────────────────────────────────
 #

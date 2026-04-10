@@ -138,7 +138,13 @@ pub fn setup() -> Result<(), MountError> {
             continue;
         }
 
-        ensure_dir(spec.target)?;
+        if let Err(e) = ensure_dir(spec.target) {
+            if spec.optional {
+                tracing::warn!(target: "mounts", mount = spec.target, "skipping optional mount: {e}");
+                continue;
+            }
+            return Err(e);
+        }
 
         let result = mount(
             Some(spec.source),

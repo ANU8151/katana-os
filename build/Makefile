@@ -33,7 +33,7 @@ SQUASHFS        = $(BUILD_DIR)/rootfs.squashfs
 IMAGE           = $(OUTPUT_DIR)/katana.img
 
 # Binaries produced by the Rust workspace.
-KATANA_BINS = katana-init katana-api katana-gateway \
+KATANA_BINS = katana-init katana-api katana-gateway katana-trustd \
                 katana-scheduler katana-runtime katana-storage \
                 katana-tenant katana-dashboard katactl
 
@@ -47,7 +47,7 @@ KATA_VERSION       ?= 3.10.0
 
 # ── Phony targets ────────────────────────────────────────────────────────────
 
-.PHONY: all kernel rootfs image iso uki disk verity-info katactl katactl-dist clean sign check qemu-uefi fetch-external
+.PHONY: all kernel kernel-image kernel-clean rootfs image iso uki disk verity-info katactl katactl-dist clean sign check qemu-uefi fetch-external
 
 all: kernel rootfs image
 	@echo "==> Katana build complete. Image: $(IMAGE)"
@@ -128,35 +128,78 @@ katactl-dist:
 	@echo ""
 	@echo "  macOS binaries: push a v* tag → GitHub Actions builds darwin-amd64/arm64"
 
-# ── Kernel ───────────────────────────────────────────────────────────────────
+# ── Kernel (host build — requires kernel build tools on host) ─────────────────
+#
+# Downloads Linux $(KERNEL_VERSION) from kernel.org, applies Katana's config,
+# and compiles bzImage.  Prefer `make kernel-image` (Docker) for reproducibility.
+#
+# Prerequisites (Ubuntu/Debian):
+#   sudo apt install build-essential bc flex bison libssl-dev libelf-dev pahole
 
 kernel: $(BUILD_DIR)/vmlinuz
-	@echo "==> Kernel built: $(BUILD_DIR)/vmlinuz"
+	@echo "==> Katana kernel: $(BUILD_DIR)/vmlinuz  ($(KERNEL_VERSION)-katana)"
+	@du -sh $(BUILD_DIR)/vmlinuz
 
 $(BUILD_DIR)/vmlinuz: $(KERNEL_DIR)/.config
-	$(MAKE) -C $(KERNEL_DIR) -j$$(nproc) bzImage
+	@echo "==> Compiling kernel $(KERNEL_VERSION)-katana..."
+	$(MAKE) -C $(KERNEL_DIR) ARCH=$(ARCH) -j$$(nproc) bzImage
 	cp $(KERNEL_DIR)/arch/$(ARCH)/boot/bzImage $@
+	cp $(KERNEL_DIR)/System.map $(BUILD_DIR)/System.map 2>/dev/null || true
+	@echo "==> bzImage: $$(du -sh $@ | cut -f1)"
 
 $(KERNEL_DIR)/.config: kernel.config | $(KERNEL_DIR)
 	cp kernel.config $(KERNEL_DIR)/.config
-	$(MAKE) -C $(KERNEL_DIR) olddefconfig
+	$(MAKE) -C $(KERNEL_DIR) ARCH=$(ARCH) olddefconfig
 
 $(KERNEL_DIR): | $(BUILD_DIR)
 	@if [ ! -f "$(BUILD_DIR)/$(KERNEL_TARBALL)" ]; then \
-		echo "==> Downloading kernel $(KERNEL_VERSION)..."; \
+		echo "==> Downloading linux-$(KERNEL_VERSION).tar.xz..."; \
 		curl -fSL -o "$(BUILD_DIR)/$(KERNEL_TARBALL)" "$(KERNEL_URL)"; \
+		echo "  downloaded: $$(du -sh $(BUILD_DIR)/$(KERNEL_TARBALL) | cut -f1)"; \
 	fi
+	@echo "==> Extracting kernel sources..."
 	tar xf "$(BUILD_DIR)/$(KERNEL_TARBALL)" -C "$(BUILD_DIR)"
+	@echo "  extracted: $(KERNEL_DIR)"
 
 $(BUILD_DIR):
 	mkdir -p $(BUILD_DIR)
+
+# ── Kernel (Docker build — reproducible, no host deps needed) ─────────────────
+#
+# Builds the kernel inside an Alpine container.  Output is placed in
+# $(BUILD_DIR)/vmlinuz (same as the host build) so `make iso` can use it.
+#
+# Prerequisites: docker (with BuildKit enabled)
+#
+# Usage:
+#   make kernel-image                        # build and extract to _build/vmlinuz
+#   make kernel-image KERNEL_VERSION=6.12.50 # override version
+
+KERNEL_OUT_DIR = $(BUILD_DIR)/kernel-out
+
+kernel-image:
+	@echo "==> Building Katana kernel $(KERNEL_VERSION)-katana in Docker..."
+	@mkdir -p $(KERNEL_OUT_DIR)
+	DOCKER_BUILDKIT=1 docker build \
+	  --build-arg KERNEL_VERSION=$(KERNEL_VERSION) \
+	  --file kernel/Dockerfile \
+	  --output type=local,dest=$(KERNEL_OUT_DIR) \
+	  .
+	@cp $(KERNEL_OUT_DIR)/vmlinuz $(BUILD_DIR)/vmlinuz
+	@cp $(KERNEL_OUT_DIR)/System.map $(BUILD_DIR)/System.map 2>/dev/null || true
+	@echo "==> Katana kernel ready: $(BUILD_DIR)/vmlinuz  ($$(du -sh $(BUILD_DIR)/vmlinuz | cut -f1))"
+
+# Remove only kernel build artifacts (keep downloaded tarball for speed).
+kernel-clean:
+	rm -rf $(KERNEL_DIR) $(KERNEL_OUT_DIR) $(BUILD_DIR)/vmlinuz $(BUILD_DIR)/System.map
+	@echo "==> Kernel build artifacts removed (tarball kept in $(BUILD_DIR)/)"
 
 # ── Rootfs ───────────────────────────────────────────────────────────────────
 
 rootfs: $(SQUASHFS)
 	@echo "==> Rootfs built: $(SQUASHFS)"
 
-$(SQUASHFS): rust-binaries
+$(SQUASHFS): rust-binaries rootfs.sh
 	./rootfs.sh $(WORKSPACE_ROOT) $(RUST_TARGET) $(BUILD_DIR) $(SQUASHFS) $(KERNEL_VERSION)
 
 # ── Kata guest kernel + initrd ───────────────────────────────────────────────

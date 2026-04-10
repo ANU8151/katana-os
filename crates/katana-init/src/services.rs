@@ -547,7 +547,7 @@ impl ServiceManager {
         let name = svc.entry.name;
         let bin = svc.entry.bin_path;
 
-        info!(service = name, bin, "spawning");
+        info!("spawning service={name} bin={bin}");
 
         // Redirect service stdout+stderr to the rotating log file.
         // crate::log_rotate::open_log() tries /var/log/katana first (persistent
@@ -576,12 +576,12 @@ impl ServiceManager {
                     .event_log
                     .push(ServiceHistoryEvent::new(EventKind::Started));
                 self.emit_event(name, old, self.services[idx].state.clone());
-                info!(service = name, pid, "running");
+                info!("running service={name} pid={pid}");
             }
             Err(e) => {
                 let old = self.services[idx].state.clone();
                 let reason = format!("spawn failed: {e}");
-                error!(service = name, error = %e, "failed to spawn");
+                error!("failed to spawn service={name} error={e}");
                 self.services[idx].state = ServiceState::Failed {
                     reason: reason.clone(),
                 };
@@ -679,7 +679,7 @@ impl ServiceManager {
                     let name = svc.entry.name;
                     svc.child = None;
 
-                    info!(service = name, exit_code = ?code, "service exited");
+                    info!("service exited service={name} exit_code={code:?}");
 
                     let should_restart = match svc.entry.restart_policy {
                         RestartPolicy::Always => !self.stop_requested,
@@ -701,10 +701,9 @@ impl ServiceManager {
                             next_restart_at: next,
                         };
                         warn!(
-                            service = name,
-                            attempt = svc.restart_attempt,
-                            delay_secs = delay.as_secs(),
-                            "scheduling restart"
+                            "scheduling restart service={name} attempt={} delay_secs={}",
+                            svc.restart_attempt,
+                            delay.as_secs(),
                         );
                     } else {
                         svc.event_log
@@ -734,11 +733,9 @@ impl ServiceManager {
             );
 
             if ready {
-                info!(
-                    service = self.services[i].entry.name,
-                    attempt = self.services[i].restart_attempt,
-                    "restarting service"
-                );
+                let svc_name = self.services[i].entry.name;
+                let svc_attempt = self.services[i].restart_attempt;
+                info!("restarting service={svc_name} attempt={svc_attempt}");
                 self.spawn_service(i).await;
             }
         }

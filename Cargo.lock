@@ -1813,6 +1813,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "katana-mini-init"
+version = "0.1.0"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "katana-platform"
 version = "0.1.0"
 dependencies = [

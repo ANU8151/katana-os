@@ -1,6 +1,7 @@
 #![allow(unsafe_code)] // Required for reaper (signal handler + pipe) and libc calls.
 
 mod audit;
+mod initrd;
 mod control;
 mod dns_cache;
 mod event_log;
@@ -58,6 +59,15 @@ fn execute_staged_upgrade(record: &StagedUpgradeRecord) -> anyhow::Result<()> {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    // ── -1. Initrd detection (Talos-style single binary) ───────────────────
+    // If /rootfs.squashfs exists we are running as /init inside the initrd.
+    // run() mounts the squashfs via dm-verity and exec's us from the squashfs.
+    // After switch_root the new instance starts here without the squashfs file
+    // and falls through to the normal PID 1 boot sequence below.
+    if std::path::Path::new("/rootfs.squashfs").exists() {
+        initrd::run(); // never returns
+    }
+
     // ── 0. Install ring as the default rustls crypto provider ─────────────
     // katana-crypto pulls in rustls with both ring + aws-lc-rs enabled.
     // Without this, any TLS operation panics with "no crypto provider".
