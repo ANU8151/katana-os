@@ -417,11 +417,10 @@ if [ -z "${BUSYBOX}" ]; then
     echo "WARN: busybox-static not found — shell and network tools will be missing from rootfs" >&2
 else
     cp "${BUSYBOX}" "${ROOTFS_DIR}/bin/busybox"
-    # udhcpc removed: DHCP is now handled by the native Rust client in katana-platform.
-    for tool in sh ip insmod modprobe blkid switch_root mount umount ntpd; do
+    for tool in sh ip insmod modprobe blkid switch_root mount umount ntpd udhcpc; do
         ln -sf busybox "${ROOTFS_DIR}/bin/${tool}"
     done
-    echo "  bundled: busybox (static) with symlinks (no udhcpc — Rust DHCP client used)"
+    echo "  bundled: busybox (static) with symlinks"
 fi
 
 # TLS CA certificates.
@@ -432,6 +431,31 @@ for ca_bundle in /etc/ssl/certs/ca-certificates.crt /etc/pki/tls/certs/ca-bundle
         break
     fi
 done
+
+# udhcpc default script — configures IP+route+DNS after DHCP lease.
+mkdir -p "${ROOTFS_DIR}/etc/udhcpc"
+cat > "${ROOTFS_DIR}/etc/udhcpc/default.script" << 'UDHCPCEOF'
+#!/bin/sh
+# Minimal udhcpc script for busybox udhcpc.
+[ -z "$1" ] && echo "Error: should be called from udhcpc" && exit 1
+
+case "$1" in
+    bound|renew)
+        /bin/ip addr flush dev "$interface" 2>/dev/null
+        /bin/ip addr add "${ip}/${subnet:-255.255.255.0}" dev "$interface"
+        [ -n "$router" ] && /bin/ip route add default via "$router" dev "$interface" 2>/dev/null || true
+        if [ -n "$dns" ]; then
+            printf '' > /etc/resolv.conf
+            for d in $dns; do printf 'nameserver %s\n' "$d" >> /etc/resolv.conf; done
+        fi
+        ;;
+    deconfig)
+        /bin/ip addr flush dev "$interface" 2>/dev/null
+        ;;
+esac
+exit 0
+UDHCPCEOF
+chmod 0755 "${ROOTFS_DIR}/etc/udhcpc/default.script"
 
 # DNS / hosts.
 cat > "${ROOTFS_DIR}/etc/resolv.conf" << 'DNSEOF'
