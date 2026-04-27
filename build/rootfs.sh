@@ -122,6 +122,13 @@ fi
 mkdir -p "${ROOTFS}/var/lib/katana/tenants"
 mkdir -p "${ROOTFS}/var/lib/katana/pki"
 
+# Bind-mount targets — these must exist in squashfs so that mount_state() can
+# bind-mount writable STATE subdirs over them without calling create_dir_all on
+# the read-only squashfs (which would fail with EROFS).
+mkdir -p "${ROOTFS}/var/log/katana"
+mkdir -p "${ROOTFS}/var/lib/containerd"
+mkdir -p "${ROOTFS}/bin"
+
 # Standard mountpoints
 mkdir -p "${ROOTFS}/proc"
 mkdir -p "${ROOTFS}/sys"
@@ -151,6 +158,66 @@ cat > "${ROOTFS}/etc/katana/build-info.json" << BIEOF
   "verity_roothash": "computed-after-verity-setup"
 }
 BIEOF
+
+# ── Step C2: Bundle busybox + network tools ──────────────────────────────────
+# busybox provides: sh, ip, udhcpc, ntpd, modprobe, blkid, mount, umount, etc.
+# Required at runtime for DHCP, module loading, and time sync.
+
+BUSYBOX_BIN=""
+for candidate in /usr/bin/busybox /bin/busybox; do
+    if [ -f "${candidate}" ] && file "${candidate}" | grep -q "statically linked"; then
+        BUSYBOX_BIN="${candidate}"
+        break
+    fi
+done
+
+if [ -n "${BUSYBOX_BIN}" ]; then
+    cp "${BUSYBOX_BIN}" "${ROOTFS}/bin/busybox"
+    chmod 0755 "${ROOTFS}/bin/busybox"
+    for tool in sh ip insmod modprobe blkid switch_root mount umount udhcpc; do
+        ln -sf busybox "${ROOTFS}/bin/${tool}"
+    done
+    # Only add ntpd symlink if busybox has the applet (exits 127 otherwise).
+    if "${BUSYBOX_BIN}" ntpd --help 2>&1 | grep -qi "usage\|NTP\|ntp client"; then
+        ln -sf busybox "${ROOTFS}/bin/ntpd"
+        echo "  bundled: busybox (static) with symlinks (incl. ntpd)"
+    else
+        echo "  bundled: busybox (static) with symlinks (ntpd excluded — applet absent)"
+    fi
+else
+    echo "WARN: busybox-static not found — shell and network tools missing from rootfs" >&2
+fi
+
+# udhcpc default script — configures IP+route+DNS after DHCP lease.
+mkdir -p "${ROOTFS}/etc/udhcpc"
+cat > "${ROOTFS}/etc/udhcpc/default.script" << 'UDHCPCEOF'
+#!/bin/sh
+# Minimal udhcpc script for busybox udhcpc.
+[ -z "$1" ] && echo "Error: should be called from udhcpc" && exit 1
+
+case "$1" in
+    bound|renew)
+        /bin/ip addr flush dev "$interface" 2>/dev/null
+        /bin/ip addr add "${ip}/${subnet:-255.255.255.0}" dev "$interface"
+        [ -n "$router" ] && /bin/ip route add default via "$router" dev "$interface" 2>/dev/null || true
+        if [ -n "$dns" ]; then
+            printf '' > /etc/resolv.conf
+            for d in $dns; do printf 'nameserver %s\n' "$d" >> /etc/resolv.conf; done
+        fi
+        ;;
+    deconfig)
+        # no-op: IP must persist after udhcpc -q exits so services can bind.
+        ;;
+esac
+exit 0
+UDHCPCEOF
+chmod 0755 "${ROOTFS}/etc/udhcpc/default.script"
+
+# Fallback /etc/resolv.conf for before DHCP provides DNS.
+cat > "${ROOTFS}/etc/resolv.conf" << 'DNSEOF'
+nameserver 8.8.8.8
+nameserver 8.8.4.4
+DNSEOF
 
 # ── Step D: Strip all binaries ───────────────────────────────────────────────
 
@@ -185,7 +252,7 @@ fi
 # ── Step F: Build squashfs ───────────────────────────────────────────────────
 
 echo "==> Building squashfs..."
-mksquashfs "${ROOTFS}" "${OUTPUT}" \
+env -u SOURCE_DATE_EPOCH mksquashfs "${ROOTFS}" "${OUTPUT}" \
     -comp xz \
     -Xbcj x86 \
     -b 1048576 \

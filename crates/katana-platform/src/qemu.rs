@@ -53,10 +53,34 @@ fn configure_static_ip(iface: &str) -> bool {
     let gw = cmdline_param("katana.network.gw=");
     let dns = cmdline_param("katana.network.dns=");
 
-    // Bring interface up.
-    let _ = std::process::Command::new("/bin/ip")
-        .args(["link", "set", iface, "up"])
-        .status();
+    // Bring interface up. Retry because virtio-net may not be ready immediately
+    // after the PCI probe — the driver needs a moment to complete initialization.
+    let mut up = false;
+    for attempt in 0..20u32 {
+        match std::process::Command::new("/bin/ip")
+            .args(["link", "set", iface, "up"])
+            .status()
+        {
+            Ok(s) if s.success() => {
+                up = true;
+                if attempt > 0 {
+                    tracing::info!(iface, attempt, "interface up after retry");
+                }
+                break;
+            }
+            Ok(s) => {
+                tracing::debug!(iface, attempt, code = %s, "ip link set up failed, retrying");
+            }
+            Err(e) => {
+                tracing::warn!(iface, error = %e, "ip command not found");
+                return false;
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+    if !up {
+        tracing::warn!(iface, "failed to bring interface up after 20 attempts — interface may be DOWN");
+    }
 
     // Assign IP address.
     let status = std::process::Command::new("/bin/ip")
@@ -97,6 +121,13 @@ fn configure_static_ip(iface: &str) -> bool {
 /// configures static IP instead of DHCP. Each DHCP attempt has a 15-second
 /// timeout via `busybox timeout`. Tries every interface before giving up.
 pub(crate) fn configure_dhcp() -> Result<(), PlatformError> {
+    // Bring up the loopback interface first.  Without this, services that bind
+    // to 127.0.0.1 or ::1 are unreachable even after DHCP assigns a real IP,
+    // and health checks connecting to [::1]:50051 always time out.
+    let _ = std::process::Command::new("/bin/ip")
+        .args(["link", "set", "lo", "up"])
+        .status();
+
     // Check for static IP configuration first.
     if cmdline_param("katana.network.ip=").is_some() {
         let entries = std::fs::read_dir("/sys/class/net")
@@ -145,18 +176,20 @@ pub(crate) fn configure_dhcp() -> Result<(), PlatformError> {
             .args(["link", "set", iface.as_str(), "up"])
             .status();
 
-        // Request DHCP lease with 15-second timeout via busybox timeout.
         // -n : exit if no lease obtained
         // -q : quit after lease
+        // -T 4 -t 4 : 4s per attempt, 4 attempts = 16s max (udhcpc exits 1 on timeout,
+        //              unlike `busybox timeout` which exits 0 on SIGTERM)
         // -s : script to configure IP/route
         let status = std::process::Command::new("/bin/busybox")
             .args([
-                "timeout",
-                "15",
-                "/bin/busybox",
                 "udhcpc",
                 "-n",
                 "-q",
+                "-T",
+                "4",
+                "-t",
+                "4",
                 "-i",
                 iface.as_str(),
                 "-s",

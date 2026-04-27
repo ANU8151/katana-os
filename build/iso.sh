@@ -226,10 +226,14 @@ done
 echo "==> Building squashfs rootfs..."
 
 # Rootfs may contain root-owned files from a previous sudo/Docker build.
-# Try unprivileged removal first; fall back to sudo if needed.
+# Try unprivileged removal first; fall back to mv-aside (rename works as long
+# as the parent dir is user-owned, even if the subdir is root-owned).
 if [ -e "${ROOTFS_DIR}" ]; then
     chmod -R u+w "${ROOTFS_DIR}" 2>/dev/null || true
-    rm -rf "${ROOTFS_DIR}" 2>/dev/null || sudo rm -rf "${ROOTFS_DIR}"
+    if ! rm -rf "${ROOTFS_DIR}" 2>/dev/null; then
+        sudo rm -rf "${ROOTFS_DIR}" 2>/dev/null || \
+            mv "${ROOTFS_DIR}" "${ROOTFS_DIR}.stale.$$"
+    fi
 fi
 mkdir -p \
     "${ROOTFS_DIR}/usr/local/bin" \
@@ -241,6 +245,7 @@ mkdir -p \
     "${ROOTFS_DIR}/var/lib/katana/tenants" \
     "${ROOTFS_DIR}/var/lib/katana/pki" \
     "${ROOTFS_DIR}/var/lib/containerd" \
+    "${ROOTFS_DIR}/var/log/katana" \
     "${ROOTFS_DIR}/run/kata-containers" \
     "${ROOTFS_DIR}/run/containerd" \
     "${ROOTFS_DIR}/proc" \
@@ -278,21 +283,25 @@ for ext_bin in containerd virtiofsd; do
     fi
 done
 
-# Copy all glibc/shared-library dependencies of containerd into the rootfs.
-# Without these, containerd will SIGILL/SIGSEGV immediately on exec.
+# Copy shared-library dependencies of containerd into the rootfs (glibc builds only).
+# Static builds (containerd-static-*) have no deps — skip to avoid pipefail on ldd exit 1.
 if [ -f "${ROOTFS_DIR}/usr/local/bin/containerd" ]; then
-    echo "  Resolving containerd shared library dependencies..."
-    ldd "${ROOTFS_DIR}/usr/local/bin/containerd" 2>/dev/null \
-        | grep -oE '/[^ ]+\.so[^ ]*' \
-        | while read -r lib; do
-        [ -f "${lib}" ] || continue
-        libname="$(basename "${lib}")"
-        dest="${ROOTFS_DIR}/lib/x86_64-linux-gnu/${libname}"
-        if [ ! -f "${dest}" ]; then
-            cp "${lib}" "${dest}"
-            echo "    dep: ${libname}"
-        fi
-    done
+    if file "${ROOTFS_DIR}/usr/local/bin/containerd" | grep -q "statically linked"; then
+        echo "  containerd is statically linked — no shared lib deps needed"
+    else
+        echo "  Resolving containerd shared library dependencies..."
+        ldd "${ROOTFS_DIR}/usr/local/bin/containerd" 2>/dev/null \
+            | (grep -oE '/[^ ]+\.so[^ ]*' || true) \
+            | while read -r lib; do
+            [ -f "${lib}" ] || continue
+            libname="$(basename "${lib}")"
+            dest="${ROOTFS_DIR}/lib/x86_64-linux-gnu/${libname}"
+            if [ ! -f "${dest}" ]; then
+                cp "${lib}" "${dest}"
+                echo "    dep: ${libname}"
+            fi
+        done
+    fi
 fi
 # virtiofsd is a static Rust binary — no shared lib deps needed.
 
@@ -417,10 +426,18 @@ if [ -z "${BUSYBOX}" ]; then
     echo "WARN: busybox-static not found — shell and network tools will be missing from rootfs" >&2
 else
     cp "${BUSYBOX}" "${ROOTFS_DIR}/bin/busybox"
-    for tool in sh ip insmod modprobe blkid switch_root mount umount ntpd udhcpc; do
+    for tool in sh ip insmod modprobe blkid switch_root mount umount udhcpc; do
         ln -sf busybox "${ROOTFS_DIR}/bin/${tool}"
     done
-    echo "  bundled: busybox (static) with symlinks"
+    # ntpd: only create symlink if the applet is compiled into this busybox binary.
+    # Busybox exits 127 when an applet is not found — that would cause ntpd to crash-loop.
+    if "${BUSYBOX}" ntpd --help 2>&1 | grep -qi "usage\|NTP\|ntp client"; then
+        ln -sf busybox "${ROOTFS_DIR}/bin/ntpd"
+        echo "  bundled: busybox (static) with symlinks (incl. ntpd)"
+    else
+        echo "  WARN: busybox ntpd applet not available — time sync service disabled" >&2
+        echo "  bundled: busybox (static) with symlinks (ntpd excluded)"
+    fi
 fi
 
 # TLS CA certificates.
@@ -450,7 +467,7 @@ case "$1" in
         fi
         ;;
     deconfig)
-        /bin/ip addr flush dev "$interface" 2>/dev/null
+        # no-op: IP must persist after udhcpc -q exits so services can bind.
         ;;
 esac
 exit 0
@@ -830,17 +847,21 @@ else
     echo "        (install: apt install grub-common)" >&2
 fi
 
-# Copy all glibc/shared-library dependencies of containerd into the rootfs.
+# Copy shared-library dependencies of containerd into the rootfs (glibc builds only).
 if [ -f "${ROOTFS_DIR}/usr/local/bin/containerd" ]; then
-    echo "  Resolving containerd shared library dependencies..."
-    ldd "${ROOTFS_DIR}/usr/local/bin/containerd" 2>/dev/null \
-        | grep -oE '/[^ ]+\.so[^ ]*' \
-        | while read -r lib; do
-        [ -f "${lib}" ] || continue
-        libname="$(basename "${lib}")"
-        dest="${ROOTFS_DIR}/lib/x86_64-linux-gnu/${libname}"
-        [ -f "${dest}" ] || { cp "${lib}" "${dest}"; echo "    dep: ${libname}"; }
-    done
+    if file "${ROOTFS_DIR}/usr/local/bin/containerd" | grep -q "statically linked"; then
+        echo "  containerd is statically linked — no shared lib deps needed"
+    else
+        echo "  Resolving containerd shared library dependencies..."
+        ldd "${ROOTFS_DIR}/usr/local/bin/containerd" 2>/dev/null \
+            | (grep -oE '/[^ ]+\.so[^ ]*' || true) \
+            | while read -r lib; do
+            [ -f "${lib}" ] || continue
+            libname="$(basename "${lib}")"
+            dest="${ROOTFS_DIR}/lib/x86_64-linux-gnu/${libname}"
+            [ -f "${dest}" ] || { cp "${lib}" "${dest}"; echo "    dep: ${libname}"; }
+        done
+    fi
 fi
 
 # dm-crypt, dm-snapshot, dm-bufio kernel modules (required for LUKS + COW snapshots).
@@ -1184,7 +1205,10 @@ echo "==> Building mini-initrd..."
 
 if [ -e "${MINI_INITRD_DIR}" ]; then
     chmod -R u+w "${MINI_INITRD_DIR}" 2>/dev/null || true
-    rm -rf "${MINI_INITRD_DIR}" 2>/dev/null || sudo rm -rf "${MINI_INITRD_DIR}"
+    if ! rm -rf "${MINI_INITRD_DIR}" 2>/dev/null; then
+        sudo rm -rf "${MINI_INITRD_DIR}" 2>/dev/null || \
+            mv "${MINI_INITRD_DIR}" "${MINI_INITRD_DIR}.stale.$$"
+    fi
 fi
 # Talos-style initrd: just mount points + embedded squashfs + one Rust binary as /init.
 # No busybox, no shell, no kernel modules — the Rust binary handles everything.
@@ -1312,7 +1336,7 @@ VERITY_PARAM=""
 if [ -n "${VERITY_ROOT_HASH}" ]; then
     VERITY_PARAM=" katana.verity_root=${VERITY_ROOT_HASH}"
 fi
-BASE_OPTS="earlycon=uart8250,io,0x3f8,115200 console=tty0 console=ttyS0,115200${VERITY_PARAM} KATANA_CGROUP_DIR=/sys/fs/cgroup/katana panic=10 loglevel=7"
+BASE_OPTS="console=ttyS0,115200 console=tty0${VERITY_PARAM} KATANA_CGROUP_DIR=/sys/fs/cgroup/katana panic=10 loglevel=7 nokaslr"
 
 # ── Step E2: Build UKI (Unified Kernel Images) ────────────────────────────────
 #
@@ -1345,7 +1369,10 @@ if [ -z "${EFISTUB}" ]; then
 elif ! command -v objcopy >/dev/null 2>&1; then
     echo "  WARN: objcopy not found — UKI skipped (install: apt install binutils)" >&2
 else
-    rm -rf "${UKI_DIR}"; mkdir -p "${UKI_DIR}"
+    if ! rm -rf "${UKI_DIR}" 2>/dev/null; then
+        sudo rm -rf "${UKI_DIR}" 2>/dev/null || mv "${UKI_DIR}" "${UKI_DIR}.stale.$$"
+    fi
+    mkdir -p "${UKI_DIR}"
 
     # os-release embedded in each UKI.
     _OSREL=$(mktemp /tmp/katana-osrel-XXXXXX)
@@ -1370,13 +1397,16 @@ else
 
     _BASE="${BASE_OPTS}"
     _make_uki "production" "${_BASE} panic=10"          "${UKI_PROD}"
-    _make_uki "dev"        "${_BASE} katana.dev=1 panic=60" "${UKI_DEV}"
+    _make_uki "dev"        "${_BASE} katana.dev=1 katana.state.encrypt=0 panic=60" "${UKI_DEV}"
 
     rm -f "${_OSREL}"
 
     if [ -f "${UKI_PROD}" ]; then
+        rm -f "${UKI_OUT}" 2>/dev/null || mv "${UKI_OUT}" "${UKI_OUT}.stale.$$" 2>/dev/null || true
         cp "${UKI_PROD}" "${UKI_OUT}"
-        cp "${UKI_DEV}"  "${OUTPUT_DIR}/katana-dev.efi" 2>/dev/null || true
+        _DEV_OUT="${OUTPUT_DIR}/katana-dev.efi"
+        rm -f "${_DEV_OUT}" 2>/dev/null || mv "${_DEV_OUT}" "${_DEV_OUT}.stale.$$" 2>/dev/null || true
+        cp "${UKI_DEV}" "${_DEV_OUT}" 2>/dev/null || true
         UKI_BUILT=true
         echo "  → dist/katana.efi (production), dist/katana-dev.efi"
     fi
@@ -1444,7 +1474,7 @@ if [ -n "${SDBOOT_EFI}" ]; then
     mcopy -i "${ESP_IMG}" "${IK_ENTRY_CONF}" ::/loader/entries/katana.conf
 
     # Dev mode entry — plain gRPC, no mTLS (for testing/recovery).
-    printf 'title   Katana OS — DEV\nlinux   /katana/vmlinuz\ninitrd  /katana/initrd\noptions %s katana.dev=1 panic=60\n' \
+    printf 'title   Katana OS — DEV\nlinux   /katana/vmlinuz\ninitrd  /katana/initrd\noptions %s katana.dev=1 katana.state.encrypt=0 panic=60\n' \
         "${BASE_OPTS}" > "${IK_ENTRY_CONF}"
     mcopy -i "${ESP_IMG}" "${IK_ENTRY_CONF}" ::/loader/entries/katana-dev.conf
 
@@ -1470,7 +1500,9 @@ fi
 # ── Step G: Assemble ISO root ─────────────────────────────────────────────────
 
 echo "==> Assembling ISO root..."
-rm -rf "${ISO_ROOT}"
+if ! rm -rf "${ISO_ROOT}" 2>/dev/null; then
+    sudo rm -rf "${ISO_ROOT}" 2>/dev/null || mv "${ISO_ROOT}" "${ISO_ROOT}.stale.$$"
+fi
 mkdir -p "${ISO_ROOT}/boot/grub"
 
 cp "${KERNEL}"   "${ISO_ROOT}/boot/vmlinuz"
@@ -1479,7 +1511,7 @@ cp "${INITRD}"   "${ISO_ROOT}/boot/katana.initrd"
 
 # GRUB config — used for the BIOS El Torito path and grub-mkrescue fallback.
 # GRUB cmdline mirrors BASE_OPTS (earlycon + loglevel=7) — verity hash appended below.
-BASE_CMDLINE="earlycon=uart8250,io,0x3f8,115200 console=tty0 console=ttyS0,115200 loglevel=7"
+BASE_CMDLINE="earlycon=uart8250,io,0x3f8,115200 console=tty0 console=ttyS0,115200 loglevel=7 nokaslr"
 if [ -n "${VERITY_ROOT_HASH}" ]; then
     BASE_CMDLINE="${BASE_CMDLINE} katana.verity_root=${VERITY_ROOT_HASH}"
 fi
@@ -1496,9 +1528,12 @@ fi
 
 cat > "${ISO_ROOT}/boot/grub/grub.cfg" << GRUBCFG
 # Katana ${VERSION} (${GIT_SHA}) — GRUB BIOS boot menu
-serial --speed=115200 --unit=0 --word=8 --parity=no --stop=1
-terminal_input  serial console
-terminal_output serial console
+# Locate the Katana boot device regardless of USB/CD numbering.
+search --no-floppy --file --set=root /boot/katana.initrd
+if serial --speed=115200 --unit=0 --word=8 --parity=no --stop=1; then
+    terminal_input  serial console
+    terminal_output serial console
+fi
 set default=${GRUB_DEFAULT}
 set timeout=${GRUB_TIMEOUT}
 
@@ -1507,7 +1542,7 @@ menuentry "Katana OS" {
     initrd /boot/katana.initrd
 }
 menuentry "Katana OS — DEV" {
-    linux  /boot/vmlinuz ${BASE_CMDLINE} KATANA_CGROUP_DIR=/sys/fs/cgroup/katana katana.dev=1 panic=60
+    linux  /boot/vmlinuz ${BASE_CMDLINE} KATANA_CGROUP_DIR=/sys/fs/cgroup/katana katana.dev=1 katana.state.encrypt=0 panic=60
     initrd /boot/katana.initrd
 }
 GRUBCFG
@@ -1531,6 +1566,11 @@ fi
 #      systemd-boot ESP embedded as boot/esp.img for manual extraction.
 
 echo "==> Assembling ISO..."
+
+# Remove stale root-owned output ISO/sha256 (mv-aside if rm fails).
+for _out in "${ISO_OUT}" "${ISO_OUT}.sha256"; do
+    rm -f "${_out}" 2>/dev/null || mv "${_out}" "${_out}.stale.$$" 2>/dev/null || true
+done
 
 ISO_METHOD="unknown"
 

@@ -130,6 +130,8 @@ pub struct ServiceEvent {
 /// The ordered list of services that PID 1 supervises.
 pub const SERVICE_TABLE: &[ServiceEntry] = &[
     // ntpd: NTP time sync via busybox.  Starts first for accurate timestamps.
+    // OnFailure: if the busybox ntpd applet is absent (exits 127) or ntpd exits
+    // cleanly after synchronising, we do not restart — avoids crash-loop noise.
     ServiceEntry {
         name: "ntpd",
         bin_path: "/bin/ntpd",
@@ -145,7 +147,7 @@ pub const SERVICE_TABLE: &[ServiceEntry] = &[
             "-p",
             "3.pool.ntp.org",
         ],
-        restart_policy: RestartPolicy::Always,
+        restart_policy: RestartPolicy::OnFailure,
         depends_on: &[],
         health_check: None,
         health_timeout: Duration::from_secs(5),
@@ -492,9 +494,31 @@ impl ServiceManager {
 
     /// Block until all named dependencies report healthy (or `timeout_secs` seconds).
     ///
+    /// Only waits for deps that are registered as active services in this boot mode.
+    /// Deps absent from the active service list (e.g. containerd during maintenance mode)
+    /// are silently skipped so services don't stall waiting for something that won't start.
+    ///
     /// If the global boot deadline is set, the effective timeout is the earlier of
     /// `timeout_secs` and the remaining time until the deadline.
     async fn wait_for_deps(&self, deps: &[&'static str]) {
+        let registered: std::collections::HashSet<&str> =
+            self.services.iter().map(|s| s.entry.name).collect();
+        let effective: Vec<&str> = deps
+            .iter()
+            .filter(|d| {
+                let present = registered.contains(*d);
+                if !present {
+                    info!(dep = *d, "skipping unregistered dependency (deferred/absent in this mode)");
+                }
+                present
+            })
+            .copied()
+            .collect();
+
+        if effective.is_empty() {
+            return;
+        }
+
         let mut timeout = Duration::from_secs(60);
         if let Some(deadline) = self.boot_deadline {
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -507,7 +531,7 @@ impl ServiceManager {
         loop {
             {
                 let hs = self.health_state.read().await;
-                if deps.iter().all(|d| *hs.get(*d).unwrap_or(&false)) {
+                if effective.iter().all(|d| *hs.get(d).unwrap_or(&false)) {
                     return;
                 }
             }
@@ -552,7 +576,25 @@ impl ServiceManager {
         // Redirect service stdout+stderr to the rotating log file.
         // crate::log_rotate::open_log() tries /var/log/katana first (persistent
         // STATE partition), falls back to /run/katana (ephemeral tmpfs).
-        let stdout_file = crate::log_rotate::open_log(name);
+        //
+        // In dev mode (katana.dev=1 on kernel cmdline) also redirect to the
+        // serial console (/dev/ttyS0) so logs are visible without log access.
+        let is_dev = std::fs::read_to_string("/proc/cmdline")
+            .unwrap_or_default()
+            .split_whitespace()
+            .any(|t| t == "katana.dev=1");
+        // Also redirect to serial during first-boot / operator-CA-install boot so that
+        // any startup errors (e.g. PKI failures, cert not found) are visible in the
+        // serial log without needing to mount the STATE partition.
+        let is_first_boot = std::path::Path::new("/run/katana/first-boot").exists();
+        let stdout_file = if is_dev || is_first_boot {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open("/dev/ttyS0")
+                .unwrap_or_else(|_| crate::log_rotate::open_log(name))
+        } else {
+            crate::log_rotate::open_log(name)
+        };
         let stderr_file = match stdout_file.try_clone() {
             Ok(f) => f,
             Err(_) => crate::log_rotate::open_log(name),
