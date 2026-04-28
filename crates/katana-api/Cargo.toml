@@ -37,3 +37,9 @@ rustls-pemfile = "2"
 rcgen = { workspace = true }
 time = { workspace = true }
 nix = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true }
+tonic = { workspace = true }
+katana-proto = { workspace = true }
+tempfile = "3"

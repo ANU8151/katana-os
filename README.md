@@ -88,22 +88,34 @@ KATANA_DATA_DIR=/tmp/katana ./target/debug/katana-api &
 ./target/debug/katactl --node http://[::1]:50051 tenant list
 ```
 
-### QEMU Testing (ISO)
+### QEMU Dev-ISO Testing (quick iteration, no mTLS)
 
 ```bash
-# Reset state disk and boot
+# Reset state disk and boot into DEV MODE (katana.dev=1, h2c, no TLS)
 dd if=/dev/zero of=build/dist/state.img bs=1M count=512 status=none && \
     mkfs.ext4 -L KATANA_STATE -F build/dist/state.img -q
 
+# NOTE: use -device e1000, not virtio-net-pci — virtio-net checksum offloading
+#       stalls HTTP/2 SETTINGS frames through QEMU slirp NAT
 qemu-system-x86_64 -m 2G -smp 2 -enable-kvm -cpu host \
   -cdrom build/dist/katana.iso \
   -drive file=build/dist/state.img,if=virtio,format=raw \
   -netdev user,id=net0,hostfwd=tcp::15054-:50051 \
-  -device virtio-net-pci,netdev=net0 \
+  -device e1000,netdev=net0 \
   -nographic -no-reboot
 
-# Test API (after ~30s boot)
+# Test API (after ~30s boot, DEV MODE is the default GRUB entry)
 ./target/x86_64-unknown-linux-musl/release/katactl --node http://localhost:15054 machine version
+```
+
+### Production Testing (libvirt KVM, Talos-style mTLS)
+
+```bash
+# Full integration test — builds ISO, boots VM, runs Talos-style bootstrap flow
+./tests/full_testing_flow.sh
+
+# Skip ISO rebuild
+./tests/full_testing_flow.sh --no-build
 ```
 
 ## Architecture
@@ -129,9 +141,21 @@ katactl CLI ──gRPC/mTLS──► katana-api ──► manager crates ──�
 **Boot sequence:**
 1. GRUB → kernel + initrd → `/init` (busybox)
 2. `katana-init` (PID 1): mounts proc/sys/dev/cgroup, STATE disk (LUKS2), PKI bootstrap
-3. `katana-trustd` started (CA key in memory, issues certs over Unix socket)
-4. `katana-api`, `katana-gateway`, `containerd`, `ntpd` started and supervised
-5. `katana-dashboard` spawned with stdout redirected to `/dev/tty0` (VGA console)
+3. PKI bootstrap: if `machine.security.ca` is present in `/etc/katana/config.yaml` (operator-supplied via `katactl gen-config`), uses that CA; otherwise self-generates an Ed25519 CA. Leaf certs regenerated on every boot to reflect current DHCP IP in SAN.
+4. `katana-trustd` started (CA key in memory, issues certs over Unix socket)
+5. `katana-api`, `katana-gateway`, `containerd`, `ntpd` started and supervised
+6. `katana-dashboard` spawned with stdout redirected to `/dev/tty0` (VGA console)
+
+**Talos-style operator flow:**
+```
+katactl machine gen-config --cluster-name prod --endpoint https://<IP>:50051
+# → machineconfig.yaml (CA embedded) + kataconfig (client cert pre-populated)
+
+katactl machine apply-config --node <IP> --file machineconfig.yaml
+# → node saves config, auto-reboots, comes up with mTLS
+
+katactl --config kataconfig machine version   # direct mTLS, no bootstrap step
+```
 
 **Security model:** mTLS is mandatory — `build_tls_config()` hard-fails if certs are absent. Dev mode (`katana.dev=1` on kernel cmdline) is the only bypass and emits a `WARN` log per request. PKI bootstrap failure halts boot. STATE disk encryption key sourced from kernel cmdline → EFI NVRAM → generated via `/dev/urandom` (no fallback).
 

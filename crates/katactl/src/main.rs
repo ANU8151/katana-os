@@ -89,15 +89,15 @@ async fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
         Command::Machine(commands::machine::MachineCmd::GenConfig {
             ref cluster_name,
             ref endpoint,
-            ref output,
+            ref out_dir,
             ref install_disk,
             ref hostname,
         }) => {
             commands::machine::handle_gen_config(
                 cluster_name,
                 endpoint,
-                output.as_deref(),
-                install_disk,
+                out_dir.as_deref(),
+                install_disk.as_deref(),
                 hostname.as_deref(),
             )?;
             return Ok(());
@@ -108,6 +108,25 @@ async fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
         }
         Command::Machine(commands::machine::MachineCmd::ApplyConfig { ref node, ref file }) => {
             commands::machine::handle_apply_config(node, file).await?;
+            return Ok(());
+        }
+        // IssueCert without --internal → maintenance endpoint (port 50000, no mTLS required).
+        // This is the Talos-style bootstrap flow: bootstrap → issue-cert → mTLS.
+        Command::Machine(commands::machine::MachineCmd::IssueCert {
+            ref client_id,
+            ref role,
+            days,
+            ref out_dir,
+        }) if !cli.internal => {
+            let node = cli.node.as_deref().unwrap_or("localhost");
+            commands::machine::handle_issue_cert_maintenance(
+                node,
+                client_id,
+                role,
+                days,
+                out_dir.as_deref(),
+            )
+            .await?;
             return Ok(());
         }
         _ => {}

@@ -1640,12 +1640,14 @@ dependencies = [
  "hex",
  "hyper-util",
  "katana-proto",
+ "rcgen",
  "rpassword",
  "rustls",
  "serde",
  "serde_json",
  "serde_yaml",
  "thiserror 2.0.18",
+ "time",
  "tokio",
  "tonic 0.12.3",
  "tower 0.4.13",
@@ -1681,6 +1683,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_yaml",
+ "tempfile",
  "thiserror 2.0.18",
  "time",
  "tokio",
@@ -1868,6 +1871,7 @@ dependencies = [
  "tokio-stream",
  "tonic 0.12.3",
  "tracing",
+ "tracing-subscriber",
  "uuid",
 ]
 
@@ -1882,6 +1886,7 @@ dependencies = [
  "thiserror 2.0.18",
  "tokio",
  "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
@@ -1919,6 +1924,7 @@ dependencies = [
  "thiserror 2.0.18",
  "tokio",
  "tracing",
+ "tracing-subscriber",
  "uuid",
  "zeroize",
 ]
@@ -1939,6 +1945,7 @@ dependencies = [
  "thiserror 2.0.18",
  "tokio",
  "tracing",
+ "tracing-subscriber",
  "uuid",
 ]
 

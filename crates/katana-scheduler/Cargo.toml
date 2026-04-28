@@ -3,11 +3,16 @@ name = "katana-scheduler"
 version = "0.1.0"
 edition = "2021"
 
+[[bin]]
+name = "katana-scheduler"
+path = "src/main.rs"
+
 [dependencies]
 katana-common = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
 anyhow = { workspace = true }
 thiserror = { workspace = true }
+tracing-subscriber = { workspace = true }
 serde = { workspace = true }
 serde_yaml = { workspace = true }

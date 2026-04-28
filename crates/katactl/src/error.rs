@@ -23,6 +23,9 @@ pub enum KatanaError {
 
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
+
+    #[error("{0}")]
+    Other(String),
 }
 
 impl From<tonic::Status> for KatanaError {

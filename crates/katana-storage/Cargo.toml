@@ -3,12 +3,17 @@ name = "katana-storage"
 version = "0.1.0"
 edition = "2021"
 
+[[bin]]
+name = "katana-storage"
+path = "src/main.rs"
+
 [dependencies]
 katana-common = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
 anyhow = { workspace = true }
 thiserror = { workspace = true }
+tracing-subscriber = { workspace = true }
 uuid = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

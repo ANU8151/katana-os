@@ -4,28 +4,31 @@
 //! node is fully bootstrapped; the only surface reachable by an operator
 //! who does not yet hold a client certificate.
 //!
-//! Two RPCs:
-//! - `ApplyConfig`  — write machineconfig.yaml; only accepted in maintenance mode.
-//! - `GetCACert`    — return the node CA cert PEM; available at any time.
+//! Three RPCs:
+//! - `ApplyConfig`        — write machineconfig.yaml; only in maintenance mode.
+//! - `GetCACert`          — return the node CA cert PEM; always available.
+//! - `IssueCertificate`   — issue a signed client cert for mTLS; always available.
 
 use std::path::PathBuf;
 
 use katana_proto::maintenance::{
     maintenance_service_server::MaintenanceService, ApplyConfigRequest, ApplyConfigResponse,
-    GetCaCertRequest, GetCaCertResponse,
+    GetCaCertRequest, GetCaCertResponse, IssueCertificateRequest, IssueCertificateResponse,
 };
 use tonic::{Request, Response, Status};
 use tracing::info;
 
 pub struct MaintenanceServiceImpl {
     ca_path: PathBuf,
+    ca_key_path: PathBuf,
     config_path: PathBuf,
 }
 
 impl MaintenanceServiceImpl {
-    pub fn new(ca_path: PathBuf, config_path: PathBuf) -> Self {
+    pub fn new(ca_path: PathBuf, ca_key_path: PathBuf, config_path: PathBuf) -> Self {
         Self {
             ca_path,
+            ca_key_path,
             config_path,
         }
     }
@@ -73,11 +76,9 @@ impl MaintenanceService for MaintenanceServiceImpl {
         let yaml = String::from_utf8(data.clone())
             .map_err(|_| Status::invalid_argument("config data is not valid UTF-8"))?;
 
-        // Validate before writing.
         let cfg = katana_common::machine_config::parse_machine_config(&yaml)
             .map_err(|e| Status::invalid_argument(format!("config validation failed: {e}")))?;
 
-        // Atomic write: temp file → rename.
         let tmp = self.config_path.with_extension("yaml.tmp");
         if let Some(parent) = self.config_path.parent() {
             tokio::fs::create_dir_all(parent)
@@ -93,12 +94,75 @@ impl MaintenanceService for MaintenanceServiceImpl {
 
         info!(peer, config = %self.config_path.display(), "maintenance: ApplyConfig applied");
 
-        // If machine.install.disk is set, signal katana-init to run the disk installer.
+        // If config includes an operator CA, remove the self-generated ca.crt so
+        // that pki.rs treats the next boot as first-boot and installs the operator CA.
+        if cfg.machine.security.ca.is_some() {
+            let _ = tokio::fs::remove_file(&self.ca_path).await;
+            let _ = tokio::fs::remove_file(&self.ca_key_path).await;
+            info!(peer, "maintenance: removed self-generated CA — operator CA will be installed on reboot");
+        }
+
         if let Some(disk) = cfg.machine.install.disk {
             let _ = std::fs::write("/run/katana/install-pending", &disk);
             info!(peer, disk, "maintenance: disk installer triggered");
+        } else {
+            // Config applied — signal katana-init to reboot so the new config
+            // (including any operator CA) takes effect.  Analogous to Talos's
+            // apply-config auto-reboot on first boot.
+            let _ = std::fs::write("/run/katana/reboot-after-apply", "1");
+            info!(peer, "maintenance: reboot-after-apply signalled");
         }
 
         Ok(Response::new(ApplyConfigResponse { warnings: vec![] }))
+    }
+
+    async fn issue_certificate(
+        &self,
+        req: Request<IssueCertificateRequest>,
+    ) -> Result<Response<IssueCertificateResponse>, Status> {
+        let peer = req
+            .remote_addr()
+            .map(|a| a.to_string())
+            .unwrap_or_else(|| "unknown".into());
+        let params = req.into_inner();
+
+        let client_id = params.client_id.trim().to_string();
+        if client_id.is_empty() {
+            return Err(Status::invalid_argument("client_id must not be empty"));
+        }
+
+        let role = match params.role.as_str() {
+            "os:admin" | "os:operator" | "os:reader" => params.role.clone(),
+            other => {
+                return Err(Status::invalid_argument(format!(
+                    "invalid role '{other}': must be os:admin, os:operator, or os:reader"
+                )))
+            }
+        };
+
+        let validity_days = if params.validity_days == 0 {
+            365
+        } else {
+            params.validity_days
+        };
+
+        let ca_cert_pem = tokio::fs::read_to_string(&self.ca_path).await.map_err(|e| {
+            Status::unavailable(format!("CA cert not ready: {e}"))
+        })?;
+        let ca_key_pem = tokio::fs::read_to_string(&self.ca_key_path)
+            .await
+            .map_err(|e| Status::unavailable(format!("CA key not ready: {e}")))?;
+
+        let (client_cert_pem, client_key_pem) =
+            crate::certs::issue_client_cert(&ca_key_pem, &ca_cert_pem, &client_id, &role, validity_days)
+                .map_err(|e| Status::internal(format!("cert issuance failed: {e}")))?;
+
+        info!(peer, client_id, role, validity_days, "maintenance: IssueCertificate");
+
+        Ok(Response::new(IssueCertificateResponse {
+            client_cert_pem: client_cert_pem.into_bytes(),
+            client_key_pem: client_key_pem.into_bytes(),
+            ca_cert_pem: ca_cert_pem.into_bytes(),
+        }))
     }
 }

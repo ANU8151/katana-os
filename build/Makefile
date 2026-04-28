@@ -199,7 +199,7 @@ kernel-clean:
 rootfs: $(SQUASHFS)
 	@echo "==> Rootfs built: $(SQUASHFS)"
 
-$(SQUASHFS): rust-binaries rootfs.sh
+$(SQUASHFS): rust-binaries rootfs.sh fetch-external
 	./rootfs.sh $(WORKSPACE_ROOT) $(RUST_TARGET) $(BUILD_DIR) $(SQUASHFS) $(KERNEL_VERSION)
 
 # ── Kata guest kernel + initrd ───────────────────────────────────────────────
@@ -259,7 +259,7 @@ fetch-external:
 	@if [ ! -f "$(BUILD_DIR)/external/containerd" ]; then \
 		echo "  Downloading containerd v$(CONTAINERD_VERSION)..."; \
 		curl -fSL \
-		  "https://github.com/containerd/containerd/releases/download/v$(CONTAINERD_VERSION)/containerd-$(CONTAINERD_VERSION)-linux-amd64.tar.gz" \
+		  "https://github.com/containerd/containerd/releases/download/v$(CONTAINERD_VERSION)/containerd-static-$(CONTAINERD_VERSION)-linux-amd64.tar.gz" \
 		  -o "$(BUILD_DIR)/external/containerd.tar.gz"; \
 		tar -xzf "$(BUILD_DIR)/external/containerd.tar.gz" \
 		  -C "$(BUILD_DIR)/external/" \

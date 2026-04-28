@@ -63,7 +63,7 @@ fn insmod(path: &str) -> std::io::Result<()> {
         libc::syscall(
             libc::SYS_finit_module,
             file.as_raw_fd(),
-            b"\0".as_ptr() as *const libc::c_char,
+            c"".as_ptr(),
             0i32,
         )
     };
@@ -202,7 +202,7 @@ fn ensure_mapper_control() {
 
 fn create_verity_device(data_loop: &str, hash_loop: &str, p: &VerityParams) -> std::io::Result<()> {
     ensure_mapper_control();
-    let ctrl = unsafe { libc::open(b"/dev/mapper/control\0".as_ptr() as *const _, libc::O_RDWR) };
+    let ctrl = unsafe { libc::open(c"/dev/mapper/control".as_ptr(), libc::O_RDWR) };
     if ctrl < 0 { return Err(std::io::Error::last_os_error()); }
 
     // 1. DM_DEV_CREATE
@@ -366,7 +366,19 @@ pub fn run() -> ! {
     }
 
     // 9. Load KVM + networking modules from rootfs.
+    // Load virtio transport + NIC first (dependency order) so the guest NIC
+    // is available before DHCP runs.  On the custom monolithic kernel these
+    // are built-in (=y); try_insmod logs "not in rootfs" and continues.
+    // On the Ubuntu generic kernel they are =m and MUST be loaded here.
     let rmods = format!("/mnt/root/lib/modules/{kver}");
+    for name in ["virtio_ring", "virtio", "virtio_pci", "virtio_net"] {
+        if let Ok(path) = find_ko(&rmods, name) {
+            match insmod(&path) {
+                Ok(()) => log(&format!("insmod {name}: ok")),
+                Err(e) => log(&format!("insmod {name}: {e} (may be built-in)")),
+            }
+        }
+    }
     for name in ["overlay", "udp_tunnel", "ip6_udp_tunnel", "vxlan", "irqbypass", "kvm"] {
         if let Ok(path) = find_ko(&rmods, name) {
             match insmod(&path) {

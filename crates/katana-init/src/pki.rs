@@ -6,6 +6,8 @@ use std::path::{Path, PathBuf};
 use thiserror::Error;
 use tracing::{info, warn};
 
+const MACHINE_CONFIG_PATH: &str = "/etc/katana/config.yaml";
+
 /// Runtime dir (tmpfs, cleared on every boot).
 const RUN_DIR: &str = "/run/katana";
 
@@ -51,29 +53,45 @@ pub fn bootstrap() -> Result<bool, PkiError> {
     let first_boot = !pki_dir.join(CA_MARKER).exists();
 
     if first_boot {
-        info!(
-            target: "pki",
-            hostname = %hostname,
-            ip_count = node_ips.len(),
-            "first boot — generating node PKI (CA + leaf certs)"
-        );
-        let pki = katana_crypto::pki::generate_node_pki(&hostname, &node_ips)?;
-        write_cert(pki_dir.join("ca.crt"), &pki.ca_cert_pem)?;
-        write_key(pki_dir.join("ca.key"), &pki.ca_key_pem)?;
-        write_cert(pki_dir.join("server.crt"), &pki.server_cert_pem)?;
-        write_key(pki_dir.join("server.key"), &pki.server_key_pem)?;
-        write_cert(pki_dir.join("gateway.crt"), &pki.gateway_cert_pem)?;
-        write_key(pki_dir.join("gateway.key"), &pki.gateway_key_pem)?;
+        // Check if the machine config provides an operator CA (Talos-style gen-config).
+        // If so, use it instead of generating a new one — the client already has certs.
+        let operator_ca = read_operator_ca();
+
+        let (ca_cert_pem_owned, ca_key_pem_owned);
+        let (ca_cert_pem, ca_key_pem) = if let Some((crt, key)) = operator_ca {
+            info!(target: "pki", "using operator-supplied CA from machine config");
+            ca_cert_pem_owned = crt;
+            ca_key_pem_owned = key;
+            (ca_cert_pem_owned.as_str(), ca_key_pem_owned.as_str())
+        } else {
+            info!(
+                target: "pki",
+                hostname = %hostname,
+                ip_count = node_ips.len(),
+                "first boot — generating node PKI (CA + leaf certs)"
+            );
+            let pki = katana_crypto::pki::generate_node_pki(&hostname, &node_ips)?;
+            ca_cert_pem_owned = pki.ca_cert_pem.clone();
+            ca_key_pem_owned = pki.ca_key_pem.clone();
+            (ca_cert_pem_owned.as_str(), ca_key_pem_owned.as_str())
+        };
+
+        write_cert(pki_dir.join("ca.crt"), ca_cert_pem)?;
+        write_key(pki_dir.join("ca.key"), ca_key_pem)?;
+
+        // Generate leaf certs from the CA (operator-supplied or self-generated).
+        let (server_cert_pem, server_key_pem, gateway_cert_pem, gateway_key_pem) =
+            katana_crypto::pki::refresh_leaf_certs(&hostname, &node_ips, ca_cert_pem, ca_key_pem)?;
+        write_cert(pki_dir.join("server.crt"), &server_cert_pem)?;
+        write_key(pki_dir.join("server.key"), &server_key_pem)?;
+        write_cert(pki_dir.join("gateway.crt"), &gateway_cert_pem)?;
+        write_key(pki_dir.join("gateway.key"), &gateway_key_pem)?;
         info!(target: "pki", pki_dir = PKI_DIR, "PKI bootstrap complete");
 
-        // Write first-boot marker on tmpfs so katana-init auto-enters
-        // maintenance mode (containerd/gateway deferred until admin bootstraps).
         let _ = fs::create_dir_all(RUN_DIR);
         let _ = fs::write(format!("{RUN_DIR}/first-boot"), "1");
 
-        // Compute and announce the CA fingerprint so an operator can verify
-        // the cert fetched by `katactl machine bootstrap` out-of-band.
-        let fingerprint = sha256_fingerprint_pem(&pki.ca_cert_pem);
+        let fingerprint = sha256_fingerprint_pem(ca_cert_pem);
         let banner = format!(
             "\n\
              ╔══════════════════════════════════════════════════════════════╗\n\
@@ -256,7 +274,7 @@ fn decode_base64(s: &str) -> Option<Vec<u8>> {
         .collect();
     let mut out = Vec::with_capacity(bytes.len() * 3 / 4);
     let mut i = 0;
-    while i + 3 < bytes.len() {
+    while i + 4 <= bytes.len() {
         let a = map[bytes[i] as usize];
         let b = map[bytes[i + 1] as usize];
         let c = map[bytes[i + 2] as usize];
@@ -272,6 +290,26 @@ fn decode_base64(s: &str) -> Option<Vec<u8>> {
             out.push((c << 6) | d);
         }
         i += 4;
+    }
+    // Handle trailing bytes from stripped padding (base64 with = padding removed).
+    // rem==2: encodes 1 byte; rem==3: encodes 2 bytes.
+    let rem = bytes.len() - i;
+    if rem == 2 {
+        let a = map[bytes[i] as usize];
+        let b = map[bytes[i + 1] as usize];
+        if a == 0xff || b == 0xff {
+            return None;
+        }
+        out.push((a << 2) | (b >> 4));
+    } else if rem == 3 {
+        let a = map[bytes[i] as usize];
+        let b = map[bytes[i + 1] as usize];
+        let c = map[bytes[i + 2] as usize];
+        if a == 0xff || b == 0xff {
+            return None;
+        }
+        out.push((a << 2) | (b >> 4));
+        out.push((b << 4) | (c >> 2));
     }
     Some(out)
 }
@@ -360,6 +398,27 @@ fn sha256_impl(msg: &[u8]) -> [u8; 32] {
         out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
     }
     out
+}
+
+/// Read the operator-supplied CA from `/etc/katana/config.yaml` (if present).
+///
+/// Returns `Some((cert_pem, key_pem))` when `machine.security.ca` is set in
+/// the machine config — i.e. the operator ran `katactl gen-config` and pushed
+/// the resulting `machineconfig.yaml` before first boot.
+///
+/// Returns `None` when the config file is absent, unparseable, or contains no
+/// `ca` block — in that case the node self-generates its own CA.
+fn read_operator_ca() -> Option<(String, String)> {
+    let yaml = fs::read_to_string(MACHINE_CONFIG_PATH).ok()?;
+    let config = katana_common::machine_config::parse_machine_config(&yaml).ok()?;
+    let ca_spec = config.machine.security.ca?;
+
+    let crt_pem = decode_base64(ca_spec.crt.trim())
+        .and_then(|bytes| String::from_utf8(bytes).ok())?;
+    let key_pem = decode_base64(ca_spec.key.trim())
+        .and_then(|bytes| String::from_utf8(bytes).ok())?;
+
+    Some((crt_pem, key_pem))
 }
 
 fn write_key(path: PathBuf, pem: &str) -> Result<(), PkiError> {

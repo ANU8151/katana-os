@@ -97,7 +97,7 @@ fn read_pem_field(value: &str, label: &str) -> Result<String> {
     if trimmed.is_empty() {
         return Err(KatanaError::ConnectionFailed {
             endpoint: String::new(),
-            reason: format!("{label} is empty — run 'katactl machine issue-cert' first"),
+            reason: format!("{label} is empty — run 'katactl machine gen-config' to pre-generate certs"),
         });
     }
 
@@ -191,7 +191,7 @@ fn base64_decode_inner(input: &[u8], out: &mut Vec<u8>) -> std::result::Result<(
 /// Encode bytes as standard Base64 (no line wrapping).
 pub fn base64_encode(data: &[u8]) -> String {
     const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity((data.len() + 2) / 3 * 4);
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
     for chunk in data.chunks(3) {
         let b0 = chunk[0] as usize;
         let b1 = if chunk.len() > 1 { chunk[1] as usize } else { 0 };

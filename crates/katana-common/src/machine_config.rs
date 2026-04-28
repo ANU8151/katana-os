@@ -202,6 +202,19 @@ pub struct SecuritySpec {
     pub cert_sans: Vec<String>,
     /// Seal private keys with TPM2. Requires /dev/tpm0 or /dev/tpmrm0.
     pub tpm_enabled: bool,
+    /// Operator-supplied CA.  When present the node uses this CA instead of
+    /// generating its own on first boot — analogous to Talos `machine.ca`.
+    /// Both fields are standard base64-encoded PEM strings.
+    pub ca: Option<CaSpec>,
+}
+
+/// Operator-supplied CA key pair embedded in machine config.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CaSpec {
+    /// Base64-encoded CA certificate PEM.
+    pub crt: String,
+    /// Base64-encoded CA private key PEM.
+    pub key: String,
 }
 
 // ── Features ──────────────────────────────────────────────────────────────────

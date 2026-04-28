@@ -464,7 +464,7 @@ async fn main() -> anyhow::Result<()> {
     let dashboard_child_shutdown = dashboard_child.clone();
 
     // ── 10. Race supervision loop, dashboard shutdown signal, OS shutdown ─────
-    let install_triggered = tokio::select! {
+    let reboot_triggered = tokio::select! {
         result = manager.run() => {
             if let Err(e) = result {
                 error!(error = %e, "service manager exited with error");
@@ -482,6 +482,17 @@ async fn main() -> anyhow::Result<()> {
                 error!(error = %e, "shutdown signal handler failed");
             }
             false
+        }
+        _ = watch_reboot_after_apply() => {
+            info!("apply-config reboot signal received — rebooting to apply new config");
+            manager.stop_all();
+            manager.sigterm_all();
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            manager.poll_children();
+            manager.sigkill_all();
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            manager.poll_children();
+            true
         }
         disk = watch_install_pending() => {
             info!(disk = %disk, "disk install triggered by config");
@@ -517,7 +528,7 @@ async fn main() -> anyhow::Result<()> {
     };
 
     // If a disk install completed, reboot immediately (bypass normal shutdown).
-    if install_triggered {
+    if reboot_triggered {
         nix::unistd::sync();
         unsafe { libc::reboot(libc::LINUX_REBOOT_CMD_RESTART) };
         return Ok(()); // unreachable, but satisfies the compiler
@@ -614,6 +625,22 @@ async fn main() -> anyhow::Result<()> {
 /// that PID 1 should initiate a graceful shutdown.
 async fn watch_dashboard_shutdown() {
     let path = std::path::Path::new("/run/katana/shutdown-requested");
+    let mut interval = tokio::time::interval(std::time::Duration::from_millis(500));
+    loop {
+        interval.tick().await;
+        if path.exists() {
+            let _ = std::fs::remove_file(path);
+            return;
+        }
+    }
+}
+
+/// Poll `/run/katana/reboot-after-apply` until it appears.
+///
+/// Written by the maintenance API's `ApplyConfig` handler after saving the
+/// machine config on first boot — analogous to Talos's apply-config auto-reboot.
+async fn watch_reboot_after_apply() {
+    let path = std::path::Path::new("/run/katana/reboot-after-apply");
     let mut interval = tokio::time::interval(std::time::Duration::from_millis(500));
     loop {
         interval.tick().await;

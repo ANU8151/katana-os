@@ -71,7 +71,7 @@ katana-init (standalone PID 1, no gRPC dependency)
 
 ### Key Crates
 
-- **katana-api** — gRPC server with 9 services. `main.rs` initializes all managers, builds TLS config, registers services with an auth interceptor, and runs `serve_with_shutdown`. **mTLS is mandatory**: `build_tls_config()` returns `Err` (not `Ok(None)`) if cert files are missing — the server refuses to start. Dev mode requires `katana.dev=1` on the kernel cmdline and emits a `WARN` log for every unauthenticated request. `WorkloadServiceImpl` holds `policy_store` + `dev_mode` fields: `create_workload` returns `FailedPrecondition` if the tenant has no attestation policies (bypassed in dev mode). `exec_in_workload` streams stdout from kata-agent over vsock using `async_stream`. CA rotation is a 4-phase state machine in `ca_rotation.rs`; `reissue_server_cert()` generates real ECDSA P-256 leaf certs (not a stub). `NetworkService` is fully implemented: `set_dns` writes `/etc/resolv.conf` atomically; WireGuard (`get_status`/`add_peer`/`remove_peer`) communicates via the kernel UAPI socket at `/var/run/wireguard/<iface>.sock` (line-oriented key=value protocol, keys as base64 in gRPC / hex on the wire); `list_interfaces` populates `addresses` via `nix::ifaddrs` in CIDR notation.
+- **katana-api** — gRPC server with 9 services. `main.rs` initializes all managers, builds TLS config, registers services with an auth interceptor, and runs `serve_with_shutdown`. **mTLS is mandatory**: `build_tls_config()` returns `Err` (not `Ok(None)`) if cert files are missing — the server refuses to start. Dev mode requires `katana.dev=1` on the kernel cmdline and emits a `WARN` log for every unauthenticated request. `WorkloadServiceImpl` holds `policy_store` + `dev_mode` fields: `create_workload` returns `FailedPrecondition` if the tenant has no attestation policies (bypassed in dev mode). `exec_in_workload` streams stdout from kata-agent over vsock using `async_stream`. CA rotation is a 4-phase state machine in `ca_rotation.rs`; `reissue_server_cert()` generates real ECDSA P-256 leaf certs (not a stub). `NetworkService` is fully implemented: `set_dns` writes `/etc/resolv.conf` atomically; WireGuard (`get_status`/`add_peer`/`remove_peer`) communicates via the kernel UAPI socket at `/var/run/wireguard/<iface>.sock` (line-oriented key=value protocol, keys as base64 in gRPC / hex on the wire); `list_interfaces` populates `addresses` via `nix::ifaddrs` in CIDR notation. `MaintenanceService` runs on port 50000 (plain gRPC, no auth) — exposes `ApplyConfig`/`GetCACert`/`IssueCertificate`. `ApplyConfig` saves machineconfig.yaml then writes `/run/katana/reboot-after-apply` to trigger a katana-init reboot (Talos-style auto-reboot on first-boot config apply).
 
 - **katana-proto** — Generated code only. Each proto gets its own module (`machine`, `network`, `workload`, `gateway`, `tenant`, `resource`, `storage`, `attestation`, `secret`). Client and server stubs are both generated.
 
@@ -83,13 +83,13 @@ katana-init (standalone PID 1, no gRPC dependency)
 
 - **katana-gateway** — eBPF programs (XDP ingress, TC egress) loaded via aya. Contains an embedded `ebpf/` subcrate compiled to BPF bytecode. The L7 proxy uses hyper+rustls.
 
-- **katana-init** — PID 1 process. Manages system mounts, LUKS2 STATE disk encryption (key from EFI NVRAM or cmdline; hard-fails if `/dev/urandom` unavailable), PKI bootstrap (hard-fails on error — no silent dev mode fallback), service supervision with exponential backoff restart, SIGCHLD reaping, and graceful shutdown. Spawns `katana-dashboard` as a child process with stdout redirected to `/dev/tty0`, and suppresses kernel printk to level 3 while the dashboard is running. On `katana.dev=1` cmdline: skips PKI bootstrap and services run without mTLS.
+- **katana-init** — PID 1 process. Manages system mounts, LUKS2 STATE disk encryption (key from EFI NVRAM or cmdline; hard-fails if `/dev/urandom` unavailable), PKI bootstrap (hard-fails on error — no silent dev mode fallback), service supervision with exponential backoff restart, SIGCHLD reaping, and graceful shutdown. Spawns `katana-dashboard` as a child process with stdout redirected to `/dev/tty0`, and suppresses kernel printk to level 3 while the dashboard is running. On `katana.dev=1` cmdline: skips PKI bootstrap and services run without mTLS. **Reboot signals polled in main select loop:** `shutdown-requested` (dashboard 'q'), `reboot-after-apply` (maintenance ApplyConfig — Talos-style auto-reboot), `install-pending` (disk installer). PKI bootstrap (`pki.rs`): on first boot checks `/etc/katana/config.yaml` for `machine.security.ca` — if present (operator-supplied via `katactl gen-config`), uses that CA instead of self-generating; leaf certs (server, gateway) are always regenerated from the CA on every boot to reflect current DHCP IP in the SAN.
 
 - **katana-dashboard** — Standalone Ratatui TUI binary. Spawned by `katana-init` with inherited `/dev/tty0` stdout. Polls `/run/katana/service-status.json` every 2 s for service state. Writes `/run/katana/shutdown-requested` when the user presses `q`; `katana-init` polls this file to trigger graceful shutdown. Exits cleanly if stdout is not a TTY (headless mode).
 
 - **katana-trustd** — PKI daemon. CA private key lives only in memory (never written to disk after load). Issues leaf certs over a Unix socket (`/run/katana/trustd.sock`). Started by `katana-init` before `katana-api`. In maintenance mode both trustd and api start (gateway/containerd skipped). Exposes `GetCaCert` RPC via `MaintenanceService` plain gRPC on port 50000.
 
-- **katactl** — CLI with 12 subcommand groups. `KatanaClient` aggregates all 9 gRPC service stubs. `--node http://[::1]:50051` bypasses mTLS for dev testing. Output supports table/json/yaml via the `Printable` trait.
+- **katactl** — CLI with 12 subcommand groups. `KatanaClient` aggregates all 9 gRPC service stubs. `--node http://[::1]:50051` bypasses mTLS for dev testing. Output supports table/json/yaml via the `Printable` trait. **Talos-style bootstrap flow:** `katactl machine gen-config --cluster-name <n> --endpoint <url>` generates an Ed25519 CA + operator client cert offline and writes `machineconfig.yaml` (CA embedded under `machine.security.ca`) and `kataconfig` (client cert pre-populated) — no separate bootstrap/issue-cert steps needed. Then `katactl machine apply-config --node <IP> -f machineconfig.yaml` pushes config via maintenance port 50000, triggering an automatic node reboot; after reboot `katactl --config kataconfig` connects directly with mTLS.
 
 ### Patterns & Conventions
 
@@ -109,41 +109,50 @@ katana-init (standalone PID 1, no gRPC dependency)
 
 - **Proto field naming:** Several proto fields have non-obvious names documented in memory. Check the actual `.proto` file before assuming field names (e.g., `build_hash` not `git_sha`, `ram_used_gib` not `memory_used_mb`).
 
-### Dev Mode Testing
+### Dev Mode Testing (QEMU slirp — quick iteration)
 
-**Note:** mTLS is now mandatory — `katana-api` hard-fails if cert files are absent AND `katana.dev=1` is not in `/proc/cmdline`. `/proc/cmdline` is kernel-managed and cannot be written from userspace. For local testing, the recommended path is the QEMU dev-ISO below. Alternatively, generate self-signed certs and place them at the paths in `/etc/katana/api.yaml`, then start the server normally.
-
-```bash
-# WSL2 prerequisites (if cgroup is read-only)
-sudo mount -o remount,rw /sys/fs/cgroup
-sudo mkdir -p /sys/fs/cgroup/katana /var/lib/katana /run/katana
-sudo chown -R $(whoami) /sys/fs/cgroup/katana /var/lib/katana /run/katana
-
-# Test with CLI (against QEMU dev-ISO on port 15054)
-./target/debug/katactl --node http://localhost:15054 machine version
-./target/debug/katactl --node http://localhost:15054 secret list --tenant alpha
-./target/debug/katactl --node http://localhost:15054 attestation policy list --tenant alpha
-```
-
-### QEMU Testing (ISO)
+**Note:** mTLS is mandatory — `katana-api` hard-fails if cert files are absent AND `katana.dev=1` is not in `/proc/cmdline`. For quick local testing use the dev-ISO GRUB entry (h2c, no certs).
 
 ```bash
-# Build ISO
+# Build ISO and reset state disk
 make -C build iso
-
-# Reset state disk and boot (2G RAM — runtime-rs reserves 256 MiB per VM)
 dd if=/dev/zero of=build/dist/state.img bs=1M count=512 status=none && \
     mkfs.ext4 -L KATANA_STATE -F build/dist/state.img -q
 
+# Boot (DEV MODE is default GRUB entry — h2c on port 50051, no TLS)
+# NOTE: use e1000 not virtio-net-pci — virtio-net checksum offloading stalls
+#       HTTP/2 SETTINGS frames through QEMU slirp NAT
 qemu-system-x86_64 -m 2G -smp 2 -enable-kvm -cpu host \
   -cdrom build/dist/katana.iso \
   -drive file=build/dist/state.img,if=virtio,format=raw \
   -netdev user,id=net0,hostfwd=tcp::15054-:50051 \
-  -device virtio-net-pci,netdev=net0 \
+  -device e1000,netdev=net0 \
   -nographic -no-reboot
 
-# Test API (after ~30s boot, DEV MODE is default GRUB entry)
+# Test API (after ~30s boot)
 ./target/x86_64-unknown-linux-musl/release/katactl --node http://localhost:15054 machine version
+./target/x86_64-unknown-linux-musl/release/katactl --node http://localhost:15054 secret list --tenant alpha
 ```
+
+### Production Testing (libvirt KVM — Talos-style, mTLS)
+
+Full integration test mirroring the real operator flow. Requires libvirt + KVM.
+
+```bash
+# Run all tests (builds ISO, boots VM, gen-config, apply-config, mTLS tests)
+./tests/full_testing_flow.sh
+
+# Skip ISO rebuild if already built
+./tests/full_testing_flow.sh --no-build
+```
+
+**Flow:**
+1. `katactl machine gen-config` — generates Ed25519 CA + client cert offline; writes `machineconfig.yaml` (CA embedded) and `kataconfig` (client cert pre-populated)
+2. VM boots production ISO (no `katana.dev=1`) → enters maintenance mode → port 50000 ready
+3. `katactl machine apply-config --node <IP> -f machineconfig.yaml` — pushes config, node auto-reboots
+4. After reboot: PKI bootstrap uses operator CA; mTLS API comes up on port 50051
+5. All tests run using `kataconfig` credentials — no separate bootstrap/issue-cert steps
+
+Network: `tests/katana-kvm/katana-net.xml` (libvirt bridge `10.100.0.0/24`, NAT). Define once with `virsh net-define`.
 
 **Runtime architecture:** `containerd → containerd-shim-kata-v2 (runtime-rs) → Dragonball VMM → Linux 6.12 guest`. Guest kernel and initrd are pre-built artifacts extracted from `build/_build/external/kata-static.tar.zst`. Kernel/initrd live at `/usr/lib/katana/kernel/` (not `/var/lib/` — STATE mount would hide them).

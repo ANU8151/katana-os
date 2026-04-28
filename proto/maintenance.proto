@@ -15,6 +15,12 @@ service MaintenanceService {
     // can verify the SHA-256 fingerprint out-of-band before trusting the node.
     // Available at any time (not restricted to maintenance mode).
     rpc GetCACert (GetCACertRequest) returns (GetCACertResponse);
+
+    // IssueCertificate issues a signed client certificate for mTLS access.
+    // Analogous to Talos's pre-bootstrap cert issuance.  Available at any time
+    // on the plain-gRPC maintenance port — the operator verifies trust via the
+    // CA fingerprint printed by `katactl machine bootstrap`.
+    rpc IssueCertificate (IssueCertificateRequest) returns (IssueCertificateResponse);
 }
 
 message ApplyConfigRequest {
@@ -32,4 +38,22 @@ message GetCACertRequest {}
 message GetCACertResponse {
     // PEM-encoded CA certificate.
     bytes ca = 1;
+}
+
+message IssueCertificateRequest {
+    // Certificate subject identifier (e.g. "alice", "ops-laptop").
+    string client_id = 1;
+    // Role stored in the cert's O field: os:admin | os:operator | os:reader.
+    string role = 2;
+    // Validity period in days (0 → default 365).
+    uint32 validity_days = 3;
+}
+
+message IssueCertificateResponse {
+    // PEM-encoded client certificate.
+    bytes client_cert_pem = 1;
+    // PEM-encoded client private key.
+    bytes client_key_pem = 2;
+    // PEM-encoded CA certificate (convenience copy for the client).
+    bytes ca_cert_pem = 3;
 }

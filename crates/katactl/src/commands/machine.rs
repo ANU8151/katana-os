@@ -260,13 +260,14 @@ pub enum MachineCmd {
         /// Node endpoint (e.g. https://192.168.1.10:50051)
         endpoint: String,
 
-        /// Output directory (default: ./<cluster-name>)
-        #[arg(long, short)]
-        output: Option<String>,
+        /// Output directory for generated files (default: ./<cluster-name>)
+        #[arg(long = "out", short)]
+        out_dir: Option<String>,
 
         /// Install disk device (e.g. /dev/sda). Use `katactl get disks --insecure` to discover.
-        #[arg(long, default_value = "/dev/sda")]
-        install_disk: String,
+        /// If omitted, no install is triggered — node just reboots to pick up the operator CA.
+        #[arg(long)]
+        install_disk: Option<String>,
 
         /// Override hostname in generated config
         #[arg(long)]
@@ -387,22 +388,25 @@ pub async fn handle_multi_node_version(mut mnc: MultiNodeClient, fmt: OutputForm
     Ok(())
 }
 
-/// Generate node config locally (Talos-style `gen config`).
+/// Generate node config locally — Talos-style `talosctl gen config`.
 ///
-/// Outputs 2 files:
-///   1. `machineconfig.yaml` — node configuration (push to fresh node)
-///   2. `kataconfig`         — katactl client config (endpoint only, for --insecure)
+/// Generates a full PKI offline (CA + operator client cert) and writes:
+///   1. `machineconfig.yaml` — node config with embedded CA cert + key
+///   2. `kataconfig`         — katactl client config with pre-built client cert
 ///
-/// No certificates are generated. The node creates its own PKI on first boot
-/// via katana-trustd. After bootstrap, use `katactl machine bootstrap` to
-/// fetch the CA cert and `katactl machine issue-cert` to get client credentials.
+/// The node installs the provided CA on first boot instead of generating its own.
+/// The operator already has client credentials when the node comes up — no
+/// separate `bootstrap` / `issue-cert` steps required.
 pub fn handle_gen_config(
     cluster_name: &str,
     endpoint: &str,
     output_dir: Option<&str>,
-    install_disk: &str,
+    install_disk: Option<&str>,
     hostname: Option<&str>,
 ) -> Result<()> {
+    use rcgen::{CertificateParams, DistinguishedName, DnType, IsCa, KeyPair, KeyUsagePurpose};
+    use time::OffsetDateTime;
+
     let out = PathBuf::from(output_dir.unwrap_or(cluster_name));
     std::fs::create_dir_all(&out).map_err(|e| KatanaError::InvalidFile {
         path: out.clone(),
@@ -418,42 +422,101 @@ pub fn handle_gen_config(
 
     let node_hostname = hostname.unwrap_or(cluster_name);
 
-    // ── File 1: machineconfig.yaml ──────────────────────────────────────────
+    // ── Generate CA ─────────────────────────────────────────────────────────
+    let ca_key = KeyPair::generate_for(&rcgen::PKCS_ED25519)
+        .map_err(|e| KatanaError::Other(format!("gen CA key: {e}")))?;
+
+    let now = OffsetDateTime::now_utc();
+    let mut ca_params = CertificateParams::default();
+    let mut ca_dn = DistinguishedName::new();
+    ca_dn.push(DnType::OrganizationName, cluster_name);
+    ca_params.distinguished_name = ca_dn;
+    ca_params.is_ca = IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    ca_params.not_before = now;
+    ca_params.not_after = now + time::Duration::days(3650);
+    ca_params.key_usages = vec![
+        KeyUsagePurpose::KeyCertSign,
+        KeyUsagePurpose::CrlSign,
+        KeyUsagePurpose::DigitalSignature,
+    ];
+    let ca_cert = ca_params
+        .self_signed(&ca_key)
+        .map_err(|e| KatanaError::Other(format!("self-sign CA: {e}")))?;
+
+    let ca_cert_pem = ca_cert.pem();
+    let ca_key_pem = ca_key.serialize_pem();
+
+    // ── Generate operator client cert ────────────────────────────────────────
+    let client_key = KeyPair::generate_for(&rcgen::PKCS_ED25519)
+        .map_err(|e| KatanaError::Other(format!("gen client key: {e}")))?;
+
+    let mut client_dn = DistinguishedName::new();
+    client_dn.push(DnType::CommonName, "admin");
+    client_dn.push(DnType::OrganizationName, "os:admin");
+
+    let mut client_params = CertificateParams::default();
+    client_params.distinguished_name = client_dn;
+    client_params.is_ca = IsCa::NoCa;
+    client_params.not_before = now;
+    client_params.not_after = now + time::Duration::days(365);
+    client_params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+    client_params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ClientAuth];
+    let client_cert = client_params
+        .signed_by(&client_key, &ca_cert, &ca_key)
+        .map_err(|e| KatanaError::Other(format!("sign client cert: {e}")))?;
+
+    let client_cert_pem = client_cert.pem();
+    let client_key_pem = client_key.serialize_pem();
+
+    // ── Base64-encode for embedding ──────────────────────────────────────────
+    let ca_crt_b64     = crate::config::base64_encode(ca_cert_pem.as_bytes());
+    let ca_key_b64     = crate::config::base64_encode(ca_key_pem.as_bytes());
+    let client_crt_b64 = crate::config::base64_encode(client_cert_pem.as_bytes());
+    let client_key_b64 = crate::config::base64_encode(client_key_pem.as_bytes());
+
+    // ── File 1: machineconfig.yaml (with embedded CA) ────────────────────────
+    let install_section = match install_disk {
+        Some(disk) => format!("  install:\n    disk: {disk}\n"),
+        None => String::new(),
+    };
     let machine_config = format!(
-        r#"apiVersion: katana.io/v1alpha1
-kind: MachineConfig
-machine:
-  hostname: {hostname}
-  network:
-    nameservers: [1.1.1.1, 8.8.8.8]
-    search_domains: []
-  time:
-    servers: [0.pool.ntp.org, 1.pool.ntp.org, 2.pool.ntp.org, 3.pool.ntp.org]
-    disabled: false
-  firewall:
-    enabled: true
-    allowed_management_cidrs: []
-  security:
-    tpm_enabled: false
-    cert_sans: ["{ep_host}"]
-  logging:
-    level: info
-    format: text
-  features:
-    dev_mode: false
-    disable_tui: false
-  install:
-    disk: {disk}
-  api:
-    listen: "[::]:50051"
-    internal_socket: /run/katana/internal.sock
-  cluster:
-    name: {cluster}
-    endpoint: {endpoint}
-"#,
+        "apiVersion: katana.io/v1alpha1\n\
+         kind: MachineConfig\n\
+         machine:\n\
+         \x20\x20hostname: {hostname}\n\
+         \x20\x20network:\n\
+         \x20\x20\x20\x20nameservers: [1.1.1.1, 8.8.8.8]\n\
+         \x20\x20\x20\x20search_domains: []\n\
+         \x20\x20time:\n\
+         \x20\x20\x20\x20servers: [0.pool.ntp.org, 1.pool.ntp.org, 2.pool.ntp.org, 3.pool.ntp.org]\n\
+         \x20\x20\x20\x20disabled: false\n\
+         \x20\x20firewall:\n\
+         \x20\x20\x20\x20enabled: true\n\
+         \x20\x20\x20\x20allowed_management_cidrs: []\n\
+         \x20\x20security:\n\
+         \x20\x20\x20\x20tpm_enabled: false\n\
+         \x20\x20\x20\x20cert_sans: [\"{ep_host}\"]\n\
+         \x20\x20\x20\x20ca:\n\
+         \x20\x20\x20\x20\x20\x20crt: \"{ca_crt}\"\n\
+         \x20\x20\x20\x20\x20\x20key: \"{ca_key}\"\n\
+         \x20\x20logging:\n\
+         \x20\x20\x20\x20level: info\n\
+         \x20\x20\x20\x20format: text\n\
+         \x20\x20features:\n\
+         \x20\x20\x20\x20dev_mode: false\n\
+         \x20\x20\x20\x20disable_tui: false\n\
+         {install}\
+         \x20\x20api:\n\
+         \x20\x20\x20\x20listen: \"[::]:50051\"\n\
+         \x20\x20\x20\x20internal_socket: /run/katana/internal.sock\n\
+         \x20\x20cluster:\n\
+         \x20\x20\x20\x20name: {cluster}\n\
+         \x20\x20\x20\x20endpoint: {endpoint}\n",
         hostname = node_hostname,
         ep_host = ep_host,
-        disk = install_disk,
+        ca_crt = ca_crt_b64,
+        ca_key = ca_key_b64,
+        install = install_section,
         cluster = cluster_name,
         endpoint = endpoint,
     );
@@ -464,31 +527,27 @@ machine:
         reason: e.to_string(),
     })?;
 
-    // ── File 2: kataconfig (talosconfig-compatible format) ──────────────────
+    // ── File 2: kataconfig with pre-built certs ──────────────────────────────
     let kataconfig = format!(
-        r#"# katactl client configuration for cluster "{cluster}"
-# Generated by: katactl machine gen-config
-#
-# No certificates yet — the node creates its own PKI on first boot.
-# Use --insecure to communicate before mTLS is established.
-#
-# After bootstrap:
-#   katactl machine bootstrap --node {ep_host}
-#   katactl --internal machine issue-cert --client-id admin --role os:admin
-context: {cluster}
-contexts:
-  {cluster}:
-    endpoints:
-      - {endpoint}
-    nodes:
-      - {ep_host}
-    ca: ""
-    crt: ""
-    key: ""
-"#,
+        "# katactl client configuration for cluster \"{cluster}\"\n\
+         # Generated by: katactl machine gen-config\n\
+         # Client certs are pre-generated — apply config, then connect with mTLS directly.\n\
+         context: {cluster}\n\
+         contexts:\n\
+         \x20\x20{cluster}:\n\
+         \x20\x20\x20\x20endpoints:\n\
+         \x20\x20\x20\x20\x20\x20- {endpoint}\n\
+         \x20\x20\x20\x20nodes:\n\
+         \x20\x20\x20\x20\x20\x20- {ep_host}\n\
+         \x20\x20\x20\x20ca: \"{ca_crt}\"\n\
+         \x20\x20\x20\x20crt: \"{client_crt}\"\n\
+         \x20\x20\x20\x20key: \"{client_key}\"\n",
         cluster = cluster_name,
         endpoint = endpoint,
         ep_host = ep_host,
+        ca_crt = ca_crt_b64,
+        client_crt = client_crt_b64,
+        client_key = client_key_b64,
     );
 
     let kc_path = out.join("kataconfig");
@@ -497,34 +556,27 @@ contexts:
         reason: e.to_string(),
     })?;
 
-    // ── Summary ─────────────────────────────────────────────────────────────
-    println!("Generated config for cluster '{cluster_name}'");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&mc_path, std::fs::Permissions::from_mode(0o600));
+        let _ = std::fs::set_permissions(&kc_path, std::fs::Permissions::from_mode(0o600));
+    }
+
+    println!("Generated config for cluster '{cluster_name}' (PKI: Ed25519 CA + client cert)");
     println!();
-    println!("  {}/machineconfig.yaml  — node config", out.display());
-    println!(
-        "  {}/kataconfig           — katactl client config",
-        out.display()
-    );
+    println!("  {}/machineconfig.yaml  — node config (contains CA key — keep secret!)", out.display());
+    println!("  {}/kataconfig           — katactl client config", out.display());
     println!();
     println!("Next steps:");
-    println!("  # 1. Discover disks on the node:");
-    println!("  katactl get disks --insecure --nodes {ep_host}");
+    println!("  # 1. Boot the node (production ISO — no katana.dev=1).");
+    println!("  #    Maintenance API becomes available on port 50000.");
     println!();
-    println!("  # 2. Push config to the fresh node:");
-    println!(
-        "  katactl machine config -f {}/machineconfig.yaml --node http://{}:50051",
-        out.display(),
-        ep_host,
-    );
+    println!("  # 2. Push config (plain gRPC, no certs needed) — node auto-reboots:");
+    println!("  katactl machine apply-config --node {ep_host} -f {}/machineconfig.yaml", out.display());
     println!();
-    println!("  # 3. Fetch CA cert and verify fingerprint:");
-    println!("  katactl machine bootstrap --node {ep_host}");
-    println!();
-    println!("  # 4. Issue client cert (on the node or via --internal):");
-    println!("  katactl --internal machine issue-cert --client-id admin --role os:admin");
-    println!();
-    println!("  # 5. After mTLS is set up:");
-    println!("  katactl machine version");
+    println!("  # 3. Connect with mTLS after reboot — certs already in kataconfig:");
+    println!("  katactl --config {}/kataconfig machine version", out.display());
 
     Ok(())
 }
@@ -589,16 +641,121 @@ pub async fn handle_apply_config(node: &str, file: &str) -> Result<()> {
         reason: e.to_string(),
     })?;
     apply_config_insecure(node, &yaml).await?;
-    println!("Config applied to {node}.");
+    println!("Config applied to {node} — node is rebooting.");
     println!();
-    println!("Next: fetch the CA cert and verify the fingerprint:");
-    let node_host = node
-        .trim_start_matches("http://")
-        .trim_start_matches("https://")
-        .split(':')
-        .next()
-        .unwrap_or(node);
-    println!("  katactl machine bootstrap --node {node_host}");
+    println!("Wait ~30s, then connect directly with mTLS:");
+    println!("  katactl --config kataconfig machine version");
+    Ok(())
+}
+
+/// Issue a client certificate via the maintenance endpoint (port 50000, plain gRPC).
+///
+/// Analogous to Talos's pre-bootstrap cert issuance — no mTLS required.
+/// The operator has already verified the CA fingerprint via `katactl machine bootstrap`.
+pub async fn handle_issue_cert_maintenance(
+    node: &str,
+    client_id: &str,
+    role: &str,
+    validity_days: u32,
+    out_dir: Option<&str>,
+) -> crate::error::Result<()> {
+    use katana_proto::maintenance::maintenance_service_client::MaintenanceServiceClient;
+    use katana_proto::maintenance::IssueCertificateRequest;
+
+    let channel = maintenance_channel(node).await?;
+    let mut client = MaintenanceServiceClient::new(channel);
+    let resp = client
+        .issue_certificate(IssueCertificateRequest {
+            client_id: client_id.to_string(),
+            role: role.to_string(),
+            validity_days,
+        })
+        .await
+        .map_err(|s| KatanaError::ConnectionFailed {
+            endpoint: node.to_string(),
+            reason: s.message().to_string(),
+        })?
+        .into_inner();
+
+    let out = match out_dir {
+        Some(d) => std::path::PathBuf::from(d),
+        None => {
+            let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
+            std::path::PathBuf::from(home).join(".katana").join(client_id)
+        }
+    };
+    std::fs::create_dir_all(&out).map_err(|e| KatanaError::InvalidFile {
+        path: out.clone(),
+        reason: e.to_string(),
+    })?;
+
+    let cert_path = out.join("client.crt");
+    let key_path = out.join("client.key");
+    let ca_path = out.join("ca.crt");
+
+    std::fs::write(&cert_path, &resp.client_cert_pem).map_err(|e| KatanaError::InvalidFile {
+        path: cert_path.clone(),
+        reason: e.to_string(),
+    })?;
+    std::fs::write(&key_path, &resp.client_key_pem).map_err(|e| KatanaError::InvalidFile {
+        path: key_path.clone(),
+        reason: e.to_string(),
+    })?;
+    std::fs::write(&ca_path, &resp.ca_cert_pem).map_err(|e| KatanaError::InvalidFile {
+        path: ca_path.clone(),
+        reason: e.to_string(),
+    })?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600));
+    }
+
+    let ca_b64 = crate::config::base64_encode(&resp.ca_cert_pem);
+    let crt_b64 = crate::config::base64_encode(&resp.client_cert_pem);
+    let key_b64 = crate::config::base64_encode(&resp.client_key_pem);
+
+    let kataconfig_path = crate::config::KatanaConfig::config_path();
+    let mut kataconfig_updated = false;
+    if let Ok(mut cfg) = crate::config::KatanaConfig::load_from(&kataconfig_path) {
+        let ctx_name = cfg.active_context.clone();
+        if let Some(ctx) = cfg.contexts.get_mut(&ctx_name) {
+            ctx.ca = ca_b64;
+            ctx.crt = crt_b64;
+            ctx.key = key_b64;
+            if let Err(e) = cfg.save_to(&kataconfig_path) {
+                eprintln!("WARN: could not update kataconfig: {e}");
+            } else {
+                kataconfig_updated = true;
+            }
+        }
+    }
+
+    println!("Certificate issued for '{client_id}' (role: {role}, valid: {validity_days}d)");
+    println!("  cert: {}", cert_path.display());
+    println!("  key:  {}", key_path.display());
+    println!("  ca:   {}", ca_path.display());
+    if kataconfig_updated {
+        println!();
+        println!("kataconfig updated (active context).");
+    } else {
+        let node_host = node
+            .trim_start_matches("http://")
+            .trim_start_matches("https://")
+            .split(':')
+            .next()
+            .unwrap_or(node);
+        println!();
+        println!("Next:");
+        println!(
+            "  katactl --node https://{}:50051 --ca {} --cert {} --key {} machine version",
+            node_host,
+            ca_path.display(),
+            cert_path.display(),
+            key_path.display(),
+        );
+    }
     Ok(())
 }
 

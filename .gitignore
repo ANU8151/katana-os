@@ -17,6 +17,9 @@ build/squashfs-root/
 
 # Test logs and runtime files (generated at runtime)
 test/*.log
+tests/
+pics/
+
 test/qemu.log
 test/qemu-serial.log
 

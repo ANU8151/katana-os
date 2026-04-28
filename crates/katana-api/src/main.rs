@@ -1,6 +1,7 @@
 #![deny(unsafe_code)]
 
 mod ca_rotation;
+mod certs;
 mod config;
 mod diagnostics;
 mod events;
@@ -53,18 +54,19 @@ async fn main() -> anyhow::Result<()> {
 
     info!(bind = %cfg.bind_addr, "configuration loaded");
 
-    // ── Kernel cmdline dev mode check ────────────────────────────────────
-    // If katana.dev=1 is on the kernel cmdline, force dev mode regardless
-    // of whether TLS certs exist on disk (state disk may have certs from a
-    // previous production boot).
+    // ── Kernel cmdline / env dev mode check ─────────────────────────────
+    // Dev mode is enabled when:
+    //   • `katana.dev=1` is present on the kernel cmdline  (production gate)
+    //   • `KATANA_DEV=1` env var is set                    (test / local gate)
     let cmdline_dev = std::fs::read_to_string("/proc/cmdline")
         .unwrap_or_default()
         .split_whitespace()
-        .any(|t| t == "katana.dev=1");
+        .any(|t| t == "katana.dev=1")
+        || std::env::var("KATANA_DEV").as_deref() == Ok("1");
 
     // ── Build TLS config ─────────────────────────────────────────────────
     let tls = if cmdline_dev {
-        tracing::warn!("katana.dev=1 on kernel cmdline — forcing dev mode (no mTLS)");
+        tracing::warn!("dev mode active (katana.dev=1 or KATANA_DEV=1) — no mTLS");
         None
     } else {
         build_tls_config(&cfg).await?
@@ -448,8 +450,9 @@ async fn main() -> anyhow::Result<()> {
     // No TLS — this is the pre-bootstrap surface; the operator has no certs yet.
     let maintenance_fut = {
         let ca_path = data_root.join("pki/ca.crt");
+        let ca_key_path = data_root.join("pki/ca.key");
         let config_path = std::path::PathBuf::from("/etc/katana/config.yaml");
-        let maint_impl = maintenance::MaintenanceServiceImpl::new(ca_path, config_path);
+        let maint_impl = maintenance::MaintenanceServiceImpl::new(ca_path, ca_key_path, config_path);
         let maint_addr: std::net::SocketAddr = "[::]:50000".parse().unwrap();
         let mut maint_shutdown = shutdown_rx3.clone();
         info!(
