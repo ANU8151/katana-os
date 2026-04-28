@@ -171,10 +171,37 @@ pub(crate) fn configure_dhcp() -> Result<(), PlatformError> {
     ifaces.sort(); // deterministic order
 
     for iface in &ifaces {
-        // Bring interface up.
-        let _ = std::process::Command::new("/bin/ip")
+        // Bring interface up; skip if the driver rejects it (EADDRNOTAVAIL from
+        // ndo_open() means the interface is unusable — running udhcpc on it causes
+        // an infinite "sendto: Network is down, reopening socket" loop that blocks boot).
+        let up = std::process::Command::new("/bin/ip")
             .args(["link", "set", iface.as_str(), "up"])
-            .status();
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !up {
+            tracing::warn!(iface, "ip link set up failed — skipping DHCP on this interface");
+            continue;
+        }
+
+        // Wait for the NIC to reach LOWER_UP / operstate "up" before sending DHCP.
+        // virtio-net needs a moment to negotiate with the backend after the driver
+        // calls open(); if we send a DHCP discover before that, sendto() silently
+        // drops the frame and udhcpc exits with "no lease" having never transmitted.
+        let mut carrier = false;
+        for _ in 0..20u32 {
+            if std::fs::read_to_string(format!("/sys/class/net/{iface}/operstate"))
+                .map(|s| matches!(s.trim(), "up" | "unknown"))
+                .unwrap_or(false)
+            {
+                carrier = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(150));
+        }
+        if !carrier {
+            tracing::warn!(iface, "interface did not reach operstate=up after 3s — attempting DHCP anyway");
+        }
 
         // -n : exit if no lease obtained
         // -q : quit after lease
