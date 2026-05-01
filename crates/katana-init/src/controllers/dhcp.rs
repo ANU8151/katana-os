@@ -1,0 +1,195 @@
+use std::sync::Arc;
+
+use tracing::{info, warn};
+
+use crate::registry::{AddressStatus, LinkStatus, Registry};
+
+/// DhcpController — watches `registry.link` and acquires/renews DHCP leases.
+///
+/// Architecture:
+///   - Subscribes to `registry.link` via `watch::Receiver::changed()` — zero CPU wait.
+///   - On `LinkStatus::Up`: calls the native Rust DHCP client (`katana_platform::dhcp`),
+///     applies the lease to the interface, writes `/etc/resolv.conf`, and updates
+///     `registry.address`.
+///   - On `LinkStatus::Down`: clears `registry.address` (services with `AddressAssigned`
+///     network dep will be transitioned back to `Restarting` by the ServiceReconciler).
+///   - Spawns a background task for lease renewal at 50% of the lease TTL.
+///   - Always calls `registry.notify()` after any address change so that
+///     `wait_for_deps()` in the ServiceReconciler wakes instantly.
+///
+/// Called by `main.rs` as a detached tokio task; runs for the lifetime of the process.
+pub async fn run(registry: Arc<Registry>) {
+    let mut link_rx = registry.link.subscribe();
+    let mut active_iface: Option<String> = None;
+
+    loop {
+        // Wait for a link state change — zero CPU (watch channel, not a sleep loop).
+        if link_rx.changed().await.is_err() {
+            break;
+        }
+        let status = link_rx.borrow().clone();
+
+        match &status {
+            LinkStatus::Up { iface } => {
+                let iface = iface.clone();
+                // Deduplicate: link UP events can repeat if operstate is re-announced.
+                if active_iface.as_deref() == Some(&iface) {
+                    continue;
+                }
+
+                info!(iface = %iface, "DhcpController: link UP — starting DHCP acquisition");
+                active_iface = Some(iface.clone());
+
+                // Use the native Rust DHCP client (no udhcpc subprocess).
+                match katana_platform::dhcp::dhcp_acquire(&iface).await {
+                    Ok(lease) => {
+                        // Apply IP and default route to the interface.
+                        apply_lease(&lease).await;
+
+                        // Write DNS to /etc/resolv.conf.
+                        write_resolv_conf(&lease.dns_servers);
+
+                        let gateway = lease.gateway.map(|g| g.to_string());
+                        let ip = format!("{}/{}", lease.ip, lease.prefix_len);
+                        info!(
+                            iface = %iface,
+                            ip = %ip,
+                            gateway = ?gateway,
+                            lease_secs = lease.lease_secs,
+                            "DhcpController: DHCP lease acquired"
+                        );
+
+                        let _ = registry.address.send(AddressStatus::Assigned {
+                            iface: iface.clone(),
+                            ip,
+                            gateway,
+                        });
+                        // Wake wait_for_deps() in ServiceReconciler.
+                        registry.notify();
+
+                        // Spawn lease renewal task; it will clear address on failure.
+                        let registry2 = Arc::clone(&registry);
+                        let lease_clone = lease.clone();
+                        tokio::spawn(async move {
+                            renew_loop(registry2, lease_clone).await;
+                        });
+                    }
+                    Err(e) => {
+                        warn!(iface = %iface, error = %e, "DhcpController: DHCP acquisition failed");
+                        active_iface = None;
+                        let _ = registry.address.send(AddressStatus::None);
+                        registry.notify();
+                    }
+                }
+            }
+
+            LinkStatus::Down { .. } | LinkStatus::Unknown => {
+                if active_iface.is_some() {
+                    warn!("DhcpController: link DOWN — clearing address");
+                    active_iface = None;
+                    let _ = registry.address.send(AddressStatus::None);
+                    registry.notify();
+                }
+            }
+        }
+    }
+}
+
+// ── Helpers ───────────────────────────────────────────────────────────────────
+
+/// Apply the DHCP lease to the interface using `ip` commands.
+///
+/// Uses busybox `ip` (symlinked in the rootfs).  Errors are warnings — the
+/// address may already be set (e.g. second DHCP on same lease).
+async fn apply_lease(lease: &katana_platform::dhcp::DhcpLease) {
+    let ip_arg = format!("{}/{}", lease.ip, lease.prefix_len);
+    let iface = &lease.interface;
+
+    let addr_status = tokio::process::Command::new("ip")
+        .args(["addr", "add", &ip_arg, "dev", iface])
+        .status()
+        .await;
+    match addr_status {
+        Ok(s) if s.success() => info!(iface, ip = %ip_arg, "ip addr add OK"),
+        Ok(_) => {} // non-zero is usually EEXIST — ignore
+        Err(e) => warn!(iface, error = %e, "ip addr add error"),
+    }
+
+    // Bring the interface UP if it is not already (the link controller confirmed
+    // operstate=UP but the interface flag may still need setting).
+    let _ = tokio::process::Command::new("ip")
+        .args(["link", "set", iface, "up"])
+        .status()
+        .await;
+
+    if let Some(gw) = lease.gateway {
+        let gw_str = gw.to_string();
+        // Delete any existing default route before adding the new one.
+        let _ = tokio::process::Command::new("ip")
+            .args(["route", "del", "default"])
+            .status()
+            .await;
+        let route_status = tokio::process::Command::new("ip")
+            .args(["route", "add", "default", "via", &gw_str, "dev", iface])
+            .status()
+            .await;
+        match route_status {
+            Ok(s) if s.success() => info!(iface, gateway = %gw_str, "default route set"),
+            Ok(_) => {}
+            Err(e) => warn!(iface, error = %e, "ip route add error"),
+        }
+    }
+}
+
+fn write_resolv_conf(dns_servers: &[std::net::Ipv4Addr]) {
+    if dns_servers.is_empty() {
+        return;
+    }
+    let content: String = dns_servers
+        .iter()
+        .map(|ip| format!("nameserver {ip}\n"))
+        .collect();
+    if let Err(e) = std::fs::write("/etc/resolv.conf", &content) {
+        warn!(error = %e, "DhcpController: failed to write /etc/resolv.conf");
+    }
+}
+
+/// Background task: renews the DHCP lease at 50% of its TTL.
+/// Clears `registry.address` and exits if renewal fails (DhcpController will
+/// retry when the link comes up again).
+async fn renew_loop(registry: Arc<Registry>, mut lease: katana_platform::dhcp::DhcpLease) {
+    let renew_secs = ((lease.lease_secs / 2) as u64).max(30);
+
+    loop {
+        tokio::time::sleep(std::time::Duration::from_secs(renew_secs)).await;
+
+        match katana_platform::dhcp::dhcp_renew(&lease).await {
+            Ok(new_lease) => {
+                let ip = format!("{}/{}", new_lease.ip, new_lease.prefix_len);
+                info!(iface = %new_lease.interface, ip = %ip, "DhcpController: lease renewed");
+
+                // Re-apply in case gateway changed.
+                apply_lease(&new_lease).await;
+                write_resolv_conf(&new_lease.dns_servers);
+
+                if new_lease.ip != lease.ip {
+                    let gateway = new_lease.gateway.map(|g| g.to_string());
+                    let _ = registry.address.send(AddressStatus::Assigned {
+                        iface: new_lease.interface.clone(),
+                        ip,
+                        gateway,
+                    });
+                    registry.notify();
+                }
+
+                lease = new_lease;
+            }
+            Err(e) => {
+                warn!(error = %e, "DhcpController: lease renewal failed — clearing address");
+                let _ = registry.address.send(AddressStatus::None);
+                registry.notify();
+                return;
+            }
+        }
+    }
+}

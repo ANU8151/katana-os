@@ -1,0 +1,11 @@
+[package]
+name = "katana-mini-init"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "katana-mini-init"
+path = "src/main.rs"
+
+[dependencies]
+libc = "0.2"

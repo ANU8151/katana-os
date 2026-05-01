@@ -1,0 +1,87 @@
+use std::collections::HashMap;
+use std::sync::Arc;
+use tokio::sync::{watch, RwLock};
+
+// ── Resource types ────────────────────────────────────────────────────────────
+
+/// Physical NIC link state — driven by the NetworkLinkController.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub enum LinkStatus {
+    #[default]
+    Unknown,
+    Down {
+        iface: String,
+    },
+    Up {
+        iface: String,
+    },
+}
+
+/// DHCP address state — driven by the DhcpController.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub enum AddressStatus {
+    #[default]
+    None,
+    Assigned {
+        iface: String,
+        ip: String,
+        gateway: Option<String>,
+    },
+}
+
+/// External connectivity state — driven by the ConnectivityController.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub enum ConnectivityStatus {
+    #[default]
+    Unknown,
+    Connected,
+    Degraded {
+        reason: String,
+    },
+}
+
+// ── Registry ──────────────────────────────────────────────────────────────────
+
+/// Shared system state.  All controllers read and write through this struct.
+///
+/// Each field is a `watch::Sender`; subscribers call `.subscribe()` and then
+/// `.changed().await` for zero-CPU event-driven updates — no polling, no sleep.
+///
+/// `health_gen` is the universal wake-up counter.  Any controller that changes
+/// meaningful state MUST call `registry.health_gen.send_modify(|v| *v =
+/// v.wrapping_add(1))` after updating its channel.  This lets `wait_for_deps()`
+/// in the `ServiceReconciler` wake without subscribing to every individual channel.
+pub struct Registry {
+    /// Physical NIC link state.
+    pub link: watch::Sender<LinkStatus>,
+    /// DHCP-assigned address and gateway.
+    pub address: watch::Sender<AddressStatus>,
+    /// External network reachability.
+    pub connectivity: watch::Sender<ConnectivityStatus>,
+    /// Per-service health-check results: `true` = healthy.
+    pub service_health: Arc<RwLock<HashMap<&'static str, bool>>>,
+    /// Universal wake-up counter.  Incremented on every meaningful state change
+    /// (health, link, address, connectivity).  Subscribe once; never sleep.
+    pub health_gen: watch::Sender<u64>,
+}
+
+impl Registry {
+    pub fn new() -> Arc<Self> {
+        let (link_tx, _) = watch::channel(LinkStatus::default());
+        let (address_tx, _) = watch::channel(AddressStatus::default());
+        let (connectivity_tx, _) = watch::channel(ConnectivityStatus::default());
+        let (health_gen_tx, _) = watch::channel(0u64);
+        Arc::new(Self {
+            link: link_tx,
+            address: address_tx,
+            connectivity: connectivity_tx,
+            service_health: Arc::new(RwLock::new(HashMap::new())),
+            health_gen: health_gen_tx,
+        })
+    }
+
+    /// Bump the universal wake-up counter, waking all `wait_for_deps()` callers.
+    pub fn notify(&self) {
+        self.health_gen.send_modify(|v| *v = v.wrapping_add(1));
+    }
+}

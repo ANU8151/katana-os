@@ -1,0 +1,25 @@
+# Katana firmware bundle list — Talos System Extensions style.
+#
+# Each non-comment line names a sub-directory under lib/firmware/ in the
+# linux-firmware package.  These directories are copied into BOTH the rootfs
+# squashfs AND the mini-initrd so drivers get their firmware regardless of
+# whether they probe before or after pivot_root.
+#
+# Format: one path per line, relative to lib/firmware/.
+#         Leading/trailing whitespace and lines starting with # are ignored.
+#
+# Add entries here when a new hardware class is needed; no other build-script
+# changes required.  Examples:
+#
+#   rtl_nic        — Realtek RTL8168/RTL8111 (r8169 driver, most consumer NICs)
+#                    Covers rtl8168g-2.fw, rtl8168h-2.fw, and all other RTL blobs.
+#   intel          — Intel NIC firmware (e1000e, i40e, ice, ixgbe, igc, …)
+#   mellanox       — Mellanox / NVIDIA ConnectX NICs
+#   ath10k         — Qualcomm Atheros 802.11ac (WLAN)
+#   amdgpu         — AMD GPU firmware (only needed if GPU passthrough is planned)
+#   qed            — QLogic FastLinQ 10/25/40/100 GbE
+#   liquidio       — Cavium LiquidIO adapters
+#
+# Physical hardware NIC firmware (bare-metal support):
+rtl_nic         # Realtek RTL8168g-2 / RTL8168h-2 and variants (consumer + workstation NICs)
+intel           # Intel e1000e, i40e, ice, igc — firmware required on newer Intel silicon

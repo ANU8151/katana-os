@@ -41,6 +41,7 @@ IK_DEV_ISO="${IK_DEV_ISO:-0}"
 mkdir -p "${BUILD_DIR}" "${OUTPUT_DIR}"
 BUILD_DIR="$(cd "${BUILD_DIR}" && pwd)"
 OUTPUT_DIR="$(cd "${OUTPUT_DIR}" && pwd)"
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 
 CARGO_RELEASE="${WORKSPACE_ROOT}/target/${RUST_TARGET}/release"
 ISO_ROOT="${BUILD_DIR}/iso-root"
@@ -86,6 +87,94 @@ else
         echo "    Kernel  : ${HOST_KVER} (host fallback — linux-image-generic not resolvable)"
     fi
 fi
+
+# ── Firmware helpers ─────────────────────────────────────────────────────────
+#
+# Linux's CONFIG_FW_LOADER resolves blobs directly from /lib/firmware/ without
+# udev or mdev — as long as the files are present when the driver's probe()
+# runs.  Two destinations are populated from the same build cache:
+#
+#   Rootfs squashfs /lib/firmware/  — drivers that probe AFTER pivot_root.
+#   Mini-initrd /lib/firmware/      — drivers that probe BEFORE pivot_root
+#                                     (e.g. PCIe NICs enumerated at boot).
+#
+# Entries are driven by build/firmware.list so adding a new NIC family only
+# requires one line there, no iso.sh edits.
+
+FW_EXTRACT="${BUILD_DIR}/external/linux-firmware-extract"
+FIRMWARE_LIST="${SCRIPT_DIR}/firmware.list"
+
+# ensure_firmware_cache — fills FW_EXTRACT from host /lib/firmware/ (instant)
+# or downloads linux-firmware deb (slow, cached). Idempotent.
+ensure_firmware_cache() {
+    [ -f "${FIRMWARE_LIST}" ] || return 0
+
+    # Check whether every listed entry is already cached.
+    local _all_present=1
+    while IFS= read -r _e || [ -n "${_e}" ]; do
+        _e="$(echo "${_e%%#*}" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+        [ -z "${_e}" ] && continue
+        [ -d "${FW_EXTRACT}/lib/firmware/${_e}" ] || { _all_present=0; break; }
+    done < "${FIRMWARE_LIST}"
+    [ "${_all_present}" = "1" ] && return 0
+
+    echo "==> Populating firmware build cache..."
+    mkdir -p "${FW_EXTRACT}/lib/firmware"
+
+    # Fast path: copy from the build machine's own /lib/firmware/ (no download).
+    while IFS= read -r _e || [ -n "${_e}" ]; do
+        _e="$(echo "${_e%%#*}" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+        [ -z "${_e}" ] && continue
+        [ -d "${FW_EXTRACT}/lib/firmware/${_e}" ] && continue
+        if [ -d "/lib/firmware/${_e}" ]; then
+            mkdir -p "${FW_EXTRACT}/lib/firmware/$(dirname "${_e}")"
+            cp -r "/lib/firmware/${_e}" "${FW_EXTRACT}/lib/firmware/$(dirname "${_e}")/"
+            echo "  cached from host: ${_e}"
+        fi
+    done < "${FIRMWARE_LIST}"
+
+    # Slow path: download linux-firmware deb for anything still missing.
+    local _still_missing=0
+    while IFS= read -r _e || [ -n "${_e}" ]; do
+        _e="$(echo "${_e%%#*}" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+        [ -z "${_e}" ] && continue
+        [ -d "${FW_EXTRACT}/lib/firmware/${_e}" ] || { _still_missing=1; break; }
+    done < "${FIRMWARE_LIST}"
+
+    if [ "${_still_missing}" = "1" ]; then
+        echo "  Downloading linux-firmware (deb)..."
+        mkdir -p "${BUILD_DIR}/external"
+        ( cd "${BUILD_DIR}/external" && apt-get download linux-firmware 2>/dev/null || true )
+        _fw_deb="$(ls "${BUILD_DIR}/external"/linux-firmware_*.deb 2>/dev/null | head -1 || true)"
+        if [ -n "${_fw_deb}" ]; then
+            dpkg-deb -x "${_fw_deb}" "${FW_EXTRACT}" 2>/dev/null || true
+            echo "  linux-firmware deb extracted into build cache"
+        else
+            echo "  WARN: linux-firmware deb not found — some NICs may run degraded" >&2
+        fi
+    fi
+}
+
+# install_firmware_to <dest_lib_firmware_dir> — copies each entry from
+# firmware.list into <dest> (e.g. "${ROOTFS_DIR}/lib/firmware").
+install_firmware_to() {
+    local _dest="$1"
+    ensure_firmware_cache
+    [ -f "${FIRMWARE_LIST}" ] || return 0
+    mkdir -p "${_dest}"
+    while IFS= read -r _e || [ -n "${_e}" ]; do
+        _e="$(echo "${_e%%#*}" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+        [ -z "${_e}" ] && continue
+        if [ -d "${FW_EXTRACT}/lib/firmware/${_e}" ]; then
+            mkdir -p "${_dest}/$(dirname "${_e}")"
+            cp -r "${FW_EXTRACT}/lib/firmware/${_e}" "${_dest}/$(dirname "${_e}")/"
+            _fw_count="$(ls "${FW_EXTRACT}/lib/firmware/${_e}" 2>/dev/null | wc -l)"
+            echo "  bundled: ${_e}/ (${_fw_count} files) → ${_dest}"
+        else
+            echo "  WARN: firmware ${_e} not found in cache — skipping" >&2
+        fi
+    done < "${FIRMWARE_LIST}"
+}
 
 # ── Step A: Locate kernel (prefer pinned deb extract) ────────────────────────
 #
@@ -650,7 +739,7 @@ fi
 #   plus virtio for QEMU/KVM guests.
 # Storage: ahci (SATA), nvme, virtio-blk/scsi, sd_mod (SCSI disk).
 # USB: xhci for USB3 keyboards/storage at boot.
-KMODS="loop squashfs isofs overlay udp_tunnel ip6_udp_tunnel vxlan irqbypass kvm kvm_intel kvm_amd virtio virtio_pci virtio_ring virtio_net virtio_blk virtio_scsi e1000 e1000e igb igbvf ixgbe ixgbevf i40e r8169 tg3 bnxt_en bnx2 vmxnet3 vmw_pvscsi ena mlx4_core mlx4_en mlx5_core be2net ahci libahci nvme nvme_core nvme_pci sd_mod xhci_hcd xhci_pci usb_storage uas efivarfs thermal fan button acpi_power_meter"
+KMODS="loop squashfs isofs overlay udp_tunnel ip6_udp_tunnel vxlan irqbypass kvm kvm_intel kvm_amd virtio virtio_pci virtio_ring virtio_net virtio_blk virtio_scsi e1000 e1000e igb igbvf ixgbe ixgbevf i40e r8169 tg3 bnxt_en bnx2 vmxnet3 vmw_pvscsi ena mlx4_core mlx4_en mlx5_core be2net ahci libahci nvme nvme_core nvme_pci sd_mod usb_common usbcore xhci_hcd xhci_pci ehci_hcd ehci_pci ohci_hcd ohci_pci uhci_hcd hid usbhid hid_generic evdev usb_storage uas efivarfs thermal fan button acpi_power_meter"
 
 # Build a set of modules that are compiled into the kernel (not loadable).
 # These show up in modules.builtin — skip them without a WARN.
@@ -711,6 +800,14 @@ if [ -f "${GLIBC_INTERP}" ] && [ -f "${GLIBC_LIBC}" ]; then
 else
     echo "  WARN: glibc not found — containerd/shim may fail to exec" >&2
 fi
+
+# ── NIC firmware (rootfs) ─────────────────────────────────────────────────────
+#
+# Drivers that probe after pivot_root find firmware in /lib/firmware/ of the
+# squashfs rootfs.  Entries are listed in build/firmware.list — add a line
+# there to bundle firmware for additional hardware without editing this script.
+echo "==> Installing NIC firmware into rootfs..."
+install_firmware_to "${ROOTFS_DIR}/lib/firmware"
 
 # ── Step C2: Production system tools ─────────────────────────────────────────
 #
@@ -1218,11 +1315,34 @@ mkdir -p \
     "${MINI_INITRD_DIR}/sys" \
     "${MINI_INITRD_DIR}/dev"
 
-# /init = katana-init (Talos-style single binary: same binary as PID 1).
-# At boot it detects /rootfs.squashfs → runs initrd phase → switch_root → exec itself.
-cp "${CARGO_RELEASE}/katana-init" "${MINI_INITRD_DIR}/init"
-chmod +x "${MINI_INITRD_DIR}/init"
-echo "  /init: katana-init ($(du -sh "${MINI_INITRD_DIR}/init" | awk '{print $1}'))"
+# /init → usr/local/bin/katana-mini-init
+#
+# MUST use the static musl binary — the GRUB path execs this binary before
+# glibc exists.  A dynamically linked build gives error -8 (ENOEXEC).
+# Hardcode the musl target path regardless of RUST_TARGET so we never
+# accidentally embed a glibc debug binary.
+_MUSL_BIN="${WORKSPACE_ROOT}/target/x86_64-unknown-linux-musl/release/katana-mini-init"
+if [ ! -f "${_MUSL_BIN}" ]; then
+    echo "FATAL: static musl binary not found: ${_MUSL_BIN}" >&2
+    echo "       Run: cargo build --release --target x86_64-unknown-linux-musl -p katana-mini-init" >&2
+    exit 1
+fi
+# Verify it really is a static binary before embedding.
+if command -v file >/dev/null 2>&1; then
+    _FILE_OUT="$(file "${_MUSL_BIN}")"
+    if echo "${_FILE_OUT}" | grep -q "dynamically linked"; then
+        echo "FATAL: ${_MUSL_BIN} is dynamically linked — initramfs would get ENOEXEC" >&2
+        echo "       ${_FILE_OUT}" >&2
+        exit 1
+    fi
+    echo "  binary: ${_FILE_OUT##*: }"
+fi
+mkdir -p "${MINI_INITRD_DIR}/usr/local/bin"
+cp "${_MUSL_BIN}" "${MINI_INITRD_DIR}/usr/local/bin/katana-mini-init"
+chmod +x "${MINI_INITRD_DIR}/usr/local/bin/katana-mini-init"
+# Symlink created from inside the staging dir so the path is truly relative.
+( cd "${MINI_INITRD_DIR}" && ln -sf usr/local/bin/katana-mini-init init )
+echo "  /init -> usr/local/bin/katana-mini-init ($(du -sh "${MINI_INITRD_DIR}/usr/local/bin/katana-mini-init" | awk '{print $1}'))"
 
 # Embed rootfs.squashfs + verity hash tree + params (Talos-style: all in initrd).
 echo "==> Embedding rootfs.squashfs + dm-verity into mini-initrd..."
@@ -1321,14 +1441,36 @@ depmod -b "${MINI_INITRD_DIR}" "${HOST_KVER}" 2>/dev/null && \
     echo "  depmod: ${_mods_ok} modules indexed for initrd" || true
 fi  # end of Ubuntu-kernel module copy branch
 
-# Pack as cpio + zstd (faster decompression than gzip; Ubuntu kernels have CONFIG_RD_ZSTD=y).
-echo "==> Packing mini-initrd (zstd)..."
-if command -v zstd >/dev/null 2>&1; then
-    ( cd "${MINI_INITRD_DIR}" && find . | LC_ALL=C sort | cpio -o -H newc --quiet | zstd -c -T0 -19 > "${INITRD}" )
-else
-    echo "  WARN: zstd not found — falling back to gzip (install: apt install zstd)" >&2
-    ( cd "${MINI_INITRD_DIR}" && find . | LC_ALL=C sort | cpio -o -H newc --quiet | gzip -9 > "${INITRD}" )
+# ── NIC firmware (mini-initrd) ────────────────────────────────────────────────
+#
+# PCIe NICs enumerated during early boot (before switch_root / pivot_root)
+# probe while the initrd is the active root — they need firmware here too.
+# CONFIG_FW_LOADER searches /lib/firmware/ of the current root at probe time,
+# so no udev/mdev daemon is required as long as the blobs are present.
+echo "==> Installing NIC firmware into mini-initrd..."
+install_firmware_to "${MINI_INITRD_DIR}/lib/firmware"
+
+# Pre-pack sanity check.
+if [ ! -f "${MINI_INITRD_DIR}/usr/local/bin/katana-mini-init" ]; then
+    echo "FATAL: katana-mini-init missing from staging dir" >&2; exit 1
 fi
+if [ ! -L "${MINI_INITRD_DIR}/init" ]; then
+    echo "FATAL: /init symlink missing from staging dir" >&2; exit 1
+fi
+echo "  staging OK: /init -> $(readlink "${MINI_INITRD_DIR}/init")"
+
+# Build the cpio archive exactly as specified — inside the staging dir so
+# paths are relative, null-delimited so filenames with spaces/newlines are
+# safe, gzip-9 for maximum kernel compatibility (no zstd dependency).
+echo "==> Packing mini-initrd (cpio | gzip)..."
+( cd "${MINI_INITRD_DIR}" && find . -print0 | cpio --null -H newc -o | gzip -9 > "${INITRD}" )
+
+# Verify the binary is present in the resulting archive.
+if ! zcat "${INITRD}" 2>/dev/null | cpio -t --quiet 2>/dev/null | grep -q "usr/local/bin/katana-mini-init"; then
+    echo "FATAL: katana-mini-init absent from final initrd archive — aborting" >&2
+    exit 1
+fi
+echo "  verified: usr/local/bin/katana-mini-init present in initrd ✓"
 echo "==> Mini-initrd size: $(du -sh "${INITRD}" | awk '{print $1}')"
 
 # BASE_OPTS — shared by UKI cmdlines, ESP loader entries, and GRUB config.
@@ -1336,7 +1478,7 @@ VERITY_PARAM=""
 if [ -n "${VERITY_ROOT_HASH}" ]; then
     VERITY_PARAM=" katana.verity_root=${VERITY_ROOT_HASH}"
 fi
-BASE_OPTS="console=ttyS0,115200 console=tty0${VERITY_PARAM} KATANA_CGROUP_DIR=/sys/fs/cgroup/katana panic=10 loglevel=7 nokaslr"
+BASE_OPTS="console=tty1 console=ttyS0,115200${VERITY_PARAM} KATANA_CGROUP_DIR=/sys/fs/cgroup/katana panic=10 loglevel=7 nokaslr init=/usr/local/bin/katana-mini-init"
 
 # ── Step E2: Build UKI (Unified Kernel Images) ────────────────────────────────
 #
@@ -1511,7 +1653,7 @@ cp "${INITRD}"   "${ISO_ROOT}/boot/katana.initrd"
 
 # GRUB config — used for the BIOS El Torito path and grub-mkrescue fallback.
 # GRUB cmdline mirrors BASE_OPTS (earlycon + loglevel=7) — verity hash appended below.
-BASE_CMDLINE="earlycon=uart8250,io,0x3f8,115200 console=tty0 console=ttyS0,115200 loglevel=7 nokaslr"
+BASE_CMDLINE="earlycon=uart8250,io,0x3f8,115200 console=tty1 console=ttyS0,115200 loglevel=7 nokaslr init=/usr/local/bin/katana-mini-init"
 if [ -n "${VERITY_ROOT_HASH}" ]; then
     BASE_CMDLINE="${BASE_CMDLINE} katana.verity_root=${VERITY_ROOT_HASH}"
 fi

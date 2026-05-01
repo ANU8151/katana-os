@@ -100,6 +100,18 @@ impl MaintenanceService for MaintenanceServiceImpl {
             let _ = tokio::fs::remove_file(&self.ca_path).await;
             let _ = tokio::fs::remove_file(&self.ca_key_path).await;
             info!(peer, "maintenance: removed self-generated CA — operator CA will be installed on reboot");
+
+            // Write a persistent flag on the STATE partition so pki.rs installing
+            // the operator CA on the next boot (first_boot=true) does NOT trigger
+            // maintenance mode — this is a configured reboot, not a genuine first boot.
+            let flag_path = self
+                .ca_path
+                .parent()
+                .and_then(|p| p.parent())
+                .map(|p| p.join("node-configured"));
+            if let Some(flag) = flag_path {
+                let _ = tokio::fs::write(flag, b"1").await;
+            }
         }
 
         if let Some(disk) = cfg.machine.install.disk {

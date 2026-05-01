@@ -824,6 +824,95 @@ pub fn mount_state() -> bool {
     true
 }
 
+/// Construct the writable runtime directory tree for ephemeral (no STATE disk) mode.
+///
+/// Talos principle: the supervisor must never start with missing directories.
+/// When no persistent STATE partition is available we mount tmpfs shadows over the
+/// read-only squashfs paths and then explicitly create every directory that a
+/// supervised service might need.  This eliminates "cannot open persistent log"
+/// and "Exit 1" crashes caused by EROFS / ENOENT on the immutable rootfs.
+///
+/// Called by `katana-init` immediately after `mount_state()` returns `false`.
+pub fn setup_ephemeral_dirs() {
+    info!(target: "mounts", "STATE disk absent — building ephemeral writable dir tree");
+
+    // Mount a tmpfs over /var/lib and /var/log which are read-only on the squashfs
+    // rootfs.  This shadows the squashfs paths, giving all services a writable base.
+    // /run is already on tmpfs (mounted by setup() above).
+    for (target, opts) in &[
+        ("/var/lib", "mode=0755"),
+        ("/var/log", "mode=0755"),
+    ] {
+        if is_mounted(target) {
+            info!(target: "mounts", mount = target, "already mounted — skipping ephemeral tmpfs");
+            continue;
+        }
+        if let Err(e) = ensure_dir(target) {
+            warn!(target: "mounts", path = target, error = %e, "ephemeral: cannot create mount point");
+            continue;
+        }
+        match mount(
+            Some("tmpfs"),
+            *target,
+            Some("tmpfs"),
+            MsFlags::MS_NOSUID | MsFlags::MS_NODEV,
+            Some(*opts),
+        ) {
+            Ok(()) => info!(target: "mounts", mount = target, "ephemeral: tmpfs mounted"),
+            Err(e) => warn!(target: "mounts", mount = target, error = %e, "ephemeral: tmpfs mount failed — dirs may be read-only"),
+        }
+    }
+
+    // Explicit directory tree matching what the STATE partition normally provides.
+    // Every entry is intentional: a missing dir is a silent crash cause.
+    let dirs: &[&str] = &[
+        // katana state
+        "/var/lib/katana",
+        "/var/lib/katana/pki",
+        "/var/lib/katana/pki/tenants",
+        "/var/lib/katana/tenants",
+        "/var/lib/katana/volumes",
+        "/var/lib/katana/secrets",
+        "/var/lib/katana/kernel",
+        "/var/lib/katana/kata-rootfs",
+        "/var/lib/katana/containerd",
+        "/var/lib/katana/etc-katana",
+        "/var/lib/katana/log",
+        // containerd runtime
+        "/var/lib/containerd",
+        "/var/lib/containerd/io.containerd.snapshotter.v1.overlayfs",
+        // logs
+        "/var/log/katana",
+        // runtime sockets / tmpfiles (already on /run tmpfs — ensure subdirs exist)
+        "/run/katana",
+        "/run/containerd",
+        "/run/kata-containers",
+    ];
+
+    for dir in dirs {
+        match fs::create_dir_all(dir) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => warn!(target: "mounts", path = dir, error = %e, "ephemeral: failed to create dir"),
+        }
+    }
+
+    // Seed ephemeral /var/lib/katana/etc-katana from squashfs defaults so that
+    // services find their config files.  Mirrors the STATE-mounted seed logic.
+    let squashfs_etc = "/etc/katana";
+    let ephemeral_etc = "/var/lib/katana/etc-katana";
+    if let Ok(entries) = fs::read_dir(squashfs_etc) {
+        for entry in entries.flatten() {
+            let dst = std::path::PathBuf::from(ephemeral_etc).join(entry.file_name());
+            if !dst.exists() {
+                let _ = fs::copy(entry.path(), &dst);
+            }
+        }
+    }
+
+    info!(target: "mounts", "ephemeral dir tree ready — all service data paths are writable");
+}
+
 /// Unmount the STATE partition. Called during shutdown before virtual FS teardown.
 pub fn teardown_state() {
     if !is_mounted(STATE_MOUNT) {

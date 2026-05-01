@@ -83,13 +83,116 @@ katana-init (standalone PID 1, no gRPC dependency)
 
 - **katana-gateway** — eBPF programs (XDP ingress, TC egress) loaded via aya. Contains an embedded `ebpf/` subcrate compiled to BPF bytecode. The L7 proxy uses hyper+rustls.
 
-- **katana-init** — PID 1 process. Manages system mounts, LUKS2 STATE disk encryption (key from EFI NVRAM or cmdline; hard-fails if `/dev/urandom` unavailable), PKI bootstrap (hard-fails on error — no silent dev mode fallback), service supervision with exponential backoff restart, SIGCHLD reaping, and graceful shutdown. Spawns `katana-dashboard` as a child process with stdout redirected to `/dev/tty0`, and suppresses kernel printk to level 3 while the dashboard is running. On `katana.dev=1` cmdline: skips PKI bootstrap and services run without mTLS. **Reboot signals polled in main select loop:** `shutdown-requested` (dashboard 'q'), `reboot-after-apply` (maintenance ApplyConfig — Talos-style auto-reboot), `install-pending` (disk installer). PKI bootstrap (`pki.rs`): on first boot checks `/etc/katana/config.yaml` for `machine.security.ca` — if present (operator-supplied via `katactl gen-config`), uses that CA instead of self-generating; leaf certs (server, gateway) are always regenerated from the CA on every boot to reflect current DHCP IP in the SAN.
+- **katana-init** — PID 1 process. Declarative controller architecture (see § Talos-Style Controller Architecture below). Manages system mounts, LUKS2 STATE disk encryption, PKI bootstrap, and graceful shutdown. Spawns `katana-dashboard` as a child process with stdout redirected to `/dev/tty0`. On `katana.dev=1` cmdline: skips PKI bootstrap, services run without mTLS. PKI bootstrap (`pki.rs`): on first boot checks `/etc/katana/config.yaml` for `machine.security.ca` — if present (operator-supplied via `katactl gen-config`), uses that CA; leaf certs always regenerated from the CA on every boot to reflect the current DHCP IP in the SAN.
 
 - **katana-dashboard** — Standalone Ratatui TUI binary. Spawned by `katana-init` with inherited `/dev/tty0` stdout. Polls `/run/katana/service-status.json` every 2 s for service state. Writes `/run/katana/shutdown-requested` when the user presses `q`; `katana-init` polls this file to trigger graceful shutdown. Exits cleanly if stdout is not a TTY (headless mode).
 
 - **katana-trustd** — PKI daemon. CA private key lives only in memory (never written to disk after load). Issues leaf certs over a Unix socket (`/run/katana/trustd.sock`). Started by `katana-init` before `katana-api`. In maintenance mode both trustd and api start (gateway/containerd skipped). Exposes `GetCaCert` RPC via `MaintenanceService` plain gRPC on port 50000.
 
 - **katactl** — CLI with 12 subcommand groups. `KatanaClient` aggregates all 9 gRPC service stubs. `--node http://[::1]:50051` bypasses mTLS for dev testing. Output supports table/json/yaml via the `Printable` trait. **Talos-style bootstrap flow:** `katactl machine gen-config --cluster-name <n> --endpoint <url>` generates an Ed25519 CA + operator client cert offline and writes `machineconfig.yaml` (CA embedded under `machine.security.ca`) and `kataconfig` (client cert pre-populated) — no separate bootstrap/issue-cert steps needed. Then `katactl machine apply-config --node <IP> -f machineconfig.yaml` pushes config via maintenance port 50000, triggering an automatic node reboot; after reboot `katactl --config kataconfig` connects directly with mTLS.
+
+### Talos-Style Controller Architecture (MANDATORY)
+
+`katana-init` uses a **declarative controller model** mirroring Talos Linux's `machined`.  Every controller is an independent, long-running `tokio::spawn` task.  All coordination happens through a shared `Registry` of `watch` channels — no locks, no polling sleeps, no force-spawns.
+
+#### Registry (`src/registry.rs`)
+
+The central shared-state bus.  `Arc<Registry>` is passed to every controller.
+
+| Field | Type | Written by | Read by |
+|---|---|---|---|
+| `link` | `watch::Sender<LinkStatus>` | `NetworkLinkController` | `DhcpController`, `ServiceReconciler` |
+| `address` | `watch::Sender<AddressStatus>` | `DhcpController` | `ConnectivityController`, PKI wait, `ServiceReconciler` |
+| `connectivity` | `watch::Sender<ConnectivityStatus>` | `ConnectivityController` | `ServiceReconciler` |
+| `service_health` | `Arc<RwLock<HashMap<&str, bool>>>` | health-watcher tasks | `ServiceReconciler` |
+| `health_gen` | `watch::Sender<u64>` | ALL (via `registry.notify()`) | `ServiceReconciler::wait_for_deps()` |
+
+**`registry.notify()`** — every controller calls this after any state change.  It increments `health_gen`, waking all `wait_for_deps()` callers instantly — zero latency, zero CPU.
+
+#### Controllers (`src/controllers/`)
+
+**`network_link.rs` — NetworkLinkController**
+- Opens `AF_NETLINK / NETLINK_ROUTE` socket, binds to `RTMGRP_LINK` (group 1).
+- Wraps fd in `tokio::io::unix::AsyncFd` — zero CPU while waiting for kernel push events.
+- Parses `RTM_NEWLINK` / `RTM_DELLINK` for `IFLA_OPERSTATE` changes on non-virtual interfaces.
+- Wire constants: `RTM_NEWLINK=16`, `RTM_DELLINK=17`, `IFLA_IFNAME=3`, `IFLA_OPERSTATE=16`, `IF_OPER_UP=6`.
+- Fast path: sysfs check on startup (link already UP on second boot).
+- Falls back to 500ms sysfs polling if socket creation fails.
+- Replaces the old one-shot `wait_for_link_up()` in `main.rs` — runs **forever**, emitting both UP and DOWN events.
+
+**`dhcp.rs` — DhcpController**
+- Subscribes to `registry.link` via `watch::Receiver::changed()` — zero CPU wait.
+- On `LinkStatus::Up`: calls `katana_platform::dhcp::dhcp_acquire(iface)` (native Rust DHCP, no subprocess).
+- Applies lease via `ip addr add` / `ip route add default via`.  Writes `/etc/resolv.conf`.
+- Updates `registry.address`, calls `registry.notify()`.
+- Spawns background renewal task at 50% of lease TTL; clears address on renewal failure.
+- On `LinkStatus::Down`: clears `registry.address`, calls `registry.notify()`.
+
+**`connectivity.rs` — ConnectivityController**
+- Subscribes to `registry.address`.
+- On `AddressStatus::Assigned`: probes `8.8.8.8:53` via TCP every 30s (no raw socket required).
+- 3 consecutive failures → `ConnectivityStatus::Degraded`.  Recovery → `Connected` immediately.
+- Updates `registry.connectivity`, calls `registry.notify()`.
+
+**`service_reconciler.rs` — ServiceReconciler**
+
+The core controller.  Replaces the legacy `ServiceManager`.
+
+*Dependency model* — services declare two dependency kinds in `SERVICE_TABLE` (`services.rs`):
+```rust
+pub struct ServiceEntry {
+    pub depends_on: &'static [&'static str], // other services (health-checked)
+    pub network_deps: &'static [NetworkDep], // registry state
+    ...
+}
+
+pub enum NetworkDep {
+    LinkUp,            // registry.link = Up
+    AddressAssigned,   // registry.address = Assigned
+    Connected,         // registry.connectivity = Connected
+}
+```
+
+*Reconcile loop* — wakes on ANY registry state change (zero CPU between events):
+```rust
+tokio::select! {
+    _ = gen_rx.changed()  => {}   // service health changed
+    _ = link_rx.changed() => {}   // NIC link changed
+    _ = addr_rx.changed() => {}   // DHCP address changed
+    _ = conn_rx.changed() => {}   // connectivity changed
+    _ = tick              => {}   // 1s timer for restart windows
+}
+// Re-evaluate all service deps; spawn/terminate as needed.
+```
+
+*`wait_for_deps()`* — blocks until ALL service health deps AND network deps are met.  Subscribes to `health_gen` before the first check (no missed wakeups).  Logs every 30s.  **Never force-spawns.**
+
+*`check_dep_violations()`* — on every reconcile tick, verifies RUNNING services still have all deps met.  If a dep is lost (e.g., `katana-trustd` health fails, or DHCP address cleared), the service is SIGTERMed and transitioned to `Restarting` — it will not restart until the dep is satisfied again.
+
+*`handle_restarts()`* — snapshot dep check before spawning a `Restarting` service.  Never blocks the reconcile loop.
+
+#### Current SERVICE_TABLE (`services.rs`)
+
+| Service | `depends_on` | `network_deps` | Notes |
+|---|---|---|---|
+| `ntpd` | — | `AddressAssigned` | Useless without IP; OnFailure policy |
+| `containerd` | — | — | Local Unix socket only |
+| `katana-trustd` | — | — | Local Unix socket only |
+| `katana-api` | `katana-trustd` | — | Control plane; does NOT depend on containerd |
+| `katana-gateway` | — | `AddressAssigned` | Needs node IP for eBPF forwarding rules |
+
+#### Rules That MUST NOT Be Violated
+
+1. **No `tokio::time::sleep()` in any dependency wait path.** Use `watch::Receiver::changed().await`.
+2. **No timeout-based force-spawn.** A service stays `Pending`/`Restarting` indefinitely until deps are met.
+3. **No `platform.configure_network()` call in `main.rs`.** Network configuration is owned by `DhcpController`.
+4. **All controllers must call `registry.notify()` after any state write** so `wait_for_deps()` wakes.
+5. **`katana-api` depends only on `katana-trustd`, never on `containerd`.** Control plane ≠ workload runtime.
+6. **`setup_ephemeral_dirs()` must be called** when `mount_state()` returns false — before any service starts.
+7. **All service stdout/stderr must be piped** through `Stdio::piped()` + async reader → `tracing::info!/warn!` → KmsgLayer → `/dev/kmsg`. No file redirect.
+8. **Adding a new service that needs writable dirs** → also add those dirs to `mounts::setup_ephemeral_dirs()` AND add appropriate `network_deps` to the `ServiceEntry`.
+
+---
 
 ### Patterns & Conventions
 

@@ -22,6 +22,69 @@ use std::process::Command;
 
 use tracing::{info, warn};
 
+// ── Kernel printk suppression ─────────────────────────────────────────────────
+
+/// RAII guard that lowers the kernel console loglevel while the interactive
+/// installer runs, preventing background kernel messages (TSC calibration,
+/// network link events, etc.) from overwriting the prompt on the VGA console.
+///
+/// On drop the original `/proc/sys/kernel/printk` value is restored.
+struct PrintkGuard(String);
+
+impl PrintkGuard {
+    fn suppress() -> Self {
+        let original = fs::read_to_string("/proc/sys/kernel/printk")
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        // "4 4 1 7" = console_loglevel=WARNING, default=WARNING,
+        //             min=EMERG, default_console=DEBUG
+        // This silences KERN_NOTICE/INFO/DEBUG messages on the console while
+        // still allowing KERN_ERR and KERN_WARNING through.
+        let _ = fs::write("/proc/sys/kernel/printk", "4 4 1 7\n");
+        Self(original)
+    }
+}
+
+impl Drop for PrintkGuard {
+    fn drop(&mut self) {
+        if !self.0.is_empty() {
+            let _ = fs::write("/proc/sys/kernel/printk", &self.0);
+        }
+    }
+}
+
+// ── Console prompt ────────────────────────────────────────────────────────────
+
+/// Write `msg` to the VGA console and read one line of keyboard input.
+///
+/// With `console=tty1 console=ttyS0,115200`, `/dev/console` resolves to ttyS0
+/// (the last `console=` wins), so the installer prompt would be invisible on
+/// the physical monitor.  We explicitly open `/dev/tty1` (VGA) first so the
+/// interactive UI is visible regardless of the console= ordering.
+fn prompt(msg: &str) -> String {
+    for tty_path in ["/dev/tty1", "/dev/console"] {
+        if let Ok(mut tty) = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(tty_path)
+        {
+            let _ = write!(tty, "{msg}");
+            let _ = tty.flush();
+            let mut reader = io::BufReader::new(tty);
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap_or(0);
+            return line.trim().to_string();
+        }
+    }
+    // Fallback: inherited stdio
+    print!("{msg}");
+    let _ = io::stdout().flush();
+    let mut line = String::new();
+    io::stdin().lock().read_line(&mut line).unwrap_or(0);
+    line.trim().to_string()
+}
+
 // ── Disk info helpers ─────────────────────────────────────────────────────────
 
 struct DiskInfo {
@@ -69,15 +132,6 @@ fn probe_disk(dev: &str) -> DiskInfo {
         model,
         kind,
     }
-}
-
-fn prompt(msg: &str) -> String {
-    print!("{msg}");
-    let _ = io::stdout().flush();
-    let stdin = io::stdin();
-    let mut line = String::new();
-    stdin.lock().read_line(&mut line).unwrap_or(0);
-    line.trim().to_string()
 }
 
 // ── Partition helpers ─────────────────────────────────────────────────────────
@@ -381,6 +435,7 @@ fn install_squashfs(boot_a_dev: &str) -> anyhow::Result<()> {
 /// Returns `Ok(())` on success; the caller should then reboot.
 /// Errors are printed and returned; the caller should NOT reboot on error.
 pub fn run_full_install(disk: &str, extra_kernel_args: &[String]) -> anyhow::Result<()> {
+    let _printk = PrintkGuard::suppress();
     let info = probe_disk(disk);
 
     println!("\n\x1b[1;33m━━━ Katana Disk Installer ━━━\x1b[0m");
@@ -452,6 +507,7 @@ pub fn run_unattended(disk: &str) -> Option<String> {
 /// Run the auto-select installer: picks the first available disk with a 10s
 /// countdown warning, then formats it.
 pub fn run_autoselect() -> Option<String> {
+    let _printk = PrintkGuard::suppress();
     let disks: Vec<DiskInfo> = crate::mounts::enumerate_storage_devices()
         .into_iter()
         .filter(|dev| !dev.chars().next_back().is_some_and(|c| c.is_ascii_digit()))
@@ -498,6 +554,11 @@ pub fn run() -> Option<String> {
         eprintln!("\n  No storage disks found. Continuing with ephemeral storage.\n");
         return None;
     }
+
+    // Suppress kernel printk to the console while the interactive prompt is
+    // displayed so that kernel messages don't overwrite user input on tty0.
+    // The guard restores the original loglevel when it goes out of scope.
+    let _printk = PrintkGuard::suppress();
 
     println!("\n\x1b[1;34m━━━ Katana First-Boot Installer ━━━\x1b[0m");
     println!("No STATE disk found. Select a disk to use as persistent storage.\n");

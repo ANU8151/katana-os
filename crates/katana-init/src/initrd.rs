@@ -23,7 +23,12 @@ use std::os::unix::io::AsRawFd as _;
 use std::path::Path;
 
 fn log(msg: &str) {
-    if let Ok(mut f) = fs::OpenOptions::new().write(true).open("/dev/console") {
+    // /dev/kmsg broadcasts to ALL consoles (tty1 AND ttyS0 simultaneously).
+    // Falls back to /dev/console before devtmpfs is mounted.
+    let kmsg_line = format!("<6>katana-init[initrd]: {msg}\n");
+    if let Ok(mut f) = fs::OpenOptions::new().write(true).open("/dev/kmsg") {
+        let _ = f.write_all(kmsg_line.as_bytes());
+    } else if let Ok(mut f) = fs::OpenOptions::new().write(true).open("/dev/console") {
         let _ = writeln!(f, "katana-init[initrd]: {msg}");
     }
 }
@@ -398,7 +403,36 @@ pub fn run() -> ! {
         }
     }
 
-    // 10. /dev/kvm + loopback.
+    // 10. USB controllers + HID (keyboard support for the installer prompt).
+    //
+    // Dependency order is mandatory — finit_module rejects a module whose
+    // symbol dependencies are not yet satisfied:
+    //   usb_common → usbcore → [xhci/ehci/ohci]_hcd → hid → usbhid/hid_generic
+    //
+    // Pass 1: USB core + host controllers.
+    for name in ["usb_common", "usbcore",
+                 "ehci_hcd", "ohci_hcd", "xhci_hcd"] {
+        if let Ok(path) = find_ko(&rmods, name) {
+            match insmod(&path) {
+                Ok(()) => log(&format!("insmod {name}: ok")),
+                Err(e) => log(&format!("insmod {name}: {e} (may be built-in)")),
+            }
+        }
+    }
+    // Allow the USB host controllers time to enumerate the bus and announce
+    // connected devices before the HID driver tries to bind to the keyboard.
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    // Pass 2: HID core → HID drivers → input event interface.
+    for name in ["hid", "usbhid", "hid_generic", "evdev"] {
+        if let Ok(path) = find_ko(&rmods, name) {
+            match insmod(&path) {
+                Ok(()) => log(&format!("insmod {name}: ok")),
+                Err(e) => log(&format!("insmod {name}: {e} (may be built-in)")),
+            }
+        }
+    }
+
+    // 12. /dev/kvm + loopback.
     if !Path::new("/dev/kvm").exists() {
         let p = CString::new("/dev/kvm").unwrap();
         unsafe { libc::mknod(p.as_ptr(), libc::S_IFCHR | 0o666, libc::makedev(10, 232)); }
@@ -418,7 +452,7 @@ pub fn run() -> ! {
         }
     }
 
-    // 11. switch_root → exec ourselves from squashfs (Talos-style).
+    // 13. switch_root → exec ourselves from squashfs (Talos-style).
     log("switch_root -> /mnt/root /usr/local/bin/katana-init");
     do_switch_root("/mnt/root", "/usr/local/bin/katana-init");
 }
