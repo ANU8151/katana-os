@@ -5,26 +5,41 @@ use tracing::{info, warn};
 
 use crate::registry::{LinkStatus, Registry};
 
-/// NetworkLinkController — runs forever, updating the Registry on every link event.
+/// NetworkLinkController — runs forever, monitoring and managing physical NIC state.
 ///
-/// Architecture:
-///   1. Fast-path sysfs check (already-UP NICs on second boot).
-///   2. Open `AF_NETLINK / NETLINK_ROUTE` socket, bind to `RTMGRP_LINK` (group 1).
-///   3. Wrap fd in `AsyncFd` — zero CPU while waiting for kernel push events.
-///   4. Parse `RTM_NEWLINK` / `RTM_DELLINK` messages and update `registry.link`.
-///   5. On UP: `registry.notify()` wakes all `wait_for_deps()` callers.
-///   6. Falls back to 500ms sysfs polling if the Netlink socket cannot be opened.
+/// Boot sequence:
+///   1. `scan_and_bring_up()` — sends `RTM_NEWLINK + IFF_UP` for every physical
+///      interface that is not already admin-UP (equivalent to `ip link set eth0 up`).
+///      Runs in a blocking thread (synchronous netlink send/recv).
+///   2. Fast-path sysfs check — link may already be operstate=up by the time the
+///      kernel processes the flag change.
+///   3. `AF_NETLINK / NETLINK_ROUTE` event loop bound to `RTMGRP_LINK` (group 1).
+///      Wrapped in `AsyncFd` — zero CPU while waiting for kernel push events.
+///      Parses `RTM_NEWLINK` / `RTM_DELLINK` for `IFLA_OPERSTATE` changes.
+///      Also detects newly-appearing admin-DOWN physical NICs (hotplug) and brings them UP.
+///   4. Sysfs polling fallback if the netlink socket cannot be opened.
 ///
-/// Called by `main.rs` as a detached tokio task; runs for the lifetime of the process.
+/// Called by `main.rs` as a detached tokio task.
 pub async fn run(registry: Arc<Registry>) {
-    // Fast path: link may already be UP (common on reboot, post-apply-config boot).
+    // ── 0. Bring all physical NICs UP ─────────────────────────────────────────
+    // send+recv are blocking syscalls; run on the blocking thread pool so we
+    // don't stall the tokio executor.
+    tokio::task::spawn_blocking(scan_and_bring_up)
+        .await
+        .ok();
+
+    // Give the kernel a moment to process the IFF_UP flag change and emit
+    // RTM_NEWLINK notifications so the fast-path sysfs check sees operstate=up.
+    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+
+    // ── 1. Fast-path: link already UP (common on second/subsequent boots) ─────
     if let Some(iface) = sysfs_any_link_up() {
-        info!(iface = %iface, "NetworkLinkController: physical NIC link already UP");
+        info!(iface = %iface, "NetworkLinkController: physical NIC already UP");
         let _ = registry.link.send(LinkStatus::Up { iface });
         registry.notify();
     }
 
-    // Open AF_NETLINK socket for ongoing event-driven monitoring.
+    // ── 2. Open RTMGRP_LINK monitoring socket ─────────────────────────────────
     let fd = unsafe {
         libc::socket(
             libc::AF_NETLINK,
@@ -38,8 +53,6 @@ pub async fn run(registry: Arc<Registry>) {
         return;
     }
 
-    // Bind to RTMGRP_LINK (nl_groups bit 0 = group 1).
-    // Zero-initialize the struct; nl_pad is Padding<u16> in libc — cannot use literal.
     let mut nl_addr: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
     nl_addr.nl_family = libc::AF_NETLINK as libc::sa_family_t;
     nl_addr.nl_pid = 0;
@@ -68,9 +81,10 @@ pub async fn run(registry: Arc<Registry>) {
         }
     };
 
-    info!("NetworkLinkController: listening on RTMGRP_LINK (event-driven, zero CPU)");
+    info!("NetworkLinkController: monitoring RTMGRP_LINK (event-driven, zero CPU)");
     let mut buf = vec![0u8; 8192];
 
+    // ── 3. Event loop ──────────────────────────────────────────────────────────
     loop {
         match async_fd.readable().await {
             Err(e) => {
@@ -95,25 +109,178 @@ pub async fn run(registry: Arc<Registry>) {
                     }
                 });
                 match result {
-                    Ok(Ok(n)) => process_netlink_messages(&registry, &buf[..n]),
+                    Ok(Ok(n)) => {
+                        // Returns any newly-discovered admin-DOWN physical NICs.
+                        let to_bring_up = process_netlink_messages(&registry, &buf[..n]);
+                        if !to_bring_up.is_empty() {
+                            tokio::task::spawn_blocking(move || {
+                                for (name, ifindex) in to_bring_up {
+                                    bring_up_via_netlink(&name, ifindex);
+                                }
+                            });
+                        }
+                    }
                     Ok(Err(e)) if e.kind() == std::io::ErrorKind::WouldBlock => {}
                     Ok(Err(e)) => warn!(error = %e, "NetworkLinkController: recv error"),
-                    Err(_) => {} // try_io WouldBlock
+                    Err(_) => {} // try_io returned WouldBlock
                 }
             }
         }
     }
 
-    // If the event loop breaks, degrade to sysfs polling.
     run_sysfs_poll(registry).await;
 }
 
-// ── Netlink message parser ────────────────────────────────────────────────────
+// ── Startup scan and bring-up ─────────────────────────────────────────────────
 
-fn process_netlink_messages(registry: &Registry, buf: &[u8]) {
+/// Scan `/sys/class/net/` and send `RTM_NEWLINK + IFF_UP` for every physical
+/// NIC that is not already admin-UP.
+///
+/// Called via `spawn_blocking`; may use synchronous blocking I/O.
+fn scan_and_bring_up() {
+    let Ok(entries) = std::fs::read_dir("/sys/class/net") else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if is_virtual_iface(&name) {
+            continue;
+        }
+
+        // `/sys/class/net/<iface>/flags` is a hex string of the admin flags.
+        // Bit 0x1 = IFF_UP (admin state, independent of carrier/operstate).
+        let flags_hex =
+            std::fs::read_to_string(format!("/sys/class/net/{name}/flags")).unwrap_or_default();
+        let admin_flags =
+            u32::from_str_radix(flags_hex.trim().trim_start_matches("0x"), 16).unwrap_or(0);
+        if admin_flags & 0x1 != 0 {
+            // Already admin-UP; the event loop will track operstate changes.
+            continue;
+        }
+
+        let ifindex_str =
+            std::fs::read_to_string(format!("/sys/class/net/{name}/ifindex")).unwrap_or_default();
+        let Ok(ifindex) = ifindex_str.trim().parse::<u32>() else {
+            continue;
+        };
+
+        bring_up_via_netlink(&name, ifindex);
+    }
+}
+
+/// Send an `RTM_NEWLINK` request to the kernel that sets `IFF_UP` on the
+/// given interface (equivalent to `ip link set <iface> up`).
+///
+/// Wire layout (little-endian, x86_64):
+/// ```text
+/// [0..16)  nlmsghdr  { len=32, type=RTM_NEWLINK, flags=REQUEST|ACK, seq=1, pid=0 }
+/// [16..32) ifinfomsg { family=0, pad=0, type=0, index=<ifindex>,
+///                      flags=IFF_UP, change=IFF_UP }
+/// ```
+/// `ifi_change = IFF_UP` limits the kernel to only modifying that single bit.
+///
+/// Opens a dedicated blocking `AF_NETLINK` socket, sends the request, and
+/// waits for the `NLMSG_ERROR` ACK. Must be called from a blocking context
+/// (e.g., `tokio::task::spawn_blocking`).
+fn bring_up_via_netlink(name: &str, ifindex: u32) {
+    info!(
+        iface = %name,
+        ifindex,
+        "NetworkLinkController: RTM_NEWLINK IFF_UP — bringing physical NIC UP"
+    );
+
+    const RTM_NEWLINK: u16 = 16;
+    const NLM_F_REQUEST: u16 = 0x0001;
+    const NLM_F_ACK: u16 = 0x0004;
+    const NLMSG_ERROR: u16 = 2;
+    const IFF_UP: u32 = 0x0001;
+
+    // Build the 32-byte request.
+    let mut req = [0u8; 32];
+    req[0..4].copy_from_slice(&32u32.to_ne_bytes());                            // nlmsg_len
+    req[4..6].copy_from_slice(&RTM_NEWLINK.to_ne_bytes());                      // nlmsg_type
+    req[6..8].copy_from_slice(&(NLM_F_REQUEST | NLM_F_ACK).to_ne_bytes());     // nlmsg_flags
+    req[8..12].copy_from_slice(&1u32.to_ne_bytes());                            // nlmsg_seq
+    // nlmsghdr(16) + ifi_family(1) + ifi_pad(1) + ifi_type(2) = offset 20 for ifi_index
+    req[20..24].copy_from_slice(&ifindex.to_ne_bytes());                        // ifi_index
+    // offset 24: ifi_flags, offset 28: ifi_change
+    req[24..28].copy_from_slice(&IFF_UP.to_ne_bytes());                        // ifi_flags
+    req[28..32].copy_from_slice(&IFF_UP.to_ne_bytes());                        // ifi_change
+
+    // Dedicated blocking NETLINK_ROUTE socket for this one request.
+    let fd = unsafe {
+        libc::socket(
+            libc::AF_NETLINK,
+            libc::SOCK_RAW | libc::SOCK_CLOEXEC, // blocking — needed for recv ACK
+            libc::NETLINK_ROUTE,
+        )
+    };
+    if fd < 0 {
+        warn!(
+            iface = %name,
+            error = %std::io::Error::last_os_error(),
+            "NetworkLinkController: netlink socket for bring-up failed"
+        );
+        return;
+    }
+
+    let sent = unsafe { libc::send(fd, req.as_ptr().cast(), req.len(), 0) };
+    if sent < 0 {
+        warn!(
+            iface = %name,
+            error = %std::io::Error::last_os_error(),
+            "NetworkLinkController: RTM_NEWLINK send failed"
+        );
+        unsafe { libc::close(fd) };
+        return;
+    }
+
+    // Wait for NLMSG_ERROR ACK (kernel processes this in < 1 ms).
+    let mut resp = [0u8; 64];
+    let n = unsafe { libc::recv(fd, resp.as_mut_ptr().cast(), resp.len(), 0) };
+    unsafe { libc::close(fd) };
+
+    if n < 0 {
+        warn!(
+            iface = %name,
+            error = %std::io::Error::last_os_error(),
+            "NetworkLinkController: ACK recv failed"
+        );
+        return;
+    }
+
+    // NLMSG_ERROR layout: nlmsghdr(16) + err_code(i32 at offset 16).
+    // err_code = 0 → success; err_code < 0 → negated errno.
+    if (n as usize) >= 20 {
+        let msg_type = u16::from_ne_bytes(resp[4..6].try_into().unwrap_or([0; 2]));
+        if msg_type == NLMSG_ERROR {
+            let err_code = i32::from_ne_bytes(resp[16..20].try_into().unwrap_or([0; 4]));
+            if err_code < 0 {
+                warn!(
+                    iface = %name,
+                    os_error = -err_code,
+                    "NetworkLinkController: bring-up rejected by kernel"
+                );
+                return;
+            }
+        }
+    }
+
+    info!(iface = %name, "NetworkLinkController: IFF_UP set — waiting for carrier");
+}
+
+// ── Netlink event parser ──────────────────────────────────────────────────────
+
+/// Parse one or more netlink messages from `buf`.
+///
+/// Returns a list of `(name, ifindex)` for physical NICs that appeared via
+/// `RTM_NEWLINK` but are still admin-DOWN — the caller schedules a bring-up
+/// for each.
+fn process_netlink_messages(registry: &Registry, buf: &[u8]) -> Vec<(String, u32)> {
     // Wire layout (little-endian on x86):
     //   [0..16)  nlmsghdr  { len:u32, type:u16, flags:u16, seq:u32, pid:u32 }
-    //   [16..32) ifinfomsg { family:u8, pad:u8, type:u16, index:i32, flags:u32, change:u32 }
+    //   [16..32) ifinfomsg { family:u8, pad:u8, type:u16, index:i32,
+    //                        flags:u32, change:u32 }
     //   [32..)   rtattr chain { len:u16, type:u16, data:[u8] } (4-byte aligned)
     const RTM_NEWLINK: u16 = 16;
     const RTM_DELLINK: u16 = 17;
@@ -124,8 +291,11 @@ fn process_netlink_messages(registry: &Registry, buf: &[u8]) {
     const IFINFOMSG_LEN: usize = 16;
 
     let mut msg_start = 0usize;
+    let mut to_bring_up: Vec<(String, u32)> = Vec::new();
+
     while msg_start + NLMSG_HDRLEN <= buf.len() {
         let msg = &buf[msg_start..];
+
         let Some(nlmsg_len) = msg
             .get(0..4)
             .and_then(|b| b.try_into().ok())
@@ -134,6 +304,7 @@ fn process_netlink_messages(registry: &Registry, buf: &[u8]) {
             break;
         };
         let nlmsg_len = nlmsg_len as usize;
+
         let Some(nlmsg_type) = msg
             .get(4..6)
             .and_then(|b| b.try_into().ok())
@@ -147,6 +318,21 @@ fn process_netlink_messages(registry: &Registry, buf: &[u8]) {
         }
 
         if matches!(nlmsg_type, RTM_NEWLINK | RTM_DELLINK) {
+            // ifinfomsg.ifi_index at NLMSG_HDRLEN + 4
+            let ifi_index = msg
+                .get(NLMSG_HDRLEN + 4..NLMSG_HDRLEN + 8)
+                .and_then(|b| b.try_into().ok())
+                .map(u32::from_ne_bytes)
+                .unwrap_or(0);
+
+            // ifinfomsg.ifi_flags at NLMSG_HDRLEN + 8
+            let ifi_flags = msg
+                .get(NLMSG_HDRLEN + 8..NLMSG_HDRLEN + 12)
+                .and_then(|b| b.try_into().ok())
+                .map(u32::from_ne_bytes)
+                .unwrap_or(0);
+            let is_admin_up = (ifi_flags & 0x1) != 0; // IFF_UP
+
             let (mut iface_name, mut operstate) = (String::new(), 0u8);
 
             let attrs_start = NLMSG_HDRLEN + IFINFOMSG_LEN;
@@ -191,13 +377,20 @@ fn process_netlink_messages(registry: &Registry, buf: &[u8]) {
                     if current_up {
                         warn!(iface = %iface_name, "NetworkLinkController: physical NIC link DOWN");
                         let _ = registry.link.send(LinkStatus::Down {
-                            iface: iface_name,
+                            iface: iface_name.clone(),
                         });
                         registry.notify();
                     }
+                    // RTM_NEWLINK for a physical NIC that is still admin-DOWN
+                    // (e.g. USB NIC plugged in while running) — schedule bring-up.
+                    if nlmsg_type == RTM_NEWLINK && !is_admin_up && ifi_index > 0 {
+                        to_bring_up.push((iface_name.clone(), ifi_index));
+                    }
                 } else if operstate == IF_OPER_UP && !current_up {
-                    info!(iface = %iface_name, "NetworkLinkController: physical NIC link UP");
-                    let _ = registry.link.send(LinkStatus::Up { iface: iface_name });
+                    info!(iface = %iface_name, "NetworkLinkController: physical NIC operstate UP");
+                    let _ = registry.link.send(LinkStatus::Up {
+                        iface: iface_name,
+                    });
                     registry.notify();
                 }
             }
@@ -209,6 +402,8 @@ fn process_netlink_messages(registry: &Registry, buf: &[u8]) {
         }
         msg_start = next;
     }
+
+    to_bring_up
 }
 
 // ── Sysfs poll fallback ───────────────────────────────────────────────────────
@@ -239,6 +434,7 @@ async fn run_sysfs_poll(registry: Arc<Registry>) {
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
+/// Return the name of the first physical NIC with `operstate == "up"`, or `None`.
 pub(crate) fn sysfs_any_link_up() -> Option<String> {
     let entries = std::fs::read_dir("/sys/class/net").ok()?;
     for entry in entries.flatten() {
@@ -256,10 +452,17 @@ pub(crate) fn sysfs_any_link_up() -> Option<String> {
     None
 }
 
+/// Return `true` for loopback and well-known virtual interface types that
+/// should never be passed to `DhcpController`.
 pub(crate) fn is_virtual_iface(name: &str) -> bool {
     matches!(name, "lo" | "sit0" | "ip6tnl0")
         || name.starts_with("dummy")
         || name.starts_with("docker")
         || name.starts_with("veth")
         || name.starts_with("virbr")
+        || name.starts_with("tun")
+        || name.starts_with("tap")
+        || name.starts_with("bond")
+        || name.starts_with("br-")
+        || name.starts_with("vlan")
 }

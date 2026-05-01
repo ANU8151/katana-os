@@ -111,7 +111,7 @@ async fn main() -> anyhow::Result<()> {
 
     // Direct kmsg write at KERN_NOTICE (5) — visible even if the printk reset
     // above or the tracing subscriber has not taken full effect yet.
-    kmsg(&format!("PID 1 started (controller architecture) — printk reset to 7"));
+    kmsg("PID 1 started (controller architecture) — printk reset to 7");
     info!(pid = pid.as_raw(), "katana-init: PID 1 running (controller architecture)");
 
     // ── Boot sequencer ─────────────────────────────────────────────────────
