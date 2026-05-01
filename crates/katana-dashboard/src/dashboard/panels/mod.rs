@@ -1,6 +1,9 @@
 pub mod footer;
 pub mod info_panels;
 pub mod log_panel;
+pub mod network_panel;
 pub mod resource_bar;
-pub mod tenant_panel;
+pub mod services_panel;
+pub mod storage_panel;
+pub mod tab_bar;
 pub mod top_bar;

@@ -85,7 +85,25 @@ katana-init (standalone PID 1, no gRPC dependency)
 
 - **katana-init** — PID 1 process. Declarative controller architecture (see § Talos-Style Controller Architecture below). Manages system mounts, LUKS2 STATE disk encryption, PKI bootstrap, and graceful shutdown. Spawns `katana-dashboard` as a child process with stdout redirected to `/dev/tty0`. On `katana.dev=1` cmdline: skips PKI bootstrap, services run without mTLS. PKI bootstrap (`pki.rs`): on first boot checks `/etc/katana/config.yaml` for `machine.security.ca` — if present (operator-supplied via `katactl gen-config`), uses that CA; leaf certs always regenerated from the CA on every boot to reflect the current DHCP IP in the SAN.
 
-- **katana-dashboard** — Standalone Ratatui TUI binary. Spawned by `katana-init` with inherited `/dev/tty0` stdout. Polls `/run/katana/service-status.json` every 2 s for service state. Writes `/run/katana/shutdown-requested` when the user presses `q`; `katana-init` polls this file to trigger graceful shutdown. Exits cleanly if stdout is not a TTY (headless mode).
+- **katana-dashboard** — Standalone Ratatui TUI binary. Spawned by `katana-init` with inherited `/dev/tty0` stdout. Exits cleanly if stdout is not a TTY (headless mode). Writes `/run/katana/shutdown-requested` when `q` is pressed; `katana-init` polls this file to trigger graceful shutdown.
+
+  **UI Architecture — Fixed-Top / Tabbed-Bottom:**
+  ```
+  ┌─ top_bar (1 row) ─ hostname · uptime · cpu · ram ──────────────────────┐
+  ├─ NODE ─────────────┬─ SERVICES ──────────┬─ NETWORK ───── (9 rows) ────┤
+  ├─ CPU gauge ────────┴─ RAM gauge ──────────────────────── (3 rows) ──────┤
+  ├─ [1] NODE LOGS  [2] NETWORK  [3] STORAGE  [4] SERVICES  (tab bar 1row) ┤
+  ├─ tab_content (Fill — ≥70% of terminal height on 40+ row consoles) ──────┤
+  └─ footer keybinds (1 row) ───────────────────────────────────────────────┘
+  ```
+  - **Tab 1 NODE LOGS (default):** Live `/dev/kmsg` stream. `kmsg_reader.rs` spawns a dedicated OS thread: phase 1 drains history (last 50 entries, non-blocking) → phase 2 blocks on new messages. Each tick drains `mpsc::Receiver<LogEntry>` into the `LogPanel` ring buffer (max 1000). Auto-scrolls to newest when `scroll_offset == 0`; `↑↓` to scroll manually.
+  - **Tab 2 NETWORK:** Interface table (sysfs `/sys/class/net/`), routing table (`/proc/net/route`), DNS servers (`/etc/resolv.conf`).
+  - **Tab 3 STORAGE:** Block devices (`/sys/block/`, detects dm-crypt LUKS / dm-verity by DM UUID prefix), filtered mount table (`/proc/mounts`, kernel pseudo-fs hidden).
+  - **Tab 4 SERVICES:** Managed service processes from `/run/katana/service-status.json` + static list of katana-init internal controllers (tokio tasks in PID 1).
+
+  **Key files:** `src/dashboard/app.rs` (`App` struct + `ActiveTab` enum), `src/dashboard/layout.rs` (single-pass layout computation), `src/dashboard/panels/{tab_bar,network_panel,storage_panel,services_panel,log_panel}.rs`, `src/kmsg_reader.rs`.
+
+  **Data flow:** `katana-init` writes `/run/katana/service-status.json` on state changes → dashboard polls every 2 s → state-change events emitted as `LogEntry` into the log panel.
 
 - **katana-trustd** — PKI daemon. CA private key lives only in memory (never written to disk after load). Issues leaf certs over a Unix socket (`/run/katana/trustd.sock`). Started by `katana-init` before `katana-api`. In maintenance mode both trustd and api start (gateway/containerd skipped). Exposes `GetCaCert` RPC via `MaintenanceService` plain gRPC on port 50000.
 

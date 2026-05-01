@@ -1,4 +1,5 @@
 mod dashboard;
+mod kmsg_reader;
 mod service_status;
 mod system_info;
 
@@ -50,8 +51,14 @@ async fn main() -> anyhow::Result<()> {
     // ── Start /proc background reader ────────────────────────────────────────
     let sys_info = system_info::SystemInfo::new();
 
+    // ── Start /dev/kmsg reader ───────────────────────────────────────────────
+    // Channel depth of 512 absorbs a burst of boot-time messages without
+    // blocking the OS thread; the TUI drains it on every frame (every 2 s).
+    let (kmsg_tx, kmsg_rx) = tokio::sync::mpsc::channel(512);
+    kmsg_reader::spawn(kmsg_tx);
+
     // ── Run TUI loop ─────────────────────────────────────────────────────────
-    match dashboard::run(sys_info).await {
+    match dashboard::run(sys_info, kmsg_rx).await {
         Ok(true) => {
             info!("user requested shutdown via dashboard");
             let _ = std::fs::write("/run/katana/shutdown-requested", "dashboard");

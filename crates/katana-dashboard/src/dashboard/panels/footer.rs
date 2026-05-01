@@ -1,41 +1,30 @@
-use chrono::Utc;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 
-use crate::dashboard::ActivePanel;
-
-pub fn render(frame: &mut Frame, area: Rect, active_panel: &ActivePanel) {
-    let clock = Utc::now().format("%H:%M:%S").to_string();
-    let panel_name = match active_panel {
-        ActivePanel::Tenants => "TENANTS",
-        ActivePanel::Logs => "LOGS",
-    };
-
-    let key_style = Style::default()
+pub fn render(frame: &mut Frame, area: Rect) {
+    let key = Style::default()
         .fg(Color::Black)
         .bg(Color::DarkGray)
         .add_modifier(Modifier::BOLD);
-    let desc_style = Style::default().fg(Color::DarkGray);
-    let clock_style = Style::default().fg(Color::Cyan);
+    let desc = Style::default().fg(Color::DarkGray);
 
     let line = Line::from(vec![
-        Span::styled(" q ", key_style),
-        Span::styled(" quit  ", desc_style),
-        Span::styled(" Tab ", key_style),
-        Span::styled(" switch panel  ", desc_style),
-        Span::styled(" ↑↓ ", key_style),
-        Span::styled(" scroll  ", desc_style),
-        Span::styled(
-            format!(" {panel_name} "),
-            Style::default().fg(Color::Yellow),
-        ),
-        Span::raw("  "),
-        Span::styled(clock, clock_style),
+        Span::styled(" 1 ", key),
+        Span::styled(" Logs  ", desc),
+        Span::styled(" 2 ", key),
+        Span::styled(" Network  ", desc),
+        Span::styled(" 3 ", key),
+        Span::styled(" Storage  ", desc),
+        Span::styled(" 4 ", key),
+        Span::styled(" Services  ", desc),
+        Span::styled(" ↑↓ ", key),
+        Span::styled(" Scroll  ", desc),
+        Span::styled(" q ", key),
+        Span::styled(" Quit", desc),
     ]);
 
-    let widget = Paragraph::new(line);
-    frame.render_widget(widget, area);
+    frame.render_widget(Paragraph::new(line), area);
 }
