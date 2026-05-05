@@ -50,13 +50,16 @@ pub fn render_left(
     info: &SystemInfoData,
     services: &[ServiceStatus],
 ) {
-    let uuid_display = if info.uuid.len() > 8 {
-        &info.uuid[..8]
-    } else if info.uuid.is_empty() {
-        "n/a"
+    let uuid_short: String = if info.uuid.is_empty() {
+        "n/a".into()
+    } else if info.uuid.len() > 20 {
+        // DMI UUID is 36 chars (xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx).
+        // Show first 13 chars (8+dash+4) to fit the panel column.
+        format!("{}…", &info.uuid[..13])
     } else {
-        &info.uuid
+        info.uuid.clone()
     };
+    let uuid_display = uuid_short.as_str();
 
     let all_running = services.iter().all(|s| s.kind() == StateKind::Running);
 
@@ -129,8 +132,22 @@ pub fn render_right(frame: &mut Frame, area: Rect, info: &SystemInfoData) {
         Line::from(vec![key_span("IP"), val_cyan(&info.ip_address)]),
         Line::from(vec![key_span("GW"), val_cyan(&info.gateway)]),
         Line::from(vec![key_span("CONNECTIVITY"), connectivity_span]),
-        Line::from(vec![key_span("DNS"), val_dim("n/a")]),
-        Line::from(vec![key_span("NTP"), val_dim("n/a")]),
+        Line::from(vec![
+            key_span("DNS"),
+            if info.dns_servers.is_empty() || info.dns_servers == "n/a" {
+                val_dim("n/a")
+            } else {
+                val_cyan(&info.dns_servers)
+            },
+        ]),
+        Line::from(vec![
+            key_span("NTP"),
+            if info.ntp_server.is_empty() || info.ntp_server == "n/a" {
+                val_dim("n/a")
+            } else {
+                val_cyan(&info.ntp_server)
+            },
+        ]),
         Line::from(vec![
             key_span("VERSION"),
             val_yellow(env!("CARGO_PKG_VERSION")),

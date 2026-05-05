@@ -219,6 +219,48 @@ nameserver 8.8.8.8
 nameserver 8.8.4.4
 DNSEOF
 
+# ── Step C3: Bundle network firmware ─────────────────────────────────────────
+# Copy firmware blobs listed in firmware.list into /lib/firmware/ so NIC
+# drivers (r8169, bnx2x, igc, …) can load them at boot without udev.
+#
+# Source priority:
+#   1. _build/external/linux-firmware-extract/lib/firmware  (iso.sh cache — instant)
+#   2. /lib/firmware on the build host  (linux-firmware package — instant if installed)
+#
+# Silently skips if neither source is available; a warning is printed so CI
+# builders can diagnose the gap (apt-get install linux-firmware on the host fixes it).
+
+_SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+_FIRMWARE_LIST="${_SCRIPT_DIR}/firmware.list"
+_FW_SRC=""
+
+if [ -d "${BUILD_DIR}/external/linux-firmware-extract/lib/firmware" ]; then
+    _FW_SRC="${BUILD_DIR}/external/linux-firmware-extract/lib/firmware"
+elif [ -d "/lib/firmware" ]; then
+    _FW_SRC="/lib/firmware"
+fi
+
+if [ -f "${_FIRMWARE_LIST}" ] && [ -n "${_FW_SRC}" ]; then
+    echo "==> Bundling network firmware (source: ${_FW_SRC})..."
+    mkdir -p "${ROOTFS}/lib/firmware"
+    while IFS= read -r _fw_entry || [ -n "${_fw_entry}" ]; do
+        _fw_entry="$(echo "${_fw_entry%%#*}" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+        [ -z "${_fw_entry}" ] && continue
+        if [ -d "${_FW_SRC}/${_fw_entry}" ]; then
+            mkdir -p "${ROOTFS}/lib/firmware/$(dirname "${_fw_entry}")"
+            cp -r "${_FW_SRC}/${_fw_entry}" "${ROOTFS}/lib/firmware/$(dirname "${_fw_entry}")/"
+            _fw_n="$(ls "${_FW_SRC}/${_fw_entry}" | wc -l)"
+            echo "  bundled: ${_fw_entry}/ (${_fw_n} files)"
+        else
+            echo "  WARN: firmware ${_fw_entry} not found in source — skipping" >&2
+        fi
+    done < "${_FIRMWARE_LIST}"
+elif [ ! -f "${_FIRMWARE_LIST}" ]; then
+    echo "  INFO: no firmware.list found — skipping firmware bundle"
+else
+    echo "  WARN: no firmware source found (install linux-firmware on host) — skipping" >&2
+fi
+
 # ── Step D: Strip all binaries ───────────────────────────────────────────────
 
 echo "==> Stripping binaries..."

@@ -23,3 +23,5 @@
 # Physical hardware NIC firmware (bare-metal support):
 rtl_nic         # Realtek RTL8168g-2 / RTL8168h-2 and variants (consumer + workstation NICs)
 intel           # Intel e1000e, i40e, ice, igc — firmware required on newer Intel silicon
+bnx2            # Broadcom NetXtreme II (BCM5706/BCM5708/BCM5709) — bnx2 driver
+bnx2x           # Broadcom NetXtreme II 10G (BCM57710/BCM57711) — bnx2x driver

@@ -304,6 +304,10 @@ async fn main() -> anyhow::Result<()> {
     // ConnectivityController: registry.address → TCP probe → registry.connectivity.
     tokio::spawn(controllers::connectivity::run(Arc::clone(&registry)));
 
+    // PowerController: /dev/input/event* → KEY_POWER → /run/katana/poweroff-requested.
+    // Runs on a dedicated OS thread; evdev reads are blocking.
+    controllers::power::spawn();
+
     // ── 5d+. Spawn dashboard NOW — before any blocking wait ────────────────
     //
     // The PKI bootstrap below blocks until DHCP assigns an address.  The dashboard
@@ -526,6 +530,7 @@ async fn main() -> anyhow::Result<()> {
     kmsg("step 9: reached — dashboard running, entering service reconciler");
 
     // ── 10. Run reconciler + OS signals ────────────────────────────────────
+    let mut poweroff_requested = false;
     let reboot_triggered = tokio::select! {
         result = reconciler.run() => {
             if let Err(e) = result {
@@ -553,6 +558,11 @@ async fn main() -> anyhow::Result<()> {
             tokio::time::sleep(std::time::Duration::from_millis(500)).await;
             reconciler.poll_children();
             true
+        }
+        _ = watch_poweroff_requested() => {
+            info!("power button pressed — initiating graceful power-off");
+            poweroff_requested = true;
+            false
         }
         disk = watch_install_pending() => {
             info!(disk = %disk, "disk install triggered by config");
@@ -653,6 +663,11 @@ async fn main() -> anyhow::Result<()> {
     info!("syncing disks");
     nix::unistd::sync();
     info!("Katana init shutdown complete");
+
+    if poweroff_requested {
+        info!("executing ACPI power-off (LINUX_REBOOT_CMD_POWER_OFF)");
+        unsafe { libc::reboot(libc::LINUX_REBOOT_CMD_POWER_OFF) };
+    }
     Ok(())
 }
 
@@ -660,6 +675,18 @@ async fn main() -> anyhow::Result<()> {
 
 async fn watch_dashboard_shutdown() {
     let path = std::path::Path::new("/run/katana/shutdown-requested");
+    let mut interval = tokio::time::interval(std::time::Duration::from_millis(500));
+    loop {
+        interval.tick().await;
+        if path.exists() {
+            let _ = std::fs::remove_file(path);
+            return;
+        }
+    }
+}
+
+async fn watch_poweroff_requested() {
+    let path = std::path::Path::new("/run/katana/poweroff-requested");
     let mut interval = tokio::time::interval(std::time::Duration::from_millis(500));
     loop {
         interval.tick().await;

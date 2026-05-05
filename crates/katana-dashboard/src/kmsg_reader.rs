@@ -83,7 +83,7 @@ fn read_loop(tx: mpsc::Sender<LogEntry>) {
 fn parse(line: &str) -> Option<LogEntry> {
     // Split header from message on the first ';'.
     let (header, msg) = line.split_once(';')?;
-    let prio: u8 = header.splitn(2, ',').next()?.trim().parse().ok()?;
+    let prio: u8 = header.split(',').next()?.trim().parse().ok()?;
 
     let level = match prio & 0x07 {
         0..=3 => LogLevel::Error,

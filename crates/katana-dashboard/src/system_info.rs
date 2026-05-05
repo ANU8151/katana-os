@@ -36,6 +36,8 @@ pub struct SystemInfoData {
     pub used_ram_gib: f64,
     pub ip_address: String,
     pub gateway: String,
+    pub dns_servers: String,
+    pub ntp_server: String,
     pub connectivity: bool,
     pub secure_boot: bool,
     pub stage: MachineStage,
@@ -55,6 +57,8 @@ impl Default for SystemInfoData {
             used_ram_gib: 0.0,
             ip_address: String::new(),
             gateway: String::new(),
+            dns_servers: String::new(),
+            ntp_server: String::new(),
             connectivity: false,
             secure_boot: false,
             stage: MachineStage::Booting,
@@ -106,6 +110,8 @@ impl SystemInfo {
             let (total_ram_gib, used_ram_gib) = read_memory().await;
             let ip_address = read_ip_address().await;
             let gateway = read_gateway().await;
+            let dns_servers = read_dns_servers().await;
+            let ntp_server = read_ntp_server().await;
             let connectivity = check_connectivity().await;
             let secure_boot = check_secure_boot().await;
             let process_count = count_processes().await;
@@ -122,6 +128,8 @@ impl SystemInfo {
                 used_ram_gib,
                 ip_address,
                 gateway,
+                dns_servers,
+                ntp_server,
                 connectivity,
                 secure_boot,
                 process_count,
@@ -141,7 +149,50 @@ async fn read_file(path: &str) -> String {
 }
 
 async fn read_machine_id() -> String {
+    // Prefer the hardware UUID from SMBIOS/DMI — globally unique and survives OS reinstall.
+    let dmi = read_file("/sys/class/dmi/id/product_uuid").await;
+    let dmi = dmi.trim();
+    if !dmi.is_empty()
+        && dmi != "Not Settable"
+        && !dmi.starts_with("To Be Filled")
+        && dmi != "00000000-0000-0000-0000-000000000000"
+    {
+        return dmi.to_string();
+    }
+    // Fallback: /etc/machine-id (set on first boot).
     read_file("/etc/machine-id").await.trim().to_string()
+}
+
+async fn read_dns_servers() -> String {
+    let content = read_file("/etc/resolv.conf").await;
+    let servers: Vec<&str> = content
+        .lines()
+        .filter_map(|l| l.strip_prefix("nameserver "))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if servers.is_empty() {
+        "n/a".into()
+    } else {
+        servers.join(", ")
+    }
+}
+
+async fn read_ntp_server() -> String {
+    // Check for DHCP-provided NTP server written by DhcpController to /run/katana/ntp.conf.
+    // Format: "server <hostname>" (ntpd-compatible).
+    if let Ok(content) = tokio::fs::read_to_string("/run/katana/ntp.conf").await {
+        if let Some(server) = content
+            .lines()
+            .filter_map(|l| l.strip_prefix("server "))
+            .map(str::trim)
+            .find(|s| !s.is_empty())
+        {
+            return server.to_string();
+        }
+    }
+    // Default public pool; katana-init may override via machine config.
+    "pool.ntp.org".into()
 }
 
 fn read_hostname() -> String {
