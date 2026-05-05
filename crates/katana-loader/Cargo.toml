@@ -1,10 +1,10 @@
 [package]
-name = "katana-mini-init"
+name = "katana-loader"
 version = "0.1.0"
 edition = "2021"
 
 [[bin]]
-name = "katana-mini-init"
+name = "katana-loader"
 path = "src/main.rs"
 
 [dependencies]

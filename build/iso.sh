@@ -19,7 +19,7 @@
 #   - grub-efi-amd64-bin   (grub-mkrescue fallback)
 #   - mtools               (mmd/mcopy for FAT ESP image — apt install mtools)
 #   - squashfs-tools       (mksquashfs)
-#   - busybox-static       (rootfs only — mini-initrd uses katana-mini-init Rust binary)
+#   - busybox-static       (rootfs only — mini-initrd uses katana-loader Rust binary)
 #   - zstd                 (initrd compression — apt install zstd)
 #   - systemd-boot         (systemd-bootx64.efi — apt install systemd-boot)
 #   - veritysetup          (optional, from cryptsetup-bin)
@@ -1246,7 +1246,7 @@ fi
 # ── Step D: Generate dm-verity hash (mandatory) ───────────────────────────────
 #
 # Talos-style: dm-verity is always on. The hash tree + params are embedded in
-# the initrd alongside rootfs.squashfs so katana-mini-init can set up the
+# the initrd alongside rootfs.squashfs so katana-loader can set up the
 # dm-verity device before mounting. Root hash is also baked into the kernel
 # cmdline and UKI cmdline as katana.verity_root=<hash> for verification.
 #
@@ -1316,16 +1316,16 @@ mkdir -p \
     "${MINI_INITRD_DIR}/sys" \
     "${MINI_INITRD_DIR}/dev"
 
-# /init → usr/local/bin/katana-mini-init
+# /init → usr/local/bin/katana-loader
 #
 # MUST use the static musl binary — the GRUB path execs this binary before
 # glibc exists.  A dynamically linked build gives error -8 (ENOEXEC).
 # Hardcode the musl target path regardless of RUST_TARGET so we never
 # accidentally embed a glibc debug binary.
-_MUSL_BIN="${WORKSPACE_ROOT}/target/x86_64-unknown-linux-musl/release/katana-mini-init"
+_MUSL_BIN="${WORKSPACE_ROOT}/target/x86_64-unknown-linux-musl/release/katana-loader"
 if [ ! -f "${_MUSL_BIN}" ]; then
     echo "FATAL: static musl binary not found: ${_MUSL_BIN}" >&2
-    echo "       Run: cargo build --release --target x86_64-unknown-linux-musl -p katana-mini-init" >&2
+    echo "       Run: cargo build --release --target x86_64-unknown-linux-musl -p katana-loader" >&2
     exit 1
 fi
 # Verify it really is a static binary before embedding.
@@ -1339,17 +1339,17 @@ if command -v file >/dev/null 2>&1; then
     echo "  binary: ${_FILE_OUT##*: }"
 fi
 mkdir -p "${MINI_INITRD_DIR}/usr/local/bin"
-cp "${_MUSL_BIN}" "${MINI_INITRD_DIR}/usr/local/bin/katana-mini-init"
-chmod +x "${MINI_INITRD_DIR}/usr/local/bin/katana-mini-init"
+cp "${_MUSL_BIN}" "${MINI_INITRD_DIR}/usr/local/bin/katana-loader"
+chmod +x "${MINI_INITRD_DIR}/usr/local/bin/katana-loader"
 # Symlink created from inside the staging dir so the path is truly relative.
-( cd "${MINI_INITRD_DIR}" && ln -sf usr/local/bin/katana-mini-init init )
-echo "  /init -> usr/local/bin/katana-mini-init ($(du -sh "${MINI_INITRD_DIR}/usr/local/bin/katana-mini-init" | awk '{print $1}'))"
+( cd "${MINI_INITRD_DIR}" && ln -sf usr/local/bin/katana-loader init )
+echo "  /init -> usr/local/bin/katana-loader ($(du -sh "${MINI_INITRD_DIR}/usr/local/bin/katana-loader" | awk '{print $1}'))"
 
 # Embed rootfs.squashfs + verity hash tree + params (Talos-style: all in initrd).
 echo "==> Embedding rootfs.squashfs + dm-verity into mini-initrd..."
 cp "${SQUASHFS}" "${MINI_INITRD_DIR}/rootfs.squashfs"
 cp "${VERITY_IMG}" "${MINI_INITRD_DIR}/rootfs.squashfs.verity"
-# verity.params: "data_blocks hash_start root_hash salt" — read by katana-mini-init.
+# verity.params: "data_blocks hash_start root_hash salt" — read by katana-loader.
 printf '%s %s %s %s\n' \
     "${VERITY_DATA_BLOCKS}" "${VERITY_HASH_START}" \
     "${VERITY_ROOT_HASH}" "${VERITY_SALT}" \
@@ -1452,8 +1452,8 @@ echo "==> Installing NIC firmware into mini-initrd..."
 install_firmware_to "${MINI_INITRD_DIR}/lib/firmware"
 
 # Pre-pack sanity check.
-if [ ! -f "${MINI_INITRD_DIR}/usr/local/bin/katana-mini-init" ]; then
-    echo "FATAL: katana-mini-init missing from staging dir" >&2; exit 1
+if [ ! -f "${MINI_INITRD_DIR}/usr/local/bin/katana-loader" ]; then
+    echo "FATAL: katana-loader missing from staging dir" >&2; exit 1
 fi
 if [ ! -L "${MINI_INITRD_DIR}/init" ]; then
     echo "FATAL: /init symlink missing from staging dir" >&2; exit 1
@@ -1467,11 +1467,11 @@ echo "==> Packing mini-initrd (cpio | gzip)..."
 ( cd "${MINI_INITRD_DIR}" && find . -print0 | cpio --null -H newc -o | gzip -9 > "${INITRD}" )
 
 # Verify the binary is present in the resulting archive.
-if ! zcat "${INITRD}" 2>/dev/null | cpio -t --quiet 2>/dev/null | grep -q "usr/local/bin/katana-mini-init"; then
-    echo "FATAL: katana-mini-init absent from final initrd archive — aborting" >&2
+if ! zcat "${INITRD}" 2>/dev/null | cpio -t --quiet 2>/dev/null | grep -q "usr/local/bin/katana-loader"; then
+    echo "FATAL: katana-loader absent from final initrd archive — aborting" >&2
     exit 1
 fi
-echo "  verified: usr/local/bin/katana-mini-init present in initrd ✓"
+echo "  verified: usr/local/bin/katana-loader present in initrd ✓"
 echo "==> Mini-initrd size: $(du -sh "${INITRD}" | awk '{print $1}')"
 
 # BASE_OPTS — shared by UKI cmdlines, ESP loader entries, and GRUB config.
@@ -1479,7 +1479,7 @@ VERITY_PARAM=""
 if [ -n "${VERITY_ROOT_HASH}" ]; then
     VERITY_PARAM=" katana.verity_root=${VERITY_ROOT_HASH}"
 fi
-BASE_OPTS="console=tty1 console=ttyS0,115200${VERITY_PARAM} KATANA_CGROUP_DIR=/sys/fs/cgroup/katana panic=10 loglevel=7 nokaslr init=/usr/local/bin/katana-mini-init"
+BASE_OPTS="console=tty1 console=ttyS0,115200${VERITY_PARAM} KATANA_CGROUP_DIR=/sys/fs/cgroup/katana panic=10 loglevel=7 nokaslr init=/usr/local/bin/katana-loader"
 
 # ── Step E2: Build UKI (Unified Kernel Images) ────────────────────────────────
 #
@@ -1654,7 +1654,7 @@ cp "${INITRD}"   "${ISO_ROOT}/boot/katana.initrd"
 
 # GRUB config — used for the BIOS El Torito path and grub-mkrescue fallback.
 # GRUB cmdline mirrors BASE_OPTS (earlycon + loglevel=7) — verity hash appended below.
-BASE_CMDLINE="earlycon=uart8250,io,0x3f8,115200 console=tty1 console=ttyS0,115200 loglevel=7 nokaslr init=/usr/local/bin/katana-mini-init"
+BASE_CMDLINE="earlycon=uart8250,io,0x3f8,115200 console=tty1 console=ttyS0,115200 loglevel=7 nokaslr init=/usr/local/bin/katana-loader"
 if [ -n "${VERITY_ROOT_HASH}" ]; then
     BASE_CMDLINE="${BASE_CMDLINE} katana.verity_root=${VERITY_ROOT_HASH}"
 fi

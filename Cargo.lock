@@ -1847,7 +1847,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "katana-mini-init"
+name = "katana-loader"
 version = "0.1.0"
 dependencies = [
  "libc",

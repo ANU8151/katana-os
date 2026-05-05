@@ -36,7 +36,7 @@ cargo fmt --check && cargo clippy --workspace -- -D warnings && cargo test --wor
 make -C build all
 ```
 
-**Binaries produced:** `katana-init` (PID 1), `katana-api` (gRPC server), `katana-gateway` (eBPF), `katana-dashboard` (TUI), `katana-trustd` (PKI daemon), `katactl` (CLI)
+**Binaries produced:** `katana-loader` (stage-1 initrd: verity verify + rootfs mount + switch_root), `katana-init` (PID 1), `katana-api` (gRPC server), `katana-gateway` (eBPF), `katana-dashboard` (TUI), `katana-trustd` (PKI daemon), `katactl` (CLI)
 
 **Proto compilation:** `crates/katana-proto/build.rs` compiles all 9 `.proto` files from `proto/` via `tonic_build`. Adding a new proto requires updating both `build.rs` (add to `protos` array) and `crates/katana-proto/src/lib.rs` (add `tonic::include_proto!` module).
 
@@ -66,6 +66,7 @@ katana-proto  ◄── katana-api ──► katana-tenant
                          │
 katana-proto  ◄── katactl (CLI client)
 
+katana-loader (stage-1 initrd binary, standalone — no workspace dependencies)
 katana-init (standalone PID 1, no gRPC dependency)
 ```
 
@@ -82,6 +83,8 @@ katana-init (standalone PID 1, no gRPC dependency)
 - **katana-storage** — Volume lifecycle (dm-crypt LUKS2), snapshots (dm-snapshot), NAS (NFS/SMB/iSCSI). `NasManager` orchestrates attach/detach with virtiofsd for VM sharing. `SecretStore` handles NAS credentials separately from the attestation-gated secrets.
 
 - **katana-gateway** — eBPF programs (XDP ingress, TC egress) loaded via aya. Contains an embedded `ebpf/` subcrate compiled to BPF bytecode. The L7 proxy uses hyper+rustls.
+
+- **katana-loader** — Stage-1 initrd binary (`/init` inside the cpio.gz). Runs before `switch_root`; its responsibilities are: (1) verify the rootfs squashfs against the dm-verity root hash passed on the kernel cmdline, (2) mount the verified squashfs read-only, (3) present the disk-selection installer UI if no STATE partition is found (sets `KATANA_INSTALL_DISK` env var), (4) `execv` into `katana-init` as PID 1 via `switch_root`. Compiled as a static musl binary; no workspace crate dependencies. Source: `crates/katana-loader/`.
 
 - **katana-init** — PID 1 process. Declarative controller architecture (see § Talos-Style Controller Architecture below). Manages system mounts, LUKS2 STATE disk encryption, PKI bootstrap, and graceful shutdown. Spawns `katana-dashboard` as a child process with stdout redirected to `/dev/tty0`. On `katana.dev=1` cmdline: skips PKI bootstrap, services run without mTLS. PKI bootstrap (`pki.rs`): on first boot checks `/etc/katana/config.yaml` for `machine.security.ca` — if present (operator-supplied via `katactl gen-config`), uses that CA; leaf certs always regenerated from the CA on every boot to reflect the current DHCP IP in the SAN.
 

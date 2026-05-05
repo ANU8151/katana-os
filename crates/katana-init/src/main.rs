@@ -66,7 +66,7 @@ fn execute_staged_upgrade(record: &StagedUpgradeRecord) -> anyhow::Result<()> {
 ///
 /// Used for the very earliest boot stages where the tracing subscriber may
 /// not have flushed its buffer yet, or where the printk level has been
-/// suppressed by katana-mini-init's installer prompt.  Writes unconditionally
+/// suppressed by katana-loader's installer prompt.  Writes unconditionally
 /// at KERN_NOTICE priority (<5>) which is always visible in production.
 fn kmsg(msg: &str) {
     use std::io::Write as _;
@@ -102,7 +102,7 @@ async fn main() -> anyhow::Result<()> {
         .with(kmsg::KmsgLayer::new())
         .init();
 
-    // Reset printk console level immediately.  katana-mini-init suppresses it
+    // Reset printk console level immediately.  katana-loader suppresses it
     // to "1 4 1 7" (emergency-only) during the installer prompt so kernel log
     // spam doesn't corrupt the UI — that level persists across execv() into us.
     // All info! logs use KERN_INFO (level 6), which is below the threshold of 1
@@ -151,16 +151,16 @@ async fn main() -> anyhow::Result<()> {
             .split_whitespace()
             .any(|t| t == "katana.install.unattended=1");
 
-        // KATANA_INSTALL_DISK is set by katana-mini-init before switch_root so
+        // KATANA_INSTALL_DISK is set by katana-loader before switch_root so
         // the interactive prompt never runs inside the tokio async runtime.
-        let mini_init_choice = std::env::var("KATANA_INSTALL_DISK").ok();
-        let chosen_dev = match mini_init_choice.as_deref() {
+        let loader_choice = std::env::var("KATANA_INSTALL_DISK").ok();
+        let chosen_dev = match loader_choice.as_deref() {
             Some("skip") | Some("") => {
-                info!("installer: skipped by mini-init prompt");
+                info!("installer: skipped by loader prompt");
                 None
             }
             Some(disk) => {
-                info!(device = disk, "installer: disk pre-selected by mini-init");
+                info!(device = disk, "installer: disk pre-selected by loader");
                 installer::run_unattended(disk)
             }
             None => {

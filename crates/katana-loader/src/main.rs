@@ -1,4 +1,4 @@
-//! Katana mini-init — Talos-style initrd entry point.
+//! Katana loader — Talos-style initrd entry point.
 //!
 //! Compiled as a static musl binary; replaces the busybox shell script.
 //! Responsibilities (in order):
@@ -23,11 +23,11 @@ use std::path::Path;
 fn log(msg: &str) {
     // /dev/kmsg broadcasts to ALL consoles (tty1 AND ttyS0 simultaneously).
     // Falls back to /dev/console before devtmpfs is mounted (first log call).
-    let kmsg_line = format!("<6>katana-mini-init: {msg}\n");
+    let kmsg_line = format!("<6>katana-loader: {msg}\n");
     if let Ok(mut f) = fs::OpenOptions::new().write(true).open("/dev/kmsg") {
         let _ = f.write_all(kmsg_line.as_bytes());
     } else if let Ok(mut f) = fs::OpenOptions::new().write(true).open("/dev/console") {
-        let _ = writeln!(f, "katana-mini-init: {msg}");
+        let _ = writeln!(f, "katana-loader: {msg}");
     }
 }
 
