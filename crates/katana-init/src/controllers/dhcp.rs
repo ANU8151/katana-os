@@ -149,8 +149,13 @@ fn write_resolv_conf(dns_servers: &[std::net::Ipv4Addr]) {
         .iter()
         .map(|ip| format!("nameserver {ip}\n"))
         .collect();
-    if let Err(e) = std::fs::write("/etc/resolv.conf", &content) {
-        warn!(error = %e, "DhcpController: failed to write /etc/resolv.conf");
+    // Write to /run/resolv.conf — the rootfs symlink /etc/resolv.conf → /run/resolv.conf
+    // allows this write to succeed on the immutable (read-only) squashfs rootfs.
+    // /run is a tmpfs mounted by katana-init in the very first boot step.
+    if let Err(e) = std::fs::write("/run/resolv.conf", &content) {
+        warn!(error = %e, "DhcpController: failed to write /run/resolv.conf");
+    } else {
+        info!("DhcpController: wrote {} nameserver(s) to /run/resolv.conf", dns_servers.len());
     }
 }
 

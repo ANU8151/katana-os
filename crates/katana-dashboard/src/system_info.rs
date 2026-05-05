@@ -150,16 +150,17 @@ async fn read_file(path: &str) -> String {
 
 async fn read_machine_id() -> String {
     // Prefer the hardware UUID from SMBIOS/DMI — globally unique and survives OS reinstall.
-    let dmi = read_file("/sys/class/dmi/id/product_uuid").await;
-    let dmi = dmi.trim();
+    let dmi_raw = read_file("/sys/class/dmi/id/product_uuid").await;
+    let dmi = dmi_raw.trim();
+    let dmi_lc = dmi.to_lowercase();
     if !dmi.is_empty()
-        && dmi != "Not Settable"
-        && !dmi.starts_with("To Be Filled")
+        && dmi_lc != "not settable"
+        && !dmi_lc.starts_with("to be filled")
         && dmi != "00000000-0000-0000-0000-000000000000"
     {
         return dmi.to_string();
     }
-    // Fallback: /etc/machine-id (set on first boot).
+    // Fallback: /etc/machine-id → /run/katana/machine-id (tmpfs symlink written by katana-init).
     read_file("/etc/machine-id").await.trim().to_string()
 }
 

@@ -563,12 +563,13 @@ exit 0
 UDHCPCEOF
 chmod 0755 "${ROOTFS_DIR}/etc/udhcpc/default.script"
 
-# DNS / hosts.
-cat > "${ROOTFS_DIR}/etc/resolv.conf" << 'DNSEOF'
-nameserver 10.0.2.3
-nameserver 8.8.8.8
-nameserver 8.8.4.4
-DNSEOF
+# /etc/resolv.conf is a symlink into tmpfs so DhcpController can write it
+# from the read-only squashfs rootfs.  /run is a tmpfs mounted by katana-init
+# during early boot; DhcpController writes /run/resolv.conf on lease acquisition.
+ln -sf /run/resolv.conf "${ROOTFS_DIR}/etc/resolv.conf"
+# /etc/machine-id likewise lives on tmpfs; katana-init generates it from the
+# DMI hardware UUID (or a random UUID) on first boot.
+ln -sf /run/katana/machine-id "${ROOTFS_DIR}/etc/machine-id"
 
 cat > "${ROOTFS_DIR}/etc/hosts" << 'HOSTSEOF'
 127.0.0.1 localhost

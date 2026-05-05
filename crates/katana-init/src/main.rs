@@ -190,6 +190,11 @@ async fn main() -> anyhow::Result<()> {
         info!("persistent STATE partition active");
     }
 
+    // ── 4b. Generate machine-id (immutable-OS edition) ──────────────────────
+    // /etc/machine-id is a symlink to /run/katana/machine-id (tmpfs).
+    // Priority: persistent STATE copy → DMI product_uuid → fresh random UUID.
+    ensure_machine_id();
+
     // ── 5. Create /dev/log syslog socket ────────────────────────────────────
     {
         let dev_log = std::path::Path::new("/dev/log");
@@ -722,6 +727,76 @@ async fn watch_install_pending() -> String {
             }
         }
     }
+}
+
+/// Generate or restore `/run/katana/machine-id` so `/etc/machine-id`
+/// (which is a squashfs symlink → `/run/katana/machine-id`) resolves to a
+/// stable UUID without requiring a writable `/etc`.
+///
+/// Priority:
+///   1. Persistent copy in STATE: `/var/lib/katana/machine-id`.
+///   2. DMI hardware UUID from `/sys/class/dmi/id/product_uuid`.
+///   3. Random UUID from `/proc/sys/kernel/random/uuid`.
+///
+/// The chosen value is written to `/run/katana/machine-id` (tmpfs) AND
+/// persisted to `/var/lib/katana/machine-id` (STATE disk) so it survives reboots.
+fn ensure_machine_id() {
+    const RUN_PATH: &str = "/run/katana/machine-id";
+    const STATE_PATH: &str = "/var/lib/katana/machine-id";
+
+    // Already written this boot (e.g. double-call guard).
+    if std::path::Path::new(RUN_PATH).exists() {
+        return;
+    }
+
+    let uuid = if let Ok(s) = std::fs::read_to_string(STATE_PATH) {
+        let s = s.trim().to_string();
+        if !s.is_empty() {
+            info!("machine-id: restored from STATE ({s})");
+            s
+        } else {
+            generate_machine_id()
+        }
+    } else {
+        generate_machine_id()
+    };
+
+    let _ = std::fs::create_dir_all("/run/katana");
+    if let Err(e) = std::fs::write(RUN_PATH, format!("{uuid}\n")) {
+        warn!(error = %e, "machine-id: failed to write {RUN_PATH}");
+        return;
+    }
+    // Persist so the same ID is used after reboot.
+    if let Err(e) = std::fs::write(STATE_PATH, format!("{uuid}\n")) {
+        warn!(error = %e, "machine-id: failed to persist to {STATE_PATH} (ephemeral boot)");
+    }
+    info!("machine-id: {uuid}");
+}
+
+fn generate_machine_id() -> String {
+    // Prefer DMI hardware UUID (stable across OS installs, unique per chassis).
+    if let Ok(dmi) = std::fs::read_to_string("/sys/class/dmi/id/product_uuid") {
+        let dmi = dmi.trim().to_lowercase();
+        if !dmi.is_empty()
+            && dmi != "not settable"
+            && !dmi.starts_with("to be filled")
+            && dmi != "00000000-0000-0000-0000-000000000000"
+        {
+            info!("machine-id: using DMI product_uuid");
+            return dmi;
+        }
+    }
+    // Fallback: kernel random UUID (changes every boot; acceptable for ephemeral nodes).
+    let uuid = std::fs::read_to_string("/proc/sys/kernel/random/uuid")
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    if !uuid.is_empty() {
+        info!("machine-id: generated random UUID (no DMI)");
+        return uuid;
+    }
+    // Last resort: compile-time constant (should never happen on real Linux).
+    "00000000-0000-0000-0000-000000000000".into()
 }
 
 fn check_and_increment_boot_failures() -> u32 {
