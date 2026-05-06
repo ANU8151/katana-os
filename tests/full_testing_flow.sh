@@ -362,14 +362,13 @@ virsh undefine "${VM_NAME}" 2>/dev/null || true
 touch "${SERIAL_LOG}"
 chmod 666 "${SERIAL_LOG}"
 
-# Boot from ISO via UEFI (OVMF, no Secure Boot) → GRUB (3 s timeout) → kernel.
-# Explicit OVMF_CODE_4M.fd (no .ms/.secboot suffix) + OVMF_VARS_4M.fd (no
-# pre-enrolled keys) + loader.secure=no is belt-and-suspenders: the unsigned
-# KatanaOS ISO/disk bootloader is rejected by OVMF with Secure Boot enabled.
-# No --machine: libvirt default (q35) avoids i440fx legacy probe issues.
+# Boot from ISO via UEFI without Secure Boot → GRUB (3 s timeout) → kernel.
+# firmware.feature flags let libvirt auto-select the correct edk2/OVMF variant
+# for this host rather than hardcoding /usr/share/OVMF/... paths (which differ
+# across distros and break silently when the package layout changes).
+#   enrolled_keys=off  — no PK/KEK/db key database → no Secure Boot enforcement
+#   secure_boot=off    — belt-and-suspenders: disable SB mode explicitly
 # Fixed MAC ensures dnsmasq DHCP reservation assigns NODE_IP_STATIC.
-OVMF_CODE=/usr/share/OVMF/OVMF_CODE_4M.fd
-OVMF_VARS=/usr/share/OVMF/OVMF_VARS_4M.fd
 virt-install \
     --virt-type kvm \
     --name      "${VM_NAME}" \
@@ -381,7 +380,8 @@ virt-install \
     --cdrom     "${ISO}" \
     --network   "network=${LIBVIRT_NET},model=virtio,mac=${VM_MAC}" \
     --serial    "file,path=${SERIAL_LOG}" \
-    --boot      "loader=${OVMF_CODE},loader.readonly=yes,loader.type=pflash,loader.secure=no,nvram.template=${OVMF_VARS},hd,cdrom" \
+    --console   "file,path=${SERIAL_LOG},target.type=serial" \
+    --boot      "firmware=efi,firmware.feature.enrolled_keys=off,firmware.feature.secure_boot=off,hd,cdrom" \
     --events    on_reboot=restart \
     --noautoconsole
 
