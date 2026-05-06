@@ -21,14 +21,26 @@ pub fn spawn() {
 }
 
 fn run_blocking() {
-    // Retry loop: devtmpfs may not have populated /dev/input/event* yet when
-    // katana-init starts. Scan every 1 s until a KEY_POWER device appears.
+    // Outer retry loop: devtmpfs may not have populated /dev/input/event* yet
+    // when katana-init starts. Scan every 1 s until a KEY_POWER device appears.
     loop {
         info!("PowerController: scanning /dev/input for KEY_POWER (116) device...");
         match find_power_button() {
             Some((path, mut dev)) => {
                 info!(device = %path, "PowerController: successfully bound to power button device");
-                // Inner event loop — runs until the device disappears or errors.
+
+                // Drain any events already queued in the kernel buffer before
+                // we started watching. QEMU's ACPI stack generates a phantom
+                // KEY_POWER=1 notification during ACPI initialisation (~13 s
+                // into boot). We switch to non-blocking mode, consume every
+                // pending event (discarding all of them), then restore blocking
+                // mode. Only events arriving AFTER the drain are real presses.
+                drain_stale_events(&mut dev, &path);
+
+                info!(device = %path,
+                    "PowerController: listening for KEY_POWER press (stale events drained)");
+
+                // Inner event loop — blocks until a real event arrives.
                 loop {
                     match dev.fetch_events() {
                         Err(e) => {
@@ -51,11 +63,41 @@ fn run_blocking() {
             }
             None => {
                 // No KEY_POWER device visible yet — sleep and retry.
-                // 1 s is short enough that the button is reachable within one
-                // second of the ACPI device node appearing in devtmpfs.
                 std::thread::sleep(std::time::Duration::from_secs(1));
             }
         }
+    }
+}
+
+/// Discard all events currently queued in the kernel buffer for `dev`.
+///
+/// Temporarily sets `O_NONBLOCK` so that `fetch_events()` returns
+/// `WouldBlock` once the buffer is empty rather than blocking forever.
+/// Restores blocking mode before returning so the caller can do a normal
+/// blocking event loop.
+fn drain_stale_events(dev: &mut evdev::Device, path: &str) {
+    if let Err(e) = dev.set_nonblocking(true) {
+        warn!(error = %e, device = %path,
+            "PowerController: could not set O_NONBLOCK for drain — stale events not purged");
+        return;
+    }
+
+    let mut drained = 0usize;
+    loop {
+        match dev.fetch_events() {
+            Ok(events) => drained += events.count(),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+            Err(_) => break,
+        }
+    }
+
+    if let Err(e) = dev.set_nonblocking(false) {
+        warn!(error = %e, device = %path,
+            "PowerController: could not restore blocking mode after drain");
+    }
+
+    if drained > 0 {
+        info!(device = %path, drained, "PowerController: discarded stale boot events");
     }
 }
 
