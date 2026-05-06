@@ -39,9 +39,6 @@ async fn run() -> Result<(), String> {
         .await
         .map_err(|e| format!("bind [::1]:53: {e}"))?;
 
-    // Write resolv.conf to point to local cache.
-    update_resolv_conf();
-
     info!("DNS cache started on 127.0.0.1:53 and [::1]:53");
 
     let mut cache: DnsCache = HashMap::new();
@@ -167,7 +164,7 @@ fn parse_qtype(packet: &[u8]) -> Option<u16> {
 
 /// Load upstream nameservers in priority order:
 ///   1. Operator-configured servers from MachineConfig (persisted to STATE partition).
-///   2. DHCP-provided servers from `/run/resolv.conf` (written by DhcpController).
+///   2. DHCP-provided servers from `/etc/resolv.conf` (written by DhcpController).
 ///      Loopback addresses (127.x, ::1) are filtered out — they point back to this
 ///      very dns_cache and would create a forwarding loop.
 ///
@@ -188,13 +185,10 @@ fn load_upstreams() -> Vec<SocketAddr> {
             .collect();
     }
 
-    // 2. DHCP-provided DNS from /run/resolv.conf.
-    //    The DhcpController writes this file whenever a lease is acquired or renewed.
-    //    After update_resolv_conf() runs (once at startup), this file contains
-    //    "nameserver 127.0.0.1".  Subsequent DHCP writes overwrite it with the real
-    //    servers, so this fallback becomes effective within one lease cycle.
-    let resolv = std::fs::read_to_string("/run/resolv.conf")
-        .or_else(|_| std::fs::read_to_string("/etc/resolv.conf"))
+    // 2. DHCP-provided DNS from /etc/resolv.conf (written by DhcpController on every
+    //    lease acquisition/renewal).  Loopback addresses are filtered to avoid loops.
+    let resolv = std::fs::read_to_string("/etc/resolv.conf")
+        .or_else(|_| std::fs::read_to_string("/run/resolv.conf"))
         .unwrap_or_default();
     let dhcp: Vec<SocketAddr> = resolv
         .lines()
@@ -209,49 +203,4 @@ fn load_upstreams() -> Vec<SocketAddr> {
 
     warn!("dns_cache: no upstream nameservers yet — DHCP pending or no config applied");
     vec![]
-}
-
-/// Write `/etc/resolv.conf` pointing to the local DNS cache.
-///
-/// On squashfs rootfs the overlayfs upper-dir may not have an `etc/` entry yet,
-/// so a direct write to `/etc/resolv.conf` can fail with EROFS/EACCES before the
-/// first copy-up.  Fall back to writing `/run/katana/resolv.conf` and bind-
-/// mounting it over `/etc/resolv.conf` so that existing resolvers see it.
-fn update_resolv_conf() {
-    let content = "# Managed by katana-init DNS cache\nnameserver 127.0.0.1\nnameserver ::1\n";
-
-    // Primary: direct write (works once overlayfs copy-up has happened).
-    if std::fs::write("/etc/resolv.conf", content).is_ok() {
-        return;
-    }
-
-    // Fallback: write to tmpfs, bind-mount over /etc/resolv.conf.
-    let run_path = "/run/katana/resolv.conf";
-    let _ = std::fs::create_dir_all("/run/katana");
-    if let Err(e) = std::fs::write(run_path, content) {
-        warn!(error = %e, "DNS: failed to write {run_path}");
-        return;
-    }
-
-    // Ensure /etc/resolv.conf exists as a regular file so bind-mount works.
-    let _ = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open("/etc/resolv.conf");
-
-    let ret = unsafe {
-        libc::mount(
-            run_path.as_ptr() as *const libc::c_char,
-            c"/etc/resolv.conf".as_ptr(),
-            std::ptr::null(),
-            libc::MS_BIND,
-            std::ptr::null(),
-        )
-    };
-    if ret != 0 {
-        let e = std::io::Error::last_os_error();
-        warn!(error = %e, "DNS: bind-mount of resolv.conf failed — DNS may not resolve");
-    } else {
-        info!("DNS: /etc/resolv.conf bind-mounted from {run_path}");
-    }
 }

@@ -46,8 +46,8 @@ pub async fn run(registry: Arc<Registry>) {
                         // Apply IP and default route to the interface.
                         apply_lease(&lease).await;
 
-                        // Write DNS to /etc/resolv.conf.
-                        write_resolv_conf(&lease.dns_servers);
+                        // Write DNS to /etc/resolv.conf (gateway fallback if Option 6 absent).
+                        write_resolv_conf(&lease.dns_servers, lease.gateway);
 
                         let gateway = lease.gateway.map(|g| g.to_string());
                         let ip = format!("{}/{}", lease.ip, lease.prefix_len);
@@ -145,23 +145,57 @@ async fn apply_lease(lease: &katana_platform::dhcp::DhcpLease) {
     }
 }
 
-fn write_resolv_conf(dns_servers: &[std::net::Ipv4Addr]) {
-    // Always write — even when the new lease provides no DNS servers — so that
-    // nameservers from a previous lease are never left stale in /run/resolv.conf.
-    // The dashboard reads this file directly; an empty file → shows "n/a", which
-    // is correct when DHCP did not supply option 6.
-    let content: String = dns_servers
+fn write_resolv_conf(dns_servers: &[std::net::Ipv4Addr], gateway: Option<std::net::Ipv4Addr>) {
+    // Strip loopback — katana-init does not run a local DNS resolver, so
+    // 127.x / ::1 in a DHCP Option 6 response would be a router misconfiguration
+    // that would break resolution entirely.
+    let mut effective: Vec<std::net::Ipv4Addr> = dns_servers
+        .iter()
+        .copied()
+        .filter(|ip| !ip.is_loopback())
+        .collect();
+
+    // If Option 6 supplied no usable servers, fall back to the gateway.
+    // Consumer and enterprise routers almost universally act as DNS forwarders.
+    if effective.is_empty() {
+        if let Some(gw) = gateway {
+            if !gw.is_loopback() {
+                info!(
+                    gateway = %gw,
+                    "DhcpController: DHCP Option 6 absent — falling back to gateway as DNS"
+                );
+                effective.push(gw);
+            }
+        }
+    }
+
+    let content: String = effective
         .iter()
         .map(|ip| format!("nameserver {ip}\n"))
         .collect();
-    // /etc/resolv.conf is a squashfs symlink → /run/resolv.conf (tmpfs).
-    if let Err(e) = std::fs::write("/run/resolv.conf", &content) {
-        warn!(error = %e, "DhcpController: failed to write /run/resolv.conf");
-    } else if dns_servers.is_empty() {
-        info!("DhcpController: DHCP provided no DNS servers — /run/resolv.conf cleared");
-    } else {
-        info!("DhcpController: wrote {} nameserver(s) to /run/resolv.conf", dns_servers.len());
+
+    // Write to /etc/resolv.conf (the authoritative path read by both the dashboard
+    // and the dns_cache forwarder).  On disk-boot /etc is writable.  On ISO-boot
+    // fall back to /run/resolv.conf which the dashboard also checks.
+    let paths: &[&str] = &["/etc/resolv.conf", "/run/resolv.conf"];
+    for path in paths {
+        match std::fs::write(path, &content) {
+            Ok(()) => {
+                if effective.is_empty() {
+                    warn!("DhcpController: no DNS servers from DHCP and no gateway — {path} empty");
+                } else {
+                    info!(
+                        servers = ?effective,
+                        "DhcpController: wrote {} nameserver(s) to {path}",
+                        effective.len()
+                    );
+                }
+                return;
+            }
+            Err(_) => continue,
+        }
     }
+    warn!("DhcpController: failed to write resolv.conf to /etc/resolv.conf or /run/resolv.conf");
 }
 
 /// Background task: renews the DHCP lease at 50% of its TTL.
@@ -180,7 +214,7 @@ async fn renew_loop(registry: Arc<Registry>, mut lease: katana_platform::dhcp::D
 
                 // Re-apply in case gateway or DNS changed.
                 apply_lease(&new_lease).await;
-                write_resolv_conf(&new_lease.dns_servers);
+                write_resolv_conf(&new_lease.dns_servers, new_lease.gateway);
 
                 if new_lease.ip != lease.ip || new_lease.dns_servers != lease.dns_servers {
                     let gateway = new_lease.gateway.map(|g| g.to_string());
