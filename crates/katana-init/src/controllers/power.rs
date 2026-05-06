@@ -1,5 +1,5 @@
 use evdev::{EventSummary, KeyCode};
-use tracing::{error, info, warn};
+use tracing::{info, warn};
 
 /// PowerController — watches `/dev/input/event*` for the physical power button.
 ///
@@ -12,12 +12,11 @@ use tracing::{error, info, warn};
 ///      loop wakes, runs the graceful service shutdown, and calls
 ///      `LINUX_REBOOT_CMD_POWER_OFF`.
 pub fn spawn() {
-    if let Err(e) = std::thread::Builder::new()
-        .name("power-ctrl".into())
-        .spawn(run_blocking)
-    {
-        error!(error = %e, "PowerController: failed to spawn OS thread");
-    }
+    // evdev 0.13 has no tokio feature, so we cannot use into_event_stream().
+    // spawn_blocking hands the closure to tokio's dedicated blocking thread pool,
+    // keeping the async executor free. The JoinHandle is intentionally dropped —
+    // the thread runs until a real KEY_POWER press is seen or the process exits.
+    drop(tokio::task::spawn_blocking(run_blocking));
 }
 
 fn run_blocking() {
