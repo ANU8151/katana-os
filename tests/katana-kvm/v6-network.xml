@@ -1,0 +1,17 @@
+<network ipv6='yes'>
+  <name>my-talos-net</name>
+  <bridge name="talos-bridge" stp="on" delay="0"/>
+  <forward mode='nat'>
+    <nat ipv6='yes'/>
+  </forward>
+  <ip address="10.0.0.1" netmask="255.255.255.0">
+    <dhcp>
+      <range start="10.0.0.2" end="10.0.0.254"/>
+    </dhcp>
+  </ip>
+  <ip family='ipv6' address='2001:db8:b84b:5::1' prefix='64'>
+    <dhcp>
+      <range start='2001:db8:b84b:5::2' end='2001:db8:b84b:5::ffff'/>
+    </dhcp>
+  </ip>
+</network>
