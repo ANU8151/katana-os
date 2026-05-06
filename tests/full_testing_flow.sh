@@ -307,9 +307,10 @@ mkdir -p "${GEN_DIR}"
 "${KATACTL}" machine gen-config \
     katana-test \
     "https://${NODE_IP_STATIC}:50051" \
+    --install-disk /dev/vda \
     --out "${GEN_DIR}"
 
-echo -e "  ${GRN}machineconfig.yaml${RST} — embedded CA (operator-supplied)"
+echo -e "  ${GRN}machineconfig.yaml${RST} — embedded CA + install.disk=/dev/vda"
 echo -e "  ${GRN}kataconfig${RST}         — pre-generated client cert (no bootstrap step needed)"
 echo
 
