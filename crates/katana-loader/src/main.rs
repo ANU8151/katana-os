@@ -380,104 +380,6 @@ fn mount_squashfs(src: &str, mountpoint: &str) -> std::io::Result<()> {
     if ret < 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) }
 }
 
-// ── First-boot installer prompt ────────────────────────────────────────────────
-//
-// Runs BEFORE switch_root so the user's disk choice is available before we
-// pivot.  The choice is forwarded to katana-init via the KATANA_INSTALL_DISK
-// environment variable (inherited through execv).
-
-fn disk_size_str(name: &str) -> String {
-    let sectors = fs::read_to_string(format!("/sys/block/{name}/size"))
-        .ok()
-        .and_then(|s| s.trim().parse::<u64>().ok())
-        .unwrap_or(0);
-    let gib = sectors as f64 * 512.0 / (1024.0 * 1024.0 * 1024.0);
-    format!("{gib:.1} GiB")
-}
-
-/// List block devices from /sys/block/ that are real disks (not loop/cdrom/ram).
-fn list_disks() -> Vec<String> {
-    let mut disks = Vec::new();
-    if let Ok(rd) = fs::read_dir("/sys/block") {
-        for entry in rd.flatten() {
-            let name = entry.file_name().to_string_lossy().to_string();
-            let skip = name.starts_with("loop")
-                || name.starts_with("sr")
-                || name.starts_with("ram")
-                || name.starts_with("zram")
-                || name.starts_with("nbd")
-                || name.starts_with("dm-");
-            if !skip { disks.push(name); }
-        }
-    }
-    disks.sort();
-    disks
-}
-
-/// Read one line from a raw file descriptor without BufReader (avoids borrow
-/// conflict when the same File is used for both read and write).
-fn fd_readline(fd: libc::c_int) -> String {
-    let mut buf: Vec<u8> = Vec::with_capacity(32);
-    let mut ch = 0u8;
-    loop {
-        let n = unsafe { libc::read(fd, &mut ch as *mut u8 as *mut libc::c_void, 1) };
-        if n <= 0 || ch == b'\n' || ch == b'\r' { break; }
-        // Rudimentary backspace support.
-        if ch == 8 || ch == 127 { buf.pop(); } else { buf.push(ch); }
-    }
-    String::from_utf8_lossy(&buf).to_string()
-}
-
-/// Display the First-Boot Installer menu on /dev/tty1 (VGA) and collect the
-/// user's disk choice.  Returns Some("/dev/<disk>") or None (skip).
-fn run_disk_prompt() -> Option<String> {
-    // Open the VGA console directly — /dev/console may point to ttyS0 (serial).
-    let mut tty = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open("/dev/tty1")
-        .or_else(|_| fs::OpenOptions::new().read(true).write(true).open("/dev/console"))
-        .ok()?;
-    let tty_fd = tty.as_raw_fd();
-
-    let disks = list_disks();
-
-    // Suppress kernel log noise so it doesn't overwrite the prompt text.
-    let printk_saved = fs::read_to_string("/proc/sys/kernel/printk")
-        .unwrap_or_default();
-    let _ = fs::write("/proc/sys/kernel/printk", "1 4 1 7\n");
-
-    let _ = writeln!(tty, "\r\n\x1b[1mKatana OS — First-Boot Installer\x1b[0m");
-    let _ = writeln!(tty, "  0) Skip  (boot live, no installation)");
-    for (i, name) in disks.iter().enumerate() {
-        let _ = writeln!(tty, "  {}) /dev/{name}  ({})", i + 1, disk_size_str(name));
-    }
-    let _ = write!(tty, "Select disk [0 to skip]: ");
-
-    // Read input via raw fd — `tty` stays in scope so the fd remains valid.
-    let line = fd_readline(tty_fd);
-
-    // Restore kernel log level before returning.
-    if !printk_saved.is_empty() {
-        let _ = fs::write("/proc/sys/kernel/printk", &printk_saved);
-    }
-
-    let choice = line.trim().to_string();
-    if choice == "0" || choice.is_empty() {
-        log("installer: skip selected — booting live");
-        return None;
-    }
-    if let Ok(n) = choice.parse::<usize>() {
-        if n >= 1 && n <= disks.len() {
-            let disk = format!("/dev/{}", disks[n - 1]);
-            log(&format!("installer: disk selected: {disk}"));
-            return Some(disk);
-        }
-    }
-    log("installer: unrecognised input — skipping");
-    None
-}
-
 // ── /dev/kvm node ─────────────────────────────────────────────────────────────
 
 fn ensure_kvm_node() {
@@ -655,49 +557,20 @@ fn main() {
         }
     }
 
-    // 11. USB controllers + HID (keyboard support for the installer prompt).
-    //
-    // Dependency order is mandatory — finit_module rejects a module whose
-    // symbol dependencies are not yet satisfied:
-    //   usb_common → usbcore → [xhci/ehci/ohci]_hcd → hid → usbhid/hid_generic
-    //
-    // Pass 1: USB core + host controllers.
-    for name in ["usb_common", "usbcore",
-                 "ehci_hcd", "ohci_hcd", "xhci_hcd"] {
-        if let Ok(path) = find_ko(&rootfs_mods, name) {
-            match insmod(&path) {
-                Ok(()) => log(&format!("insmod {name}: ok")),
-                Err(e) => log(&format!("insmod {name}: {e} (may be built-in)")),
-            }
-        }
-    }
-    // Allow USB host controllers time to enumerate the bus before HID binds.
-    unsafe { libc::usleep(500_000) };
-    // Pass 2: HID core → HID drivers → input event interface.
-    for name in ["hid", "usbhid", "hid_generic", "evdev"] {
-        if let Ok(path) = find_ko(&rootfs_mods, name) {
-            match insmod(&path) {
-                Ok(()) => log(&format!("insmod {name}: ok")),
-                Err(e) => log(&format!("insmod {name}: {e} (may be built-in)")),
-            }
-        }
-    }
-
-    // 12. /dev/kvm node + loopback.
+    // 11. /dev/kvm node + loopback.
     ensure_kvm_node();
     loopback_up();
 
-    // 13. First-boot installer prompt — MUST run before switch_root.
-    //     The result is passed to katana-init via KATANA_INSTALL_DISK env var
-    //     so it can skip the interactive prompt (which would run after pivot_root
-    //     and block the tokio async runtime).
-    let install_disk = run_disk_prompt();
-    let choice = install_disk.as_deref().unwrap_or("skip");
+    // 12. Zero-touch provisioning: no interactive installer prompt.
+    //     Boot directly into Live/Maintenance mode; katana-init enters maintenance
+    //     on first boot (no STATE disk / no config).  The operator drives
+    //     installation exclusively via `katactl machine apply-config` on port 50000.
+    log("INFO [katana-loader]: Booting in Live/Maintenance mode. Awaiting cluster configuration via API.");
     let env_key = CString::new("KATANA_INSTALL_DISK").unwrap();
-    let env_val = CString::new(choice).unwrap();
+    let env_val = CString::new("skip").unwrap();
     unsafe { libc::setenv(env_key.as_ptr(), env_val.as_ptr(), 1) };
 
-    // 14. switch_root — replaces this process; must be the final instruction.
+    // 13. switch_root — replaces this process; must be the final instruction.
     log("switch_root -> /mnt/root /usr/local/bin/katana-init");
     switch_root("/mnt/root", "/usr/local/bin/katana-init");
 }
