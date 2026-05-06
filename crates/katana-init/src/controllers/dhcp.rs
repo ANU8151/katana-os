@@ -142,18 +142,19 @@ async fn apply_lease(lease: &katana_platform::dhcp::DhcpLease) {
 }
 
 fn write_resolv_conf(dns_servers: &[std::net::Ipv4Addr]) {
-    if dns_servers.is_empty() {
-        return;
-    }
+    // Always write — even when the new lease provides no DNS servers — so that
+    // nameservers from a previous lease are never left stale in /run/resolv.conf.
+    // The dashboard reads this file directly; an empty file → shows "n/a", which
+    // is correct when DHCP did not supply option 6.
     let content: String = dns_servers
         .iter()
         .map(|ip| format!("nameserver {ip}\n"))
         .collect();
-    // Write to /run/resolv.conf — the rootfs symlink /etc/resolv.conf → /run/resolv.conf
-    // allows this write to succeed on the immutable (read-only) squashfs rootfs.
-    // /run is a tmpfs mounted by katana-init in the very first boot step.
+    // /etc/resolv.conf is a squashfs symlink → /run/resolv.conf (tmpfs).
     if let Err(e) = std::fs::write("/run/resolv.conf", &content) {
         warn!(error = %e, "DhcpController: failed to write /run/resolv.conf");
+    } else if dns_servers.is_empty() {
+        info!("DhcpController: DHCP provided no DNS servers — /run/resolv.conf cleared");
     } else {
         info!("DhcpController: wrote {} nameserver(s) to /run/resolv.conf", dns_servers.len());
     }

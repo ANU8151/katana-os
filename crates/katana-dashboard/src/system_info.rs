@@ -180,8 +180,8 @@ async fn read_dns_servers() -> String {
 }
 
 async fn read_ntp_server() -> String {
-    // Check for DHCP-provided NTP server written by DhcpController to /run/katana/ntp.conf.
-    // Format: "server <hostname>" (ntpd-compatible).
+    // DhcpController writes DHCP option 42 (NTP) to /run/katana/ntp.conf as
+    // "server <hostname>" lines (ntpd-compatible format).
     if let Ok(content) = tokio::fs::read_to_string("/run/katana/ntp.conf").await {
         if let Some(server) = content
             .lines()
@@ -192,8 +192,9 @@ async fn read_ntp_server() -> String {
             return server.to_string();
         }
     }
-    // Default public pool; katana-init may override via machine config.
-    "pool.ntp.org".into()
+    // Return "n/a" when no NTP server was provided — no hardcoded public fallback.
+    // The dashboard renders "n/a" in dim when this is empty.
+    "n/a".into()
 }
 
 fn read_hostname() -> String {
