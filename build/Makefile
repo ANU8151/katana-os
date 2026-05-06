@@ -47,7 +47,7 @@ KATA_VERSION       ?= 3.10.0
 
 # ── Phony targets ────────────────────────────────────────────────────────────
 
-.PHONY: all kernel kernel-image kernel-clean rootfs image iso uki disk verity-info katactl katactl-dist clean sign check qemu-uefi fetch-external
+.PHONY: all kernel kernel-image kernel-clean rootfs image iso uki disk verity-info katactl katactl-dist katactl-windows clean sign check qemu-uefi fetch-external
 
 all: kernel rootfs image
 	@echo "==> Katana build complete. Image: $(IMAGE)"
@@ -94,6 +94,24 @@ katactl: rust-binaries
 #         dist/katactl-windows-amd64.exe
 
 ZIG ?= zig
+
+# ── katactl Windows binary (plain mingw-w64 cross-compilation) ───────────────
+#
+# Simpler alternative to katactl-dist for producing just the Windows binary.
+# Requires: apt install gcc-mingw-w64-x86-64
+# Usage: make katactl-windows
+# Output: dist/katactl.exe
+
+katactl-windows:
+	@echo "==> Adding Rust target x86_64-pc-windows-gnu..."
+	rustup target add x86_64-pc-windows-gnu
+	@echo "==> Cross-compiling katactl for Windows..."
+	cd $(WORKSPACE_ROOT) && $(CARGO) build -p katactl --release \
+		--target x86_64-pc-windows-gnu
+	@mkdir -p $(OUTPUT_DIR)
+	cp $(WORKSPACE_ROOT)/target/x86_64-pc-windows-gnu/release/katactl.exe \
+		$(OUTPUT_DIR)/katactl.exe
+	@echo "==> katactl.exe ready: $(OUTPUT_DIR)/katactl.exe  ($$(du -sh $(OUTPUT_DIR)/katactl.exe | cut -f1))"
 
 katactl-dist:
 	@mkdir -p $(OUTPUT_DIR)
