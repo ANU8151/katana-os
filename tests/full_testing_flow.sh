@@ -245,7 +245,7 @@ cleanup() {
         echo
         echo -e "${DIM}Destroying VM '${VM_NAME}'…${RST}"
         virsh destroy  "${VM_NAME}" 2>/dev/null || true
-        virsh undefine "${VM_NAME}" 2>/dev/null || true
+        virsh undefine "${VM_NAME}" --nvram 2>/dev/null || true
         rm -f "${STATE_DISK}"
         rm -rf "${GEN_DIR}"
     else
@@ -356,7 +356,10 @@ echo -e "  ${GRN}${STATE_DISK}${RST}"
 echo
 echo -e "${BOLD}Booting Katana OS in KVM (production mode — no katana.dev=1)…${RST}"
 virsh destroy  "${VM_NAME}" 2>/dev/null || true
-virsh undefine "${VM_NAME}" 2>/dev/null || true
+# --nvram removes the UEFI NVRAM file registered with the domain; without it
+# the file stays on disk and libvirt keeps the disk path in its tracking table,
+# causing "already in use" errors on the next virt-install run.
+virsh undefine "${VM_NAME}" --nvram 2>/dev/null || true
 
 # Serial log: pre-create world-writable so qemu (root) can write and we can read.
 touch "${SERIAL_LOG}"
@@ -383,6 +386,7 @@ virt-install \
     --console   "file,path=${SERIAL_LOG},target.type=serial" \
     --boot      "firmware=efi,firmware.feature0.name=enrolled-keys,firmware.feature0.enabled=no,firmware.feature1.name=secure-boot,firmware.feature1.enabled=no,hd,cdrom" \
     --events    on_reboot=restart \
+    --check     path_in_use=off \
     --noautoconsole
 
 echo -e "${DIM}  VM '${VM_NAME}' created — serial log: ${SERIAL_LOG}${RST}"
