@@ -381,7 +381,7 @@ virt-install \
     --network   "network=${LIBVIRT_NET},model=virtio,mac=${VM_MAC}" \
     --serial    "file,path=${SERIAL_LOG}" \
     --console   "file,path=${SERIAL_LOG},target.type=serial" \
-    --boot      "firmware=efi,firmware.feature.enrolled_keys=off,firmware.feature.secure_boot=off,hd,cdrom" \
+    --boot      "firmware=efi,firmware.feature0.name=enrolled-keys,firmware.feature0.enabled=no,firmware.feature1.name=secure-boot,firmware.feature1.enabled=no,hd,cdrom" \
     --events    on_reboot=restart \
     --noautoconsole
 
