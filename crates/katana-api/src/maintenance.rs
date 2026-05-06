@@ -79,20 +79,33 @@ impl MaintenanceService for MaintenanceServiceImpl {
         let cfg = katana_common::machine_config::parse_machine_config(&yaml)
             .map_err(|e| Status::invalid_argument(format!("config validation failed: {e}")))?;
 
+        // Attempt to write the config to the canonical path
+        // (/etc/katana/config.yaml).  On a disk-booted node with the STATE
+        // partition mounted this succeeds immediately.  On a live ISO boot
+        // /etc/katana is part of the read-only squashfs (EROFS); in that case
+        // we stage the config on tmpfs and let the installer persist it to the
+        // freshly formatted STATE partition during run_full_install().
+        const PENDING: &str = "/tmp/katana-pending-config.yaml";
         let tmp = self.config_path.with_extension("yaml.tmp");
-        if let Some(parent) = self.config_path.parent() {
-            tokio::fs::create_dir_all(parent)
-                .await
-                .map_err(|e| Status::internal(e.to_string()))?;
+        let wrote_canonical = async {
+            if let Some(parent) = self.config_path.parent() {
+                tokio::fs::create_dir_all(parent).await?;
+            }
+            tokio::fs::write(&tmp, &data).await?;
+            tokio::fs::rename(&tmp, &self.config_path).await
         }
-        tokio::fs::write(&tmp, &data)
-            .await
-            .map_err(|e| Status::internal(e.to_string()))?;
-        tokio::fs::rename(&tmp, &self.config_path)
-            .await
-            .map_err(|e| Status::internal(e.to_string()))?;
+        .await
+        .is_ok();
 
-        info!(peer, config = %self.config_path.display(), "maintenance: ApplyConfig applied");
+        if wrote_canonical {
+            info!(peer, config = %self.config_path.display(), "maintenance: config saved to canonical path");
+        } else {
+            // Squashfs root is read-only; stage on tmpfs for the installer.
+            tokio::fs::write(PENDING, &data)
+                .await
+                .map_err(|e| Status::internal(format!("cannot stage config on tmpfs: {e}")))?;
+            info!(peer, "maintenance: /etc/katana read-only — config staged to {PENDING} for installer");
+        }
 
         // If config includes an operator CA, remove the self-generated ca.crt so
         // that pki.rs treats the next boot as first-boot and installs the operator CA.

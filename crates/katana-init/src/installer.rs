@@ -430,6 +430,10 @@ fn install_squashfs(boot_a_dev: &str) -> anyhow::Result<()> {
 /// the YAML is written + synced before the mount is released.
 fn save_config_to_state(state_dev: &str) -> anyhow::Result<()> {
     const MNT: &str = "/mnt/katana-state-cfg";
+    // Tmpfs staging path written by ApplyConfig when /etc/katana is read-only
+    // (live ISO boot).  Falls back to the canonical path on disk-boot.
+    const PENDING: &str = "/tmp/katana-pending-config.yaml";
+
     fs::create_dir_all(MNT)?;
 
     nix::mount::mount(
@@ -443,9 +447,29 @@ fn save_config_to_state(state_dev: &str) -> anyhow::Result<()> {
 
     fs::create_dir_all(format!("{MNT}/etc-katana"))?;
 
-    let config = fs::read_to_string("/etc/katana/config.yaml").unwrap_or_default();
+    let config = if Path::new(PENDING).exists() {
+        info!("installer: reading operator config from {PENDING} (live ISO mode)");
+        fs::read_to_string(PENDING)
+            .map_err(|e| anyhow::anyhow!("read pending config {PENDING}: {e}"))?
+    } else {
+        fs::read_to_string("/etc/katana/config.yaml").unwrap_or_default()
+    };
+
     fs::write(format!("{MNT}/etc-katana/config.yaml"), &config)
         .map_err(|e| anyhow::anyhow!("write config to STATE: {e}"))?;
+
+    // If the config carries an operator CA, write node-configured so that the
+    // first boot after installation does not re-enter maintenance mode.
+    // maintenance.rs normally writes this flag but cannot reach /var/lib/katana
+    // during live ISO boot (STATE not yet mounted).
+    if !config.is_empty() {
+        if let Ok(cfg) = katana_common::machine_config::parse_machine_config(&config) {
+            if cfg.machine.security.ca.is_some() {
+                let _ = fs::write(format!("{MNT}/node-configured"), b"1");
+                info!("installer: node-configured flag written to STATE (operator CA present)");
+            }
+        }
+    }
 
     nix::unistd::sync();
     let _ = nix::mount::umount(MNT);
