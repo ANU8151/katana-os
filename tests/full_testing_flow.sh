@@ -95,6 +95,8 @@ NODE=""
 
 # TAP monitoring background job PID
 TAP_MONITOR_PID=""
+# Background tail -f of the serial log (for live streaming to stdout)
+TAIL_PID=""
 # Whether we started the libvirt network (so cleanup stops it)
 NET_STARTED=0
 
@@ -227,6 +229,8 @@ stop_tap_monitor() {
 
 cleanup() {
     local code=$?
+    # Stop background serial log tail (must die before the VM does)
+    kill "${TAIL_PID:-}" 2>/dev/null || true
     # Stop tcpdump captures
     kill "${TCPDUMP_PID:-}" 2>/dev/null || true
     kill "${TCPDUMP_TXT_PID:-}" 2>/dev/null || true
@@ -420,6 +424,11 @@ echo -e "${DIM}  tcpdump on ${BRIDGE} started${RST}"
 # Start tap monitoring in background immediately after VM creation
 start_tap_monitor
 
+# Stream serial log to stdout in the background so boot progress is visible
+# without blocking the script. TAIL_PID is killed in the cleanup trap.
+tail -f "${SERIAL_LOG}" &
+TAIL_PID=$!
+
 # ── Step 6: IP is known via DHCP reservation ─────────────────────────────────
 
 NODE_IP="${NODE_IP_STATIC}"
@@ -499,10 +508,10 @@ done
 
 echo -e "  ${GRN}Maintenance API ready${RST} (after ${elapsed}s)"
 
-# Dump serial log up to this point
-echo -e "${DIM}--- serial log at maintenance-ready point ---${RST}"
-cat "${SERIAL_LOG}" 2>/dev/null | head -200 || true
-echo -e "${DIM}--- end serial log ---${RST}"
+# Stop live serial streaming now — the maintenance API is up and we no longer
+# need the console noise interleaved with katactl output.
+kill "${TAIL_PID:-}" 2>/dev/null || true
+TAIL_PID=""
 
 # ── Step 8: apply-config → node saves config and reboots ─────────────────────
 
