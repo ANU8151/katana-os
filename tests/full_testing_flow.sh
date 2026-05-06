@@ -165,11 +165,13 @@ assert_contains() {
 }
 
 # ── katactl wrapper (mTLS via kataconfig) ─────────────────────────────────────
+# KatanaConfig::load() reads IKATA_CONFIG env var (falls back to ~/.katana/config.yaml).
+# There is no --config CLI flag; the config path is env-var only.
 
 k() {
-    "${KATACTL}" \
-        --config "${KATACONFIG}" \
-        --node   "${NODE}" \
+    IKATA_CONFIG="${KATACONFIG}" \
+        "${KATACTL}" \
+        --node "${NODE}" \
         "$@"
 }
 
