@@ -112,7 +112,11 @@ fn hex_ip_le(hex: &str) -> String {
 }
 
 fn read_dns() -> Vec<String> {
-    std::fs::read_to_string("/etc/resolv.conf")
+    // DhcpController always writes /run/resolv.conf (tmpfs — unconditionally
+    // writable).  /etc/resolv.conf on a squashfs rootfs is read-only so the
+    // DHCP write there may silently fail; check /run first.
+    std::fs::read_to_string("/run/resolv.conf")
+        .or_else(|_| std::fs::read_to_string("/etc/resolv.conf"))
         .unwrap_or_default()
         .lines()
         .filter_map(|l| {

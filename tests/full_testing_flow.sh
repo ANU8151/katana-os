@@ -352,11 +352,15 @@ echo -e "  ${GRN}Bridge '${BRIDGE}' ready${RST}"
 
 # ── Step 4: Fresh state disk ──────────────────────────────────────────────────
 
-echo -e "${BOLD}Creating state disk (4 GiB, ext4 KATANA_STATE)…${RST}"
+echo -e "${BOLD}Creating blank state disk (4 GiB)…${RST}"
 rm -f "${STATE_DISK}"
-dd if=/dev/zero of="${STATE_DISK}" bs=1M count=4096 status=none
-mkfs.ext4 -L KATANA_STATE -F "${STATE_DISK}" -q
-echo -e "  ${GRN}${STATE_DISK}${RST}"
+# MUST be completely blank — no partition table, no filesystem.
+# katana-init's mount_state() scans for a KATANA_STATE label; if it finds one
+# it mounts the disk and the installer then fails because the target device is
+# already mounted.  A blank disk means mount_state() returns false, the
+# installer runs, partitions /dev/vda, writes the OS, and reboots.
+qemu-img create -f raw "${STATE_DISK}" 4G
+echo -e "  ${GRN}${STATE_DISK}${RST} (blank — Katana installer will partition it)"
 
 # ── Step 5: Destroy any leftover VM, then boot ───────────────────────────────
 

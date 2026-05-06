@@ -174,28 +174,29 @@ fn write_resolv_conf(dns_servers: &[std::net::Ipv4Addr], gateway: Option<std::ne
         .map(|ip| format!("nameserver {ip}\n"))
         .collect();
 
-    // Write to /etc/resolv.conf (the authoritative path read by both the dashboard
-    // and the dns_cache forwarder).  On disk-boot /etc is writable.  On ISO-boot
-    // fall back to /run/resolv.conf which the dashboard also checks.
-    let paths: &[&str] = &["/etc/resolv.conf", "/run/resolv.conf"];
-    for path in paths {
-        match std::fs::write(path, &content) {
-            Ok(()) => {
-                if effective.is_empty() {
-                    warn!("DhcpController: no DNS servers from DHCP and no gateway — {path} empty");
-                } else {
-                    info!(
-                        servers = ?effective,
-                        "DhcpController: wrote {} nameserver(s) to {path}",
-                        effective.len()
-                    );
-                }
-                return;
+    // /run/resolv.conf lives on tmpfs — always writable, every boot.
+    // Write here unconditionally; the dashboard and dns_cache both check this
+    // path.  /etc/resolv.conf on a squashfs rootfs is read-only (no overlay),
+    // so a write attempt there returns EROFS; we try it as a best-effort
+    // convenience but never rely on it succeeding.
+    let _ = std::fs::create_dir_all("/run");
+    match std::fs::write("/run/resolv.conf", &content) {
+        Ok(()) => {
+            if effective.is_empty() {
+                warn!("DhcpController: no DNS servers from DHCP and no gateway — /run/resolv.conf written empty");
+            } else {
+                info!(
+                    servers = ?effective,
+                    "DhcpController: wrote {} nameserver(s) to /run/resolv.conf",
+                    effective.len()
+                );
             }
-            Err(_) => continue,
         }
+        Err(e) => warn!(error = %e, "DhcpController: failed to write /run/resolv.conf"),
     }
-    warn!("DhcpController: failed to write resolv.conf to /etc/resolv.conf or /run/resolv.conf");
+    // Best-effort: also write /etc/resolv.conf so tools that don't know about
+    // /run/resolv.conf find the correct servers.  Silently ignored on EROFS.
+    let _ = std::fs::write("/etc/resolv.conf", &content);
 }
 
 /// Background task: renews the DHCP lease at 50% of its TTL.
