@@ -571,6 +571,10 @@ async fn main() -> anyhow::Result<()> {
         }
         disk = watch_install_pending() => {
             info!(disk = %disk, "disk install triggered by config");
+
+            // Stop services to free RAM — but do NOT call mounts::teardown*().
+            // /proc, /sys, /dev, and the active squashfs mounts must remain
+            // live while the installer partitions the disk and writes the image.
             reconciler.stop_all();
             reconciler.sigterm_all();
             tokio::time::sleep(std::time::Duration::from_secs(3)).await;
@@ -587,16 +591,20 @@ async fn main() -> anyhow::Result<()> {
             .unwrap_or_default();
 
             match installer::run_full_install(&disk, &extra_args) {
-                Ok(()) => {
-                    info!("disk install complete — rebooting");
-                    true
-                }
+                Ok(()) => info!("disk install complete — syncing and rebooting"),
                 Err(e) => {
-                    error!(error = %e, "disk install failed");
+                    error!(error = %e, "disk install failed — rebooting to prevent zombie state");
                     let _ = std::fs::write("/run/katana/install-error", e.to_string());
-                    false
                 }
             }
+
+            // Sync and reboot immediately — never fall through to teardown.
+            // The kernel handles all filesystem cleanup during reboot; manually
+            // unmounting /proc, /sys, /dev before calling reboot would leave
+            // the installer unable to access block devices and cause a hang.
+            nix::unistd::sync();
+            unsafe { libc::reboot(libc::LINUX_REBOOT_CMD_RESTART) };
+            true // unreachable — satisfies the bool return type
         }
     };
 
