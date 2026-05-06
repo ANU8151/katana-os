@@ -260,6 +260,20 @@ fn cmdline_verity_hash() -> Option<String> {
     None
 }
 
+/// Return the block device path from `katana.squashfs=/dev/...` if present.
+///
+/// When this returns `Some`, the loader is in disk-boot mode: the squashfs
+/// was written raw to a block partition by the installer, so we mount it
+/// directly — no embedded `/rootfs.squashfs` or verity params are needed.
+fn cmdline_squashfs_dev() -> Option<String> {
+    let cmdline = fs::read_to_string("/proc/cmdline").unwrap_or_default();
+    cmdline
+        .split_whitespace()
+        .find_map(|p| p.strip_prefix("katana.squashfs="))
+        .filter(|v| v.starts_with("/dev/"))
+        .map(|v| v.to_string())
+}
+
 const DM_DEVICE_NAME: &str = "katana-rootfs";
 
 /// Ensure /dev/mapper/control exists — dm_mod is built-in but devtmpfs may not
@@ -473,50 +487,70 @@ fn main() {
         try_insmod(&kver, name);
     }
 
-    // 4. Parse verity params embedded in initrd.
-    let params = match read_verity_params() {
-        Ok(p) => p,
-        Err(e) => fatal(&format!("read /verity.params: {e}")),
-    };
+    // 4–8. Mount the squashfs rootfs — two modes depending on boot source:
+    //
+    //   Disk-boot  (katana.squashfs=/dev/sdaX in cmdline):
+    //     The installer wrote the squashfs raw to BOOT-A.  Mount the block
+    //     device directly as squashfs — no loop device, no verity needed.
+    //
+    //   ISO-boot (default, no katana.squashfs= block device):
+    //     The squashfs is embedded in this initrd as /rootfs.squashfs.
+    //     Set up two loop devices and a dm-verity target before mounting.
 
-    // 5. Verify cmdline root hash matches embedded params (tamper detection).
-    if let Some(cmdline_hash) = cmdline_verity_hash() {
-        if cmdline_hash != params.root_hash {
-            fatal(&format!(
-                "root hash mismatch: cmdline={} params={}",
-                &cmdline_hash[..16], &params.root_hash[..16]
-            ));
+    if let Some(squashfs_dev) = cmdline_squashfs_dev() {
+        // ── Disk-boot path ────────────────────────────────────────────────────
+        log(&format!("disk-boot mode: mounting squashfs from {squashfs_dev}"));
+        if let Err(e) = mount_squashfs(&squashfs_dev, "/mnt/root") {
+            fatal(&format!("disk-boot: mount {squashfs_dev} as squashfs: {e}"));
         }
-        log(&format!("verity root hash verified: {}...", &params.root_hash[..16]));
+        log(&format!("rootfs mounted from {squashfs_dev} (disk-boot)"));
     } else {
-        log("WARN: katana.verity_root not in cmdline — skipping hash verification");
+        // ── ISO-boot path (dm-verity) ─────────────────────────────────────────
+        // 4. Parse verity params embedded in initrd.
+        let params = match read_verity_params() {
+            Ok(p) => p,
+            Err(e) => fatal(&format!("read /verity.params: {e}")),
+        };
+
+        // 5. Verify cmdline root hash matches embedded params (tamper detection).
+        if let Some(cmdline_hash) = cmdline_verity_hash() {
+            if cmdline_hash != params.root_hash {
+                fatal(&format!(
+                    "root hash mismatch: cmdline={} params={}",
+                    &cmdline_hash[..16], &params.root_hash[..16]
+                ));
+            }
+            log(&format!("verity root hash verified: {}...", &params.root_hash[..16]));
+        } else {
+            log("WARN: katana.verity_root not in cmdline — skipping hash verification");
+        }
+
+        // 6. Attach loop devices: loop0 = squashfs data, loop1 = hash tree.
+        log("mounting rootfs.squashfs via dm-verity...");
+        let data_loop = match losetup("/rootfs.squashfs") {
+            Ok(p) => p,
+            Err(e) => fatal(&format!("losetup squashfs: {e}")),
+        };
+        let hash_loop = match losetup("/rootfs.squashfs.verity") {
+            Ok(p) => p,
+            Err(e) => fatal(&format!("losetup verity: {e}")),
+        };
+        log(&format!("loop devices: data={data_loop} hash={hash_loop}"));
+
+        // 7. Create dm-verity device /dev/mapper/katana-rootfs.
+        if let Err(e) = create_verity_device(&data_loop, &hash_loop, &params) {
+            fatal(&format!("dm-verity create: {e}"));
+        }
+        log("dm-verity device created: /dev/mapper/katana-rootfs");
+
+        // 8. Mount dm-verity device as squashfs.
+        if let Err(e) = mount_squashfs("/dev/mapper/katana-rootfs", "/mnt/root") {
+            fatal(&format!("mount squashfs: {e}"));
+        }
+        log("rootfs mounted (dm-verity verified)");
     }
 
-    // 6. Attach loop devices: loop0 = squashfs data, loop1 = hash tree.
-    log("mounting rootfs.squashfs via dm-verity...");
-    let data_loop = match losetup("/rootfs.squashfs") {
-        Ok(p) => p,
-        Err(e) => fatal(&format!("losetup squashfs: {e}")),
-    };
-    let hash_loop = match losetup("/rootfs.squashfs.verity") {
-        Ok(p) => p,
-        Err(e) => fatal(&format!("losetup verity: {e}")),
-    };
-    log(&format!("loop devices: data={data_loop} hash={hash_loop}"));
-
-    // 7. Create dm-verity device /dev/mapper/katana-rootfs.
-    if let Err(e) = create_verity_device(&data_loop, &hash_loop, &params) {
-        fatal(&format!("dm-verity create: {e}"));
-    }
-    log("dm-verity device created: /dev/mapper/katana-rootfs");
-
-    // 8. Mount dm-verity device as squashfs.
-    if let Err(e) = mount_squashfs("/dev/mapper/katana-rootfs", "/mnt/root") {
-        fatal(&format!("mount squashfs: {e}"));
-    }
-    log("rootfs mounted (dm-verity verified)");
-
-    // 9. Sanity check.
+    // 9. Sanity check — both boot modes must land here with the rootfs mounted.
     if !Path::new("/mnt/root/usr/local/bin/katana-init").exists() {
         fatal("katana-init not found in squashfs");
     }

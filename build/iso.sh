@@ -1125,6 +1125,69 @@ for mkfat_candidate in /usr/sbin/mkfs.fat /sbin/mkfs.fat /usr/bin/mkfs.fat \
     fi
 done
 
+# ── Disk-boot initrd ──────────────────────────────────────────────────────────
+#
+# A lightweight cpio.gz that contains only the katana-loader binary and the
+# minimum kernel modules (loop, squashfs) needed to mount a raw squashfs
+# block partition.  No squashfs image is embedded — the disk-boot loader reads
+# `katana.squashfs=/dev/sdaX` from the kernel cmdline and mounts BOOT-A
+# directly.  This initrd is embedded in the squashfs rootfs at
+# /usr/lib/katana/kernel/initrd so the installer can copy it to the ESP.
+echo "==> Building disk-boot initrd (no squashfs embedded)..."
+DISK_INITRD_DIR="${BUILD_DIR}/disk-initrd"
+DISK_INITRD="${BUILD_DIR}/katana-disk.initrd"
+if [ -e "${DISK_INITRD_DIR}" ]; then
+    chmod -R u+w "${DISK_INITRD_DIR}" 2>/dev/null || true
+    rm -rf "${DISK_INITRD_DIR}" 2>/dev/null || true
+fi
+mkdir -p \
+    "${DISK_INITRD_DIR}/mnt/root" \
+    "${DISK_INITRD_DIR}/proc" \
+    "${DISK_INITRD_DIR}/sys" \
+    "${DISK_INITRD_DIR}/dev" \
+    "${DISK_INITRD_DIR}/usr/local/bin"
+
+cp "${_MUSL_BIN}" "${DISK_INITRD_DIR}/usr/local/bin/katana-loader"
+chmod +x "${DISK_INITRD_DIR}/usr/local/bin/katana-loader"
+( cd "${DISK_INITRD_DIR}" && ln -sf usr/local/bin/katana-loader init )
+
+# Bundle squashfs + loop modules so the disk-boot loader can mount BOOT-A.
+# (Skipped for monolithic kernels where these are built-in.)
+if [ "${_KERNEL_IS_MONOLITHIC:-false}" != "true" ]; then
+    _disk_mods_dir="${DISK_INITRD_DIR}/lib/modules/${HOST_KVER}"
+    mkdir -p "${_disk_mods_dir}"
+    for _mod in loop squashfs; do
+        _mod_dash="$(printf '%s' "${_mod}" | tr '_' '-')"
+        for _ext in ko ko.zst ko.xz; do
+            _ko="$(find "${KERNEL_CACHE}/lib/modules/${HOST_KVER}" \
+                \( -name "${_mod}.${_ext}" -o -name "${_mod_dash}.${_ext}" \) \
+                2>/dev/null | head -1 || true)"
+            [ -z "${_ko}" ] && continue
+            _dest="${_disk_mods_dir}/${_mod}.ko"
+            if [ "${_ext}" = "ko.zst" ]; then
+                zstd -d -q "${_ko}" -o "${_dest}" 2>/dev/null && break || true
+            elif [ "${_ext}" = "ko.xz" ]; then
+                xz -dk --stdout "${_ko}" > "${_dest}" 2>/dev/null && break || true
+            else
+                cp "${_ko}" "${_dest}" && break || true
+            fi
+        done
+        [ -f "${_disk_mods_dir}/${_mod}.ko" ] && \
+            echo "  disk-initrd: ${_mod}: ok" || \
+            echo "  disk-initrd: ${_mod}: not found (may be built-in)"
+    done
+    depmod -b "${DISK_INITRD_DIR}" "${HOST_KVER}" 2>/dev/null || true
+fi
+
+( cd "${DISK_INITRD_DIR}" && find . -mindepth 1 | LC_ALL=C sort | \
+    cpio -H newc -o 2>/dev/null | gzip -9 > "${DISK_INITRD}" )
+echo "  disk-initrd size: $(du -sh "${DISK_INITRD}" | awk '{print $1}')"
+
+# Embed disk initrd in the squashfs rootfs so the installer can copy it to ESP.
+mkdir -p "${ROOTFS_DIR}/usr/lib/katana/kernel"
+cp "${DISK_INITRD}" "${ROOTFS_DIR}/usr/lib/katana/kernel/initrd"
+echo "  embedded: disk initrd → rootfs/usr/lib/katana/kernel/initrd"
+
 # Pack rootfs as squashfs.
 echo "==> Packing squashfs rootfs..."
 rm -f "${SQUASHFS}"

@@ -11,8 +11,8 @@
 //!   files, and returns `Ok(true)` to signal the caller to reboot.
 //!
 //! The full install requires the following artifacts in the running squashfs:
-//! - `/run/katana/installer/vmlinuz`     — kernel (saved by mini-initrd init)
-//! - `/run/katana/installer/initrd`      — initrd (saved by mini-initrd init)
+//! - `/usr/lib/katana/kernel/vmlinuz`    — kernel (embedded by iso.sh)
+//! - `/usr/lib/katana/kernel/initrd`     — disk-boot initrd (embedded by iso.sh)
 //! - `/usr/lib/katana/efi/systemd-bootx64.efi` — EFI binary (bundled by iso.sh)
 
 use std::fs;
@@ -264,11 +264,14 @@ fn partition_disk(disk: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Format all 4 partitions on `disk`.
+/// Format the EFI and STATE partitions on `disk`.
+///
+/// BOOT-A and BOOT-B are NOT formatted here — they receive the raw squashfs
+/// image written directly to the block device by `install_squashfs()`.  The
+/// disk-boot loader mounts them directly as squashfs via `katana.squashfs=`
+/// in the kernel cmdline, so no filesystem layer is needed.
 fn format_partitions(disk: &str) -> anyhow::Result<()> {
     let esp = partition_dev(disk, 1);
-    let boot_a = partition_dev(disk, 2);
-    let boot_b = partition_dev(disk, 3);
     let state = partition_dev(disk, 4);
 
     // EFI → FAT32
@@ -288,20 +291,15 @@ fn format_partitions(disk: &str) -> anyhow::Result<()> {
         );
     }
 
-    for (label, dev) in [
-        ("KATANA_BOOT_A", &boot_a),
-        ("KATANA_BOOT_B", &boot_b),
-        ("KATANA_STATE", &state),
-    ] {
-        let out = Command::new("mkfs.ext4")
-            .args(["-L", label, "-F", dev])
-            .output()?;
-        if !out.status.success() {
-            anyhow::bail!(
-                "mkfs.ext4 {label} failed: {}",
-                String::from_utf8_lossy(&out.stderr)
-            );
-        }
+    // STATE → ext4
+    let out = Command::new("mkfs.ext4")
+        .args(["-L", "KATANA_STATE", "-F", &state])
+        .output()?;
+    if !out.status.success() {
+        anyhow::bail!(
+            "mkfs.ext4 STATE failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
 
     Ok(())
@@ -342,21 +340,25 @@ fn install_efi(
         warn!("systemd-bootx64.efi not found — UEFI boot will not work");
     }
 
-    // Kernel + initrd (saved by mini-initrd before switch_root).
-    let vmlinuz_src = "/run/katana/installer/vmlinuz";
-    let initrd_src = "/run/katana/installer/initrd";
-
+    // Kernel — embedded in the squashfs rootfs by iso.sh at build time.
+    let vmlinuz_src = "/usr/lib/katana/kernel/vmlinuz";
     if Path::new(vmlinuz_src).exists() {
         fs::copy(vmlinuz_src, format!("{MNT}/katana/vmlinuz"))?;
         info!("EFI: vmlinuz copied");
     } else {
-        anyhow::bail!("installer artifact missing: {vmlinuz_src} — boot from ISO to install");
+        anyhow::bail!("vmlinuz not found at {vmlinuz_src} — rebuild the ISO");
     }
+
+    // Disk-boot initrd — lightweight cpio (no embedded squashfs) embedded by iso.sh.
+    // The disk-boot loader reads katana.squashfs= from the kernel cmdline and mounts
+    // the BOOT-A raw partition directly, so the initrd only needs to carry katana-loader
+    // and the squashfs/loop kernel modules.
+    let initrd_src = "/usr/lib/katana/kernel/initrd";
     if Path::new(initrd_src).exists() {
         fs::copy(initrd_src, format!("{MNT}/katana/initrd"))?;
-        info!("EFI: initrd copied");
+        info!("EFI: disk-boot initrd copied");
     } else {
-        anyhow::bail!("installer artifact missing: {initrd_src} — boot from ISO to install");
+        anyhow::bail!("disk-boot initrd not found at {initrd_src} — rebuild the ISO");
     }
 
     // loader.conf
@@ -398,37 +400,59 @@ fn install_efi(
     Ok(())
 }
 
-/// Copy the running squashfs (via its loop device) to `/rootfs.squashfs` on
-/// the BOOT-A ext4 partition.
+/// Stream the running squashfs directly to the raw BOOT-A block device.
+///
+/// BOOT-A is a raw partition (no filesystem): the squashfs image is written
+/// byte-for-byte to the device.  The disk-boot `katana-loader` reads
+/// `katana.squashfs=/dev/sdaX` from the kernel cmdline and mounts BOOT-A
+/// directly as squashfs — no intermediate ext4 layer is needed.
 fn install_squashfs(boot_a_dev: &str) -> anyhow::Result<()> {
-    const MNT: &str = "/mnt/katana-boot-a";
+    let loop_dev = find_squashfs_loop_device()
+        .ok_or_else(|| anyhow::anyhow!("cannot find squashfs loop device in /proc/mounts"))?;
+
+    info!(src = %loop_dev, dst = %boot_a_dev, "writing squashfs to raw BOOT-A partition");
+    let bytes = copy_to_file(&loop_dev, boot_a_dev)?;
+    info!(
+        bytes,
+        "squashfs written to BOOT-A ({:.1} MiB)",
+        bytes as f64 / 1_048_576.0
+    );
+    Ok(())
+}
+
+// ── Public interface ──────────────────────────────────────────────────────────
+
+/// Persist `/etc/katana/config.yaml` (currently on tmpfs) to the freshly
+/// formatted STATE partition so it survives the reboot into the installed OS.
+///
+/// STATE is mounted at a temporary path, the `etc-katana/` directory is
+/// created (matching the layout that `mounts.rs` expects to bind-mount), and
+/// the YAML is written + synced before the mount is released.
+fn save_config_to_state(state_dev: &str) -> anyhow::Result<()> {
+    const MNT: &str = "/mnt/katana-state-cfg";
     fs::create_dir_all(MNT)?;
 
     nix::mount::mount(
-        Some(boot_a_dev),
+        Some(state_dev),
         MNT,
         Some("ext4"),
         nix::mount::MsFlags::empty(),
         None::<&str>,
     )
-    .map_err(|e| anyhow::anyhow!("mount BOOT-A {boot_a_dev}: {e}"))?;
+    .map_err(|e| anyhow::anyhow!("mount STATE {state_dev} for config persist: {e}"))?;
 
-    let loop_dev = find_squashfs_loop_device()
-        .ok_or_else(|| anyhow::anyhow!("cannot find squashfs loop device in /proc/mounts"))?;
+    fs::create_dir_all(format!("{MNT}/etc-katana"))?;
 
-    info!(src = %loop_dev, dst = %boot_a_dev, "copying squashfs");
-    let bytes = copy_to_file(&loop_dev, &format!("{MNT}/rootfs.squashfs"))?;
-    info!(
-        bytes,
-        "squashfs copied ({:.1} MiB)",
-        bytes as f64 / 1_048_576.0
-    );
+    let config = fs::read_to_string("/etc/katana/config.yaml").unwrap_or_default();
+    fs::write(format!("{MNT}/etc-katana/config.yaml"), &config)
+        .map_err(|e| anyhow::anyhow!("write config to STATE: {e}"))?;
 
+    nix::unistd::sync();
     let _ = nix::mount::umount(MNT);
+
+    info!(state_dev, "operator config persisted to STATE/etc-katana/config.yaml");
     Ok(())
 }
-
-// ── Public interface ──────────────────────────────────────────────────────────
 
 /// Run the full OS installation to `disk`.
 ///
@@ -438,28 +462,35 @@ pub fn run_full_install(disk: &str, extra_kernel_args: &[String]) -> anyhow::Res
     let _printk = PrintkGuard::suppress();
     let info = probe_disk(disk);
 
+    // Compute partition device paths up front — used throughout the steps.
+    let esp_dev   = partition_dev(disk, 1);
+    let boot_a_dev = partition_dev(disk, 2);
+    let boot_b_dev = partition_dev(disk, 3);
+    let state_dev  = partition_dev(disk, 4);
+
     println!("\n\x1b[1;33m━━━ Katana Disk Installer ━━━\x1b[0m");
     println!(
         "  Target : {} ({:.1} GiB, {}, {})",
         info.dev, info.size_gib, info.kind, info.model
     );
-    println!("  Layout : EFI(512M) + BOOT-A(3G) + BOOT-B(3G) + STATE(rest)");
+    println!("  Layout : EFI(512M) + BOOT-A(squashfs) + BOOT-B(squashfs) + STATE(ext4)");
     println!();
 
-    println!("[1/4] Partitioning {}...", disk);
+    println!("[1/5] Partitioning {}...", disk);
     partition_disk(disk)?;
     info!(disk, "GPT partitioned");
 
-    println!("[2/4] Formatting partitions...");
+    println!("[2/5] Formatting EFI + STATE partitions...");
     format_partitions(disk)?;
-    info!(disk, "partitions formatted");
+    info!(disk, "EFI and STATE formatted");
 
-    let esp_dev = partition_dev(disk, 1);
-    let boot_a_dev = partition_dev(disk, 2);
-    let boot_b_dev = partition_dev(disk, 3);
-    let state_dev = partition_dev(disk, 4);
+    // Persist the operator config to STATE now — before anything is overwritten.
+    // /etc/katana/config.yaml lives on tmpfs during live/maintenance mode; writing
+    // it here ensures the installed system has the CA, cluster name, and endpoint
+    // available on first boot.
+    save_config_to_state(&state_dev)?;
 
-    println!("[3/4] Installing bootloader to {}...", esp_dev);
+    println!("[3/5] Installing bootloader to {}...", esp_dev);
     install_efi(
         &esp_dev,
         &boot_a_dev,
@@ -469,10 +500,11 @@ pub fn run_full_install(disk: &str, extra_kernel_args: &[String]) -> anyhow::Res
     )?;
     info!(esp_dev, "EFI bootloader installed");
 
-    println!("[4/4] Copying OS image to {}...", boot_a_dev);
+    println!("[4/5] Writing OS image to raw BOOT-A ({})...", boot_a_dev);
     install_squashfs(&boot_a_dev)?;
 
     nix::unistd::sync();
+    println!("[5/5] Syncing disks...");
     println!("\n  \x1b[1;32m✓\x1b[0m Installation complete — rebooting...\n");
     info!(disk, "full install complete");
     Ok(())
