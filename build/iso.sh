@@ -1123,6 +1123,28 @@ for mkfat_candidate in /usr/sbin/mkfs.fat /sbin/mkfs.fat /usr/bin/mkfs.fat \
     fi
 done
 
+# ── katana-loader static binary (shared by both initrds) ─────────────────────
+#
+# MUST use the static musl binary — the GRUB path execs this binary before
+# glibc exists.  A dynamically linked build gives error -8 (ENOEXEC).
+# Hardcode the musl target path regardless of RUST_TARGET so we never
+# accidentally embed a glibc debug binary.
+_MUSL_BIN="${WORKSPACE_ROOT}/target/x86_64-unknown-linux-musl/release/katana-loader"
+if [ ! -f "${_MUSL_BIN}" ]; then
+    echo "FATAL: static musl binary not found: ${_MUSL_BIN}" >&2
+    echo "       Run: cargo build --release --target x86_64-unknown-linux-musl -p katana-loader" >&2
+    exit 1
+fi
+if command -v file >/dev/null 2>&1; then
+    _FILE_OUT="$(file "${_MUSL_BIN}")"
+    if echo "${_FILE_OUT}" | grep -q "dynamically linked"; then
+        echo "FATAL: ${_MUSL_BIN} is dynamically linked — initramfs would get ENOEXEC" >&2
+        echo "       ${_FILE_OUT}" >&2
+        exit 1
+    fi
+    echo "  binary: ${_FILE_OUT##*: }"
+fi
+
 # ── Disk-boot initrd ──────────────────────────────────────────────────────────
 #
 # A lightweight cpio.gz that contains only the katana-loader binary and the
@@ -1378,27 +1400,6 @@ mkdir -p \
     "${MINI_INITRD_DIR}/dev"
 
 # /init → usr/local/bin/katana-loader
-#
-# MUST use the static musl binary — the GRUB path execs this binary before
-# glibc exists.  A dynamically linked build gives error -8 (ENOEXEC).
-# Hardcode the musl target path regardless of RUST_TARGET so we never
-# accidentally embed a glibc debug binary.
-_MUSL_BIN="${WORKSPACE_ROOT}/target/x86_64-unknown-linux-musl/release/katana-loader"
-if [ ! -f "${_MUSL_BIN}" ]; then
-    echo "FATAL: static musl binary not found: ${_MUSL_BIN}" >&2
-    echo "       Run: cargo build --release --target x86_64-unknown-linux-musl -p katana-loader" >&2
-    exit 1
-fi
-# Verify it really is a static binary before embedding.
-if command -v file >/dev/null 2>&1; then
-    _FILE_OUT="$(file "${_MUSL_BIN}")"
-    if echo "${_FILE_OUT}" | grep -q "dynamically linked"; then
-        echo "FATAL: ${_MUSL_BIN} is dynamically linked — initramfs would get ENOEXEC" >&2
-        echo "       ${_FILE_OUT}" >&2
-        exit 1
-    fi
-    echo "  binary: ${_FILE_OUT##*: }"
-fi
 mkdir -p "${MINI_INITRD_DIR}/usr/local/bin"
 cp "${_MUSL_BIN}" "${MINI_INITRD_DIR}/usr/local/bin/katana-loader"
 chmod +x "${MINI_INITRD_DIR}/usr/local/bin/katana-loader"

@@ -1,5 +1,5 @@
 use evdev::{EventSummary, KeyCode};
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 
 /// PowerController — watches `/dev/input/event*` for the physical power button.
 ///
@@ -12,24 +12,29 @@ use tracing::{info, warn};
 ///      loop wakes, runs the graceful service shutdown, and calls
 ///      `LINUX_REBOOT_CMD_POWER_OFF`.
 pub fn spawn() {
-    std::thread::Builder::new()
+    if let Err(e) = std::thread::Builder::new()
         .name("power-ctrl".into())
         .spawn(run_blocking)
-        .ok();
+    {
+        error!(error = %e, "PowerController: failed to spawn OS thread");
+    }
 }
 
 fn run_blocking() {
-    info!("PowerController: scanning /dev/input for power button device");
+    // Retry loop: devtmpfs may not have populated /dev/input/event* yet when
+    // katana-init starts. Scan every 1 s until a KEY_POWER device appears.
     loop {
+        info!("PowerController: scanning /dev/input for KEY_POWER (116) device...");
         match find_power_button() {
-            Some(mut dev) => {
-                let name = dev.name().unwrap_or("unknown").to_string();
-                info!(device = %name, "PowerController: monitoring power button (KEY_POWER=116)");
+            Some((path, mut dev)) => {
+                info!(device = %path, "PowerController: successfully bound to power button device");
+                // Inner event loop — runs until the device disappears or errors.
                 loop {
                     match dev.fetch_events() {
                         Err(e) => {
-                            warn!(error = %e, "PowerController: event read error — rescanning");
-                            break; // break inner loop; outer loop will rescan /dev/input
+                            warn!(error = %e, device = %path,
+                                "PowerController: event read error — rescanning /dev/input");
+                            break; // re-enter outer scan loop
                         }
                         Ok(events) => {
                             for ev in events {
@@ -37,7 +42,7 @@ fn run_blocking() {
                                     ev.destructure()
                                 {
                                     handle_power_press();
-                                    return; // shutdown initiated; thread exits
+                                    return; // shutdown initiated; thread exits cleanly
                                 }
                             }
                         }
@@ -45,9 +50,10 @@ fn run_blocking() {
                 }
             }
             None => {
-                // No power-button device found yet (e.g. USB button not yet enumerated).
-                // Sleep briefly and retry; the ACPI button typically appears at boot.
-                std::thread::sleep(std::time::Duration::from_secs(5));
+                // No KEY_POWER device visible yet — sleep and retry.
+                // 1 s is short enough that the button is reachable within one
+                // second of the ACPI device node appearing in devtmpfs.
+                std::thread::sleep(std::time::Duration::from_secs(1));
             }
         }
     }
@@ -59,22 +65,24 @@ fn handle_power_press() {
     let _ = std::fs::write("/run/katana/poweroff-requested", "1");
 }
 
-/// Scan `/dev/input/event*` and return the first device that reports
-/// `KEY_POWER` (evdev capability code 116) in its key bitmap.
-fn find_power_button() -> Option<evdev::Device> {
+/// Scan `/dev/input/event*` and return the path and device for the first entry
+/// that reports `KEY_POWER` (evdev capability code 116) in its key bitmap.
+fn find_power_button() -> Option<(String, evdev::Device)> {
     let entries = std::fs::read_dir("/dev/input").ok()?;
     for entry in entries.flatten() {
         if !entry.file_name().to_string_lossy().starts_with("event") {
             continue;
         }
-        let Ok(dev) = evdev::Device::open(entry.path()) else {
+        let path = entry.path();
+        let path_str = path.to_string_lossy().into_owned();
+        let Ok(dev) = evdev::Device::open(&path) else {
             continue;
         };
         if dev
             .supported_keys()
             .is_some_and(|keys| keys.contains(KeyCode::KEY_POWER))
         {
-            return Some(dev);
+            return Some((path_str, dev));
         }
     }
     None
