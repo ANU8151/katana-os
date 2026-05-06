@@ -5,19 +5,20 @@ use tracing::{info, warn};
 
 use crate::registry::{AddressStatus, ConnectivityStatus, Registry};
 
-const PROBE_HOST: &str = "8.8.8.8:53"; // Google DNS — TCP probe (no ICMP raw socket needed)
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const CHECK_INTERVAL: Duration = Duration::from_secs(30);
 const FAIL_THRESHOLD: u32 = 3; // consecutive failures before Degraded
 
-/// ConnectivityController — watches `registry.address` and probes external reachability.
+/// ConnectivityController — watches `registry.address` and probes local reachability.
 ///
 /// Architecture:
 ///   - Subscribes to `registry.address` via `watch::Receiver::changed()`.
-///   - When `AddressStatus::Assigned`: starts periodic TCP probes to `8.8.8.8:53`.
-///   - When `AddressStatus::None`: immediately transitions to `ConnectivityStatus::Unknown`.
+///   - When `AddressStatus::Assigned`: probes the DHCP-provided DNS servers on port 53
+///     (guaranteed to be open), then falls back to the default gateway on common ports.
+///   - Never probes hardcoded external addresses (8.8.8.8, 1.1.1.1 etc.) — those are
+///     blocked on networks with local-only DNS policies.
 ///   - `FAIL_THRESHOLD` consecutive probe failures transition to `Degraded`.
-///   - Recovery (probe success after failure) immediately transitions back to `Connected`.
+///   - Recovery immediately transitions back to `Connected`.
 ///   - Calls `registry.notify()` on every state change so `wait_for_deps()` wakes.
 ///
 /// Called by `main.rs` as a detached tokio task; runs for the lifetime of the process.
@@ -40,7 +41,6 @@ pub async fn run(registry: Arc<Registry>) {
                         registry.notify();
                     }
                     consecutive_failures = 0;
-                    // Reset interval timer so probes don't fire immediately on re-connect.
                     check_interval.reset();
                 }
                 // If address just appeared, fall through to probe immediately.
@@ -49,11 +49,14 @@ pub async fn run(registry: Arc<Registry>) {
         }
 
         // Only probe when an address is assigned.
-        if !matches!(*addr_rx.borrow(), AddressStatus::Assigned { .. }) {
-            continue;
-        }
+        let (gateway, dns_servers) = match &*addr_rx.borrow() {
+            AddressStatus::Assigned { gateway, dns_servers, .. } => {
+                (gateway.clone(), dns_servers.clone())
+            }
+            _ => continue,
+        };
 
-        let is_reachable = probe_connectivity().await;
+        let (is_reachable, probe_target) = probe_connectivity(&dns_servers, &gateway).await;
         let current = registry.connectivity.borrow().clone();
 
         match (is_reachable, &current) {
@@ -62,7 +65,7 @@ pub async fn run(registry: Arc<Registry>) {
             }
             (true, _) => {
                 consecutive_failures = 0;
-                info!("ConnectivityController: external connectivity confirmed ({})", PROBE_HOST);
+                info!("ConnectivityController: connectivity confirmed via {probe_target}");
                 let _ = registry.connectivity.send(ConnectivityStatus::Connected);
                 registry.notify();
             }
@@ -70,13 +73,16 @@ pub async fn run(registry: Arc<Registry>) {
                 consecutive_failures += 1;
                 warn!(
                     failures = consecutive_failures,
-                    "ConnectivityController: probe failed ({})", PROBE_HOST
+                    targets = %probe_target,
+                    "ConnectivityController: probe failed"
                 );
             }
             (false, _) => {
                 consecutive_failures += 1;
                 if consecutive_failures >= FAIL_THRESHOLD {
-                    let reason = format!("TCP probe to {PROBE_HOST} failed {consecutive_failures}x");
+                    let reason = format!(
+                        "probe failed {consecutive_failures}x (targets: {probe_target})"
+                    );
                     warn!("ConnectivityController: {reason}");
                     let _ = registry.connectivity.send(ConnectivityStatus::Degraded { reason });
                     registry.notify();
@@ -86,13 +92,61 @@ pub async fn run(registry: Arc<Registry>) {
     }
 }
 
-/// Probe external connectivity by opening a TCP connection to `PROBE_HOST`.
+/// Probe reachability using DHCP-provided targets only — no hardcoded external addresses.
 ///
-/// Uses TCP (not ICMP) so no raw sockets or root privileges beyond what PID 1 has.
-/// Returns `true` if the connection is established within `PROBE_TIMEOUT`.
-async fn probe_connectivity() -> bool {
-    tokio::time::timeout(PROBE_TIMEOUT, tokio::net::TcpStream::connect(PROBE_HOST))
+/// Strategy (in order):
+///   1. TCP connect to each DHCP DNS server on port 53 — DNS servers MUST have
+///      port 53 open by definition, making this a reliable local-network probe.
+///   2. TCP connect to the default gateway on ports 53, 80, 443 — covers routers
+///      that double as DNS forwarders or have a web management interface.
+///
+/// Returns `(reachable, description)` where `description` names the target that
+/// succeeded (or lists all targets tried on failure).
+async fn probe_connectivity(
+    dns_servers: &[String],
+    gateway: &Option<String>,
+) -> (bool, String) {
+    // 1. Probe each DHCP DNS server on port 53.
+    for server in dns_servers {
+        let target = format!("{server}:53");
+        if tcp_probe(&target).await {
+            return (true, target);
+        }
+    }
+
+    // 2. Probe the gateway on ports 53, 80, 443.
+    if let Some(gw) = gateway {
+        for port in [53u16, 80, 443] {
+            let target = format!("{gw}:{port}");
+            if tcp_probe(&target).await {
+                return (true, target);
+            }
+        }
+    }
+
+    // Build a description of what we tried for the failure log.
+    let tried: Vec<String> = dns_servers
+        .iter()
+        .map(|s| format!("{s}:53"))
+        .chain(gateway.iter().flat_map(|gw| {
+            [53u16, 80, 443]
+                .iter()
+                .map(|p| format!("{gw}:{p}"))
+                .collect::<Vec<_>>()
+        }))
+        .collect();
+
+    let desc = if tried.is_empty() {
+        "no targets (DHCP provided no DNS/gateway)".to_string()
+    } else {
+        tried.join(", ")
+    };
+
+    (false, desc)
+}
+
+async fn tcp_probe(target: &str) -> bool {
+    tokio::time::timeout(PROBE_TIMEOUT, tokio::net::TcpStream::connect(target))
         .await
-        .map(|r| r.is_ok())
-        .unwrap_or(false)
+        .is_ok_and(|r| r.is_ok())
 }

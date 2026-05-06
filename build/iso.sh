@@ -689,9 +689,7 @@ apiVersion: katana.io/v1alpha1
 kind: MachineConfig
 machine:
   network:
-    nameservers:
-      - 1.1.1.1
-      - 8.8.8.8
+    nameservers: []
     search_domains: []
   time:
     servers:

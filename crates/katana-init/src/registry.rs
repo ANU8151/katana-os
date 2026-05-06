@@ -26,6 +26,9 @@ pub enum AddressStatus {
         iface: String,
         ip: String,
         gateway: Option<String>,
+        /// DNS servers from DHCP Option 6 — used by ConnectivityController for
+        /// probing so it never depends on hardcoded external addresses.
+        dns_servers: Vec<String>,
     },
 }
 

@@ -165,19 +165,50 @@ fn parse_qtype(packet: &[u8]) -> Option<u16> {
     Some(u16::from_be_bytes([packet[pos], packet[pos + 1]]))
 }
 
-/// Load upstream nameservers from MachineConfig.
+/// Load upstream nameservers in priority order:
+///   1. Operator-configured servers from MachineConfig (persisted to STATE partition).
+///   2. DHCP-provided servers from `/run/resolv.conf` (written by DhcpController).
+///      Loopback addresses (127.x, ::1) are filtered out — they point back to this
+///      very dns_cache and would create a forwarding loop.
+///
+/// Returns an empty list if neither source has servers yet.  The caller retries
+/// every `UPSTREAM_RELOAD_INTERVAL` seconds so DNS becomes available as soon as
+/// the DHCP lease is acquired without any hardcoded fallback addresses.
 fn load_upstreams() -> Vec<SocketAddr> {
+    // 1. Operator nameservers take priority over DHCP.
     let yaml = std::fs::read_to_string("/etc/katana/config.yaml").unwrap_or_default();
     let config = katana_common::machine_config::parse_machine_config(&yaml).unwrap_or_default();
-    let nameservers = config.machine.network.nameservers;
-    if nameservers.is_empty() {
-        // Fallback to Cloudflare DNS.
-        return vec!["1.1.1.1:53".parse().unwrap()];
+    if !config.machine.network.nameservers.is_empty() {
+        return config
+            .machine
+            .network
+            .nameservers
+            .iter()
+            .filter_map(|ns| format!("{ns}:53").parse().ok())
+            .collect();
     }
-    nameservers
-        .iter()
-        .filter_map(|ns| format!("{ns}:53").parse().ok())
-        .collect()
+
+    // 2. DHCP-provided DNS from /run/resolv.conf.
+    //    The DhcpController writes this file whenever a lease is acquired or renewed.
+    //    After update_resolv_conf() runs (once at startup), this file contains
+    //    "nameserver 127.0.0.1".  Subsequent DHCP writes overwrite it with the real
+    //    servers, so this fallback becomes effective within one lease cycle.
+    let resolv = std::fs::read_to_string("/run/resolv.conf")
+        .or_else(|_| std::fs::read_to_string("/etc/resolv.conf"))
+        .unwrap_or_default();
+    let dhcp: Vec<SocketAddr> = resolv
+        .lines()
+        .filter_map(|l| l.strip_prefix("nameserver "))
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.starts_with("127.") && *s != "::1")
+        .filter_map(|s| format!("{s}:53").parse().ok())
+        .collect();
+    if !dhcp.is_empty() {
+        return dhcp;
+    }
+
+    warn!("dns_cache: no upstream nameservers yet — DHCP pending or no config applied");
+    vec![]
 }
 
 /// Write `/etc/resolv.conf` pointing to the local DNS cache.

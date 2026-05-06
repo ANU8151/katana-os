@@ -360,12 +360,46 @@ async fn read_gateway() -> String {
 }
 
 async fn check_connectivity() -> bool {
-    tokio::time::timeout(
-        std::time::Duration::from_millis(500),
-        tokio::net::TcpStream::connect("8.8.8.8:53"),
-    )
-    .await
-    .is_ok_and(|r| r.is_ok())
+    // Probe local DNS servers from /etc/resolv.conf (written by DhcpController).
+    // Exclude loopback — 127.x points to the local dns_cache, not the network.
+    let resolv = read_file("/etc/resolv.conf").await;
+    let dns_targets: Vec<String> = resolv
+        .lines()
+        .filter_map(|l| l.strip_prefix("nameserver "))
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.starts_with("127.") && *s != "::1")
+        .map(|s| format!("{s}:53"))
+        .collect();
+
+    for target in &dns_targets {
+        if tokio::time::timeout(
+            std::time::Duration::from_millis(500),
+            tokio::net::TcpStream::connect(target.as_str()),
+        )
+        .await
+        .is_ok_and(|r| r.is_ok())
+        {
+            return true;
+        }
+    }
+
+    // Fallback: probe the default gateway on ports 80 or 443.
+    let gw = read_gateway().await;
+    if gw != "n/a" {
+        for port in [80u16, 443] {
+            if tokio::time::timeout(
+                std::time::Duration::from_millis(500),
+                tokio::net::TcpStream::connect(format!("{gw}:{port}").as_str()),
+            )
+            .await
+            .is_ok_and(|r| r.is_ok())
+            {
+                return true;
+            }
+        }
+    }
+
+    false
 }
 
 async fn check_secure_boot() -> bool {

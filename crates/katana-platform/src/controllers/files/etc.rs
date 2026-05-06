@@ -31,14 +31,11 @@ fn generate_resolv_conf(spec: &MachineSpec) -> String {
         lines.push(format!("search {}", spec.network.search_domains.join(" ")));
     }
 
-    if spec.network.nameservers.is_empty() {
-        // Sensible defaults.
-        lines.push("nameserver 8.8.8.8".to_string());
-        lines.push("nameserver 1.1.1.1".to_string());
-    } else {
-        for ns in &spec.network.nameservers {
-            lines.push(format!("nameserver {ns}"));
-        }
+    // Write only operator-configured nameservers. No hardcoded fallbacks —
+    // DHCP provides DNS dynamically and this controller must not overwrite it
+    // with external addresses that may be blocked by local firewall policy.
+    for ns in &spec.network.nameservers {
+        lines.push(format!("nameserver {ns}"));
     }
 
     lines.push(String::new()); // trailing newline

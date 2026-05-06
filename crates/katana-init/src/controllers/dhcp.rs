@@ -51,10 +51,13 @@ pub async fn run(registry: Arc<Registry>) {
 
                         let gateway = lease.gateway.map(|g| g.to_string());
                         let ip = format!("{}/{}", lease.ip, lease.prefix_len);
+                        let dns_servers: Vec<String> =
+                            lease.dns_servers.iter().map(|a| a.to_string()).collect();
                         info!(
                             iface = %iface,
                             ip = %ip,
                             gateway = ?gateway,
+                            dns = ?dns_servers,
                             lease_secs = lease.lease_secs,
                             "DhcpController: DHCP lease acquired"
                         );
@@ -63,6 +66,7 @@ pub async fn run(registry: Arc<Registry>) {
                             iface: iface.clone(),
                             ip,
                             gateway,
+                            dns_servers,
                         });
                         // Wake wait_for_deps() in ServiceReconciler.
                         registry.notify();
@@ -174,16 +178,19 @@ async fn renew_loop(registry: Arc<Registry>, mut lease: katana_platform::dhcp::D
                 let ip = format!("{}/{}", new_lease.ip, new_lease.prefix_len);
                 info!(iface = %new_lease.interface, ip = %ip, "DhcpController: lease renewed");
 
-                // Re-apply in case gateway changed.
+                // Re-apply in case gateway or DNS changed.
                 apply_lease(&new_lease).await;
                 write_resolv_conf(&new_lease.dns_servers);
 
-                if new_lease.ip != lease.ip {
+                if new_lease.ip != lease.ip || new_lease.dns_servers != lease.dns_servers {
                     let gateway = new_lease.gateway.map(|g| g.to_string());
+                    let dns_servers: Vec<String> =
+                        new_lease.dns_servers.iter().map(|a| a.to_string()).collect();
                     let _ = registry.address.send(AddressStatus::Assigned {
                         iface: new_lease.interface.clone(),
                         ip,
                         gateway,
+                        dns_servers,
                     });
                     registry.notify();
                 }
