@@ -15,6 +15,7 @@ const CONTROLLERS: &[(&str, &str)] = &[
     ("DhcpController", "Reacts to link UP/DOWN → dhcp_acquire()"),
     ("ConnectivityController", "TCP probe 8.8.8.8:53 every 30 s"),
     ("ServiceReconciler", "Dependency-driven service lifecycle"),
+    ("PowerController", "evdev KEY_POWER watcher → ACPI power-off (OS thread)"),
 ];
 
 pub fn render(frame: &mut Frame, area: Rect, services: &[ServiceStatus], scroll: usize) {
