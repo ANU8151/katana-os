@@ -1,5 +1,6 @@
 pub mod attestation;
 pub mod completion;
+pub mod config;
 pub mod ctx;
 pub mod gateway;
 pub mod get;
@@ -56,6 +57,10 @@ pub enum Command {
     /// Secret management (TPM2-sealed, attestation-gated)
     #[command(subcommand)]
     Secret(secret::SecretCmd),
+
+    /// Generate MachineConfig YAML files (local, no node connection required)
+    #[command(subcommand)]
+    Config(config::ConfigCmd),
 
     /// Context management (local config, no gRPC)
     #[command(subcommand)]

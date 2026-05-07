@@ -63,7 +63,7 @@ pub struct MachineSpec {
     pub time: TimeSpec,
     pub security: SecuritySpec,
     pub features: FeaturesSpec,
-    pub install: InstallSpec,
+    pub install: Option<InstallConfig>,
     pub logging: LoggingSpec,
     pub api: ApiSpec,
     pub storage: StorageSpec,
@@ -233,9 +233,10 @@ pub struct FeaturesSpec {
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default)]
-pub struct InstallSpec {
-    /// Block device to install/boot from (e.g. "/dev/sda").
-    pub disk: Option<String>,
+pub struct InstallConfig {
+    /// Block device to install to (e.g. "/dev/sda", "/dev/nvme0n1").
+    /// Required when the install block is present.
+    pub disk: String,
     /// Installer image for OS upgrades (e.g. "ghcr.io/katana/installer:v2.0").
     pub image: Option<String>,
     /// Extra kernel arguments appended to the GRUB cmdline.

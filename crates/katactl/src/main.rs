@@ -86,6 +86,10 @@ async fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
             commands::completion::handle(cmd, &mut cli_cmd)?;
             return Ok(());
         }
+        Command::Config(cmd) => {
+            commands::config::handle(cmd)?;
+            return Ok(());
+        }
         Command::Machine(commands::machine::MachineCmd::GenConfig {
             ref cluster_name,
             ref endpoint,
@@ -208,7 +212,7 @@ async fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
         Command::Watch(args) => commands::get::handle_watch(args, &mut ikc).await?,
         Command::Inspect(cmd) => commands::inspect::handle(cmd, &mut ikc, fmt).await?,
         // Already handled above.
-        Command::Ctx(_) | Command::Completion(_) => unreachable!(),
+        Command::Ctx(_) | Command::Completion(_) | Command::Config(_) => unreachable!(),
     }
 
     Ok(())

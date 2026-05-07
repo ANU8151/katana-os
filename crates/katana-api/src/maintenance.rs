@@ -90,7 +90,7 @@ impl MaintenanceService for MaintenanceServiceImpl {
         // mismatches between what the client sent and what the server parsed.
         info!(
             peer,
-            install_disk = ?cfg.machine.install.disk,
+            install_disk = cfg.machine.install.as_ref().map(|i| i.disk.as_str()).unwrap_or("(none)"),
             has_operator_ca = cfg.machine.security.ca.is_some(),
             hostname = ?cfg.machine.hostname,
             "maintenance: ApplyConfig — parsed config fields"
@@ -165,7 +165,8 @@ impl MaintenanceService for MaintenanceServiceImpl {
         }
 
         // ── Determine what action to take ──────────────────────────────────────
-        if let Some(disk) = &cfg.machine.install.disk {
+        let install_disk = cfg.machine.install.as_ref().map(|i| i.disk.as_str()).filter(|d| !d.is_empty());
+        if let Some(disk) = install_disk {
             info!(peer, disk, "maintenance: install.disk directive detected — triggering bare-metal installer");
             match std::fs::write("/run/katana/install-pending", disk) {
                 Ok(()) => {

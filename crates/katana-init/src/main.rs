@@ -597,7 +597,7 @@ async fn main() -> anyhow::Result<()> {
                 &config_yaml,
             )
             .ok()
-            .map(|c| c.machine.install.extra_kernel_args)
+            .map(|c| c.machine.install.map(|i| i.extra_kernel_args).unwrap_or_default())
             .unwrap_or_default();
 
             match installer::run_full_install(&disk, &config_yaml, &extra_args) {
