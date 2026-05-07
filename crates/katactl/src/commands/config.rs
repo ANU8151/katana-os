@@ -19,8 +19,8 @@ pub enum ConfigCmd {
         install_disk: Option<String>,
 
         /// Output file path for the generated YAML.
-        #[arg(long, short)]
-        output: String,
+        #[arg(long = "file", short = 'f')]
+        file: String,
     },
 }
 
@@ -28,8 +28,8 @@ pub fn handle(cmd: ConfigCmd) -> Result<()> {
     match cmd {
         ConfigCmd::Generate {
             install_disk,
-            output,
-        } => handle_generate(install_disk.as_deref(), &output),
+            file,
+        } => handle_generate(install_disk.as_deref(), &file),
     }
 }
 
