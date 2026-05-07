@@ -3,13 +3,14 @@
 //! Compiled as a static musl binary; replaces the busybox shell script.
 //! Responsibilities (in order):
 //!   1. Mount pseudo-filesystems (proc / sysfs / devtmpfs / devpts)
-//!   2. Load loop + squashfs kernel modules (no-op if builtin)
-//!   3. Set up loop devices: loop0 = rootfs.squashfs, loop1 = rootfs.squashfs.verity
-//!   4. Create dm-verity device /dev/mapper/katana-rootfs via DM ioctls
-//!   5. Load KVM + networking modules from the rootfs
-//!   6. Create /dev/kvm node if missing
-//!   7. Bring loopback interface up
-//!   8. switch_root → /usr/local/bin/katana-init
+//!   2. Set up loop devices: loop0 = rootfs.squashfs, loop1 = rootfs.squashfs.verity
+//!   3. Create dm-verity device /dev/mapper/katana-rootfs via DM ioctls
+//!   4. Create /dev/kvm node if missing
+//!   5. Bring loopback interface up
+//!   6. switch_root → /usr/local/bin/katana-init
+//!
+//! All drivers (loop, squashfs, dm-verity, virtio, KVM) are compiled directly
+//! into the monolithic kernel — no module loading (.ko) required.
 #![allow(unsafe_code)] // initrd: raw Linux syscalls only, no std runtime
 
 use std::ffi::CString;
@@ -56,78 +57,6 @@ fn mount_pseudo() {
     }
     // devtmpfs may not populate /dev/mapper — create the directory.
     let _ = fs::create_dir_all("/dev/mapper");
-}
-
-// ── Kernel module loading ─────────────────────────────────────────────────────
-
-fn insmod(path: &str) -> std::io::Result<()> {
-    let file = fs::File::open(path)?;
-    let ret = unsafe {
-        libc::syscall(
-            libc::SYS_finit_module,
-            file.as_raw_fd(),
-            c"".as_ptr(),
-            0i32,
-        )
-    };
-    if ret == 0 { return Ok(()); }
-    let err = std::io::Error::last_os_error();
-    if err.raw_os_error() == Some(libc::EEXIST) { return Ok(()); }
-    Err(err)
-}
-
-fn try_insmod(kver: &str, name: &str) {
-    if let Ok(path) = find_ko(&format!("/lib/modules/{kver}"), name) {
-        match insmod(&path) {
-            Ok(()) => log(&format!("insmod {name}: ok")),
-            Err(e) => log(&format!("insmod {name}: {e}")),
-        }
-    }
-}
-
-fn find_ko(base: &str, name: &str) -> std::io::Result<String> {
-    let target = format!("{name}.ko");
-    for entry in walkdir(base)? {
-        let entry = entry?;
-        if entry.file_name().to_string_lossy() == target {
-            return Ok(entry.path().to_string_lossy().into_owned());
-        }
-    }
-    Err(std::io::Error::new(std::io::ErrorKind::NotFound, "not found"))
-}
-
-// ── Minimal recursive directory walk ─────────────────────────────────────────
-
-struct WalkDir { stack: Vec<fs::ReadDir> }
-struct DirEntry { path: std::path::PathBuf, file_name: std::ffi::OsString }
-
-impl DirEntry {
-    fn path(&self) -> &Path { &self.path }
-    fn file_name(&self) -> &std::ffi::OsStr { &self.file_name }
-}
-
-fn walkdir(root: &str) -> std::io::Result<WalkDir> {
-    Ok(WalkDir { stack: vec![fs::read_dir(root)?] })
-}
-
-impl Iterator for WalkDir {
-    type Item = std::io::Result<DirEntry>;
-    fn next(&mut self) -> Option<Self::Item> {
-        loop {
-            let rd = self.stack.last_mut()?;
-            match rd.next() {
-                None => { self.stack.pop(); }
-                Some(Err(e)) => return Some(Err(e)),
-                Some(Ok(entry)) => {
-                    let path = entry.path();
-                    if path.is_dir() {
-                        if let Ok(child) = fs::read_dir(&path) { self.stack.push(child); }
-                    }
-                    return Some(Ok(DirEntry { file_name: entry.file_name(), path }));
-                }
-            }
-        }
-    }
 }
 
 // ── losetup ──────────────────────────────────────────────────────────────────
@@ -478,16 +407,7 @@ fn main() {
     // 1. Pseudo-filesystems.
     mount_pseudo();
 
-    // 2. Kernel version.
-    let kver = fs::read_to_string("/proc/sys/kernel/osrelease")
-        .unwrap_or_default().trim().to_string();
-
-    // 3. Load loop + squashfs + dm-mod modules (no-op if builtin).
-    for name in ["loop", "squashfs", "dm_mod", "dm_verity"] {
-        try_insmod(&kver, name);
-    }
-
-    // 4–8. Mount the squashfs rootfs — two modes depending on boot source:
+    // 2–6. Mount the squashfs rootfs — two modes depending on boot source:
     //
     //   Disk-boot  (katana.squashfs=/dev/sdaX in cmdline):
     //     The installer wrote the squashfs raw to BOOT-A.  Mount the block
@@ -506,13 +426,13 @@ fn main() {
         log(&format!("rootfs mounted from {squashfs_dev} (disk-boot)"));
     } else {
         // ── ISO-boot path (dm-verity) ─────────────────────────────────────────
-        // 4. Parse verity params embedded in initrd.
+        // Parse verity params embedded in initrd.
         let params = match read_verity_params() {
             Ok(p) => p,
             Err(e) => fatal(&format!("read /verity.params: {e}")),
         };
 
-        // 5. Verify cmdline root hash matches embedded params (tamper detection).
+        // Verify cmdline root hash matches embedded params (tamper detection).
         if let Some(cmdline_hash) = cmdline_verity_hash() {
             if cmdline_hash != params.root_hash {
                 fatal(&format!(
@@ -525,7 +445,7 @@ fn main() {
             log("WARN: katana.verity_root not in cmdline — skipping hash verification");
         }
 
-        // 6. Attach loop devices: loop0 = squashfs data, loop1 = hash tree.
+        // Attach loop devices: loop0 = squashfs data, loop1 = hash tree.
         log("mounting rootfs.squashfs via dm-verity...");
         let data_loop = match losetup("/rootfs.squashfs") {
             Ok(p) => p,
@@ -537,65 +457,29 @@ fn main() {
         };
         log(&format!("loop devices: data={data_loop} hash={hash_loop}"));
 
-        // 7. Create dm-verity device /dev/mapper/katana-rootfs.
+        // Create dm-verity device /dev/mapper/katana-rootfs.
         if let Err(e) = create_verity_device(&data_loop, &hash_loop, &params) {
             fatal(&format!("dm-verity create: {e}"));
         }
         log("dm-verity device created: /dev/mapper/katana-rootfs");
 
-        // 8. Mount dm-verity device as squashfs.
+        // Mount dm-verity device as squashfs.
         if let Err(e) = mount_squashfs("/dev/mapper/katana-rootfs", "/mnt/root") {
             fatal(&format!("mount squashfs: {e}"));
         }
         log("rootfs mounted (dm-verity verified)");
     }
 
-    // 9. Sanity check — both boot modes must land here with the rootfs mounted.
+    // 7. Sanity check — both boot modes must land here with the rootfs mounted.
     if !Path::new("/mnt/root/usr/local/bin/katana-init").exists() {
         fatal("katana-init not found in squashfs");
     }
 
-    // 10. Load additional modules from rootfs.
-    let rootfs_mods = format!("/mnt/root/lib/modules/{kver}");
-
-    // virtio transport + NIC — load in dependency order.
-    // virtio_ring → virtio → virtio_pci → virtio_net
-    // Without virtio_net the guest has no NIC and DHCP fails immediately.
-    for name in ["virtio_ring", "virtio", "virtio_pci", "virtio_net"] {
-        if let Ok(path) = find_ko(&rootfs_mods, name) {
-            match insmod(&path) {
-                Ok(()) => log(&format!("insmod {name}: ok")),
-                Err(e) => log(&format!("insmod {name}: {e} (may already be built-in)")),
-            }
-        }
-    }
-
-    for name in ["overlay", "udp_tunnel", "ip6_udp_tunnel", "vxlan", "irqbypass", "kvm"] {
-        if let Ok(path) = find_ko(&rootfs_mods, name) {
-            match insmod(&path) {
-                Ok(()) => log(&format!("insmod {name}: ok")),
-                Err(e) => log(&format!("insmod {name}: {e}")),
-            }
-        }
-    }
-    let cpuinfo = fs::read_to_string("/proc/cpuinfo").unwrap_or_default();
-    let kvm_mod = if cpuinfo.contains("vmx") { "kvm_intel" }
-                  else if cpuinfo.contains("svm") { "kvm_amd" }
-                  else { log("WARN: no VMX/SVM (TCG)"); "" };
-    if !kvm_mod.is_empty() {
-        if let Ok(path) = find_ko(&rootfs_mods, kvm_mod) {
-            match insmod(&path) {
-                Ok(()) => log(&format!("insmod {kvm_mod}: ok")),
-                Err(e) => log(&format!("insmod {kvm_mod}: {e}")),
-            }
-        }
-    }
-
-    // 11. /dev/kvm node + loopback.
+    // 8. /dev/kvm node + loopback.
     ensure_kvm_node();
     loopback_up();
 
-    // 12. Zero-touch provisioning: no interactive installer prompt.
+    // 9. Zero-touch provisioning: no interactive installer prompt.
     //     Boot directly into Live/Maintenance mode; katana-init enters maintenance
     //     on first boot (no STATE disk / no config).  The operator drives
     //     installation exclusively via `katactl machine apply-config` on port 50000.
@@ -604,7 +488,7 @@ fn main() {
     let env_val = CString::new("skip").unwrap();
     unsafe { libc::setenv(env_key.as_ptr(), env_val.as_ptr(), 1) };
 
-    // 13. switch_root — replaces this process; must be the final instruction.
+    // 10. switch_root — replaces this process; must be the final instruction.
     log("switch_root -> /mnt/root /usr/local/bin/katana-init");
     switch_root("/mnt/root", "/usr/local/bin/katana-init");
 }

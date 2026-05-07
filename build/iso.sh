@@ -66,28 +66,6 @@ fi
 echo "==> Building Katana ISO (Talos-style squashfs+mini-initrd)..."
 echo "    Version : ${VERSION} (${GIT_SHA})"
 
-# ── Kernel version (must be set before Step A) ────────────────────────────────
-#
-# KATANA_KERNEL_VER pins the kernel to a specific version for reproducible
-# builds (e.g. KATANA_KERNEL_VER=6.8.0-57-generic for Ubuntu 24.04 LTS).
-# Defaults to the running kernel so dev builds work out of the box.
-if [ -n "${KATANA_KERNEL_VER:-}" ]; then
-    HOST_KVER="${KATANA_KERNEL_VER}"
-else
-    # Resolve linux-image-generic metapackage → actual versioned kernel package.
-    # This gives a generic kernel with all common drivers (NIC, NVMe, SATA, USB)
-    # that works on real hardware, not just the build machine.
-    GENERIC_DEP=$(apt-cache depends linux-image-generic 2>/dev/null \
-        | awk '/Depends:/{print $2}' | grep '^linux-image-' | head -1)
-    if [ -n "${GENERIC_DEP}" ]; then
-        HOST_KVER="${GENERIC_DEP#linux-image-}"
-        echo "    Kernel  : ${HOST_KVER} (linux-image-generic)"
-    else
-        HOST_KVER="$(uname -r)"
-        echo "    Kernel  : ${HOST_KVER} (host fallback — linux-image-generic not resolvable)"
-    fi
-fi
-
 # ── Firmware helpers ─────────────────────────────────────────────────────────
 #
 # Linux's CONFIG_FW_LOADER resolves blobs directly from /lib/firmware/ without
@@ -176,124 +154,25 @@ install_firmware_to() {
     done < "${FIRMWARE_LIST}"
 }
 
-# ── Step A: Locate kernel (prefer pinned deb extract) ────────────────────────
+# ── Step A: Locate kernel ──────────────────────────────────────────────────────
+#
+# Custom-compiled monolithic kernel — all drivers built-in (no .ko files needed).
+# Build with: make -C build kernel
 #
 # Priority:
-#   1. Explicit $5 kernel argument
-#   2. _build/external/vmlinuz-${HOST_KVER} (extracted from deb — reproducible)
-#   3. _build/vmlinuz (pre-placed production kernel)
-#   4. Host /boot/vmlinuz-$(uname -r) (dev fallback, never used in CI)
-#
-# For priority 2 we download the kernel deb on demand and cache it so
-# subsequent builds are instant.  The extracted kernel + its modules are
-# self-consistent regardless of what is installed on the build machine.
+#   1. Explicit $5 kernel argument (CI/testing override)
+#   2. _build/vmlinuz (output of `make kernel`)
 
-KERNEL_CACHE="${BUILD_DIR}/external/kernel-${HOST_KVER}"
-KERNEL_EXTRACTED="${BUILD_DIR}/external/vmlinuz-${HOST_KVER}"
-
-if [ ! -f "${KERNEL_EXTRACTED}" ]; then
-    echo "==> Downloading kernel deb for ${HOST_KVER}..."
-    KERNEL_DEB="${BUILD_DIR}/external/linux-image-${HOST_KVER}.deb"
-    if [ ! -f "${KERNEL_DEB}" ]; then
-        mkdir -p "${BUILD_DIR}/external"
-        # apt-get download always writes to CWD — cd into external/ first.
-        ( cd "${BUILD_DIR}/external" && \
-          for pkg in "linux-image-${HOST_KVER}" "linux-image-unsigned-${HOST_KVER}"; do
-              if apt-get download "${pkg}" 2>/dev/null; then
-                  found_deb="$(find . -maxdepth 1 -name "linux-image*.deb" 2>/dev/null | head -1)"
-                  if [ -n "${found_deb}" ]; then
-                      mv "${found_deb}" "$(basename "${KERNEL_DEB}")"
-                      break
-                  fi
-              fi
-          done
-        )
-    fi
-    if [ -f "${KERNEL_DEB}" ]; then
-        rm -rf "${KERNEL_CACHE}"; mkdir -p "${KERNEL_CACHE}"
-        dpkg-deb -x "${KERNEL_DEB}" "${KERNEL_CACHE}"
-        for vpath in \
-            "${KERNEL_CACHE}/boot/vmlinuz-${HOST_KVER}" \
-            "${KERNEL_CACHE}/boot/vmlinux-${HOST_KVER}"; do
-            if [ -f "${vpath}" ]; then
-                cp "${vpath}" "${KERNEL_EXTRACTED}"
-                echo "  extracted: vmlinuz-${HOST_KVER} ($(du -sh "${KERNEL_EXTRACTED}" | awk '{print $1}'))"
-                break
-            fi
-        done
-        # Build module dependency database so modprobe -b works.
-        if [ -d "${KERNEL_CACHE}/lib/modules/${HOST_KVER}" ]; then
-            depmod -b "${KERNEL_CACHE}" "${HOST_KVER}" 2>/dev/null \
-                && echo "  depmod: module dependencies built for ${HOST_KVER}" \
-                || echo "  WARN: depmod failed — falling back to host module paths" >&2
-        fi
-    else
-        echo "  WARN: kernel deb not found for ${HOST_KVER} — falling back to host kernel" >&2
-    fi
-fi
-
-# Download linux-modules (dm-mod, dm-bufio, loop, squashfs, etc. — core kernel modules).
-# CRITICAL: dm_mod and dm_bufio live here, NOT in linux-modules-extra.
-# Without this package in KERNEL_CACHE, the dm-verity module copy loop finds nothing
-# and the initrd boots without DM support → ENXIO on /dev/mapper/control.
-MODULES_DEB_GLOB="${BUILD_DIR}/external/linux-modules-${HOST_KVER}_"*.deb
-if ! ls ${MODULES_DEB_GLOB} 2>/dev/null | head -1 | grep -q .; then
-    echo "==> Downloading linux-modules-${HOST_KVER} (dm_mod, dm_bufio, loop, squashfs)..."
-    ( cd "${BUILD_DIR}/external" && \
-      apt-get download "linux-modules-${HOST_KVER}" 2>/dev/null ) || \
-      echo "  WARN: linux-modules not available for ${HOST_KVER}" >&2
-fi
-MODULES_DEB="$(ls ${MODULES_DEB_GLOB} 2>/dev/null | head -1 || true)"
-if [ -f "${MODULES_DEB:-}" ] && [ -d "${KERNEL_CACHE}" ]; then
-    dpkg-deb -x "${MODULES_DEB}" "${KERNEL_CACHE}" 2>/dev/null && \
-        echo "  linux-modules merged into kernel cache" || true
-fi
-
-# Download linux-modules-extra for broader hardware driver coverage
-# (NVMe, less common NICs, USB storage, etc.).
-MODULES_EXTRA_DEB_GLOB="${BUILD_DIR}/external/linux-modules-extra-${HOST_KVER}_"*.deb
-if ! ls ${MODULES_EXTRA_DEB_GLOB} 2>/dev/null | head -1 | grep -q .; then
-    echo "==> Downloading linux-modules-extra-${HOST_KVER}..."
-    ( cd "${BUILD_DIR}/external" && \
-      apt-get download "linux-modules-extra-${HOST_KVER}" 2>/dev/null ) || \
-      echo "  WARN: linux-modules-extra not available for ${HOST_KVER}" >&2
-fi
-MODULES_EXTRA_DEB="$(ls ${MODULES_EXTRA_DEB_GLOB} 2>/dev/null | head -1 || true)"
-if [ -f "${MODULES_EXTRA_DEB:-}" ] && [ -d "${KERNEL_CACHE}" ]; then
-    dpkg-deb -x "${MODULES_EXTRA_DEB}" "${KERNEL_CACHE}" 2>/dev/null && \
-        echo "  modules-extra merged into kernel cache" || true
-fi
-
-# Prefer extracted deb kernel; fall back to legacy paths.
 if [ -z "${KERNEL}" ]; then
-    if [ -f "${KERNEL_EXTRACTED}" ]; then
-        KERNEL="${KERNEL_EXTRACTED}"
-    elif [ -f "${BUILD_DIR}/vmlinuz" ]; then
+    if [ -f "${BUILD_DIR}/vmlinuz" ]; then
         KERNEL="${BUILD_DIR}/vmlinuz"
-    elif [ -f "/tmp/katana-vmlinuz" ]; then
-        KERNEL="/tmp/katana-vmlinuz"
     else
-        HOST_KERNEL="/boot/vmlinuz-${HOST_KVER}"
-        if [ -f "${HOST_KERNEL}" ]; then
-            echo "WARN: Using host kernel ${HOST_KERNEL} for testing" >&2
-            if [ ! -r "${HOST_KERNEL}" ]; then
-                if sudo -n cp "${HOST_KERNEL}" /tmp/katana-vmlinuz 2>/dev/null; then
-                    KERNEL="/tmp/katana-vmlinuz"
-                else
-                    echo "ERROR: Cannot read ${HOST_KERNEL}." >&2
-                    echo "  Fix: sudo cp ${HOST_KERNEL} /tmp/katana-vmlinuz" >&2
-                    exit 1
-                fi
-            else
-                KERNEL="${HOST_KERNEL}"
-            fi
-        else
-            echo "ERROR: No kernel found. Build with 'make kernel' first." >&2
-            exit 1
-        fi
+        echo "ERROR: No kernel found at ${BUILD_DIR}/vmlinuz." >&2
+        echo "  Run: make -C build kernel" >&2
+        exit 1
     fi
 fi
-echo "==> Kernel: ${KERNEL} (${HOST_KVER})"
+echo "==> Kernel: ${KERNEL}"
 
 # ── Step B: Verify Katana binaries ─────────────────────────────────────────
 
@@ -345,8 +224,7 @@ mkdir -p \
     "${ROOTFS_DIR}/mnt" \
     "${ROOTFS_DIR}/bin" \
     "${ROOTFS_DIR}/lib64" \
-    "${ROOTFS_DIR}/lib/x86_64-linux-gnu" \
-    "${ROOTFS_DIR}/lib/modules"
+    "${ROOTFS_DIR}/lib/x86_64-linux-gnu"
 chmod 1777 "${ROOTFS_DIR}/tmp"
 # /var/run → /run symlink (modern Linux convention; netns bind-mounts go here)
 ln -sfn /run "${ROOTFS_DIR}/var/run"
@@ -711,83 +589,6 @@ machine:
     disable_tui: false
 MACHCFGEOF
 echo "  /etc/katana/config.yaml: default MachineConfig (firewall=${_IK_FIREWALL}, dev=${_IK_DEV_MODE})"
-
-# Kernel modules — bundle into rootfs /lib/modules/<kver>/.
-# The mini-initrd loads only loop+squashfs (squashfs is embedded in initrd).
-# Everything else (vxlan, kvm, usb_storage, …) is loaded from the rootfs after switch_root.
-#
-# If the kernel was extracted from a deb (KERNEL_CACHE), use `modprobe -b` so
-# module resolution uses the extracted modules dir instead of the host's
-# /lib/modules.  This makes the module set self-consistent with the ISO kernel.
-KMOD_DIR="${ROOTFS_DIR}/lib/modules/${HOST_KVER}"
-mkdir -p "${KMOD_DIR}"
-
-# Decide modprobe invocation.
-if [ -f "${KERNEL_CACHE}/lib/modules/${HOST_KVER}/modules.dep" ]; then
-    MODPROBE_CMD="modprobe -b ${KERNEL_CACHE} -S ${HOST_KVER}"
-else
-    MODPROBE_CMD="modprobe -S ${HOST_KVER}"
-fi
-
-# Kernel modules to bundle in the squashfs rootfs.
-# Each entry is resolved with modprobe --show-depends so all transitive
-# dependencies are pulled in automatically.
-#
-# NIC drivers: covers Intel (e1000e/igb/ixgbe/i40e), Realtek (r8169),
-#   Broadcom (tg3/bnxt_en), VMware (vmxnet3), AWS (ena), Mellanox (mlx4/mlx5),
-#   plus virtio for QEMU/KVM guests.
-# Storage: ahci (SATA), nvme, virtio-blk/scsi, sd_mod (SCSI disk).
-# USB: xhci for USB3 keyboards/storage at boot.
-KMODS="loop squashfs isofs overlay udp_tunnel ip6_udp_tunnel vxlan irqbypass kvm kvm_intel kvm_amd virtio virtio_pci virtio_ring virtio_net virtio_blk virtio_scsi e1000 e1000e igb igbvf ixgbe ixgbevf i40e r8169 tg3 bnxt_en bnx2 vmxnet3 vmw_pvscsi ena mlx4_core mlx4_en mlx5_core be2net ahci libahci nvme nvme_core nvme_pci sd_mod usb_common usbcore xhci_hcd xhci_pci ehci_hcd ehci_pci ohci_hcd ohci_pci uhci_hcd hid usbhid hid_generic evdev usb_storage uas efivarfs thermal fan button acpi_power_meter"
-
-# Build a set of modules that are compiled into the kernel (not loadable).
-# These show up in modules.builtin — skip them without a WARN.
-BUILTIN_MODS=""
-_builtin_file="/lib/modules/${HOST_KVER}/modules.builtin"
-[ -f "${_builtin_file}" ] || _builtin_file="${KERNEL_CACHE}/lib/modules/${HOST_KVER}/modules.builtin"
-if [ -f "${_builtin_file}" ]; then
-    BUILTIN_MODS="$(sed 's|.*/||; s|\.ko$||; s|-|_|g' "${_builtin_file}" 2>/dev/null | tr '\n' ' ')"
-fi
-
-_is_builtin() {
-    local mod_name
-    mod_name="$(echo "$1" | tr '-' '_')"
-    case " ${BUILTIN_MODS} " in *" ${mod_name} "*) return 0 ;; esac
-    return 1
-}
-
-for mod in ${KMODS}; do
-    dep_paths="$(${MODPROBE_CMD} --show-depends "${mod}" 2>/dev/null | grep "^insmod" | awk '{print $2}')" || true
-    if [ -n "${dep_paths}" ]; then
-        echo "${dep_paths}" | while read dep_path; do
-            if [ -f "${dep_path}" ]; then
-                dep_rel="${dep_path#/lib/modules/${HOST_KVER}/}"
-                dep_basename="$(basename "${dep_rel}")"
-                dep_dir="$(dirname "${dep_rel}")"
-                dep_ko="${dep_basename%.zst}"
-                dep_ko="${dep_ko%.xz}"
-                dep_ko="${dep_ko%.gz}"
-                mkdir -p "${KMOD_DIR}/${dep_dir}"
-                dest="${KMOD_DIR}/${dep_dir}/${dep_ko}"
-                if [ ! -f "${dest}" ]; then
-                    case "${dep_path}" in
-                        *.zst) zstd -d -q "${dep_path}" -o "${dest}" 2>/dev/null || cp "${dep_path}" "${KMOD_DIR}/${dep_rel}" ;;
-                        *.xz)  xz -d -k "${dep_path}" -c > "${dest}" 2>/dev/null || cp "${dep_path}" "${KMOD_DIR}/${dep_rel}" ;;
-                        *.gz)  gunzip -c "${dep_path}" > "${dest}" 2>/dev/null || cp "${dep_path}" "${KMOD_DIR}/${dep_rel}" ;;
-                        *)     cp "${dep_path}" "${dest}" ;;
-                    esac
-                fi
-            fi
-        done
-        echo "  bundled module: ${mod} (+ deps, decompressed)"
-    else
-        if _is_builtin "${mod}"; then
-            echo "  builtin module: ${mod} (compiled into kernel — no .ko needed)"
-        else
-            echo "  WARN: kernel module not found: ${mod}"
-        fi
-    fi
-done
 
 # glibc dynamic linker + libc (for dynamically-linked external binaries like containerd).
 GLIBC_INTERP="/lib64/ld-linux-x86-64.so.2"
