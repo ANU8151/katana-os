@@ -106,7 +106,7 @@ katactl-windows:
 	@echo "==> Adding Rust target x86_64-pc-windows-gnu..."
 	rustup target add x86_64-pc-windows-gnu
 	@echo "==> Cross-compiling katactl for Windows..."
-	cd $(WORKSPACE_ROOT) && $(CARGO) build -p katactl --release \
+	cd $(WORKSPACE_ROOT) && AWS_LC_SYS_NO_JITTER_ENTROPY=1 $(CARGO) build -p katactl --release \
 		--target x86_64-pc-windows-gnu
 	@mkdir -p $(OUTPUT_DIR)
 	cp $(WORKSPACE_ROOT)/target/x86_64-pc-windows-gnu/release/katactl.exe \
@@ -134,7 +134,7 @@ katactl-dist:
 	@echo "  linux-arm64  OK  $$(du -sh $(OUTPUT_DIR)/katactl-linux-arm64 | cut -f1)"
 
 	@# Windows amd64 — PE32+ via zigbuild
-	cd $(WORKSPACE_ROOT) && $(CARGO) zigbuild -p katactl --release \
+	cd $(WORKSPACE_ROOT) && AWS_LC_SYS_NO_JITTER_ENTROPY=1 $(CARGO) zigbuild -p katactl --release \
 		--target x86_64-pc-windows-gnu
 	cp $(WORKSPACE_ROOT)/target/x86_64-pc-windows-gnu/release/katactl.exe \
 		$(OUTPUT_DIR)/katactl-windows-amd64.exe
