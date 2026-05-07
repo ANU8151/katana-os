@@ -15,6 +15,7 @@ use ratatui::Terminal;
 use tokio::sync::mpsc;
 
 use app::{ActiveTab, App};
+use crate::connections::ConnWatch;
 use crate::service_status::read_all;
 use crate::system_info::SystemInfo;
 use layout::DashboardLayout;
@@ -28,6 +29,7 @@ use panels::storage_panel::StorageData;
 pub async fn run(
     sys_info: SystemInfo,
     mut kmsg_rx: mpsc::Receiver<LogEntry>,
+    conn_rx: ConnWatch,
 ) -> anyhow::Result<bool> {
     let original_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
@@ -57,6 +59,9 @@ pub async fn run(
             (app.active_tab == ActiveTab::Network).then(NetworkData::read);
         let storage_data: Option<StorageData> =
             (app.active_tab == ActiveTab::Storage).then(StorageData::read);
+
+        // Borrow connection snapshot — watch::Ref is a shared read lock, zero-copy.
+        let conn_snapshot = conn_rx.borrow();
 
         // Snapshot values that the draw closure needs by value/reference.
         // active_tab and scroll are Copy; services and log_panel are referenced.
@@ -101,11 +106,21 @@ pub async fn run(
                         scroll,
                     );
                 }
+                ActiveTab::Connections => {
+                    panels::connections_panel::render(
+                        frame,
+                        layout.tab_content,
+                        &conn_snapshot,
+                    );
+                }
             }
 
             // Footer keybinds
             panels::footer::render(frame, layout.footer);
         })?;
+
+        // Release the borrow before awaiting so it doesn't cross an await point.
+        drop(conn_snapshot);
 
         // ── Event loop ─────────────────────────────────────────────────────────
         tokio::select! {
@@ -126,7 +141,7 @@ pub async fn run(
                                     app.quit_requested = true;
                                     break;
                                 }
-                                KeyCode::Char(c @ '1'..='4') => {
+                                KeyCode::Char(c @ '1'..='5') => {
                                     if let Some(tab) = ActiveTab::from_char(c) {
                                         app.switch_tab(tab);
                                     }

@@ -1,3 +1,4 @@
+pub mod connections_panel;
 pub mod footer;
 pub mod info_panels;
 pub mod log_panel;

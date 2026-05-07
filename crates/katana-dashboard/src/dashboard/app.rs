@@ -11,6 +11,7 @@ pub enum ActiveTab {
     Network,
     Storage,
     Services,
+    Connections,
 }
 
 impl ActiveTab {
@@ -20,6 +21,7 @@ impl ActiveTab {
             '2' => Some(Self::Network),
             '3' => Some(Self::Storage),
             '4' => Some(Self::Services),
+            '5' => Some(Self::Connections),
             _ => None,
         }
     }
@@ -30,6 +32,7 @@ impl ActiveTab {
             Self::Network => "NETWORK",
             Self::Storage => "STORAGE",
             Self::Services => "SERVICES",
+            Self::Connections => "CONNECTIONS",
         }
     }
 
@@ -39,6 +42,7 @@ impl ActiveTab {
             Self::Network => '2',
             Self::Storage => '3',
             Self::Services => '4',
+            Self::Connections => '5',
         }
     }
 }

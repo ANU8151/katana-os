@@ -13,6 +13,11 @@ fn main() {
 
     println!("cargo:rerun-if-changed=ebpf/src/");
     println!("cargo:rerun-if-changed=ebpf/Cargo.toml");
+    // Re-run if the pre-built binary appears or is updated (e.g. after a manual
+    // `cargo +nightly build --target bpfel-unknown-none` invocation).
+    println!(
+        "cargo:rerun-if-changed=ebpf/target/bpfel-unknown-none/release/katana-gateway-ebpf"
+    );
 
     let manifest_dir = std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR not set");
     let prebuilt = Path::new(&manifest_dir)

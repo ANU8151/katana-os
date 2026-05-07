@@ -1,3 +1,4 @@
+mod connections;
 mod dashboard;
 mod kmsg_reader;
 mod service_status;
@@ -57,8 +58,13 @@ async fn main() -> anyhow::Result<()> {
     let (kmsg_tx, kmsg_rx) = tokio::sync::mpsc::channel(512);
     kmsg_reader::spawn(kmsg_tx);
 
+    // ── Start TrafficMonitorController ───────────────────────────────────────
+    // Background tokio task; polls /proc/net/{tcp,tcp6,udp,udp6} every 2 s
+    // and publishes parsed connection state via a watch channel.
+    let conn_rx = connections::spawn();
+
     // ── Run TUI loop ─────────────────────────────────────────────────────────
-    match dashboard::run(sys_info, kmsg_rx).await {
+    match dashboard::run(sys_info, kmsg_rx, conn_rx).await {
         Ok(true) => {
             info!("user requested shutdown via dashboard");
             let _ = std::fs::write("/run/katana/shutdown-requested", "dashboard");

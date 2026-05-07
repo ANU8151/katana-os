@@ -20,6 +20,8 @@ pub fn render(frame: &mut Frame, area: Rect) {
         Span::styled(" Storage  ", desc),
         Span::styled(" 4 ", key),
         Span::styled(" Services  ", desc),
+        Span::styled(" 5 ", key),
+        Span::styled(" Connections  ", desc),
         Span::styled(" ↑↓ ", key),
         Span::styled(" Scroll  ", desc),
         Span::styled(" q ", key),
