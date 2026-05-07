@@ -79,13 +79,21 @@ impl MaintenanceService for MaintenanceServiceImpl {
         let cfg = katana_common::machine_config::parse_machine_config(&yaml)
             .map_err(|e| Status::invalid_argument(format!("config validation failed: {e}")))?;
 
-        // Attempt to write the config to the canonical path
-        // (/etc/katana/config.yaml).  On a disk-booted node with the STATE
-        // partition mounted this succeeds immediately.  On a live ISO boot
-        // /etc/katana is part of the read-only squashfs (EROFS); in that case
-        // we stage the config on tmpfs and let the installer persist it to the
-        // freshly formatted STATE partition during run_full_install().
-        const PENDING: &str = "/tmp/katana-pending-config.yaml";
+        // Always stage the config to /run/katana/install-config first.
+        // /run is mounted as tmpfs early in boot — unconditionally writable on
+        // both live ISO and disk-booted nodes.  The installer reads from this
+        // path and persists the config to the STATE partition.
+        //
+        // Also attempt to write to the canonical path (/etc/katana/config.yaml)
+        // so that a reboot-after-apply (non-install) path works on disk-booted
+        // nodes where STATE is bind-mounted over /etc/katana.
+        const INSTALL_CONFIG: &str = "/run/katana/install-config";
+        let _ = std::fs::create_dir_all("/run/katana");
+        tokio::fs::write(INSTALL_CONFIG, &data)
+            .await
+            .map_err(|e| Status::internal(format!("cannot stage config to /run/katana: {e}")))?;
+        info!(peer, "maintenance: config staged to {INSTALL_CONFIG}");
+
         let tmp = self.config_path.with_extension("yaml.tmp");
         let wrote_canonical = async {
             if let Some(parent) = self.config_path.parent() {
@@ -100,11 +108,7 @@ impl MaintenanceService for MaintenanceServiceImpl {
         if wrote_canonical {
             info!(peer, config = %self.config_path.display(), "maintenance: config saved to canonical path");
         } else {
-            // Squashfs root is read-only; stage on tmpfs for the installer.
-            tokio::fs::write(PENDING, &data)
-                .await
-                .map_err(|e| Status::internal(format!("cannot stage config on tmpfs: {e}")))?;
-            info!(peer, "maintenance: /etc/katana read-only — config staged to {PENDING} for installer");
+            info!(peer, "maintenance: /etc/katana read-only (live ISO) — using staged config at {INSTALL_CONFIG}");
         }
 
         // If config includes an operator CA, remove the self-generated ca.crt so

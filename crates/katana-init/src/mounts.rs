@@ -77,6 +77,14 @@ const MOUNTS: &[MountSpec] = &[
         optional: false,
     },
     MountSpec {
+        source: "tmpfs",
+        target: "/tmp",
+        fstype: "tmpfs",
+        flags: MsFlags::MS_NOSUID.union(MsFlags::MS_NODEV),
+        data: Some("mode=1777"),
+        optional: false,
+    },
+    MountSpec {
         source: "cgroup2",
         target: "/sys/fs/cgroup",
         fstype: "cgroup2",

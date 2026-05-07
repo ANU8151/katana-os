@@ -583,14 +583,21 @@ async fn main() -> anyhow::Result<()> {
             tokio::time::sleep(std::time::Duration::from_millis(500)).await;
             reconciler.poll_children();
 
+            // Read the operator config staged by ApplyConfig to /run/katana/install-config
+            // (/run is always tmpfs — writable on both live ISO and disk-booted nodes).
+            // Falls back to /etc/katana/config.yaml if the staged copy is absent.
+            let config_yaml = std::fs::read_to_string("/run/katana/install-config")
+                .or_else(|_| std::fs::read_to_string("/etc/katana/config.yaml"))
+                .unwrap_or_default();
+
             let extra_args: Vec<String> = katana_common::machine_config::parse_machine_config(
-                &std::fs::read_to_string("/etc/katana/config.yaml").unwrap_or_default(),
+                &config_yaml,
             )
             .ok()
             .map(|c| c.machine.install.extra_kernel_args)
             .unwrap_or_default();
 
-            match installer::run_full_install(&disk, &extra_args) {
+            match installer::run_full_install(&disk, &config_yaml, &extra_args) {
                 Ok(()) => info!("disk install complete — syncing and rebooting"),
                 Err(e) => {
                     error!(error = %e, "disk install failed — rebooting to prevent zombie state");

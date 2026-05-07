@@ -428,11 +428,8 @@ fn install_squashfs(boot_a_dev: &str) -> anyhow::Result<()> {
 /// STATE is mounted at a temporary path, the `etc-katana/` directory is
 /// created (matching the layout that `mounts.rs` expects to bind-mount), and
 /// the YAML is written + synced before the mount is released.
-fn save_config_to_state(state_dev: &str) -> anyhow::Result<()> {
+fn save_config_to_state(state_dev: &str, config_yaml: &str) -> anyhow::Result<()> {
     const MNT: &str = "/mnt/katana-state-cfg";
-    // Tmpfs staging path written by ApplyConfig when /etc/katana is read-only
-    // (live ISO boot).  Falls back to the canonical path on disk-boot.
-    const PENDING: &str = "/tmp/katana-pending-config.yaml";
 
     fs::create_dir_all(MNT)?;
 
@@ -447,15 +444,9 @@ fn save_config_to_state(state_dev: &str) -> anyhow::Result<()> {
 
     fs::create_dir_all(format!("{MNT}/etc-katana"))?;
 
-    let config = if Path::new(PENDING).exists() {
-        info!("installer: reading operator config from {PENDING} (live ISO mode)");
-        fs::read_to_string(PENDING)
-            .map_err(|e| anyhow::anyhow!("read pending config {PENDING}: {e}"))?
-    } else {
-        fs::read_to_string("/etc/katana/config.yaml").unwrap_or_default()
-    };
+    let config = config_yaml;
 
-    fs::write(format!("{MNT}/etc-katana/config.yaml"), &config)
+    fs::write(format!("{MNT}/etc-katana/config.yaml"), config)
         .map_err(|e| anyhow::anyhow!("write config to STATE: {e}"))?;
 
     // If the config carries an operator CA, write node-configured so that the
@@ -463,7 +454,7 @@ fn save_config_to_state(state_dev: &str) -> anyhow::Result<()> {
     // maintenance.rs normally writes this flag but cannot reach /var/lib/katana
     // during live ISO boot (STATE not yet mounted).
     if !config.is_empty() {
-        if let Ok(cfg) = katana_common::machine_config::parse_machine_config(&config) {
+        if let Ok(cfg) = katana_common::machine_config::parse_machine_config(config) {
             if cfg.machine.security.ca.is_some() {
                 let _ = fs::write(format!("{MNT}/node-configured"), b"1");
                 info!("installer: node-configured flag written to STATE (operator CA present)");
@@ -480,9 +471,17 @@ fn save_config_to_state(state_dev: &str) -> anyhow::Result<()> {
 
 /// Run the full OS installation to `disk`.
 ///
+/// `config_yaml` is the operator machineconfig passed in-memory from the
+/// ApplyConfig handler (staged at `/run/katana/install-config`).  On a
+/// disk-booted node this may be the content of `/etc/katana/config.yaml`.
+///
 /// Returns `Ok(())` on success; the caller should then reboot.
 /// Errors are printed and returned; the caller should NOT reboot on error.
-pub fn run_full_install(disk: &str, extra_kernel_args: &[String]) -> anyhow::Result<()> {
+pub fn run_full_install(
+    disk: &str,
+    config_yaml: &str,
+    extra_kernel_args: &[String],
+) -> anyhow::Result<()> {
     let _printk = PrintkGuard::suppress();
     let info = probe_disk(disk);
 
@@ -509,10 +508,9 @@ pub fn run_full_install(disk: &str, extra_kernel_args: &[String]) -> anyhow::Res
     info!(disk, "EFI and STATE formatted");
 
     // Persist the operator config to STATE now — before anything is overwritten.
-    // /etc/katana/config.yaml lives on tmpfs during live/maintenance mode; writing
-    // it here ensures the installed system has the CA, cluster name, and endpoint
-    // available on first boot.
-    save_config_to_state(&state_dev)?;
+    // The config is passed in-memory (originally staged to /run/katana/install-config
+    // by ApplyConfig) so this works on both live ISO and disk-booted nodes.
+    save_config_to_state(&state_dev, config_yaml)?;
 
     println!("[3/5] Installing bootloader to {}...", esp_dev);
     install_efi(
