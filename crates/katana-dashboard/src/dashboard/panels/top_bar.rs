@@ -1,10 +1,10 @@
 use ratatui::layout::Rect;
-use ratatui::style::{Color, Style};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 
-use crate::system_info::SystemInfoData;
+use crate::system_info::{MachineStage, SystemInfoData};
 
 fn format_uptime(secs: u64) -> String {
     let days = secs / 86400;
@@ -43,8 +43,22 @@ pub fn render(frame: &mut Frame, area: Rect, info: &SystemInfoData) {
     let bar_style = Style::default().bg(Color::DarkGray).fg(Color::White);
     let accent = Style::default().bg(Color::DarkGray).fg(Color::Cyan);
 
+    let (stage_label, stage_color) = match info.stage {
+        MachineStage::Booting => ("BOOTING", Color::Yellow),
+        MachineStage::Maintenance => ("MAINTENANCE", Color::Cyan),
+        MachineStage::Installing => ("INSTALLING", Color::Magenta),
+        MachineStage::Running => ("RUNNING", Color::Green),
+        MachineStage::Rebooting => ("REBOOTING", Color::Red),
+    };
+    let stage_style = Style::default()
+        .bg(Color::DarkGray)
+        .fg(stage_color)
+        .add_modifier(Modifier::BOLD);
+
     let line = Line::from(vec![
         Span::styled(" Katana", accent),
+        Span::styled("  STAGE: ", bar_style),
+        Span::styled(stage_label, stage_style),
         Span::styled(format!("  up {uptime}"), bar_style),
         Span::styled(format!("  {freq}"), bar_style),
         Span::styled(format!("  {ram_total}"), bar_style),

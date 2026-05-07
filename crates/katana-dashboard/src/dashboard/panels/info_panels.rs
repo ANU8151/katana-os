@@ -72,6 +72,9 @@ fn val_cyan(s: &str) -> Span<'static> {
 fn val_yellow(s: &str) -> Span<'static> {
     Span::styled(s.to_string(), Style::default().fg(Color::Yellow))
 }
+fn val_magenta(s: &str) -> Span<'static> {
+    Span::styled(s.to_string(), Style::default().fg(Color::Magenta))
+}
 fn val_dim(s: &str) -> Span<'static> {
     Span::styled(s.to_string(), Style::default().fg(Color::DarkGray))
 }
@@ -126,7 +129,8 @@ pub fn render_left(
     let stage_span = match info.stage {
         MachineStage::Running => val_green("Running"),
         MachineStage::Booting => val_yellow("Booting"),
-        MachineStage::Maintenance => val_yellow("Maintenance"),
+        MachineStage::Maintenance => val_cyan("Maintenance"),
+        MachineStage::Installing => val_magenta("Installing"),
         MachineStage::Rebooting => val_red("Rebooting"),
     };
 

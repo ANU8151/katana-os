@@ -7,8 +7,9 @@ use tokio::sync::RwLock;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MachineStage {
     Booting,
-    Running,
     Maintenance,
+    Installing,
+    Running,
     Rebooting,
 }
 
@@ -16,8 +17,9 @@ impl std::fmt::Display for MachineStage {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Booting => write!(f, "Booting"),
-            Self::Running => write!(f, "Running"),
             Self::Maintenance => write!(f, "Maintenance"),
+            Self::Installing => write!(f, "Installing"),
+            Self::Running => write!(f, "Running"),
             Self::Rebooting => write!(f, "Rebooting"),
         }
     }
@@ -205,13 +207,16 @@ fn read_hostname() -> String {
 }
 
 fn read_stage() -> MachineStage {
+    // Sequencer writes "Maintenance", "Running", etc. (title-case).
+    // Compare case-insensitively so the dashboard always reflects reality.
     let phase = std::fs::read_to_string("/run/katana/boot-phase")
         .unwrap_or_default()
         .trim()
-        .to_string();
+        .to_lowercase();
     match phase.as_str() {
-        "running" => MachineStage::Running,
         "maintenance" => MachineStage::Maintenance,
+        "install" | "installing" => MachineStage::Installing,
+        "running" => MachineStage::Running,
         "shutdown" | "rebooting" => MachineStage::Rebooting,
         _ => MachineStage::Booting,
     }

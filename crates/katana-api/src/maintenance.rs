@@ -221,6 +221,9 @@ impl MaintenanceService for MaintenanceServiceImpl {
         if let Some(ref disk) = install_disk {
             kmsg_write(&format!("APPLY_CONFIG: writing install-pending disk={disk:?}"));
             info!(peer, disk = disk.as_str(), "maintenance: install.disk directive detected — triggering bare-metal installer");
+            // Update boot-phase immediately so the dashboard shows "Installing"
+            // before katana-init even polls install-pending (which can take up to 1s).
+            let _ = std::fs::write("/run/katana/boot-phase", "Install");
             match std::fs::write("/run/katana/install-pending", disk.as_str()) {
                 Ok(()) => {
                     kmsg_write(&format!("APPLY_CONFIG: install-pending written OK for disk={disk:?}"));

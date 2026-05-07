@@ -510,8 +510,16 @@ async fn main() -> anyhow::Result<()> {
     // ── 8. Start control socket + sequencer ────────────────────────────────
     kmsg("step 8: ServiceReconciler created — starting control socket");
     control::spawn();
-    seq.transition(sequencer::Phase::Running);
-    kmsg("step 8: boot phase Running — entering main service reconcile loop");
+    // In maintenance mode the phase stays at Maintenance — the node is waiting
+    // for an operator to push config via the maintenance API.  It only advances
+    // to Install (when install-pending is detected) or to Running (after a
+    // configured reboot).  Do NOT overwrite Maintenance with Running here.
+    if !effective_maintenance {
+        seq.transition(sequencer::Phase::Running);
+        kmsg("step 8: boot phase Running — entering main service reconcile loop");
+    } else {
+        kmsg("step 8: maintenance mode — phase stays Maintenance, waiting for ApplyConfig");
+    }
 
     // ── A/B boot confirmation ──────────────────────────────────────────────
     {
@@ -574,6 +582,7 @@ async fn main() -> anyhow::Result<()> {
             // visible even if the serial console loglevel is suppressed.
             kmsg(&format!("INSTALL TRIGGERED: disk={disk} — stopping services and running full installer"));
             info!(disk = %disk, "disk install triggered by config — stopping services");
+            seq.transition(sequencer::Phase::Install);
 
             // Stop services to free RAM — but do NOT call mounts::teardown*().
             // /proc, /sys, /dev, and the active squashfs mounts must remain
