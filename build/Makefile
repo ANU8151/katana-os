@@ -49,7 +49,7 @@ KATA_VERSION       ?= 3.10.0
 
 .PHONY: all kernel kernel-image kernel-clean rootfs image iso uki disk verity-info katactl katactl-dist katactl-windows clean sign check qemu-uefi fetch-external
 
-all: kernel rootfs image
+all: kernel rootfs image iso katactl-dist
 	@echo "==> Katana build complete. Image: $(IMAGE)"
 
 ISO = $(OUTPUT_DIR)/katana.iso
@@ -327,16 +327,16 @@ fetch-external:
 
 # ── ISO (test image — hybrid BIOS+EFI) ───────────────────────────────────────
 
-iso: rust-binaries
+iso: rust-binaries $(BUILD_DIR)/vmlinuz
 	chmod +x iso.sh
-	./iso.sh $(WORKSPACE_ROOT) $(RUST_TARGET) $(BUILD_DIR) $(OUTPUT_DIR) $(if $(wildcard $(BUILD_DIR)/vmlinuz),$(BUILD_DIR)/vmlinuz,)
+	./iso.sh $(WORKSPACE_ROOT) $(RUST_TARGET) $(BUILD_DIR) $(OUTPUT_DIR) $(BUILD_DIR)/vmlinuz
 	@echo "==> ISO: $(ISO)"
 
 # Development ISO — GRUB defaults to DEV MODE (no mTLS, plain gRPC).
 # Usage: make dev-iso
-dev-iso: rust-binaries
+dev-iso: rust-binaries $(BUILD_DIR)/vmlinuz
 	chmod +x iso.sh
-	IK_DEV_ISO=1 ./iso.sh $(WORKSPACE_ROOT) $(RUST_TARGET) $(BUILD_DIR) $(OUTPUT_DIR) $(if $(wildcard $(BUILD_DIR)/vmlinuz),$(BUILD_DIR)/vmlinuz,)
+	IK_DEV_ISO=1 ./iso.sh $(WORKSPACE_ROOT) $(RUST_TARGET) $(BUILD_DIR) $(OUTPUT_DIR) $(BUILD_DIR)/vmlinuz
 	@echo "==> DEV ISO: $(ISO)"
 
 # ── systemd-boot ESP info ─────────────────────────────────────────────────────
