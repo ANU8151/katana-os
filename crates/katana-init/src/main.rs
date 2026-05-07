@@ -598,27 +598,21 @@ async fn main() -> anyhow::Result<()> {
             .unwrap_or_default();
 
             match installer::run_full_install(&disk, &config_yaml, &extra_args) {
-                Ok(()) => info!("disk install complete — syncing and rebooting"),
+                Ok(()) => {
+                    info!("disk install complete — syncing and rebooting");
+                }
                 Err(e) => {
                     error!(error = %e, "disk install failed — rebooting to prevent zombie state");
                     let _ = std::fs::write("/run/katana/install-error", e.to_string());
                 }
             }
-
-            // Sync and reboot immediately — never fall through to teardown.
-            // The kernel handles all filesystem cleanup during reboot; manually
-            // unmounting /proc, /sys, /dev before calling reboot would leave
-            // the installer unable to access block devices and cause a hang.
-            nix::unistd::sync();
-            unsafe { libc::reboot(libc::LINUX_REBOOT_CMD_RESTART) };
-            true // unreachable — satisfies the bool return type
+            // do_reboot() diverges (-> !) so the select arm type is satisfied.
+            do_reboot()
         }
     };
 
     if reboot_triggered {
-        nix::unistd::sync();
-        unsafe { libc::reboot(libc::LINUX_REBOOT_CMD_RESTART) };
-        return Ok(());
+        do_reboot();
     }
 
     {
@@ -812,6 +806,39 @@ fn generate_machine_id() -> String {
     }
     // Last resort: compile-time constant (should never happen on real Linux).
     "00000000-0000-0000-0000-000000000000".into()
+}
+
+/// Flush all pending disk writes and reboot the kernel.
+///
+/// Primary path: `reboot(2)` syscall via libc.  If that call returns (meaning
+/// it failed — EPERM or kernel not configured for reboot), falls back to the
+/// sysrq-trigger interface which works regardless of capability state.
+/// After both attempts, sleeps indefinitely so that PID-1 exit (which would
+/// cause a kernel panic) is avoided — the sysrq path will have triggered a
+/// hard reset by then.
+fn do_reboot() -> ! {
+    nix::unistd::sync();
+
+    // Primary: reboot(2) syscall.  Returns only on error.
+    let rc = unsafe { libc::reboot(libc::LINUX_REBOOT_CMD_RESTART) };
+    if rc < 0 {
+        let errno = std::io::Error::last_os_error();
+        // Write directly to kmsg so this is visible even if tracing is flushed.
+        let msg = format!("<3>katana-init: reboot(2) failed ({errno}) — trying sysrq-trigger\n");
+        if let Ok(mut f) = std::fs::OpenOptions::new().write(true).open("/dev/kmsg") {
+            use std::io::Write as _;
+            let _ = f.write_all(msg.as_bytes());
+        }
+
+        // Fallback: sysrq 'b' = immediate reboot (no sync — already done above).
+        let _ = std::fs::write("/proc/sys/kernel/sysrq", b"1");
+        let _ = std::fs::write("/proc/sysrq-trigger", b"b");
+    }
+
+    // If somehow we reach here, spin — do not exit PID 1 (kernel panic).
+    loop {
+        std::thread::sleep(std::time::Duration::from_secs(1));
+    }
 }
 
 fn check_and_increment_boot_failures() -> u32 {
