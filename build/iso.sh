@@ -761,41 +761,6 @@ if [ -f "${ROOTFS_DIR}/usr/local/bin/containerd" ]; then
     fi
 fi
 
-# dm-crypt, dm-snapshot, dm-bufio kernel modules (required for LUKS + COW snapshots).
-for dm_mod in dm-crypt dm-snapshot dm-bufio; do
-    dep_paths="$(${MODPROBE_CMD} --show-depends "${dm_mod}" 2>/dev/null | grep "^insmod" | awk '{print $2}')" || true
-    if [ -n "${dep_paths}" ]; then
-        echo "${dep_paths}" | while read dep_path; do
-            [ -f "${dep_path}" ] || continue
-            dep_rel="${dep_path#/lib/modules/${HOST_KVER}/}"
-            dep_basename="$(basename "${dep_rel}")"
-            dep_dir="$(dirname "${dep_rel}")"
-            dep_ko="${dep_basename%.zst}"; dep_ko="${dep_ko%.xz}"; dep_ko="${dep_ko%.gz}"
-            mkdir -p "${KMOD_DIR}/${dep_dir}"
-            dest="${KMOD_DIR}/${dep_dir}/${dep_ko}"
-            [ -f "${dest}" ] && continue
-            case "${dep_path}" in
-                *.zst) zstd -d -q "${dep_path}" -o "${dest}" 2>/dev/null || cp "${dep_path}" "${KMOD_DIR}/${dep_rel}" ;;
-                *.xz)  xz -d -k "${dep_path}" -c > "${dest}" 2>/dev/null || cp "${dep_path}" "${KMOD_DIR}/${dep_rel}" ;;
-                *.gz)  gunzip -c "${dep_path}" > "${dest}" 2>/dev/null || cp "${dep_path}" "${KMOD_DIR}/${dep_rel}" ;;
-                *)     cp "${dep_path}" "${dest}" ;;
-            esac
-        done
-        echo "  bundled module: ${dm_mod} (dm-crypt/snapshot)"
-    else
-        echo "  WARN: kernel module not found: ${dm_mod}" >&2
-    fi
-done
-
-# Generate modules.dep + modules.alias for the rootfs module subset.
-depmod -b "${ROOTFS_DIR}" "${HOST_KVER}" 2>/dev/null \
-    && echo "  depmod: module database built for rootfs" \
-    || echo "  WARN: depmod failed — NIC auto-load may not work on real hardware" >&2
-
-# /sbin/modprobe — kernel calls this path (call_usermodehelper) for hotplug.
-mkdir -p "${ROOTFS_DIR}/sbin"
-ln -sf /bin/modprobe "${ROOTFS_DIR}/sbin/modprobe" 2>/dev/null || true
-
 # Strip ELF binaries in rootfs (service binaries + production tools).
 echo "==> Stripping rootfs binaries..."
 for f in "${ROOTFS_DIR}/usr/local/bin"/* "${ROOTFS_DIR}/usr/sbin"/* "${ROOTFS_DIR}/usr/bin"/*; do
@@ -856,7 +821,8 @@ _SBOM_PKGS="${_SBOM_PKGS}$(spdx_pkg containerd "${CONTAINERD_VERSION}" Apache-2.
 _SBOM_PKGS="${_SBOM_PKGS}$(spdx_pkg virtiofsd "${VIRTIOFSD_VERSION}" "Apache-2.0 OR BSD-3-Clause" "${ROOTFS_DIR}/usr/local/bin/virtiofsd"),"
 _SBOM_PKGS="${_SBOM_PKGS}$(spdx_pkg kata-runtime-rs "${KATA_VERSION}" Apache-2.0 "${ROOTFS_DIR}/usr/local/bin/containerd-shim-kata-v2"),"
 _SBOM_PKGS="${_SBOM_PKGS}$(spdx_pkg busybox "${_BB_VER}" GPL-2.0-only "${ROOTFS_DIR}/bin/busybox"),"
-_SBOM_PKGS="${_SBOM_PKGS}$(spdx_pkg linux-kernel "${HOST_KVER}" GPL-2.0-only "${KERNEL}")"
+_KVER_STR="$(file "${KERNEL}" 2>/dev/null | sed -n 's/.*version \([^ ,]*\).*/\1/p' | head -1 || true)"
+_SBOM_PKGS="${_SBOM_PKGS}$(spdx_pkg linux-kernel "${_KVER_STR:-custom}" GPL-2.0-only "${KERNEL}")"
 
 cat > "${SBOM_DIR}/katana-os.spdx.json" <<SPDXEOF
 {
@@ -972,33 +938,7 @@ cp "${_MUSL_BIN}" "${DISK_INITRD_DIR}/usr/local/bin/katana-loader"
 chmod +x "${DISK_INITRD_DIR}/usr/local/bin/katana-loader"
 ( cd "${DISK_INITRD_DIR}" && ln -sf usr/local/bin/katana-loader init )
 
-# Bundle squashfs + loop modules so the disk-boot loader can mount BOOT-A.
-# (Skipped for monolithic kernels where these are built-in.)
-if [ "${_KERNEL_IS_MONOLITHIC:-false}" != "true" ]; then
-    _disk_mods_dir="${DISK_INITRD_DIR}/lib/modules/${HOST_KVER}"
-    mkdir -p "${_disk_mods_dir}"
-    for _mod in loop squashfs; do
-        _mod_dash="$(printf '%s' "${_mod}" | tr '_' '-')"
-        for _ext in ko ko.zst ko.xz; do
-            _ko="$(find "${KERNEL_CACHE}/lib/modules/${HOST_KVER}" \
-                \( -name "${_mod}.${_ext}" -o -name "${_mod_dash}.${_ext}" \) \
-                2>/dev/null | head -1 || true)"
-            [ -z "${_ko}" ] && continue
-            _dest="${_disk_mods_dir}/${_mod}.ko"
-            if [ "${_ext}" = "ko.zst" ]; then
-                zstd -d -q "${_ko}" -o "${_dest}" 2>/dev/null && break || true
-            elif [ "${_ext}" = "ko.xz" ]; then
-                xz -dk --stdout "${_ko}" > "${_dest}" 2>/dev/null && break || true
-            else
-                cp "${_ko}" "${_dest}" && break || true
-            fi
-        done
-        [ -f "${_disk_mods_dir}/${_mod}.ko" ] && \
-            echo "  disk-initrd: ${_mod}: ok" || \
-            echo "  disk-initrd: ${_mod}: not found (may be built-in)"
-    done
-    depmod -b "${DISK_INITRD_DIR}" "${HOST_KVER}" 2>/dev/null || true
-fi
+# Monolithic kernel: loop and squashfs are built-in (=y) — no .ko bundling needed.
 
 ( cd "${DISK_INITRD_DIR}" && find . -mindepth 1 | LC_ALL=C sort | \
     cpio -H newc -o 2>/dev/null | gzip -9 > "${DISK_INITRD}" )
@@ -1221,89 +1161,11 @@ echo "  rootfs.squashfs:       $(du -sh "${MINI_INITRD_DIR}/rootfs.squashfs" | a
 echo "  rootfs.squashfs.verity: $(du -sh "${MINI_INITRD_DIR}/rootfs.squashfs.verity" | awk '{print $1}')"
 echo "  verity.params:         ${VERITY_DATA_BLOCKS} blocks / root=$(printf '%s' "${VERITY_ROOT_HASH}" | cut -c1-16)..."
 
-# ── Copy essential kernel modules into initrd ─────────────────────────────────
-# With the Katana custom kernel (CONFIG_MODULES is not set), all critical
-# drivers (dm_mod, dm_bufio, dm_verity, loop, squashfs) are built-in (=y).
-# No modules need to be copied — initrd.rs detects their absence and assumes
-# they are built-in, which is correct.
-#
-# With an Ubuntu generic kernel, these are =m and MUST be in the initrd.
-# iso.sh copies them from the linux-modules-${HOST_KVER}.deb cache.
-#
-# Detect monolithic kernel: if kernel.config says "# CONFIG_MODULES is not set",
-# skip the module copy and just log each as built-in.
-_KATANA_KCONFIG="${WORKSPACE_ROOT}/build/kernel.config"
-_KERNEL_IS_MONOLITHIC=false
-if grep -q "^# CONFIG_MODULES is not set" "${_KATANA_KCONFIG}" 2>/dev/null; then
-    # Custom Katana kernel: monolithic — all dm-verity / squashfs / loop are =y.
-    # Only use this shortcut when the custom vmlinuz is actually what we're booting.
-    if [ -n "${KERNEL:-}" ] && [ "${KERNEL}" = "${BUILD_DIR}/vmlinuz" ]; then
-        _KERNEL_IS_MONOLITHIC=true
-    fi
-fi
-
+# ── Kernel modules into initrd ────────────────────────────────────────────────
+# Monolithic kernel (CONFIG_MODULES is not set): dm_mod, dm_bufio, dm_verity,
+# loop, and squashfs are all built-in (=y) — no .ko files to bundle.
 echo "==> Kernel modules into initrd..."
-if [ "${_KERNEL_IS_MONOLITHIC}" = "true" ]; then
-    echo "  Custom Katana kernel (monolithic): dm_mod, dm_bufio, dm_verity, loop, squashfs — all built-in (=y)"
-    echo "  Skipping .ko copy — no module loading needed at boot."
-else
-echo "==> Copying dm-verity modules into initrd (${HOST_KVER})..."
-_mods_dir="${MINI_INITRD_DIR}/lib/modules/${HOST_KVER}"
-mkdir -p "${_mods_dir}"
-_mods_ok=0
-for _mod in loop squashfs dm_mod dm_bufio dm_verity; do
-    # Linux module files may use dashes instead of underscores (e.g. dm-verity.ko).
-    _mod_dash="$(printf '%s' "${_mod}" | tr '_' '-')"
-    _found=false
-    for _ext in ko ko.zst ko.xz; do
-        # Use || true to prevent pipefail from killing the script when find
-        # exits 1 on a non-existent directory.
-        _ko="$(find "${KERNEL_CACHE}/lib/modules/${HOST_KVER}" \
-            \( -name "${_mod}.${_ext}" -o -name "${_mod_dash}.${_ext}" \) \
-            2>/dev/null | head -1 || true)"
-        # Fallback: host /lib/modules/ (build machine has same kernel installed).
-        if [ -z "${_ko}" ]; then
-            _ko="$(find "/lib/modules/${HOST_KVER}" \
-                \( -name "${_mod}.${_ext}" -o -name "${_mod_dash}.${_ext}" \) \
-                2>/dev/null | head -1 || true)"
-        fi
-        [ -z "${_ko}" ] && continue
-        _rel="${_ko#${KERNEL_CACHE}/lib/modules/${HOST_KVER}/}"
-        _rel="${_rel#/lib/modules/${HOST_KVER}/}"
-        _subdir="${_mods_dir}/$(dirname "${_rel}")"
-        mkdir -p "${_subdir}"
-        _dest="${_subdir}/${_mod}.ko"
-        if [ "${_ext}" = "ko.zst" ]; then
-            zstd -d -q "${_ko}" -o "${_dest}" 2>/dev/null && _found=true && break || true
-        elif [ "${_ext}" = "ko.xz" ]; then
-            xz -dk --stdout "${_ko}" > "${_dest}" 2>/dev/null && _found=true && break || true
-        else
-            cp "${_ko}" "${_dest}" && _found=true && break || true
-        fi
-    done
-    if [ "${_found}" = true ]; then
-        echo "  ${_mod}: ok (module)"
-        _mods_ok=$((_mods_ok + 1))
-    else
-        # Verify it's actually built into the kernel before silently continuing.
-        # CONFIG name: underscores → uppercase, dm_mod → BLK_DEV_DM (special case).
-        case "${_mod}" in
-            dm_mod)   _cfg="CONFIG_BLK_DEV_DM" ;;
-            loop)     _cfg="CONFIG_BLK_DEV_LOOP" ;;
-            squashfs) _cfg="CONFIG_SQUASHFS" ;;
-            *)        _cfg="CONFIG_$(printf '%s' "${_mod}" | tr 'a-z' 'A-Z')" ;;
-        esac
-        _kconfig="/boot/config-${HOST_KVER}"
-        if grep -q "^${_cfg}=y" "${_kconfig}" 2>/dev/null; then
-            echo "  ${_mod}: built-in (${_cfg}=y)"
-        else
-            echo "  WARN: ${_mod} not found as .ko and not confirmed built-in — dm-verity may fail at boot" >&2
-        fi
-    fi
-done
-depmod -b "${MINI_INITRD_DIR}" "${HOST_KVER}" 2>/dev/null && \
-    echo "  depmod: ${_mods_ok} modules indexed for initrd" || true
-fi  # end of Ubuntu-kernel module copy branch
+echo "  dm_mod, dm_bufio, dm_verity, loop, squashfs — built-in (=y), no .ko needed"
 
 # ── NIC firmware (mini-initrd) ────────────────────────────────────────────────
 #
