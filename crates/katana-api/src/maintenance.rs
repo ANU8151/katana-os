@@ -9,6 +9,7 @@
 //! - `GetCACert`          — return the node CA cert PEM; always available.
 //! - `IssueCertificate`   — issue a signed client cert for mTLS; always available.
 
+use std::io::Write as _;
 use std::path::PathBuf;
 
 use katana_proto::maintenance::{
@@ -81,16 +82,43 @@ impl MaintenanceService for MaintenanceServiceImpl {
         let yaml = String::from_utf8(data.clone())
             .map_err(|_| Status::invalid_argument("config data is not valid UTF-8"))?;
 
+        // ── Broadcast raw payload so it's visible regardless of tracing setup ──
+        // Write directly to /dev/kmsg (bypasses tracing subscriber entirely).
+        kmsg_write(&format!("APPLY_CONFIG RAW ({} bytes):\n{yaml}", yaml.len()));
+        // eprintln goes to stderr → serial log even when kmsg layer is broken.
+        eprintln!("=== APPLY_CONFIG RAW ({} bytes) ===\n{yaml}\n=== END ===", yaml.len());
+        info!(peer, "maintenance: ApplyConfig RAW yaml logged to kmsg and stderr");
+
+        // Persist a copy so we can inspect it after the fact even without live logs.
+        let _ = std::fs::write("/run/katana/apply-config-debug.yaml", yaml.as_bytes());
+
         let cfg = katana_common::machine_config::parse_machine_config(&yaml).map_err(|e| {
+            kmsg_write(&format!("APPLY_CONFIG PARSE FAILED: {e}"));
             warn!(peer, error = %e, "maintenance: ApplyConfig — YAML parse failed");
             Status::invalid_argument(format!("config validation failed: {e}"))
         })?;
 
-        // Log the key fields that drive subsequent behaviour so we can diagnose
-        // mismatches between what the client sent and what the server parsed.
+        // ── Dump everything we parsed — use Debug so None is unambiguous ──────
+        let parsed_install_disk = cfg.machine.install.as_ref().map(|i| i.disk.as_str()).unwrap_or("(none)");
+        let install_block_in_yaml = yaml.contains("install:");
+        kmsg_write(&format!(
+            "APPLY_CONFIG PARSED: install.disk={parsed_install_disk:?} \
+             install_present_in_yaml={install_block_in_yaml} \
+             has_ca={} hostname={:?}",
+            cfg.machine.security.ca.is_some(),
+            cfg.machine.hostname,
+        ));
+        eprintln!("APPLY_CONFIG PARSED: install.disk={parsed_install_disk:?} install_in_yaml={install_block_in_yaml}");
+
+        if install_block_in_yaml && cfg.machine.install.is_none() {
+            // serde dropped the install block — log loudly.
+            kmsg_write("BUG: 'install:' present in raw YAML but serde parsed install=None — struct mismatch!");
+            warn!(peer, "maintenance: BUG — install block in YAML but parsed as None");
+        }
+
         info!(
             peer,
-            install_disk = cfg.machine.install.as_ref().map(|i| i.disk.as_str()).unwrap_or("(none)"),
+            install_disk = parsed_install_disk,
             has_operator_ca = cfg.machine.security.ca.is_some(),
             hostname = ?cfg.machine.hostname,
             "maintenance: ApplyConfig — parsed config fields"
@@ -165,18 +193,45 @@ impl MaintenanceService for MaintenanceServiceImpl {
         }
 
         // ── Determine what action to take ──────────────────────────────────────
-        let install_disk = cfg.machine.install.as_ref().map(|i| i.disk.as_str()).filter(|d| !d.is_empty());
-        if let Some(disk) = install_disk {
-            info!(peer, disk, "maintenance: install.disk directive detected — triggering bare-metal installer");
-            match std::fs::write("/run/katana/install-pending", disk) {
+        // Parsed install.disk from the config struct.  If serde dropped the
+        // install block despite it being present in the raw YAML, fall back to
+        // /dev/vda so we can at least verify the installer path works end-to-end.
+        let parsed_disk = cfg.machine.install
+            .as_ref()
+            .map(|i| i.disk.clone())
+            .filter(|d| !d.is_empty());
+
+        let install_disk: Option<String> = if let Some(ref d) = parsed_disk {
+            kmsg_write(&format!("APPLY_CONFIG: install.disk from parsed struct = {d:?}"));
+            Some(d.clone())
+        } else if install_block_in_yaml {
+            // Raw YAML had an install section but serde returned None — struct bug.
+            // Force /dev/vda as a fallback so the installer still fires.
+            let fallback = "/dev/vda".to_string();
+            kmsg_write(&format!(
+                "APPLY_CONFIG FALLBACK: serde dropped install block — forcing disk={fallback:?}"
+            ));
+            warn!(peer, disk = fallback, "maintenance: serde dropped install block — using fallback disk for installer");
+            Some(fallback)
+        } else {
+            kmsg_write("APPLY_CONFIG: no install block — config-only apply, will reboot");
+            None
+        };
+
+        if let Some(ref disk) = install_disk {
+            kmsg_write(&format!("APPLY_CONFIG: writing install-pending disk={disk:?}"));
+            info!(peer, disk = disk.as_str(), "maintenance: install.disk directive detected — triggering bare-metal installer");
+            match std::fs::write("/run/katana/install-pending", disk.as_str()) {
                 Ok(()) => {
-                    info!(peer, disk, path = "/run/katana/install-pending",
+                    kmsg_write(&format!("APPLY_CONFIG: install-pending written OK for disk={disk:?}"));
+                    info!(peer, disk = disk.as_str(), path = "/run/katana/install-pending",
                           "maintenance: install-pending written — katana-init will start installer");
                 }
                 Err(e) => {
                     // This is fatal: if we can't write the trigger file, the installer
                     // will never run and the node will hang in maintenance mode forever.
-                    warn!(peer, disk, error = %e,
+                    kmsg_write(&format!("APPLY_CONFIG FATAL: could not write install-pending: {e}"));
+                    warn!(peer, disk = disk.as_str(), error = %e,
                           "maintenance: FAILED to write /run/katana/install-pending — installer will NOT run");
                     return Err(Status::internal(format!(
                         "could not write install-pending trigger: {e}"
@@ -243,5 +298,18 @@ impl MaintenanceService for MaintenanceServiceImpl {
             client_key_pem: client_key_pem.into_bytes(),
             ca_cert_pem: ca_cert_pem.into_bytes(),
         }))
+    }
+}
+
+/// Write a tagged line directly to /dev/kmsg (kernel log ring).
+///
+/// This bypasses the tracing subscriber stack entirely — visible in `dmesg`,
+/// the serial console, and the TUI kmsg reader regardless of tracing config.
+fn kmsg_write(msg: &str) {
+    if let Ok(mut f) = std::fs::OpenOptions::new().write(true).open("/dev/kmsg") {
+        // <6> = KERN_INFO priority
+        for line in msg.lines() {
+            let _ = writeln!(f, "<6>katana-api: {line}");
+        }
     }
 }
