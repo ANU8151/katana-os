@@ -570,7 +570,10 @@ async fn main() -> anyhow::Result<()> {
             false
         }
         disk = watch_install_pending() => {
-            info!(disk = %disk, "disk install triggered by config");
+            // Write directly to /dev/kmsg before anything else so this is
+            // visible even if the serial console loglevel is suppressed.
+            kmsg(&format!("INSTALL TRIGGERED: disk={disk} — stopping services and running full installer"));
+            info!(disk = %disk, "disk install triggered by config — stopping services");
 
             // Stop services to free RAM — but do NOT call mounts::teardown*().
             // /proc, /sys, /dev, and the active squashfs mounts must remain
@@ -726,11 +729,20 @@ async fn watch_reboot_after_apply() {
 async fn watch_install_pending() -> String {
     let path = std::path::Path::new("/run/katana/install-pending");
     let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
+    let mut ticks: u64 = 0;
+    kmsg("watch_install_pending: started — polling /run/katana/install-pending every 1s");
     loop {
         interval.tick().await;
+        ticks += 1;
+        // Periodic breadcrumb every 30s so we can confirm the poller is alive.
+        if ticks % 30 == 0 {
+            kmsg(&format!("watch_install_pending: still waiting ({ticks}s elapsed, file not found yet)"));
+        }
         if let Ok(disk) = std::fs::read_to_string(path) {
             let disk = disk.trim().to_string();
             if !disk.is_empty() {
+                kmsg(&format!("watch_install_pending: FOUND disk={disk} — triggering installer"));
+                info!(disk, "watch_install_pending: install-pending file found");
                 let _ = std::fs::remove_file(path);
                 return disk;
             }

@@ -16,7 +16,7 @@ use katana_proto::maintenance::{
     GetCaCertRequest, GetCaCertResponse, IssueCertificateRequest, IssueCertificateResponse,
 };
 use tonic::{Request, Response, Status};
-use tracing::info;
+use tracing::{info, warn};
 
 pub struct MaintenanceServiceImpl {
     ca_path: PathBuf,
@@ -61,7 +61,10 @@ impl MaintenanceService for MaintenanceServiceImpl {
         &self,
         req: Request<ApplyConfigRequest>,
     ) -> Result<Response<ApplyConfigResponse>, Status> {
-        if !Self::in_maintenance_mode() {
+        let in_maint = Self::in_maintenance_mode();
+        if !in_maint {
+            // Log before rejecting so we can see the RPC arrived.
+            warn!("ApplyConfig rejected: /run/katana/maintenance does not exist — node is not in maintenance mode");
             return Err(Status::failed_precondition(
                 "node is not in maintenance mode — ApplyConfig is only accepted on first boot",
             ));
@@ -73,11 +76,25 @@ impl MaintenanceService for MaintenanceServiceImpl {
             .unwrap_or_else(|| "unknown".into());
         let data = req.into_inner().data;
 
+        info!(peer, bytes = data.len(), "maintenance: ApplyConfig received");
+
         let yaml = String::from_utf8(data.clone())
             .map_err(|_| Status::invalid_argument("config data is not valid UTF-8"))?;
 
-        let cfg = katana_common::machine_config::parse_machine_config(&yaml)
-            .map_err(|e| Status::invalid_argument(format!("config validation failed: {e}")))?;
+        let cfg = katana_common::machine_config::parse_machine_config(&yaml).map_err(|e| {
+            warn!(peer, error = %e, "maintenance: ApplyConfig — YAML parse failed");
+            Status::invalid_argument(format!("config validation failed: {e}"))
+        })?;
+
+        // Log the key fields that drive subsequent behaviour so we can diagnose
+        // mismatches between what the client sent and what the server parsed.
+        info!(
+            peer,
+            install_disk = ?cfg.machine.install.disk,
+            has_operator_ca = cfg.machine.security.ca.is_some(),
+            hostname = ?cfg.machine.hostname,
+            "maintenance: ApplyConfig — parsed config fields"
+        );
 
         // Always stage the config to /run/katana/install-config first.
         // /run is mounted as tmpfs early in boot — unconditionally writable on
@@ -91,8 +108,11 @@ impl MaintenanceService for MaintenanceServiceImpl {
         let _ = std::fs::create_dir_all("/run/katana");
         tokio::fs::write(INSTALL_CONFIG, &data)
             .await
-            .map_err(|e| Status::internal(format!("cannot stage config to /run/katana: {e}")))?;
-        info!(peer, "maintenance: config staged to {INSTALL_CONFIG}");
+            .map_err(|e| {
+                warn!(peer, error = %e, "maintenance: ApplyConfig — FAILED to stage config to /run/katana/install-config");
+                Status::internal(format!("cannot stage config to /run/katana: {e}"))
+            })?;
+        info!(peer, path = INSTALL_CONFIG, "maintenance: config staged to tmpfs");
 
         let tmp = self.config_path.with_extension("yaml.tmp");
         let wrote_canonical = async {
@@ -106,17 +126,25 @@ impl MaintenanceService for MaintenanceServiceImpl {
         .is_ok();
 
         if wrote_canonical {
-            info!(peer, config = %self.config_path.display(), "maintenance: config saved to canonical path");
+            info!(peer, config = %self.config_path.display(), "maintenance: config also saved to canonical path");
         } else {
-            info!(peer, "maintenance: /etc/katana read-only (live ISO) — using staged config at {INSTALL_CONFIG}");
+            info!(
+                peer,
+                "maintenance: canonical path read-only (live ISO) — install-config at {} is authoritative",
+                INSTALL_CONFIG
+            );
         }
 
         // If config includes an operator CA, remove the self-generated ca.crt so
         // that pki.rs treats the next boot as first-boot and installs the operator CA.
         if cfg.machine.security.ca.is_some() {
-            let _ = tokio::fs::remove_file(&self.ca_path).await;
-            let _ = tokio::fs::remove_file(&self.ca_key_path).await;
-            info!(peer, "maintenance: removed self-generated CA — operator CA will be installed on reboot");
+            info!(peer, ca_path = %self.ca_path.display(), "maintenance: removing self-generated CA (operator CA will replace it on reboot)");
+            if let Err(e) = tokio::fs::remove_file(&self.ca_path).await {
+                warn!(peer, error = %e, ca = %self.ca_path.display(), "maintenance: could not remove ca.crt (non-fatal)");
+            }
+            if let Err(e) = tokio::fs::remove_file(&self.ca_key_path).await {
+                warn!(peer, error = %e, key = %self.ca_key_path.display(), "maintenance: could not remove ca.key (non-fatal)");
+            }
 
             // Write a persistent flag on the STATE partition so pki.rs installing
             // the operator CA on the next boot (first_boot=true) does NOT trigger
@@ -126,22 +154,43 @@ impl MaintenanceService for MaintenanceServiceImpl {
                 .parent()
                 .and_then(|p| p.parent())
                 .map(|p| p.join("node-configured"));
-            if let Some(flag) = flag_path {
-                let _ = tokio::fs::write(flag, b"1").await;
+            if let Some(ref flag) = flag_path {
+                match tokio::fs::write(flag, b"1").await {
+                    Ok(()) => info!(peer, path = %flag.display(), "maintenance: node-configured flag written"),
+                    Err(e) => warn!(peer, error = %e, path = %flag.display(), "maintenance: could not write node-configured flag (non-fatal for live ISO)"),
+                }
+            } else {
+                warn!(peer, ca_path = %self.ca_path.display(), "maintenance: could not compute node-configured flag path");
             }
         }
 
-        if let Some(disk) = cfg.machine.install.disk {
-            let _ = std::fs::write("/run/katana/install-pending", &disk);
-            info!(peer, disk, "maintenance: disk installer triggered");
+        // ── Determine what action to take ──────────────────────────────────────
+        if let Some(disk) = &cfg.machine.install.disk {
+            info!(peer, disk, "maintenance: install.disk directive detected — triggering bare-metal installer");
+            match std::fs::write("/run/katana/install-pending", disk) {
+                Ok(()) => {
+                    info!(peer, disk, path = "/run/katana/install-pending",
+                          "maintenance: install-pending written — katana-init will start installer");
+                }
+                Err(e) => {
+                    // This is fatal: if we can't write the trigger file, the installer
+                    // will never run and the node will hang in maintenance mode forever.
+                    warn!(peer, disk, error = %e,
+                          "maintenance: FAILED to write /run/katana/install-pending — installer will NOT run");
+                    return Err(Status::internal(format!(
+                        "could not write install-pending trigger: {e}"
+                    )));
+                }
+            }
         } else {
-            // Config applied — signal katana-init to reboot so the new config
-            // (including any operator CA) takes effect.  Analogous to Talos's
-            // apply-config auto-reboot on first boot.
+            // No install.disk — config-only apply; signal katana-init to reboot so
+            // the new config (including any operator CA) takes effect.
+            // Analogous to Talos's apply-config auto-reboot on first boot.
+            info!(peer, "maintenance: no install.disk in config — signalling reboot-after-apply");
             let _ = std::fs::write("/run/katana/reboot-after-apply", "1");
-            info!(peer, "maintenance: reboot-after-apply signalled");
         }
 
+        info!(peer, "maintenance: ApplyConfig complete — returning success");
         Ok(Response::new(ApplyConfigResponse { warnings: vec![] }))
     }
 
