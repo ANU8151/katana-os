@@ -20,7 +20,7 @@ use std::io::{self, BufRead, BufWriter, Read, Write};
 use std::path::Path;
 use std::process::Command;
 
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 
 // ── Kernel printk suppression ─────────────────────────────────────────────────
 
@@ -220,48 +220,151 @@ fn format_state_disk(device: &str) -> bool {
 
 /// Create a GPT on `disk` with 4 partitions:
 ///
-/// | # | Label          | Size    | Type |
-/// |---|----------------|---------|------|
-/// | 1 | KATANA_EFI     | 512 MiB | EFI  |
-/// | 2 | KATANA_BOOT_A  | 3 GiB   | ext4 |
-/// | 3 | KATANA_BOOT_B  | 3 GiB   | ext4 |
-/// | 4 | KATANA_STATE   | rest    | ext4 |
+/// | # | Label         | Size | Type                        |
+/// |---|---------------|------|-----------------------------|
+/// | 1 | KATANA_EFI    | 256M | FAT32 (EFI system)          |
+/// | 2 | KATANA_BOOT_A | 1G   | raw squashfs (active slot)  |
+/// | 3 | KATANA_BOOT_B | 1G   | raw squashfs (standby slot) |
+/// | 4 | KATANA_STATE  | rest | ext4 (persistent state)     |
+///
+/// Total minimum disk size: ~2.3 GiB.  Fits inside the 4 GiB test disk.
 fn partition_disk(disk: &str) -> anyhow::Result<()> {
-    // Wipe any existing partition table first.
-    let _ = Command::new("dd")
-        .args(["if=/dev/zero", &format!("of={disk}"), "bs=1M", "count=2"])
-        .output();
+    // ── Pre-flight: verify device exists and is large enough ──────────────────
+    if !Path::new(disk).exists() {
+        error!(disk, "installer: target disk device does not exist");
+        anyhow::bail!("disk device {disk} does not exist — check install.disk in machineconfig");
+    }
+    let disk_name = disk.trim_start_matches("/dev/");
+    let size_sectors: u64 = fs::read_to_string(format!("/sys/block/{disk_name}/size"))
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(0);
+    let size_gib = size_sectors as f64 * 512.0 / 1_073_741_824.0;
+    info!(disk, size_gib, sectors = size_sectors, "installer: partitioning disk");
 
+    const MIN_GIB: f64 = 2.5;
+    if size_gib < MIN_GIB && size_sectors > 0 {
+        error!(disk, size_gib, min_gib = MIN_GIB, "installer: disk too small");
+        anyhow::bail!("disk {disk} is only {size_gib:.1} GiB; minimum required is {MIN_GIB} GiB");
+    }
+
+    // ── Wipe first 4 MiB to erase any existing partition table / fs signature ─
+    match Command::new("dd")
+        .args(["if=/dev/zero", &format!("of={disk}"), "bs=1M", "count=4", "conv=fsync"])
+        .output()
+    {
+        Ok(o) if o.status.success() => info!(disk, "installer: wiped first 4 MiB"),
+        Ok(o) => warn!(
+            disk,
+            stderr = %String::from_utf8_lossy(&o.stderr).trim(),
+            "installer: dd wipe returned non-zero (continuing)"
+        ),
+        Err(e) => warn!(disk, error = %e, "installer: dd not found — skipping wipe"),
+    }
+
+    // ── Write GPT partition table ──────────────────────────────────────────────
+    // Sizes chosen to fit in a 4 GiB disk (256M + 1G + 1G + rest ≈ 1.75G).
+    // BOOT-A/B hold raw squashfs images (≤86 MiB for the current ISO); 1G gives
+    // >10× headroom for future growth.  TYPE codes: U = EFI, L = Linux data.
     let script = "label: gpt\n\
-                  size=512M, type=U, name=KATANA_EFI\n\
-                  size=3G,   type=L, name=KATANA_BOOT_A\n\
-                  size=3G,   type=L, name=KATANA_BOOT_B\n\
+                  size=256M, type=U, name=KATANA_EFI\n\
+                  size=1G,   type=L, name=KATANA_BOOT_A\n\
+                  size=1G,   type=L, name=KATANA_BOOT_B\n\
                   name=KATANA_STATE\n";
+
+    info!(disk, script = %script.trim(), "installer: running sfdisk");
 
     let mut child = Command::new("sfdisk")
         .arg("--no-reread")
         .arg("--force")
         .arg(disk)
         .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .spawn()
-        .map_err(|e| anyhow::anyhow!("cannot run sfdisk: {e}"))?;
+        .map_err(|e| anyhow::anyhow!("sfdisk not found — install util-linux: {e}"))?;
 
-    child.stdin.as_mut().unwrap().write_all(script.as_bytes())?;
+    // Explicitly close stdin after writing so sfdisk sees EOF and never blocks
+    // waiting for interactive confirmation prompts.
+    {
+        let mut stdin = child.stdin.take().expect("stdin was piped");
+        stdin.write_all(script.as_bytes())?;
+        // drop(stdin) closes the pipe here
+    }
     let out = child.wait_with_output()?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        anyhow::bail!("sfdisk failed: {stderr}");
+    let stdout_str = String::from_utf8_lossy(&out.stdout);
+    let stderr_str = String::from_utf8_lossy(&out.stderr);
+
+    // Always log sfdisk output — it's our only window into what happened.
+    if !stdout_str.trim().is_empty() {
+        info!(disk, output = %stdout_str.trim(), "sfdisk stdout");
+    }
+    if !stderr_str.trim().is_empty() {
+        info!(disk, output = %stderr_str.trim(), "sfdisk stderr");
     }
 
-    // Ask kernel to re-read the new partition table.
-    let _ = Command::new("blockdev")
-        .arg("--rereadpt")
-        .arg(disk)
-        .output();
-    std::thread::sleep(std::time::Duration::from_secs(1));
+    if !out.status.success() {
+        error!(
+            disk,
+            exit = %out.status,
+            stdout = %stdout_str.trim(),
+            stderr = %stderr_str.trim(),
+            "installer: sfdisk FAILED"
+        );
+        anyhow::bail!(
+            "sfdisk failed (exit={})\n  stdout: {}\n  stderr: {}",
+            out.status,
+            stdout_str.trim(),
+            stderr_str.trim()
+        );
+    }
+    info!(disk, "installer: sfdisk succeeded");
+
+    // ── Ask kernel to re-read the new partition table ──────────────────────────
+    for cmd in &[&["blockdev", "--rereadpt", disk] as &[&str], &["partprobe", disk]] {
+        match Command::new(cmd[0]).args(&cmd[1..]).output() {
+            Ok(o) if o.status.success() => {
+                info!(disk, tool = cmd[0], "installer: partition table re-read OK");
+                break;
+            }
+            Ok(o) => warn!(
+                disk,
+                tool = cmd[0],
+                stderr = %String::from_utf8_lossy(&o.stderr).trim(),
+                "installer: partition re-read returned non-zero"
+            ),
+            Err(e) => warn!(disk, tool = cmd[0], error = %e, "installer: re-read tool not found"),
+        }
+    }
+
+    // ── Wait for the kernel to create partition device nodes ──────────────────
+    let part1 = partition_dev(disk, 1);
+    wait_for_device(&part1, 15).map_err(|e| {
+        error!(
+            disk,
+            device = %part1,
+            "installer: partition device nodes never appeared after sfdisk"
+        );
+        e
+    })?;
+    info!(disk, "installer: all partition device nodes are ready");
     Ok(())
+}
+
+/// Poll until `dev` exists (kernel creates device nodes after partition re-read).
+/// Returns Err after `timeout_secs` with a descriptive message.
+fn wait_for_device(dev: &str, timeout_secs: u64) -> anyhow::Result<()> {
+    for i in 0..timeout_secs * 10 {
+        if Path::new(dev).exists() {
+            info!(device = %dev, elapsed_ms = i * 100, "installer: device node ready");
+            return Ok(());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    anyhow::bail!(
+        "partition device {dev} did not appear within {timeout_secs}s after sfdisk; \
+         kernel may not have re-read the partition table"
+    )
 }
 
 /// Format the EFI and STATE partitions on `disk`.
@@ -274,7 +377,24 @@ fn format_partitions(disk: &str) -> anyhow::Result<()> {
     let esp = partition_dev(disk, 1);
     let state = partition_dev(disk, 4);
 
+    // Verify partition device nodes exist before attempting to format them.
+    // If they are missing, partitioning failed silently.
+    for dev in [&esp, &state] {
+        if !Path::new(dev.as_str()).exists() {
+            error!(
+                disk,
+                device = %dev,
+                "installer: partition device node missing before format — sfdisk or re-read failed"
+            );
+            anyhow::bail!(
+                "partition device {dev} does not exist; sfdisk or kernel partition re-read likely failed"
+            );
+        }
+        info!(disk, device = %dev, "installer: partition device node confirmed present");
+    }
+
     // EFI → FAT32
+    info!(disk, esp, "installer: formatting EFI partition (FAT32)");
     let out = Command::new("mkfs.fat")
         .args(["-F", "32", "-n", "KATANA_EFI", &esp])
         .output()
@@ -283,24 +403,55 @@ fn format_partitions(disk: &str) -> anyhow::Result<()> {
                 .args(["-F", "32", "-n", "KATANA_EFI", &esp])
                 .output()
         })
-        .map_err(|e| anyhow::anyhow!("mkfs.fat not found: {e}"))?;
+        .map_err(|e| anyhow::anyhow!("mkfs.fat/mkdosfs not found in PATH: {e}"))?;
     if !out.status.success() {
+        let stdout_str = String::from_utf8_lossy(&out.stdout);
+        let stderr_str = String::from_utf8_lossy(&out.stderr);
+        error!(
+            disk,
+            esp,
+            exit = %out.status,
+            stdout = %stdout_str.trim(),
+            stderr = %stderr_str.trim(),
+            "installer: mkfs.fat FAILED"
+        );
         anyhow::bail!(
-            "mkfs.fat ESP failed: {}",
-            String::from_utf8_lossy(&out.stderr)
+            "mkfs.fat ESP {esp} failed (exit={})\n  stdout: {}\n  stderr: {}",
+            out.status,
+            stdout_str.trim(),
+            stderr_str.trim()
         );
     }
+    info!(disk, esp, "installer: EFI partition formatted OK (FAT32)");
 
     // STATE → ext4
+    info!(disk, state, "installer: formatting STATE partition (ext4)");
     let out = Command::new("mkfs.ext4")
         .args(["-L", "KATANA_STATE", "-F", &state])
-        .output()?;
+        .output()
+        .map_err(|e| {
+            error!(disk, state, error = %e, "installer: mkfs.ext4 not found in PATH");
+            e
+        })?;
     if !out.status.success() {
+        let stdout_str = String::from_utf8_lossy(&out.stdout);
+        let stderr_str = String::from_utf8_lossy(&out.stderr);
+        error!(
+            disk,
+            state,
+            exit = %out.status,
+            stdout = %stdout_str.trim(),
+            stderr = %stderr_str.trim(),
+            "installer: mkfs.ext4 FAILED"
+        );
         anyhow::bail!(
-            "mkfs.ext4 STATE failed: {}",
-            String::from_utf8_lossy(&out.stderr)
+            "mkfs.ext4 STATE {state} failed (exit={})\n  stdout: {}\n  stderr: {}",
+            out.status,
+            stdout_str.trim(),
+            stderr_str.trim()
         );
     }
+    info!(disk, state, "installer: STATE partition formatted OK (ext4)");
 
     Ok(())
 }
@@ -407,15 +558,32 @@ fn install_efi(
 /// `katana.squashfs=/dev/sdaX` from the kernel cmdline and mounts BOOT-A
 /// directly as squashfs — no intermediate ext4 layer is needed.
 fn install_squashfs(boot_a_dev: &str) -> anyhow::Result<()> {
-    let loop_dev = find_squashfs_loop_device()
-        .ok_or_else(|| anyhow::anyhow!("cannot find squashfs loop device in /proc/mounts"))?;
+    let loop_dev = find_squashfs_loop_device().ok_or_else(|| {
+        error!(
+            "installer: cannot find squashfs loop device in /proc/mounts — \
+             is the rootfs mounted as squashfs?"
+        );
+        anyhow::anyhow!(
+            "cannot find squashfs loop device in /proc/mounts; \
+             rootfs may not be a squashfs (check that / is mounted from /dev/loopN)"
+        )
+    })?;
 
-    info!(src = %loop_dev, dst = %boot_a_dev, "writing squashfs to raw BOOT-A partition");
-    let bytes = copy_to_file(&loop_dev, boot_a_dev)?;
+    info!(src = %loop_dev, dst = %boot_a_dev, "installer: writing squashfs to raw BOOT-A");
+    let bytes = copy_to_file(&loop_dev, boot_a_dev).map_err(|e| {
+        error!(
+            src = %loop_dev,
+            dst = %boot_a_dev,
+            error = %e,
+            "installer: squashfs copy to BOOT-A FAILED"
+        );
+        e
+    })?;
     info!(
+        dst = %boot_a_dev,
         bytes,
-        "squashfs written to BOOT-A ({:.1} MiB)",
-        bytes as f64 / 1_048_576.0
+        mib = bytes as f64 / 1_048_576.0,
+        "installer: squashfs written to BOOT-A"
     );
     Ok(())
 }
@@ -476,59 +644,116 @@ fn save_config_to_state(state_dev: &str, config_yaml: &str) -> anyhow::Result<()
 /// disk-booted node this may be the content of `/etc/katana/config.yaml`.
 ///
 /// Returns `Ok(())` on success; the caller should then reboot.
-/// Errors are printed and returned; the caller should NOT reboot on error.
+/// Errors are logged with `error!` and returned; the caller must reboot
+/// regardless so the node doesn't hang in a zombie install state.
 pub fn run_full_install(
     disk: &str,
     config_yaml: &str,
     extra_kernel_args: &[String],
 ) -> anyhow::Result<()> {
     let _printk = PrintkGuard::suppress();
-    let info = probe_disk(disk);
+
+    // ── Pre-flight ────────────────────────────────────────────────────────────
+    info!(disk, "installer: ══════════════ FULL DISK INSTALL STARTING ══════════════");
+
+    if !Path::new(disk).exists() {
+        error!(
+            disk,
+            "installer: ABORT — target disk device does not exist. \
+             Check install.disk in machineconfig.yaml matches an actual block device."
+        );
+        anyhow::bail!("target disk {disk} does not exist");
+    }
+
+    let disk_info = probe_disk(disk);
+    info!(
+        disk,
+        size_gib = disk_info.size_gib,
+        kind = %disk_info.kind,
+        model = %disk_info.model,
+        "installer: disk probe"
+    );
 
     // Compute partition device paths up front — used throughout the steps.
-    let esp_dev   = partition_dev(disk, 1);
+    let esp_dev    = partition_dev(disk, 1);
     let boot_a_dev = partition_dev(disk, 2);
     let boot_b_dev = partition_dev(disk, 3);
     let state_dev  = partition_dev(disk, 4);
 
+    info!(
+        disk,
+        esp = %esp_dev,
+        boot_a = %boot_a_dev,
+        boot_b = %boot_b_dev,
+        state = %state_dev,
+        "installer: partition device paths"
+    );
+
     println!("\n\x1b[1;33m━━━ Katana Disk Installer ━━━\x1b[0m");
     println!(
         "  Target : {} ({:.1} GiB, {}, {})",
-        info.dev, info.size_gib, info.kind, info.model
+        disk_info.dev, disk_info.size_gib, disk_info.kind, disk_info.model
     );
-    println!("  Layout : EFI(512M) + BOOT-A(squashfs) + BOOT-B(squashfs) + STATE(ext4)");
+    println!("  Layout : EFI(256M) + BOOT-A(1G) + BOOT-B(1G) + STATE(rest)");
     println!();
 
+    // ── Step 1: GPT partitioning ──────────────────────────────────────────────
     println!("[1/5] Partitioning {}...", disk);
-    partition_disk(disk)?;
-    info!(disk, "GPT partitioned");
+    info!(disk, "installer: STEP 1/5 — partitioning");
+    partition_disk(disk).map_err(|e| {
+        error!(disk, error = %e, "installer: STEP 1 FAILED — partitioning");
+        e
+    })?;
+    info!(disk, "installer: STEP 1/5 complete — GPT written");
 
+    // ── Step 2: Format EFI + STATE ────────────────────────────────────────────
     println!("[2/5] Formatting EFI + STATE partitions...");
-    format_partitions(disk)?;
-    info!(disk, "EFI and STATE formatted");
+    info!(disk, "installer: STEP 2/5 — formatting partitions");
+    format_partitions(disk).map_err(|e| {
+        error!(disk, error = %e, "installer: STEP 2 FAILED — format");
+        e
+    })?;
+    info!(disk, "installer: STEP 2/5 complete — EFI+STATE formatted");
 
-    // Persist the operator config to STATE now — before anything is overwritten.
-    // The config is passed in-memory (originally staged to /run/katana/install-config
-    // by ApplyConfig) so this works on both live ISO and disk-booted nodes.
-    save_config_to_state(&state_dev, config_yaml)?;
+    // Persist operator config to STATE now — before anything is overwritten.
+    // Config passed in-memory (staged at /run/katana/install-config by ApplyConfig).
+    if config_yaml.is_empty() {
+        warn!(disk, "installer: config_yaml is empty — no operator config will be persisted to STATE");
+    } else {
+        info!(disk, config_len = config_yaml.len(), "installer: persisting operator config to STATE");
+    }
+    save_config_to_state(&state_dev, config_yaml).map_err(|e| {
+        error!(disk, state = %state_dev, error = %e, "installer: FAILED to persist config to STATE");
+        e
+    })?;
 
+    // ── Step 3: EFI bootloader ────────────────────────────────────────────────
     println!("[3/5] Installing bootloader to {}...", esp_dev);
-    install_efi(
-        &esp_dev,
-        &boot_a_dev,
-        &boot_b_dev,
-        &state_dev,
-        extra_kernel_args,
+    info!(disk, esp = %esp_dev, "installer: STEP 3/5 — installing EFI bootloader");
+    install_efi(&esp_dev, &boot_a_dev, &boot_b_dev, &state_dev, extra_kernel_args).map_err(
+        |e| {
+            error!(disk, esp = %esp_dev, error = %e, "installer: STEP 3 FAILED — EFI install");
+            e
+        },
     )?;
-    info!(esp_dev, "EFI bootloader installed");
+    info!(disk, esp = %esp_dev, "installer: STEP 3/5 complete — EFI bootloader installed");
 
+    // ── Step 4: Write squashfs to BOOT-A ─────────────────────────────────────
     println!("[4/5] Writing OS image to raw BOOT-A ({})...", boot_a_dev);
-    install_squashfs(&boot_a_dev)?;
+    info!(disk, boot_a = %boot_a_dev, "installer: STEP 4/5 — writing squashfs to BOOT-A");
+    install_squashfs(&boot_a_dev).map_err(|e| {
+        error!(disk, boot_a = %boot_a_dev, error = %e, "installer: STEP 4 FAILED — squashfs write");
+        e
+    })?;
+    info!(disk, boot_a = %boot_a_dev, "installer: STEP 4/5 complete — squashfs written");
 
-    nix::unistd::sync();
+    // ── Step 5: Sync ──────────────────────────────────────────────────────────
     println!("[5/5] Syncing disks...");
+    info!(disk, "installer: STEP 5/5 — syncing");
+    nix::unistd::sync();
+
     println!("\n  \x1b[1;32m✓\x1b[0m Installation complete — rebooting...\n");
-    info!(disk, "full install complete");
+    info!(disk, "installer: ══════════════ FULL DISK INSTALL COMPLETE ══════════════");
     Ok(())
 }
 
