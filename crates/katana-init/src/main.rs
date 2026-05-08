@@ -612,14 +612,25 @@ async fn main() -> anyhow::Result<()> {
             match installer::run_full_install(&disk, &config_yaml, &extra_args) {
                 Ok(()) => {
                     info!("disk install complete — syncing and rebooting");
+                    do_reboot()
                 }
                 Err(e) => {
-                    error!(error = %e, "disk install failed — rebooting to prevent zombie state");
+                    // NEVER reboot on installer failure — the error must stay
+                    // visible on the console so the operator can read it.
+                    // PID 1 must remain alive (kernel panic otherwise), so we
+                    // loop forever yielding to tokio instead of exiting.
+                    let msg = format!("INSTALLER FAILED on {disk}: {e}");
+                    kmsg(&msg);
+                    error!(disk = %disk, error = %e,
+                           "disk install FAILED — sleeping indefinitely (NOT rebooting)");
                     let _ = std::fs::write("/run/katana/install-error", e.to_string());
+                    // Write boot-phase so dashboard shows the failure.
+                    let _ = std::fs::write("/run/katana/boot-phase", "InstallFailed");
+                    loop {
+                        tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
+                    }
                 }
             }
-            // do_reboot() diverges (-> !) so the select arm type is satisfied.
-            do_reboot()
         }
     };
 

@@ -248,18 +248,50 @@ fn partition_disk(disk: &str) -> anyhow::Result<()> {
         anyhow::bail!("disk {disk} is only {size_gib:.1} GiB; minimum required is {MIN_GIB} GiB");
     }
 
-    // ── Wipe first 4 MiB to erase any existing partition table / fs signature ─
+    // ── Wipe all existing signatures (GPT primary + backup, MBR, fs headers) ───
+    // NVMe and SSDs that had a prior OS carry a GPT backup header at the last
+    // sector.  A 4 MiB dd-zero only clears the primary header; sfdisk sees the
+    // backup and may refuse or produce a corrupt table.  wipefs -a destroys
+    // every signature the kernel knows about, making sfdisk start from a clean
+    // slate.  Always run wipefs FIRST, then dd for belt-and-suspenders coverage.
+    info!(disk, "installer: running wipefs -a to destroy all existing signatures");
+    match Command::new("wipefs")
+        .args(["-a", "--force", disk])
+        .output()
+    {
+        Ok(o) if o.status.success() => {
+            info!(disk, "installer: wipefs: all partition/filesystem signatures destroyed");
+        }
+        Ok(o) => {
+            let stderr = String::from_utf8_lossy(&o.stderr);
+            warn!(
+                disk,
+                exit = %o.status,
+                stderr = %stderr.trim(),
+                "installer: wipefs returned non-zero (continuing — dd will follow)"
+            );
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            warn!(disk, "installer: wipefs not found in PATH — relying on dd wipe only");
+        }
+        Err(e) => {
+            warn!(disk, error = %e, "installer: wipefs failed (continuing)");
+        }
+    }
+
+    // Zero the first 4 MiB for belt-and-suspenders coverage of any remaining
+    // in-band metadata that wipefs may not recognise.
     match Command::new("dd")
         .args(["if=/dev/zero", &format!("of={disk}"), "bs=1M", "count=4", "conv=fsync"])
         .output()
     {
-        Ok(o) if o.status.success() => info!(disk, "installer: wiped first 4 MiB"),
+        Ok(o) if o.status.success() => info!(disk, "installer: dd: first 4 MiB zeroed"),
         Ok(o) => warn!(
             disk,
             stderr = %String::from_utf8_lossy(&o.stderr).trim(),
             "installer: dd wipe returned non-zero (continuing)"
         ),
-        Err(e) => warn!(disk, error = %e, "installer: dd not found — skipping wipe"),
+        Err(e) => warn!(disk, error = %e, "installer: dd not found — skipping secondary wipe"),
     }
 
     // ── Write GPT partition table ──────────────────────────────────────────────

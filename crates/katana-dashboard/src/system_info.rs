@@ -9,6 +9,7 @@ pub enum MachineStage {
     Booting,
     Maintenance,
     Installing,
+    InstallFailed,
     Running,
     Rebooting,
 }
@@ -19,6 +20,7 @@ impl std::fmt::Display for MachineStage {
             Self::Booting => write!(f, "Booting"),
             Self::Maintenance => write!(f, "Maintenance"),
             Self::Installing => write!(f, "Installing"),
+            Self::InstallFailed => write!(f, "Install Failed"),
             Self::Running => write!(f, "Running"),
             Self::Rebooting => write!(f, "Rebooting"),
         }
@@ -216,6 +218,7 @@ fn read_stage() -> MachineStage {
     match phase.as_str() {
         "maintenance" => MachineStage::Maintenance,
         "install" | "installing" => MachineStage::Installing,
+        "installfailed" | "install failed" => MachineStage::InstallFailed,
         "running" => MachineStage::Running,
         "shutdown" | "rebooting" => MachineStage::Rebooting,
         _ => MachineStage::Booting,
