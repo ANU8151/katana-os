@@ -88,6 +88,44 @@ pub async fn dhcp_acquire(iface: &str) -> anyhow::Result<DhcpLease> {
     Ok(lease)
 }
 
+/// Send a DHCPRELEASE for an existing lease (best-effort, fire-and-forget).
+///
+/// The server is told the lease is no longer needed so its address pool entry
+/// is freed.  RFC 2131 §4.4.6: RELEASE is unicast to the server identifier.
+/// We do not wait for an ACK — there is no DHCPRELEASE-ACK in the protocol.
+///
+/// Errors are returned but treated as informational by callers: a failed
+/// release just means the server keeps the lease bound until natural expiry.
+pub async fn dhcp_release(lease: &DhcpLease) -> anyhow::Result<()> {
+    let xid: u32 = {
+        let mut buf = [0u8; 4];
+        std::fs::File::open("/dev/urandom")
+            .and_then(|mut f| {
+                use std::io::Read;
+                f.read_exact(&mut buf).map(|_| buf)
+            })
+            .unwrap_or([0xfe, 0xed, 0xfa, 0xce]);
+        u32::from_be_bytes(buf)
+    };
+
+    let mac = read_mac(&lease.interface)?;
+    let server_id = lease.gateway.unwrap_or(Ipv4Addr::BROADCAST);
+    let payload = build_release(xid, &mac, lease.ip, server_id);
+
+    let sock = bind_udp_socket(&lease.interface)?;
+    // RELEASE is normally unicast to the server, but on many networks the
+    // gateway acts as the relay and broadcast still reaches it.  We have no
+    // routing table entry for the server here, so broadcast is the safe path.
+    send_broadcast(&sock, &payload)?;
+
+    info!(
+        iface = %lease.interface,
+        ip = %lease.ip,
+        "DHCP RELEASE sent"
+    );
+    Ok(())
+}
+
 /// Renew an existing DHCP lease (unicast REQUEST to the server).
 pub async fn dhcp_renew(lease: &DhcpLease) -> anyhow::Result<DhcpLease> {
     let xid: u32 = {
@@ -195,6 +233,16 @@ fn build_discover(xid: u32, mac: &[u8; 6]) -> Vec<u8> {
             OptionCode::TimeServer, // NTP
             OptionCode::AddressLeaseTime,
         ]));
+    encode_msg(&msg)
+}
+
+fn build_release(xid: u32, mac: &[u8; 6], client_ip: Ipv4Addr, server_id: Ipv4Addr) -> Vec<u8> {
+    let mut msg = Message::default();
+    msg.set_xid(xid).set_chaddr(mac).set_ciaddr(client_ip);
+    msg.opts_mut()
+        .insert(dhcproto::v4::DhcpOption::MessageType(MessageType::Release));
+    msg.opts_mut()
+        .insert(dhcproto::v4::DhcpOption::ServerIdentifier(server_id));
     encode_msg(&msg)
 }
 

@@ -3,6 +3,8 @@
 //! Talos-style: the same binary serves as both the initrd entry point and the
 //! real PID 1.  At startup, main() checks if /rootfs.squashfs exists; if yes,
 //! run() is called and never returns (exec's itself from the squashfs).
+
+#![allow(unsafe_code)] // mknod / mount / ioctl / dm-verity ioctls — no safe wrapper exists
 //!
 //! Responsibilities:
 //!   1. Mount pseudo-filesystems
@@ -36,17 +38,19 @@ fn log(msg: &str) {
 fn fatal(msg: &str) -> ! {
     log(&format!("FATAL: {msg}"));
     unsafe { libc::sync() };
-    loop { unsafe { libc::sleep(60) }; }
+    loop {
+        unsafe { libc::sleep(60) };
+    }
 }
 
 // ── Pseudo-filesystem mounts ──────────────────────────────────────────────────
 
 fn mount_pseudo() {
     for (src, dst, fstype) in [
-        ("proc",     "/proc",    "proc"),
-        ("sysfs",    "/sys",     "sysfs"),
-        ("devtmpfs", "/dev",     "devtmpfs"),
-        ("devpts",   "/dev/pts", "devpts"),
+        ("proc", "/proc", "proc"),
+        ("sysfs", "/sys", "sysfs"),
+        ("devtmpfs", "/dev", "devtmpfs"),
+        ("devpts", "/dev/pts", "devpts"),
     ] {
         let _ = fs::create_dir_all(dst);
         unsafe {
@@ -64,40 +68,45 @@ fn mount_pseudo() {
 
 fn insmod(path: &str) -> std::io::Result<()> {
     let file = fs::File::open(path)?;
-    let ret = unsafe {
-        libc::syscall(
-            libc::SYS_finit_module,
-            file.as_raw_fd(),
-            c"".as_ptr(),
-            0i32,
-        )
-    };
-    if ret == 0 { return Ok(()); }
+    let ret =
+        unsafe { libc::syscall(libc::SYS_finit_module, file.as_raw_fd(), c"".as_ptr(), 0i32) };
+    if ret == 0 {
+        return Ok(());
+    }
     let err = std::io::Error::last_os_error();
-    if err.raw_os_error() == Some(libc::EEXIST) { return Ok(()); }
+    if err.raw_os_error() == Some(libc::EEXIST) {
+        return Ok(());
+    }
     Err(err)
 }
 
 fn try_insmod(kver: &str, name: &str) {
     match find_ko(&format!("/lib/modules/{kver}"), name) {
-        Err(_) => log(&format!("insmod {name}: not in initrd (assume built-in or absent)")),
+        Err(_) => log(&format!(
+            "insmod {name}: not in initrd (assume built-in or absent)"
+        )),
         Ok(path) => match insmod(&path) {
             Ok(()) => log(&format!("insmod {name}: ok")),
             Err(e) => log(&format!("insmod {name}: FAILED: {e}")),
-        }
+        },
     }
 }
 
 fn find_ko(base: &str, name: &str) -> std::io::Result<String> {
     // Module files use either underscores (dm_verity.ko) or dashes (dm-verity.ko).
     let target_under = format!("{}.ko", name);
-    let target_dash  = format!("{}.ko", name.replace('_', "-"));
+    let target_dash = format!("{}.ko", name.replace('_', "-"));
     fn scan(dir: &Path, t1: &str, t2: &str) -> Option<String> {
-        let Ok(rd) = fs::read_dir(dir) else { return None };
+        let Ok(rd) = fs::read_dir(dir) else {
+            return None;
+        };
         for entry in rd.flatten() {
             let p = entry.path();
-            if p.is_dir() { if let Some(r) = scan(&p, t1, t2) { return Some(r); } }
-            else {
+            if p.is_dir() {
+                if let Some(r) = scan(&p, t1, t2) {
+                    return Some(r);
+                }
+            } else {
                 let fname = entry.file_name();
                 let s = fname.to_string_lossy();
                 if s == t1 || s == t2 {
@@ -114,25 +123,34 @@ fn find_ko(base: &str, name: &str) -> std::io::Result<String> {
 // ── losetup ──────────────────────────────────────────────────────────────────
 
 const LOOP_CTL_GET_FREE: libc::Ioctl = 0x4C82_u32 as libc::Ioctl;
-const LOOP_SET_FD: libc::Ioctl       = 0x4C00_u32 as libc::Ioctl;
+const LOOP_SET_FD: libc::Ioctl = 0x4C00_u32 as libc::Ioctl;
 
 fn losetup(image_path: &str) -> std::io::Result<String> {
     let ctrl = fs::File::open("/dev/loop-control")?;
     let free_num = unsafe {
         let ret = libc::ioctl(ctrl.as_raw_fd(), LOOP_CTL_GET_FREE, 0i32);
-        if ret < 0 { return Err(std::io::Error::last_os_error()); }
+        if ret < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
         ret as u32
     };
     let loop_path = format!("/dev/loop{free_num}");
     if !Path::new(&loop_path).exists() {
         let p = CString::new(loop_path.clone()).unwrap();
         let dev = libc::makedev(7, free_num as _);
-        unsafe { libc::mknod(p.as_ptr(), libc::S_IFBLK | 0o660, dev); }
+        unsafe {
+            libc::mknod(p.as_ptr(), libc::S_IFBLK | 0o660, dev);
+        }
     }
-    let image   = fs::File::open(image_path)?;
-    let loopdev = fs::OpenOptions::new().read(true).write(true).open(&loop_path)?;
+    let image = fs::File::open(image_path)?;
+    let loopdev = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&loop_path)?;
     let ret = unsafe { libc::ioctl(loopdev.as_raw_fd(), LOOP_SET_FD, image.as_raw_fd()) };
-    if ret < 0 { return Err(std::io::Error::last_os_error()); }
+    if ret < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
     Ok(loop_path)
 }
 
@@ -145,8 +163,8 @@ const DM_DEVICE_NAME: &str = "katana-rootfs";
 const fn dm_code(cmd: u8) -> libc::Ioctl {
     ((3u32 << 30) | (0x138u32 << 16) | (0xFDu32 << 8) | cmd as u32) as libc::Ioctl
 }
-const DM_DEV_CREATE_IOCTL: libc::Ioctl  = dm_code(3);
-const DM_TABLE_LOAD_IOCTL: libc::Ioctl  = dm_code(9);
+const DM_DEV_CREATE_IOCTL: libc::Ioctl = dm_code(3);
+const DM_TABLE_LOAD_IOCTL: libc::Ioctl = dm_code(9);
 const DM_DEV_SUSPEND_IOCTL: libc::Ioctl = dm_code(6); // 6=SUSPEND (5=RENAME — different cmd!)
 
 fn make_dm_buf(name: &str, extra: usize) -> Vec<u8> {
@@ -155,15 +173,23 @@ fn make_dm_buf(name: &str, extra: usize) -> Vec<u8> {
     // version[3] = {4,0,0}
     buf[0..4].copy_from_slice(&4u32.to_ne_bytes());
     // data_size
-    (total as u32).to_ne_bytes().iter().enumerate().for_each(|(i,b)| buf[12+i] = *b);
+    (total as u32)
+        .to_ne_bytes()
+        .iter()
+        .enumerate()
+        .for_each(|(i, b)| buf[12 + i] = *b);
     // data_start = DM_IOCTL_SIZE
-    (DM_IOCTL_SIZE as u32).to_ne_bytes().iter().enumerate().for_each(|(i,b)| buf[16+i] = *b);
+    (DM_IOCTL_SIZE as u32)
+        .to_ne_bytes()
+        .iter()
+        .enumerate()
+        .for_each(|(i, b)| buf[16 + i] = *b);
     // name at offset 48 (after dev: u64 at offset 40..48)
     // struct dm_ioctl: version[3](0) data_size(12) data_start(16) target_count(20)
     //   open_count(24) flags(28) event_nr(32) padding(36) dev(40) name(48)
     let nb = name.as_bytes();
     let l = nb.len().min(127);
-    buf[48..48+l].copy_from_slice(&nb[..l]);
+    buf[48..48 + l].copy_from_slice(&nb[..l]);
     buf
 }
 
@@ -178,13 +204,20 @@ fn read_verity_params() -> std::io::Result<VerityParams> {
     let s = fs::read_to_string("/verity.params")?;
     let p: Vec<&str> = s.split_whitespace().collect();
     if p.len() < 4 {
-        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "bad verity.params"));
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "bad verity.params",
+        ));
     }
     Ok(VerityParams {
-        data_blocks: p[0].parse().map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "data_blocks"))?,
-        hash_start:  p[1].parse().map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "hash_start"))?,
-        root_hash:   p[2].to_string(),
-        salt:        p[3].to_string(),
+        data_blocks: p[0]
+            .parse()
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "data_blocks"))?,
+        hash_start: p[1]
+            .parse()
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "hash_start"))?,
+        root_hash: p[2].to_string(),
+        salt: p[3].to_string(),
     })
 }
 
@@ -200,7 +233,9 @@ fn ensure_mapper_control() {
     // mknod it explicitly: misc device, major=10, minor=236 (DM_CTRL_MINOR).
     if !Path::new("/dev/mapper/control").exists() {
         let p = CString::new("/dev/mapper/control").unwrap();
-        unsafe { libc::mknod(p.as_ptr(), libc::S_IFCHR | 0o600, libc::makedev(10, 236)); }
+        unsafe {
+            libc::mknod(p.as_ptr(), libc::S_IFCHR | 0o600, libc::makedev(10, 236));
+        }
         log("/dev/mapper/control: created via mknod (major=10, minor=236)");
     }
 }
@@ -208,7 +243,9 @@ fn ensure_mapper_control() {
 fn create_verity_device(data_loop: &str, hash_loop: &str, p: &VerityParams) -> std::io::Result<()> {
     ensure_mapper_control();
     let ctrl = unsafe { libc::open(c"/dev/mapper/control".as_ptr(), libc::O_RDWR) };
-    if ctrl < 0 { return Err(std::io::Error::last_os_error()); }
+    if ctrl < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
 
     // 1. DM_DEV_CREATE
     let mut buf = make_dm_buf(DM_DEVICE_NAME, 0);
@@ -238,10 +275,10 @@ fn create_verity_device(data_loop: &str, hash_loop: &str, p: &VerityParams) -> s
     //   0: sector_start (u64)   8: length (u64)   16: status (i32)
     //   20: next (u32)          24: target_type[16]
     // next = 0 for the last (only) target — non-zero causes kernel to seek another target.
-    buf[ts+8..ts+16].copy_from_slice(&data_sectors.to_ne_bytes());
+    buf[ts + 8..ts + 16].copy_from_slice(&data_sectors.to_ne_bytes());
     // next = 0 (single target, no successor)
-    buf[ts+20..ts+24].copy_from_slice(&0u32.to_ne_bytes());
-    buf[ts+24..ts+30].copy_from_slice(b"verity");
+    buf[ts + 20..ts + 24].copy_from_slice(&0u32.to_ne_bytes());
+    buf[ts + 24..ts + 30].copy_from_slice(b"verity");
     buf[DM_IOCTL_SIZE + DM_TARGET_SPEC_SIZE..DM_IOCTL_SIZE + DM_TARGET_SPEC_SIZE + tb.len()]
         .copy_from_slice(tb);
     if unsafe { libc::ioctl(ctrl, DM_TABLE_LOAD_IOCTL, buf.as_mut_ptr()) } < 0 {
@@ -254,7 +291,9 @@ fn create_verity_device(data_loop: &str, hash_loop: &str, p: &VerityParams) -> s
     buf[28..32].copy_from_slice(&0u32.to_ne_bytes());
     let ret = unsafe { libc::ioctl(ctrl, DM_DEV_SUSPEND_IOCTL, buf.as_mut_ptr()) };
     unsafe { libc::close(ctrl) };
-    if ret < 0 { return Err(std::io::Error::last_os_error()); }
+    if ret < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
 
     // 4. Create the device node.
     // dm_ioctl.dev (offset 40, u64) is filled by huge_encode_dev() which calls
@@ -263,14 +302,18 @@ fn create_verity_device(data_loop: &str, hash_loop: &str, p: &VerityParams) -> s
     let dev_raw = u64::from_ne_bytes(buf[40..48].try_into().unwrap());
     let major = ((dev_raw >> 8) & 0xfff) as u32;
     let minor = ((dev_raw & 0xff) | ((dev_raw >> 12) & 0xfffff00)) as u32;
-    log(&format!("dm device: raw={dev_raw:#x} major={major} minor={minor}"));
+    log(&format!(
+        "dm device: raw={dev_raw:#x} major={major} minor={minor}"
+    ));
 
     let target = format!("/dev/mapper/{DM_DEVICE_NAME}");
 
     // devtmpfs auto-creates /dev/dm-N when the DM device is activated.
     let dm_auto = format!("/dev/dm-{minor}");
     for _ in 0..20 {
-        if Path::new(&dm_auto).exists() { break; }
+        if Path::new(&dm_auto).exists() {
+            break;
+        }
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
 
@@ -280,7 +323,9 @@ fn create_verity_device(data_loop: &str, hash_loop: &str, p: &VerityParams) -> s
     } else {
         // Fallback: mknod using dev_raw directly (already userspace dev_t format)
         let node = CString::new(target.as_str()).unwrap();
-        unsafe { libc::mknod(node.as_ptr(), libc::S_IFBLK | 0o600, dev_raw as libc::dev_t); }
+        unsafe {
+            libc::mknod(node.as_ptr(), libc::S_IFBLK | 0o600, dev_raw as libc::dev_t);
+        }
         log(&format!("dm node: mknod {target} (raw={dev_raw:#x})"));
     }
 
@@ -293,10 +338,18 @@ fn do_switch_root(newroot: &str, init: &str) -> ! {
     unsafe {
         let nr = CString::new(newroot).unwrap();
         let iv = CString::new(init).unwrap();
-        if libc::chdir(nr.as_ptr()) < 0 { fatal("chdir failed"); }
-        let dot   = CString::new(".").unwrap();
+        if libc::chdir(nr.as_ptr()) < 0 {
+            fatal("chdir failed");
+        }
+        let dot = CString::new(".").unwrap();
         let slash = CString::new("/").unwrap();
-        libc::mount(dot.as_ptr(), slash.as_ptr(), std::ptr::null(), libc::MS_MOVE, std::ptr::null());
+        libc::mount(
+            dot.as_ptr(),
+            slash.as_ptr(),
+            std::ptr::null(),
+            libc::MS_MOVE,
+            std::ptr::null(),
+        );
         libc::chroot(CString::new(".").unwrap().as_ptr());
         let args: [*const libc::c_char; 2] = [iv.as_ptr(), std::ptr::null()];
         libc::execv(iv.as_ptr(), args.as_ptr());
@@ -315,7 +368,9 @@ pub fn run() -> ! {
 
     // 2. Kernel version.
     let kver = fs::read_to_string("/proc/sys/kernel/osrelease")
-        .unwrap_or_default().trim().to_string();
+        .unwrap_or_default()
+        .trim()
+        .to_string();
 
     // 3. Load essential modules in dependency order.
     // With the Katana custom kernel (monolithic), these are all built-in (=y)
@@ -335,18 +390,22 @@ pub fn run() -> ! {
 
     // 5. Verify root hash.
     match cmdline_verity_hash() {
-        Some(h) if h == params.root_hash =>
-            log(&format!("root hash verified: {}...", &params.root_hash[..16])),
-        Some(h) =>
-            fatal(&format!("hash mismatch: cmdline={} params={}", &h[..16], &params.root_hash[..16])),
-        None =>
-            log("WARN: katana.verity_root not in cmdline"),
+        Some(h) if h == params.root_hash => log(&format!(
+            "root hash verified: {}...",
+            &params.root_hash[..16]
+        )),
+        Some(h) => fatal(&format!(
+            "hash mismatch: cmdline={} params={}",
+            &h[..16],
+            &params.root_hash[..16]
+        )),
+        None => log("WARN: katana.verity_root not in cmdline"),
     }
 
     // 6. Loop devices.
     log("attaching loop devices...");
-    let data_loop = losetup("/rootfs.squashfs")
-        .unwrap_or_else(|e| fatal(&format!("losetup squashfs: {e}")));
+    let data_loop =
+        losetup("/rootfs.squashfs").unwrap_or_else(|e| fatal(&format!("losetup squashfs: {e}")));
     let hash_loop = losetup("/rootfs.squashfs.verity")
         .unwrap_or_else(|e| fatal(&format!("losetup verity: {e}")));
 
@@ -359,9 +418,19 @@ pub fn run() -> ! {
     unsafe {
         let src = CString::new("/dev/mapper/katana-rootfs").unwrap();
         let dst = CString::new("/mnt/root").unwrap();
-        let fs  = CString::new("squashfs").unwrap();
-        if libc::mount(src.as_ptr(), dst.as_ptr(), fs.as_ptr(), libc::MS_RDONLY, std::ptr::null()) < 0 {
-            fatal(&format!("mount squashfs: {}", std::io::Error::last_os_error()));
+        let fs = CString::new("squashfs").unwrap();
+        if libc::mount(
+            src.as_ptr(),
+            dst.as_ptr(),
+            fs.as_ptr(),
+            libc::MS_RDONLY,
+            std::ptr::null(),
+        ) < 0
+        {
+            fatal(&format!(
+                "mount squashfs: {}",
+                std::io::Error::last_os_error()
+            ));
         }
     }
     log("rootfs mounted (dm-verity verified)");
@@ -384,7 +453,14 @@ pub fn run() -> ! {
             }
         }
     }
-    for name in ["overlay", "udp_tunnel", "ip6_udp_tunnel", "vxlan", "irqbypass", "kvm"] {
+    for name in [
+        "overlay",
+        "udp_tunnel",
+        "ip6_udp_tunnel",
+        "vxlan",
+        "irqbypass",
+        "kvm",
+    ] {
         if let Ok(path) = find_ko(&rmods, name) {
             match insmod(&path) {
                 Ok(()) => log(&format!("insmod {name}: ok")),
@@ -393,9 +469,13 @@ pub fn run() -> ! {
         }
     }
     let cpuinfo = fs::read_to_string("/proc/cpuinfo").unwrap_or_default();
-    let kvm_mod = if cpuinfo.contains("vmx") { "kvm_intel" }
-                  else if cpuinfo.contains("svm") { "kvm_amd" }
-                  else { "" };
+    let kvm_mod = if cpuinfo.contains("vmx") {
+        "kvm_intel"
+    } else if cpuinfo.contains("svm") {
+        "kvm_amd"
+    } else {
+        ""
+    };
     if !kvm_mod.is_empty() {
         if let Ok(path) = find_ko(&rmods, kvm_mod) {
             let _ = insmod(&path);
@@ -410,8 +490,7 @@ pub fn run() -> ! {
     //   usb_common → usbcore → [xhci/ehci/ohci]_hcd → hid → usbhid/hid_generic
     //
     // Pass 1: USB core + host controllers.
-    for name in ["usb_common", "usbcore",
-                 "ehci_hcd", "ohci_hcd", "xhci_hcd"] {
+    for name in ["usb_common", "usbcore", "ehci_hcd", "ohci_hcd", "xhci_hcd"] {
         if let Ok(path) = find_ko(&rmods, name) {
             match insmod(&path) {
                 Ok(()) => log(&format!("insmod {name}: ok")),
@@ -435,7 +514,9 @@ pub fn run() -> ! {
     // 12. /dev/kvm + loopback.
     if !Path::new("/dev/kvm").exists() {
         let p = CString::new("/dev/kvm").unwrap();
-        unsafe { libc::mknod(p.as_ptr(), libc::S_IFCHR | 0o666, libc::makedev(10, 232)); }
+        unsafe {
+            libc::mknod(p.as_ptr(), libc::S_IFCHR | 0o666, libc::makedev(10, 232));
+        }
         log("/dev/kvm created");
     }
     let sock = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM, 0) };
@@ -443,7 +524,11 @@ pub fn run() -> ! {
         unsafe {
             let mut ifr: libc::ifreq = std::mem::zeroed();
             let n = b"lo\0";
-            std::ptr::copy_nonoverlapping(n.as_ptr() as *const libc::c_char, ifr.ifr_name.as_mut_ptr(), 3);
+            std::ptr::copy_nonoverlapping(
+                n.as_ptr() as *const libc::c_char,
+                ifr.ifr_name.as_mut_ptr(),
+                3,
+            );
             if libc::ioctl(sock, libc::SIOCGIFFLAGS as _, &mut ifr as *mut _) == 0 {
                 ifr.ifr_ifru.ifru_flags |= libc::IFF_UP as i16;
                 libc::ioctl(sock, libc::SIOCSIFFLAGS as _, &ifr as *const _);

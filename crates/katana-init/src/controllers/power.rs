@@ -102,8 +102,7 @@ fn drain_stale_events(dev: &mut evdev::Device, path: &str) {
 
 fn handle_power_press() {
     info!("PowerController: KEY_POWER pressed — requesting graceful power-off");
-    let _ = std::fs::create_dir_all("/run/katana");
-    let _ = std::fs::write("/run/katana/poweroff-requested", "1");
+    crate::runfs::write_secure("poweroff-requested", "1");
 }
 
 /// Scan `/dev/input/event*` and return the path and device for the first entry

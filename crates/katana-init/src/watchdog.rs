@@ -1,11 +1,14 @@
-/// Hardware watchdog timer integration.
-///
-/// Opens `/dev/watchdog`, sets the timeout, and feeds it every `timeout/2`
-/// seconds. On graceful shutdown the magic character `'V'` is written to
-/// `/dev/watchdog` before dropping the file handle, which disarms the
-/// watchdog without triggering a reboot.
-///
-/// Requires the `watchdog_timeout_secs` field in MachineConfig to be set.
+//! Hardware watchdog timer integration.
+//!
+//! Opens `/dev/watchdog`, sets the timeout, and feeds it every `timeout/2`
+//! seconds. On graceful shutdown the magic character `'V'` is written to
+//! `/dev/watchdog` before dropping the file handle, which disarms the
+//! watchdog without triggering a reboot.
+//!
+//! Requires the `watchdog_timeout_secs` field in MachineConfig to be set.
+
+#![allow(unsafe_code)] // ioctl WDIOC_SETTIMEOUT — no safe wrapper
+
 use std::io::Write as IoWrite;
 use std::os::unix::fs::OpenOptionsExt;
 use std::time::Duration;

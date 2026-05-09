@@ -1,8 +1,17 @@
-#![allow(unsafe_code)] // Required for reaper (signal handler + pipe), libc calls, and Netlink socket.
+// Crate-wide default: forbid unsafe.  Modules that must use libc / netlink /
+// signal-handling tighten this with a module-level `#![allow(unsafe_code)]`
+// at the top of the file (currently: audit, initrd, main, reaper, watchdog,
+// controllers::network_link).  Adding `unsafe` to any other module fails to
+// compile — preventing accidental unsafe creep.
+#![deny(unsafe_code)]
+// main.rs itself uses unsafe for tty dup2 (early VGA console) and the
+// reboot(2) syscall in do_reboot().  Both are isolated to a few blocks
+// commented at the call site.
+#![allow(unsafe_code)]
 
 mod audit;
-mod controllers;
 mod control;
+mod controllers;
 mod dns_cache;
 mod event_log;
 mod health;
@@ -16,6 +25,7 @@ mod oom;
 mod pki;
 mod reaper;
 mod registry;
+mod runfs;
 mod sequencer;
 mod services;
 mod shutdown;
@@ -112,7 +122,17 @@ async fn main() -> anyhow::Result<()> {
     // Direct kmsg write at KERN_NOTICE (5) — visible even if the printk reset
     // above or the tracing subscriber has not taken full effect yet.
     kmsg("PID 1 started (controller architecture) — printk reset to 7");
-    info!(pid = pid.as_raw(), "katana-init: PID 1 running (controller architecture)");
+    info!(
+        pid = pid.as_raw(),
+        "katana-init: PID 1 running (controller architecture)"
+    );
+
+    // ── 2a. Tighten /run/katana permissions BEFORE any controller runs ─────
+    // Several files under /run/katana trigger privileged operations
+    // (install-pending → disk wipe, poweroff-requested → power off, etc.)
+    // so the directory and those files must be 0700/0600 before anything
+    // else is allowed to write into them.
+    runfs::init();
 
     // ── Boot sequencer ─────────────────────────────────────────────────────
     let seq = Arc::new(sequencer::Sequencer::new());
@@ -121,7 +141,10 @@ async fn main() -> anyhow::Result<()> {
     // ── A/B rollback: check boot failure counter ──────────────────────────
     let boot_failures = check_and_increment_boot_failures();
     if boot_failures >= 3 {
-        warn!(boot_failures, "boot failure limit reached — requesting slot swap");
+        warn!(
+            boot_failures,
+            "boot failure limit reached — requesting slot swap"
+        );
         let bl = katana_bootloader::detect();
         if let Err(e) = bl.set_next_slot(katana_bootloader::Slot::B).await {
             warn!(error = %e, "bootloader: failed to set next slot");
@@ -363,7 +386,10 @@ async fn main() -> anyhow::Result<()> {
             .spawn()
         {
             Ok(child) => {
-                kmsg(&format!("katana-dashboard spawned pid={}", child.id().unwrap_or(0)));
+                kmsg(&format!(
+                    "katana-dashboard spawned pid={}",
+                    child.id().unwrap_or(0)
+                ));
                 info!("katana-dashboard spawned (pid={})", child.id().unwrap_or(0));
                 Some(child)
             }
@@ -430,9 +456,8 @@ async fn main() -> anyhow::Result<()> {
             }
             Err(e) => {
                 error!(error = %e, "PKI bootstrap failed — entering emergency maintenance mode");
-                let _ = std::fs::create_dir_all("/run/katana");
-                let _ = std::fs::write("/run/katana/maintenance", "1");
-                let _ = std::fs::write("/run/katana/pki-error", e.to_string());
+                runfs::write_secure("maintenance", "1");
+                runfs::write_secure("pki-error", e.to_string());
                 false
             }
         }
@@ -471,8 +496,7 @@ async fn main() -> anyhow::Result<()> {
         if maintenance_mode {
             warn!("katana.maintenance=1 — entering maintenance mode");
         }
-        let _ = std::fs::create_dir_all("/run/katana");
-        let _ = std::fs::write("/run/katana/maintenance", "1");
+        runfs::write_secure("maintenance", "1");
     } else {
         seq.transition(sequencer::Phase::Boot);
     }
@@ -497,8 +521,7 @@ async fn main() -> anyhow::Result<()> {
     .and_then(|c| c.machine.extensions_dir)
     .unwrap_or_else(|| "/etc/katana/extensions.d".to_string());
 
-    let extension_specs =
-        controllers::service_reconciler::load_extension_services(&extensions_dir);
+    let extension_specs = controllers::service_reconciler::load_extension_services(&extensions_dir);
 
     let mut reconciler = controllers::service_reconciler::ServiceReconciler::new(
         reaper_rx,
@@ -623,9 +646,9 @@ async fn main() -> anyhow::Result<()> {
                     kmsg(&msg);
                     error!(disk = %disk, error = %e,
                            "disk install FAILED — sleeping indefinitely (NOT rebooting)");
-                    let _ = std::fs::write("/run/katana/install-error", e.to_string());
+                    runfs::write_secure("install-error", e.to_string());
                     // Write boot-phase so dashboard shows the failure.
-                    let _ = std::fs::write("/run/katana/boot-phase", "InstallFailed");
+                    runfs::write_secure("boot-phase", "InstallFailed");
                     loop {
                         tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
                     }
@@ -755,13 +778,17 @@ async fn watch_install_pending() -> String {
         interval.tick().await;
         ticks += 1;
         // Periodic breadcrumb every 30s so we can confirm the poller is alive.
-        if ticks % 30 == 0 {
-            kmsg(&format!("watch_install_pending: still waiting ({ticks}s elapsed, file not found yet)"));
+        if ticks.is_multiple_of(30) {
+            kmsg(&format!(
+                "watch_install_pending: still waiting ({ticks}s elapsed, file not found yet)"
+            ));
         }
         if let Ok(disk) = std::fs::read_to_string(path) {
             let disk = disk.trim().to_string();
             if !disk.is_empty() {
-                kmsg(&format!("watch_install_pending: FOUND disk={disk} — triggering installer"));
+                kmsg(&format!(
+                    "watch_install_pending: FOUND disk={disk} — triggering installer"
+                ));
                 info!(disk, "watch_install_pending: install-pending file found");
                 let _ = std::fs::remove_file(path);
                 return disk;

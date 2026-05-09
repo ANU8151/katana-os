@@ -45,7 +45,12 @@ pub fn handle(cmd: ConfigCmd) -> Result<()> {
             endpoint,
             install_disk,
             output_dir,
-        } => handle_generate(&cluster_name, &endpoint, install_disk.as_deref(), &output_dir),
+        } => handle_generate(
+            &cluster_name,
+            &endpoint,
+            install_disk.as_deref(),
+            &output_dir,
+        ),
     }
 }
 
@@ -124,9 +129,11 @@ fn handle_generate(
     // ── machineconfig.yaml ────────────────────────────────────────────────────
     // Build from the canonical MachineConfig struct so the output is always
     // schema-valid.  Prune null fields before serialising so the YAML is clean.
-    let mut mc = MachineConfig::default();
-    mc.api_version = Some("katana.io/v1alpha1".into());
-    mc.kind = Some("MachineConfig".into());
+    let mut mc = MachineConfig {
+        api_version: Some("katana.io/v1alpha1".into()),
+        kind: Some("MachineConfig".into()),
+        ..Default::default()
+    };
 
     mc.machine.security.ca = Some(CaSpec {
         crt: ca_crt_b64.clone(),
@@ -143,13 +150,11 @@ fn handle_generate(
         });
     }
 
-    let mc_val = serde_yaml::to_value(&mc).map_err(|e| {
-        KatanaError::Other(format!("serialize machineconfig: {e}"))
-    })?;
+    let mc_val = serde_yaml::to_value(&mc)
+        .map_err(|e| KatanaError::Other(format!("serialize machineconfig: {e}")))?;
     let mc_val_clean = prune_nulls(mc_val);
-    let mc_yaml = serde_yaml::to_string(&mc_val_clean).map_err(|e| {
-        KatanaError::Other(format!("serialize machineconfig YAML: {e}"))
-    })?;
+    let mc_yaml = serde_yaml::to_string(&mc_val_clean)
+        .map_err(|e| KatanaError::Other(format!("serialize machineconfig YAML: {e}")))?;
 
     let mc_path = out.join("machineconfig.yaml");
     std::fs::write(&mc_path, &mc_yaml).map_err(|e| KatanaError::InvalidFile {
@@ -158,8 +163,10 @@ fn handle_generate(
     })?;
 
     // ── katanaconfig ──────────────────────────────────────────────────────────
-    let mut kc = KatanaConfig::default();
-    kc.active_context = cluster_name.into();
+    let mut kc = KatanaConfig {
+        active_context: cluster_name.into(),
+        ..Default::default()
+    };
     kc.contexts.insert(
         cluster_name.into(),
         NodeContext {
@@ -171,9 +178,8 @@ fn handle_generate(
         },
     );
 
-    let kc_yaml = serde_yaml::to_string(&kc).map_err(|e| {
-        KatanaError::Other(format!("serialize katanaconfig: {e}"))
-    })?;
+    let kc_yaml = serde_yaml::to_string(&kc)
+        .map_err(|e| KatanaError::Other(format!("serialize katanaconfig: {e}")))?;
 
     let kc_path = out.join("katanaconfig");
     std::fs::write(&kc_path, &kc_yaml).map_err(|e| KatanaError::InvalidFile {
@@ -190,7 +196,10 @@ fn handle_generate(
 
     println!("Generated PKI and config for cluster '{cluster_name}'");
     println!();
-    println!("  {}  — node config (contains CA key — keep secret!)", mc_path.display());
+    println!(
+        "  {}  — node config (contains CA key — keep secret!)",
+        mc_path.display()
+    );
     println!("  {}         — katactl client config", kc_path.display());
     println!();
     if let Some(disk) = install_disk {
@@ -204,7 +213,10 @@ fn handle_generate(
         "  1. katactl machine apply-config --node <IP> -f {}",
         mc_path.display()
     );
-    println!("  2. katactl --config {} machine version", kc_path.display());
+    println!(
+        "  2. katactl --config {} machine version",
+        kc_path.display()
+    );
 
     Ok(())
 }

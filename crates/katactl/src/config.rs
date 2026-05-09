@@ -97,7 +97,9 @@ fn read_pem_field(value: &str, label: &str) -> Result<String> {
     if trimmed.is_empty() {
         return Err(KatanaError::ConnectionFailed {
             endpoint: String::new(),
-            reason: format!("{label} is empty — run 'katactl machine gen-config' to pre-generate certs"),
+            reason: format!(
+                "{label} is empty — run 'katactl machine gen-config' to pre-generate certs"
+            ),
         });
     }
 
@@ -194,12 +196,28 @@ pub fn base64_encode(data: &[u8]) -> String {
     let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
     for chunk in data.chunks(3) {
         let b0 = chunk[0] as usize;
-        let b1 = if chunk.len() > 1 { chunk[1] as usize } else { 0 };
-        let b2 = if chunk.len() > 2 { chunk[2] as usize } else { 0 };
+        let b1 = if chunk.len() > 1 {
+            chunk[1] as usize
+        } else {
+            0
+        };
+        let b2 = if chunk.len() > 2 {
+            chunk[2] as usize
+        } else {
+            0
+        };
         out.push(ALPHABET[b0 >> 2] as char);
         out.push(ALPHABET[((b0 & 3) << 4) | (b1 >> 4)] as char);
-        out.push(if chunk.len() > 1 { ALPHABET[((b1 & 0xf) << 2) | (b2 >> 6)] as char } else { '=' });
-        out.push(if chunk.len() > 2 { ALPHABET[b2 & 0x3f] as char } else { '=' });
+        out.push(if chunk.len() > 1 {
+            ALPHABET[((b1 & 0xf) << 2) | (b2 >> 6)] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            ALPHABET[b2 & 0x3f] as char
+        } else {
+            '='
+        });
     }
     out
 }

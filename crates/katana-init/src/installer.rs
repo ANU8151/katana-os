@@ -17,10 +17,111 @@
 
 use std::fs;
 use std::io::{self, BufRead, BufWriter, Read, Write};
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::Command;
 
 use tracing::{error, info, warn};
+
+// ── Source artifact paths (squashfs-embedded) ─────────────────────────────────
+//
+// All artifacts copied to the target disk live at these paths inside the
+// running squashfs.  `iso.sh` is responsible for placing them there at build
+// time; if any are missing the installer must abort BEFORE touching the disk
+// (otherwise we wipe the user's data and then fail to install a working OS).
+
+/// Kernel image (`bzImage`).  Copied to `/katana/vmlinuz` on the ESP.
+const SRC_VMLINUZ: &str = "/usr/lib/katana/kernel/vmlinuz";
+
+/// Disk-boot initrd (no embedded squashfs).  Copied to `/katana/initrd` on the ESP.
+const SRC_INITRD: &str = "/usr/lib/katana/kernel/initrd";
+
+/// systemd-boot UEFI binary.  Copied to `/EFI/BOOT/BOOTX64.EFI` and
+/// `/EFI/systemd/systemd-bootx64.efi` on the ESP.
+const SRC_SYSTEMD_BOOT: &str = "/usr/lib/katana/efi/systemd-bootx64.efi";
+
+// ── Mountpoints used during install ──────────────────────────────────────────
+
+const MNT_EFI: &str = "/mnt/katana-efi";
+const MNT_STATE_CFG: &str = "/mnt/katana-state-cfg";
+
+// ── Layout constants ─────────────────────────────────────────────────────────
+
+/// Minimum disk size required for the full install.  256 MiB ESP + 1 GiB BOOT-A
+/// + 1 GiB BOOT-B + a bit of slack for the GPT itself ≈ 2.3 GiB.  The 2.5 GiB
+///   floor leaves a tiny STATE partition (≤200 MiB) on a 2.5 GiB disk; not
+///   useful for production but enough to validate the install path on test VMs.
+const MIN_DISK_GIB: f64 = 2.5;
+
+/// Each BOOT-A / BOOT-B partition holds the raw squashfs image.  Anything
+/// larger than this would overflow the 1 GiB partition; the installer aborts
+/// with a clear error rather than truncating.
+const BOOT_PARTITION_BYTES: u64 = 1024 * 1024 * 1024;
+
+// ── Mount guard ──────────────────────────────────────────────────────────────
+
+/// RAII helper for filesystem mounts created during install.
+///
+/// `mount(target, source, fstype)` mounts the device at the given path; the
+/// returned guard `umount`s it on drop — including on panic / `?` propagation.
+/// Without this, a failure between `nix::mount::mount` and `nix::mount::umount`
+/// leaks the mount and the next reboot is left with stale state.
+///
+/// The umount is best-effort: errors are logged but not propagated, since
+/// dropping is on the failure path and we don't want to mask the original error.
+struct MountGuard {
+    target: &'static str,
+    /// `false` once the caller has explicitly committed (e.g. via `sync_and_release`)
+    /// so a successful early-umount in the happy path doesn't trigger a redundant
+    /// (and noisy) second umount in `Drop`.
+    active: bool,
+}
+
+impl MountGuard {
+    fn mount(source: &str, target: &'static str, fstype: &str) -> anyhow::Result<Self> {
+        fs::create_dir_all(target)?;
+        nix::mount::mount(
+            Some(source),
+            target,
+            Some(fstype),
+            nix::mount::MsFlags::empty(),
+            None::<&str>,
+        )
+        .map_err(|e| anyhow::anyhow!("mount {source} → {target} ({fstype}): {e}"))?;
+        Ok(Self {
+            target,
+            active: true,
+        })
+    }
+
+    /// Sync, then umount with proper error propagation.  Use this on the
+    /// happy path so any sync/umount error is surfaced to the caller — the
+    /// `Drop` impl can only log on the unhappy path.
+    fn sync_and_release(mut self) -> anyhow::Result<()> {
+        nix::unistd::sync();
+        nix::mount::umount(self.target)
+            .map_err(|e| anyhow::anyhow!("umount {}: {e}", self.target))?;
+        self.active = false; // suppress Drop's umount
+        Ok(())
+    }
+}
+
+impl Drop for MountGuard {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        // Best-effort: ensure data is flushed before umount.
+        nix::unistd::sync();
+        if let Err(e) = nix::mount::umount(self.target) {
+            warn!(
+                target = self.target,
+                error = %e,
+                "MountGuard: umount on drop failed (may leak mount)"
+            );
+        }
+    }
+}
 
 // ── Kernel printk suppression ─────────────────────────────────────────────────
 
@@ -64,11 +165,7 @@ impl Drop for PrintkGuard {
 /// interactive UI is visible regardless of the console= ordering.
 fn prompt(msg: &str) -> String {
     for tty_path in ["/dev/tty1", "/dev/console"] {
-        if let Ok(mut tty) = fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(tty_path)
-        {
+        if let Ok(mut tty) = fs::OpenOptions::new().read(true).write(true).open(tty_path) {
             let _ = write!(tty, "{msg}");
             let _ = tty.flush();
             let mut reader = io::BufReader::new(tty);
@@ -94,14 +191,32 @@ struct DiskInfo {
     kind: &'static str,
 }
 
+/// Read the logical block size of a disk (typically 512, 4096 on 4Kn drives).
+/// Falls back to 512 if `/sys/block/<name>/queue/logical_block_size` is unreadable.
+fn logical_block_size(name: &str) -> u64 {
+    fs::read_to_string(format!("/sys/block/{name}/queue/logical_block_size"))
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|&s| s > 0)
+        .unwrap_or(512)
+}
+
 fn probe_disk(dev: &str) -> DiskInfo {
     let name = dev.trim_start_matches("/dev/");
+    let lbs = logical_block_size(name);
 
     let size_gib = fs::read_to_string(format!("/sys/block/{name}/size"))
         .ok()
         .and_then(|s| s.trim().parse::<u64>().ok())
-        .map(|sectors| sectors as f64 * 512.0 / 1_073_741_824.0)
+        // /sys/block/*/size is always reported in 512-byte units regardless
+        // of physical/logical sector size — see Documentation/ABI/stable/sysfs-block.
+        // We multiply by 512 (NOT lbs) for the human-readable size and only use
+        // lbs when issuing partition-table arithmetic that depends on sector layout.
+        .map(|sectors_512| sectors_512 as f64 * 512.0 / 1_073_741_824.0)
         .unwrap_or(0.0);
+    // Note `lbs` is referenced in install paths that need 4Kn-aware sizing;
+    // here we keep DiskInfo focused on display.
+    let _ = lbs;
 
     let model = fs::read_to_string(format!("/sys/block/{name}/device/model"))
         .ok()
@@ -166,6 +281,11 @@ fn find_squashfs_loop_device() -> Option<String> {
 
 /// Copy a block device (or regular file) to `dst_path`, reading in 4 MiB chunks.
 /// Used to stream the squashfs from a loop device to a file on BOOT-A.
+///
+/// Calls `fsync(2)` on the destination after the buffered write completes:
+/// without that, the data sits in the kernel page cache and a power loss
+/// before the global `sync` at the end of the install would leave BOOT-A
+/// silently corrupt (kernel boots, but loop-mounting the squashfs fails).
 fn copy_to_file(src: &str, dst: &str) -> anyhow::Result<u64> {
     let mut src_file = fs::File::open(src)?;
     let dst_file = fs::File::create(dst)?;
@@ -181,13 +301,64 @@ fn copy_to_file(src: &str, dst: &str) -> anyhow::Result<u64> {
         total += n as u64;
     }
     writer.flush()?;
+    // Recover the underlying File so we can fsync it explicitly.
+    let dst_file = writer
+        .into_inner()
+        .map_err(|e| anyhow::anyhow!("BufWriter into_inner: {e}"))?;
+    dst_file
+        .sync_all()
+        .map_err(|e| anyhow::anyhow!("fsync {dst}: {e}"))?;
     Ok(total)
+}
+
+/// Return the size in bytes of a block device or regular file.
+fn file_or_block_size(path: &str) -> anyhow::Result<u64> {
+    use std::os::unix::fs::FileTypeExt;
+    let meta = fs::metadata(path)?;
+    if meta.file_type().is_block_device() {
+        // /sys/class/block/<basename>/size  is in 512-byte units.
+        let basename = Path::new(path)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .ok_or_else(|| anyhow::anyhow!("cannot determine basename of {path}"))?;
+        let s = fs::read_to_string(format!("/sys/class/block/{basename}/size"))?;
+        let sectors: u64 = s.trim().parse()?;
+        Ok(sectors * 512)
+    } else {
+        Ok(meta.len())
+    }
 }
 
 // ── STATE-only (legacy) installer ─────────────────────────────────────────────
 
 /// Format `device` as ext4 with label KATANA_STATE. Returns true on success.
+///
+/// Always runs `wipefs -a` first to destroy any pre-existing filesystem
+/// signatures (GPT primary+backup, MBR, ext4/xfs/btrfs supers).  Without
+/// the wipe, mkfs.ext4 may refuse to overwrite an existing fs of a
+/// different type even with `-F`, and a leftover GPT backup at the last
+/// sector confuses kernel partition probes on the next boot.
 fn format_state_disk(device: &str) -> bool {
+    // ── Wipe pre-existing signatures (best-effort) ────────────────────────────
+    match Command::new("wipefs")
+        .args(["-a", "--force", device])
+        .output()
+    {
+        Ok(o) if o.status.success() => {
+            info!(device = %device, "STATE format: wipefs cleared signatures");
+        }
+        Ok(o) => warn!(
+            device = %device,
+            stderr = %String::from_utf8_lossy(&o.stderr).trim(),
+            "STATE format: wipefs returned non-zero (continuing)"
+        ),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            warn!(device = %device, "STATE format: wipefs not in PATH — skipping pre-wipe");
+        }
+        Err(e) => warn!(device = %device, error = %e, "STATE format: wipefs error (continuing)"),
+    }
+
+    // ── Format ────────────────────────────────────────────────────────────────
     for cmd in &["mkfs.ext4", "mke2fs"] {
         match Command::new(cmd)
             .args(["-L", "KATANA_STATE", "-F", device])
@@ -240,12 +411,23 @@ fn partition_disk(disk: &str) -> anyhow::Result<()> {
         .and_then(|s| s.trim().parse().ok())
         .unwrap_or(0);
     let size_gib = size_sectors as f64 * 512.0 / 1_073_741_824.0;
-    info!(disk, size_gib, sectors = size_sectors, "installer: partitioning disk");
+    info!(
+        disk,
+        size_gib,
+        sectors = size_sectors,
+        "installer: partitioning disk"
+    );
 
-    const MIN_GIB: f64 = 2.5;
-    if size_gib < MIN_GIB && size_sectors > 0 {
-        error!(disk, size_gib, min_gib = MIN_GIB, "installer: disk too small");
-        anyhow::bail!("disk {disk} is only {size_gib:.1} GiB; minimum required is {MIN_GIB} GiB");
+    if size_gib < MIN_DISK_GIB && size_sectors > 0 {
+        error!(
+            disk,
+            size_gib,
+            min_gib = MIN_DISK_GIB,
+            "installer: disk too small"
+        );
+        anyhow::bail!(
+            "disk {disk} is only {size_gib:.1} GiB; minimum required is {MIN_DISK_GIB} GiB"
+        );
     }
 
     // ── Wipe all existing signatures (GPT primary + backup, MBR, fs headers) ───
@@ -254,13 +436,19 @@ fn partition_disk(disk: &str) -> anyhow::Result<()> {
     // backup and may refuse or produce a corrupt table.  wipefs -a destroys
     // every signature the kernel knows about, making sfdisk start from a clean
     // slate.  Always run wipefs FIRST, then dd for belt-and-suspenders coverage.
-    info!(disk, "installer: running wipefs -a to destroy all existing signatures");
+    info!(
+        disk,
+        "installer: running wipefs -a to destroy all existing signatures"
+    );
     match Command::new("wipefs")
         .args(["-a", "--force", disk])
         .output()
     {
         Ok(o) if o.status.success() => {
-            info!(disk, "installer: wipefs: all partition/filesystem signatures destroyed");
+            info!(
+                disk,
+                "installer: wipefs: all partition/filesystem signatures destroyed"
+            );
         }
         Ok(o) => {
             let stderr = String::from_utf8_lossy(&o.stderr);
@@ -272,7 +460,10 @@ fn partition_disk(disk: &str) -> anyhow::Result<()> {
             );
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            warn!(disk, "installer: wipefs not found in PATH — relying on dd wipe only");
+            warn!(
+                disk,
+                "installer: wipefs not found in PATH — relying on dd wipe only"
+            );
         }
         Err(e) => {
             warn!(disk, error = %e, "installer: wipefs failed (continuing)");
@@ -282,7 +473,13 @@ fn partition_disk(disk: &str) -> anyhow::Result<()> {
     // Zero the first 4 MiB for belt-and-suspenders coverage of any remaining
     // in-band metadata that wipefs may not recognise.
     match Command::new("dd")
-        .args(["if=/dev/zero", &format!("of={disk}"), "bs=1M", "count=4", "conv=fsync"])
+        .args([
+            "if=/dev/zero",
+            &format!("of={disk}"),
+            "bs=1M",
+            "count=4",
+            "conv=fsync",
+        ])
         .output()
     {
         Ok(o) if o.status.success() => info!(disk, "installer: dd: first 4 MiB zeroed"),
@@ -353,7 +550,10 @@ fn partition_disk(disk: &str) -> anyhow::Result<()> {
     info!(disk, "installer: sfdisk succeeded");
 
     // ── Ask kernel to re-read the new partition table ──────────────────────────
-    for cmd in &[&["blockdev", "--rereadpt", disk] as &[&str], &["partprobe", disk]] {
+    for cmd in &[
+        &["blockdev", "--rereadpt", disk] as &[&str],
+        &["partprobe", disk],
+    ] {
         match Command::new(cmd[0]).args(&cmd[1..]).output() {
             Ok(o) if o.status.success() => {
                 info!(disk, tool = cmd[0], "installer: partition table re-read OK");
@@ -371,13 +571,12 @@ fn partition_disk(disk: &str) -> anyhow::Result<()> {
 
     // ── Wait for the kernel to create partition device nodes ──────────────────
     let part1 = partition_dev(disk, 1);
-    wait_for_device(&part1, 15).map_err(|e| {
+    wait_for_device(&part1, 15).inspect_err(|_e| {
         error!(
             disk,
             device = %part1,
             "installer: partition device nodes never appeared after sfdisk"
         );
-        e
     })?;
     info!(disk, "installer: all partition device nodes are ready");
     Ok(())
@@ -425,66 +624,142 @@ fn format_partitions(disk: &str) -> anyhow::Result<()> {
         info!(disk, device = %dev, "installer: partition device node confirmed present");
     }
 
-    // EFI → FAT32
+    // EFI → FAT32 (retry once if udev / kernel hasn't released the device).
     info!(disk, esp, "installer: formatting EFI partition (FAT32)");
-    let out = Command::new("mkfs.fat")
-        .args(["-F", "32", "-n", "KATANA_EFI", &esp])
-        .output()
-        .or_else(|_| {
-            Command::new("mkdosfs")
-                .args(["-F", "32", "-n", "KATANA_EFI", &esp])
-                .output()
-        })
-        .map_err(|e| anyhow::anyhow!("mkfs.fat/mkdosfs not found in PATH: {e}"))?;
-    if !out.status.success() {
-        let stdout_str = String::from_utf8_lossy(&out.stdout);
-        let stderr_str = String::from_utf8_lossy(&out.stderr);
-        error!(
-            disk,
-            esp,
-            exit = %out.status,
-            stdout = %stdout_str.trim(),
-            stderr = %stderr_str.trim(),
-            "installer: mkfs.fat FAILED"
-        );
-        anyhow::bail!(
-            "mkfs.fat ESP {esp} failed (exit={})\n  stdout: {}\n  stderr: {}",
-            out.status,
-            stdout_str.trim(),
-            stderr_str.trim()
-        );
-    }
+    run_mkfs_with_retry(
+        "mkfs.fat",
+        &["-F", "32", "-n", "KATANA_EFI", &esp],
+        Some(&("mkdosfs", &["-F", "32", "-n", "KATANA_EFI", &esp])),
+        disk,
+        &esp,
+    )?;
     info!(disk, esp, "installer: EFI partition formatted OK (FAT32)");
 
     // STATE → ext4
     info!(disk, state, "installer: formatting STATE partition (ext4)");
-    let out = Command::new("mkfs.ext4")
-        .args(["-L", "KATANA_STATE", "-F", &state])
-        .output()
-        .map_err(|e| {
-            error!(disk, state, error = %e, "installer: mkfs.ext4 not found in PATH");
-            e
-        })?;
-    if !out.status.success() {
-        let stdout_str = String::from_utf8_lossy(&out.stdout);
-        let stderr_str = String::from_utf8_lossy(&out.stderr);
-        error!(
-            disk,
-            state,
-            exit = %out.status,
-            stdout = %stdout_str.trim(),
-            stderr = %stderr_str.trim(),
-            "installer: mkfs.ext4 FAILED"
-        );
+    run_mkfs_with_retry(
+        "mkfs.ext4",
+        &["-L", "KATANA_STATE", "-F", &state],
+        None,
+        disk,
+        &state,
+    )?;
+    info!(
+        disk,
+        state, "installer: STATE partition formatted OK (ext4)"
+    );
+
+    Ok(())
+}
+
+/// Run a mkfs command with one retry on EBUSY-style failure.
+///
+/// Right after `sfdisk` + `partprobe`, udev / kernel is sometimes still
+/// holding the device for IDENTIFY / probing, and mkfs fails with
+/// "Device or resource busy".  A single 1-second backoff and retry is
+/// nearly always enough to clear it.
+///
+/// `fallback` is used when the primary binary is not installed (e.g. some
+/// distros ship `mkdosfs` instead of `mkfs.fat`).  Errors from each step are
+/// surfaced to the caller via `anyhow::bail!` so the installer's STEP-2
+/// failure log carries the actual mkfs stderr.
+fn run_mkfs_with_retry(
+    primary: &str,
+    args: &[&str],
+    fallback: Option<&(&str, &[&str])>,
+    disk: &str,
+    target: &str,
+) -> anyhow::Result<()> {
+    fn run_one(cmd: &str, args: &[&str]) -> Result<std::process::Output, std::io::Error> {
+        Command::new(cmd).args(args).output()
+    }
+
+    let mut last_err: Option<String> = None;
+    for attempt in 1..=2 {
+        let out = match run_one(primary, args) {
+            Ok(o) => o,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                if let Some((alt, alt_args)) = fallback {
+                    match run_one(alt, alt_args) {
+                        Ok(o) => o,
+                        Err(e) => anyhow::bail!("neither {primary} nor {alt} found: {e}"),
+                    }
+                } else {
+                    anyhow::bail!("{primary} not found in PATH: {e}");
+                }
+            }
+            Err(e) => anyhow::bail!("{primary} spawn error: {e}"),
+        };
+
+        if out.status.success() {
+            return Ok(());
+        }
+
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        last_err = Some(format!(
+            "exit={}, stderr={stderr}, stdout={stdout}",
+            out.status
+        ));
+
+        // Retry only on transient busy errors.  Permanent errors (bad-arg,
+        // no-space) fail immediately.
+        let is_busy = stderr.contains("busy") || stderr.contains("Device or resource busy");
+        if attempt < 2 && is_busy {
+            warn!(
+                disk,
+                target,
+                attempt,
+                stderr = %stderr,
+                "installer: {primary} reports device busy — retrying after 1 s"
+            );
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            continue;
+        }
+        break;
+    }
+
+    let err = last_err.unwrap_or_else(|| "unknown error".into());
+    error!(disk, target, error = %err, "installer: {primary} FAILED");
+    anyhow::bail!("{primary} on {target} failed: {err}");
+}
+
+/// Verify all source artifacts that the installer copies onto the disk are
+/// present in the running squashfs.  Called BEFORE any destructive disk
+/// operation — if any artifact is missing we abort the install with a clear
+/// error and the operator's existing data is untouched.
+fn preflight_source_artifacts() -> anyhow::Result<()> {
+    let required: [(&str, &str); 3] = [
+        (SRC_VMLINUZ, "kernel image"),
+        (SRC_INITRD, "disk-boot initrd"),
+        (SRC_SYSTEMD_BOOT, "systemd-boot UEFI binary"),
+    ];
+
+    let missing: Vec<&str> = required
+        .iter()
+        .filter(|(p, _)| !Path::new(p).exists())
+        .map(|(p, _)| *p)
+        .collect();
+
+    if !missing.is_empty() {
+        for (path, what) in required.iter() {
+            if !Path::new(path).exists() {
+                error!(
+                    path,
+                    what, "installer pre-flight: REQUIRED ARTIFACT MISSING"
+                );
+            } else {
+                info!(path, what, "installer pre-flight: present");
+            }
+        }
         anyhow::bail!(
-            "mkfs.ext4 STATE {state} failed (exit={})\n  stdout: {}\n  stderr: {}",
-            out.status,
-            stdout_str.trim(),
-            stderr_str.trim()
+            "installer pre-flight FAILED: missing source artifact(s) {:?} — \
+             rebuild the ISO; aborting BEFORE any disk modification",
+            missing
         );
     }
-    info!(disk, state, "installer: STATE partition formatted OK (ext4)");
 
+    info!("installer pre-flight: all source artifacts present");
     Ok(())
 }
 
@@ -496,57 +771,30 @@ fn install_efi(
     state_dev: &str,
     extra_kernel_args: &[String],
 ) -> anyhow::Result<()> {
-    const MNT: &str = "/mnt/katana-efi";
-    fs::create_dir_all(MNT)?;
-
-    nix::mount::mount(
-        Some(esp_dev),
-        MNT,
-        Some("vfat"),
-        nix::mount::MsFlags::empty(),
-        None::<&str>,
-    )
-    .map_err(|e| anyhow::anyhow!("mount ESP {esp_dev}: {e}"))?;
+    let guard = MountGuard::mount(esp_dev, MNT_EFI, "vfat")?;
 
     // Directory structure.
     for dir in &["EFI/BOOT", "EFI/systemd", "loader/entries", "katana"] {
-        fs::create_dir_all(format!("{MNT}/{dir}"))?;
+        fs::create_dir_all(format!("{MNT_EFI}/{dir}"))?;
     }
 
-    // systemd-boot EFI binary.
-    let sdboot = "/usr/lib/katana/efi/systemd-bootx64.efi";
-    if Path::new(sdboot).exists() {
-        fs::copy(sdboot, format!("{MNT}/EFI/BOOT/BOOTX64.EFI"))?;
-        fs::copy(sdboot, format!("{MNT}/EFI/systemd/systemd-bootx64.efi"))?;
-        info!("EFI: systemd-boot installed");
-    } else {
-        warn!("systemd-bootx64.efi not found — UEFI boot will not work");
-    }
+    // systemd-boot EFI binary (existence already verified by preflight).
+    fs::copy(SRC_SYSTEMD_BOOT, format!("{MNT_EFI}/EFI/BOOT/BOOTX64.EFI"))?;
+    fs::copy(
+        SRC_SYSTEMD_BOOT,
+        format!("{MNT_EFI}/EFI/systemd/systemd-bootx64.efi"),
+    )?;
+    info!(src = SRC_SYSTEMD_BOOT, "EFI: systemd-boot installed");
 
-    // Kernel — embedded in the squashfs rootfs by iso.sh at build time.
-    let vmlinuz_src = "/usr/lib/katana/kernel/vmlinuz";
-    if Path::new(vmlinuz_src).exists() {
-        fs::copy(vmlinuz_src, format!("{MNT}/katana/vmlinuz"))?;
-        info!("EFI: vmlinuz copied");
-    } else {
-        anyhow::bail!("vmlinuz not found at {vmlinuz_src} — rebuild the ISO");
-    }
-
-    // Disk-boot initrd — lightweight cpio (no embedded squashfs) embedded by iso.sh.
-    // The disk-boot loader reads katana.squashfs= from the kernel cmdline and mounts
-    // the BOOT-A raw partition directly, so the initrd only needs to carry katana-loader
-    // and the squashfs/loop kernel modules.
-    let initrd_src = "/usr/lib/katana/kernel/initrd";
-    if Path::new(initrd_src).exists() {
-        fs::copy(initrd_src, format!("{MNT}/katana/initrd"))?;
-        info!("EFI: disk-boot initrd copied");
-    } else {
-        anyhow::bail!("disk-boot initrd not found at {initrd_src} — rebuild the ISO");
-    }
+    // Kernel + initrd.
+    fs::copy(SRC_VMLINUZ, format!("{MNT_EFI}/katana/vmlinuz"))?;
+    info!(src = SRC_VMLINUZ, "EFI: vmlinuz copied");
+    fs::copy(SRC_INITRD, format!("{MNT_EFI}/katana/initrd"))?;
+    info!(src = SRC_INITRD, "EFI: disk-boot initrd copied");
 
     // loader.conf
     fs::write(
-        format!("{MNT}/loader/loader.conf"),
+        format!("{MNT_EFI}/loader/loader.conf"),
         "default        katana-slot-a.conf\ntimeout        3\neditor         yes\n",
     )?;
 
@@ -569,17 +817,19 @@ fn install_efi(
 
     // Slot-A entry (default).
     fs::write(
-        format!("{MNT}/loader/entries/katana-slot-a.conf"),
+        format!("{MNT_EFI}/loader/entries/katana-slot-a.conf"),
         format!("title   Katana OS [slot-a]\nlinux   /katana/vmlinuz\ninitrd  /katana/initrd\noptions {base_a} katana.slot=a\n"),
     )?;
 
     // Slot-B entry.
     fs::write(
-        format!("{MNT}/loader/entries/katana-slot-b.conf"),
+        format!("{MNT_EFI}/loader/entries/katana-slot-b.conf"),
         format!("title   Katana OS [slot-b]\nlinux   /katana/vmlinuz\ninitrd  /katana/initrd\noptions {base_b} katana.slot=b\n"),
     )?;
 
-    let _ = nix::mount::umount(MNT);
+    // Surface umount errors instead of silently swallowing them — a failed
+    // umount means dirty FAT32 metadata that may render the ESP unbootable.
+    guard.sync_and_release()?;
     Ok(())
 }
 
@@ -589,6 +839,12 @@ fn install_efi(
 /// byte-for-byte to the device.  The disk-boot `katana-loader` reads
 /// `katana.squashfs=/dev/sdaX` from the kernel cmdline and mounts BOOT-A
 /// directly as squashfs — no intermediate ext4 layer is needed.
+///
+/// Pre-flight: verifies the running squashfs fits inside BOOT-A.  If it does
+/// not, the install aborts BEFORE writing — partial writes leave the
+/// partition with a half-truncated squashfs which the disk-boot loader
+/// silently fails on (kernel mounts the device, mount returns EINVAL because
+/// the squashfs trailer is missing).
 fn install_squashfs(boot_a_dev: &str) -> anyhow::Result<()> {
     let loop_dev = find_squashfs_loop_device().ok_or_else(|| {
         error!(
@@ -601,21 +857,47 @@ fn install_squashfs(boot_a_dev: &str) -> anyhow::Result<()> {
         )
     })?;
 
-    info!(src = %loop_dev, dst = %boot_a_dev, "installer: writing squashfs to raw BOOT-A");
-    let bytes = copy_to_file(&loop_dev, boot_a_dev).map_err(|e| {
+    // Size pre-flight — refuse to start if squashfs > BOOT-A capacity.
+    let src_bytes = file_or_block_size(&loop_dev)?;
+    let dst_bytes = file_or_block_size(boot_a_dev).unwrap_or(BOOT_PARTITION_BYTES);
+    if src_bytes > dst_bytes {
+        error!(
+            src = %loop_dev,
+            dst = %boot_a_dev,
+            src_bytes,
+            dst_bytes,
+            "installer: squashfs is LARGER than BOOT-A partition — refusing to truncate"
+        );
+        anyhow::bail!(
+            "squashfs size {} bytes ({:.1} MiB) exceeds BOOT-A partition size {} bytes \
+             ({:.1} MiB) — increase BOOT-A partition size or shrink the rootfs",
+            src_bytes,
+            src_bytes as f64 / 1_048_576.0,
+            dst_bytes,
+            dst_bytes as f64 / 1_048_576.0,
+        );
+    }
+
+    info!(
+        src = %loop_dev,
+        src_mib = src_bytes as f64 / 1_048_576.0,
+        dst = %boot_a_dev,
+        dst_mib = dst_bytes as f64 / 1_048_576.0,
+        "installer: writing squashfs to raw BOOT-A"
+    );
+    let bytes = copy_to_file(&loop_dev, boot_a_dev).inspect_err(|e| {
         error!(
             src = %loop_dev,
             dst = %boot_a_dev,
             error = %e,
             "installer: squashfs copy to BOOT-A FAILED"
         );
-        e
     })?;
     info!(
         dst = %boot_a_dev,
         bytes,
         mib = bytes as f64 / 1_048_576.0,
-        "installer: squashfs written to BOOT-A"
+        "installer: squashfs written and fsynced to BOOT-A"
     );
     Ok(())
 }
@@ -627,45 +909,58 @@ fn install_squashfs(boot_a_dev: &str) -> anyhow::Result<()> {
 ///
 /// STATE is mounted at a temporary path, the `etc-katana/` directory is
 /// created (matching the layout that `mounts.rs` expects to bind-mount), and
-/// the YAML is written + synced before the mount is released.
+/// the YAML is written, `chmod`ed to `0600` (it may carry the operator CA
+/// private key), and synced before the mount is released via `MountGuard`.
 fn save_config_to_state(state_dev: &str, config_yaml: &str) -> anyhow::Result<()> {
-    const MNT: &str = "/mnt/katana-state-cfg";
+    let guard = MountGuard::mount(state_dev, MNT_STATE_CFG, "ext4")?;
 
-    fs::create_dir_all(MNT)?;
+    // 0700 on the etc-katana directory so even root-owned listings are clean
+    // and any future world-readable directory mode inheritance is suppressed.
+    let etc_dir = format!("{MNT_STATE_CFG}/etc-katana");
+    fs::create_dir_all(&etc_dir)?;
+    fs::set_permissions(&etc_dir, fs::Permissions::from_mode(0o700))?;
 
-    nix::mount::mount(
-        Some(state_dev),
-        MNT,
-        Some("ext4"),
-        nix::mount::MsFlags::empty(),
-        None::<&str>,
-    )
-    .map_err(|e| anyhow::anyhow!("mount STATE {state_dev} for config persist: {e}"))?;
-
-    fs::create_dir_all(format!("{MNT}/etc-katana"))?;
-
-    let config = config_yaml;
-
-    fs::write(format!("{MNT}/etc-katana/config.yaml"), config)
-        .map_err(|e| anyhow::anyhow!("write config to STATE: {e}"))?;
+    let cfg_path = format!("{etc_dir}/config.yaml");
+    fs::write(&cfg_path, config_yaml).map_err(|e| anyhow::anyhow!("write config to STATE: {e}"))?;
+    // 0600 — the YAML may carry the operator CA private key under
+    // machine.security.ca.key.  A wider mode would expose it to any
+    // unprivileged process that obtains the STATE disk in offline analysis.
+    fs::set_permissions(&cfg_path, fs::Permissions::from_mode(0o600))?;
 
     // If the config carries an operator CA, write node-configured so that the
     // first boot after installation does not re-enter maintenance mode.
     // maintenance.rs normally writes this flag but cannot reach /var/lib/katana
     // during live ISO boot (STATE not yet mounted).
-    if !config.is_empty() {
-        if let Ok(cfg) = katana_common::machine_config::parse_machine_config(config) {
-            if cfg.machine.security.ca.is_some() {
-                let _ = fs::write(format!("{MNT}/node-configured"), b"1");
-                info!("installer: node-configured flag written to STATE (operator CA present)");
+    if !config_yaml.is_empty() {
+        match katana_common::machine_config::parse_machine_config(config_yaml) {
+            Ok(cfg) => {
+                if cfg.machine.security.ca.is_some() {
+                    let flag_path = format!("{MNT_STATE_CFG}/node-configured");
+                    fs::write(&flag_path, b"1")?;
+                    fs::set_permissions(&flag_path, fs::Permissions::from_mode(0o600))?;
+                    info!("installer: node-configured flag written to STATE (operator CA present)");
+                }
+            }
+            Err(e) => {
+                // Logging at warn level — invalid YAML is the operator's
+                // problem, but we still persist what was passed so they can
+                // inspect it post-boot.  Subsequent boot will show the error
+                // when machine_config::parse_machine_config is called again.
+                warn!(
+                    error = %e,
+                    "installer: operator config YAML is invalid — \
+                     node-configured flag NOT written, node will boot into maintenance mode"
+                );
             }
         }
     }
 
-    nix::unistd::sync();
-    let _ = nix::mount::umount(MNT);
+    guard.sync_and_release()?;
 
-    info!(state_dev, "operator config persisted to STATE/etc-katana/config.yaml");
+    info!(
+        state_dev,
+        "operator config persisted to STATE/etc-katana/config.yaml (mode 0600)"
+    );
     Ok(())
 }
 
@@ -686,7 +981,16 @@ pub fn run_full_install(
     let _printk = PrintkGuard::suppress();
 
     // ── Pre-flight ────────────────────────────────────────────────────────────
-    info!(disk, "installer: ══════════════ FULL DISK INSTALL STARTING ══════════════");
+    info!(
+        disk,
+        "installer: ══════════════ FULL DISK INSTALL STARTING ══════════════"
+    );
+
+    // CRITICAL: verify EVERY source artifact (kernel, initrd, EFI binary)
+    // exists in the running squashfs BEFORE we touch the disk.  If any is
+    // missing the previous code would wipe the disk and only fail at step 3,
+    // leaving the operator's hardware with destroyed data and no working OS.
+    preflight_source_artifacts()?;
 
     if !Path::new(disk).exists() {
         error!(
@@ -695,6 +999,30 @@ pub fn run_full_install(
              Check install.disk in machineconfig.yaml matches an actual block device."
         );
         anyhow::bail!("target disk {disk} does not exist");
+    }
+
+    // Verify the source squashfs fits in BOOT-A BEFORE wiping the disk.
+    // (install_squashfs re-checks this against the actual partition once
+    // it exists, but we want to fail-fast on a clearly oversized image.)
+    if let Some(loop_dev) = find_squashfs_loop_device() {
+        if let Ok(sz) = file_or_block_size(&loop_dev) {
+            if sz > BOOT_PARTITION_BYTES {
+                error!(
+                    loop_dev,
+                    bytes = sz,
+                    limit = BOOT_PARTITION_BYTES,
+                    "installer: squashfs exceeds BOOT-A partition size — aborting BEFORE wipe"
+                );
+                anyhow::bail!(
+                    "running squashfs is {} bytes ({:.1} MiB) — \
+                     larger than BOOT-A capacity {} bytes ({:.1} MiB)",
+                    sz,
+                    sz as f64 / 1_048_576.0,
+                    BOOT_PARTITION_BYTES,
+                    BOOT_PARTITION_BYTES as f64 / 1_048_576.0,
+                );
+            }
+        }
     }
 
     let disk_info = probe_disk(disk);
@@ -707,10 +1035,10 @@ pub fn run_full_install(
     );
 
     // Compute partition device paths up front — used throughout the steps.
-    let esp_dev    = partition_dev(disk, 1);
+    let esp_dev = partition_dev(disk, 1);
     let boot_a_dev = partition_dev(disk, 2);
     let boot_b_dev = partition_dev(disk, 3);
-    let state_dev  = partition_dev(disk, 4);
+    let state_dev = partition_dev(disk, 4);
 
     info!(
         disk,
@@ -750,9 +1078,16 @@ pub fn run_full_install(
     // Persist operator config to STATE now — before anything is overwritten.
     // Config passed in-memory (staged at /run/katana/install-config by ApplyConfig).
     if config_yaml.is_empty() {
-        warn!(disk, "installer: config_yaml is empty — no operator config will be persisted to STATE");
+        warn!(
+            disk,
+            "installer: config_yaml is empty — no operator config will be persisted to STATE"
+        );
     } else {
-        info!(disk, config_len = config_yaml.len(), "installer: persisting operator config to STATE");
+        info!(
+            disk,
+            config_len = config_yaml.len(),
+            "installer: persisting operator config to STATE"
+        );
     }
     save_config_to_state(&state_dev, config_yaml).map_err(|e| {
         error!(disk, state = %state_dev, error = %e, "installer: FAILED to persist config to STATE");
@@ -762,12 +1097,17 @@ pub fn run_full_install(
     // ── Step 3: EFI bootloader ────────────────────────────────────────────────
     println!("[3/5] Installing bootloader to {}...", esp_dev);
     info!(disk, esp = %esp_dev, "installer: STEP 3/5 — installing EFI bootloader");
-    install_efi(&esp_dev, &boot_a_dev, &boot_b_dev, &state_dev, extra_kernel_args).map_err(
-        |e| {
-            error!(disk, esp = %esp_dev, error = %e, "installer: STEP 3 FAILED — EFI install");
-            e
-        },
-    )?;
+    install_efi(
+        &esp_dev,
+        &boot_a_dev,
+        &boot_b_dev,
+        &state_dev,
+        extra_kernel_args,
+    )
+    .map_err(|e| {
+        error!(disk, esp = %esp_dev, error = %e, "installer: STEP 3 FAILED — EFI install");
+        e
+    })?;
     info!(disk, esp = %esp_dev, "installer: STEP 3/5 complete — EFI bootloader installed");
 
     // ── Step 4: Write squashfs to BOOT-A ─────────────────────────────────────
@@ -785,7 +1125,10 @@ pub fn run_full_install(
     nix::unistd::sync();
 
     println!("\n  \x1b[1;32m✓\x1b[0m Installation complete — rebooting...\n");
-    info!(disk, "installer: ══════════════ FULL DISK INSTALL COMPLETE ══════════════");
+    info!(
+        disk,
+        "installer: ══════════════ FULL DISK INSTALL COMPLETE ══════════════"
+    );
     Ok(())
 }
 
@@ -913,7 +1256,10 @@ pub fn run() -> Option<String> {
     println!();
 
     let confirm = prompt("Type \"yes\" to confirm, or press Enter to cancel: ");
-    if confirm != "yes" {
+    // Accept y/yes in any case so a stressed operator typing "YES" is not
+    // surprised by a silent cancel.  Anything else (including empty input)
+    // cancels the install.
+    if !matches!(confirm.to_ascii_lowercase().as_str(), "yes" | "y") {
         println!("  Cancelled. Booting with ephemeral storage.");
         return None;
     }

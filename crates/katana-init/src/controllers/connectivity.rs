@@ -50,9 +50,11 @@ pub async fn run(registry: Arc<Registry>) {
 
         // Only probe when an address is assigned.
         let (gateway, dns_servers) = match &*addr_rx.borrow() {
-            AddressStatus::Assigned { gateway, dns_servers, .. } => {
-                (gateway.clone(), dns_servers.clone())
-            }
+            AddressStatus::Assigned {
+                gateway,
+                dns_servers,
+                ..
+            } => (gateway.clone(), dns_servers.clone()),
             _ => continue,
         };
 
@@ -80,11 +82,12 @@ pub async fn run(registry: Arc<Registry>) {
             (false, _) => {
                 consecutive_failures += 1;
                 if consecutive_failures >= FAIL_THRESHOLD {
-                    let reason = format!(
-                        "probe failed {consecutive_failures}x (targets: {probe_target})"
-                    );
+                    let reason =
+                        format!("probe failed {consecutive_failures}x (targets: {probe_target})");
                     warn!("ConnectivityController: {reason}");
-                    let _ = registry.connectivity.send(ConnectivityStatus::Degraded { reason });
+                    let _ = registry
+                        .connectivity
+                        .send(ConnectivityStatus::Degraded { reason });
                     registry.notify();
                 }
             }
@@ -102,10 +105,7 @@ pub async fn run(registry: Arc<Registry>) {
 ///
 /// Returns `(reachable, description)` where `description` names the target that
 /// succeeded (or lists all targets tried on failure).
-async fn probe_connectivity(
-    dns_servers: &[String],
-    gateway: &Option<String>,
-) -> (bool, String) {
+async fn probe_connectivity(dns_servers: &[String], gateway: &Option<String>) -> (bool, String) {
     // 1. Probe each DHCP DNS server on port 53.
     for server in dns_servers {
         let target = format!("{server}:53");

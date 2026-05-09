@@ -53,7 +53,7 @@ pub enum CtxCmd {
 #[derive(Debug, Serialize)]
 pub struct ContextListEntry {
     pub name: String,
-    pub endpoint: String,  // primary endpoint for display
+    pub endpoint: String, // primary endpoint for display
     pub active: bool,
 }
 

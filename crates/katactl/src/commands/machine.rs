@@ -469,8 +469,8 @@ pub fn handle_gen_config(
     let client_key_pem = client_key.serialize_pem();
 
     // ── Base64-encode for embedding ──────────────────────────────────────────
-    let ca_crt_b64     = crate::config::base64_encode(ca_cert_pem.as_bytes());
-    let ca_key_b64     = crate::config::base64_encode(ca_key_pem.as_bytes());
+    let ca_crt_b64 = crate::config::base64_encode(ca_cert_pem.as_bytes());
+    let ca_key_b64 = crate::config::base64_encode(ca_key_pem.as_bytes());
     let client_crt_b64 = crate::config::base64_encode(client_cert_pem.as_bytes());
     let client_key_b64 = crate::config::base64_encode(client_key_pem.as_bytes());
 
@@ -565,18 +565,30 @@ pub fn handle_gen_config(
 
     println!("Generated config for cluster '{cluster_name}' (PKI: Ed25519 CA + client cert)");
     println!();
-    println!("  {}/machineconfig.yaml  — node config (contains CA key — keep secret!)", out.display());
-    println!("  {}/kataconfig           — katactl client config", out.display());
+    println!(
+        "  {}/machineconfig.yaml  — node config (contains CA key — keep secret!)",
+        out.display()
+    );
+    println!(
+        "  {}/kataconfig           — katactl client config",
+        out.display()
+    );
     println!();
     println!("Next steps:");
     println!("  # 1. Boot the node (production ISO — no katana.dev=1).");
     println!("  #    Maintenance API becomes available on port 50000.");
     println!();
     println!("  # 2. Push config (plain gRPC, no certs needed) — node auto-reboots:");
-    println!("  katactl machine apply-config --node {ep_host} -f {}/machineconfig.yaml", out.display());
+    println!(
+        "  katactl machine apply-config --node {ep_host} -f {}/machineconfig.yaml",
+        out.display()
+    );
     println!();
     println!("  # 3. Connect with mTLS after reboot — certs already in kataconfig:");
-    println!("  katactl --config {}/kataconfig machine version", out.display());
+    println!(
+        "  katactl --config {}/kataconfig machine version",
+        out.display()
+    );
 
     Ok(())
 }
@@ -681,7 +693,9 @@ pub async fn handle_issue_cert_maintenance(
         Some(d) => std::path::PathBuf::from(d),
         None => {
             let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
-            std::path::PathBuf::from(home).join(".katana").join(client_id)
+            std::path::PathBuf::from(home)
+                .join(".katana")
+                .join(client_id)
         }
     };
     std::fs::create_dir_all(&out).map_err(|e| KatanaError::InvalidFile {
@@ -1154,7 +1168,7 @@ pub async fn handle(cmd: MachineCmd, client: &mut KatanaClient, fmt: OutputForma
             }
 
             // Encode as base64 for inline kataconfig embedding.
-            let ca_b64  = crate::config::base64_encode(resp.ca_cert_pem.as_bytes());
+            let ca_b64 = crate::config::base64_encode(resp.ca_cert_pem.as_bytes());
             let crt_b64 = crate::config::base64_encode(resp.client_cert_pem.as_bytes());
             let key_b64 = crate::config::base64_encode(resp.client_key_pem.as_bytes());
 
@@ -1164,7 +1178,7 @@ pub async fn handle(cmd: MachineCmd, client: &mut KatanaClient, fmt: OutputForma
             if let Ok(mut cfg) = crate::config::KatanaConfig::load_from(&kataconfig_path) {
                 let ctx_name = cfg.active_context.clone();
                 if let Some(ctx) = cfg.contexts.get_mut(&ctx_name) {
-                    ctx.ca  = ca_b64.clone();
+                    ctx.ca = ca_b64.clone();
                     ctx.crt = crt_b64.clone();
                     ctx.key = key_b64.clone();
                     if let Err(e) = cfg.save_to(&kataconfig_path) {
@@ -1189,7 +1203,10 @@ pub async fn handle(cmd: MachineCmd, client: &mut KatanaClient, fmt: OutputForma
             } else {
                 println!();
                 println!("Add to kataconfig manually:");
-                println!("  katactl ctx add {} https://<node>:50051 \\", resp.client_id);
+                println!(
+                    "  katactl ctx add {} https://<node>:50051 \\",
+                    resp.client_id
+                );
                 println!("    --crt {} \\", cert_path.display());
                 println!("    --key {} \\", key_path.display());
                 println!("    --ca  {}", ca_path.display());

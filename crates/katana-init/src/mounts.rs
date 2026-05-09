@@ -847,10 +847,7 @@ pub fn setup_ephemeral_dirs() {
     // Mount a tmpfs over /var/lib and /var/log which are read-only on the squashfs
     // rootfs.  This shadows the squashfs paths, giving all services a writable base.
     // /run is already on tmpfs (mounted by setup() above).
-    for (target, opts) in &[
-        ("/var/lib", "mode=0755"),
-        ("/var/log", "mode=0755"),
-    ] {
+    for (target, opts) in &[("/var/lib", "mode=0755"), ("/var/log", "mode=0755")] {
         if is_mounted(target) {
             info!(target: "mounts", mount = target, "already mounted — skipping ephemeral tmpfs");
             continue;
@@ -867,7 +864,9 @@ pub fn setup_ephemeral_dirs() {
             Some(*opts),
         ) {
             Ok(()) => info!(target: "mounts", mount = target, "ephemeral: tmpfs mounted"),
-            Err(e) => warn!(target: "mounts", mount = target, error = %e, "ephemeral: tmpfs mount failed — dirs may be read-only"),
+            Err(e) => {
+                warn!(target: "mounts", mount = target, error = %e, "ephemeral: tmpfs mount failed — dirs may be read-only")
+            }
         }
     }
 
@@ -901,7 +900,9 @@ pub fn setup_ephemeral_dirs() {
         match fs::create_dir_all(dir) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(e) => warn!(target: "mounts", path = dir, error = %e, "ephemeral: failed to create dir"),
+            Err(e) => {
+                warn!(target: "mounts", path = dir, error = %e, "ephemeral: failed to create dir")
+            }
         }
     }
 

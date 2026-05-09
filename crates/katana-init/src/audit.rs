@@ -1,12 +1,15 @@
-/// Linux kernel audit log consumer (J: Audit Logging).
-///
-/// Opens an `AF_NETLINK` socket for `NETLINK_AUDIT`, subscribes to user-space
-/// audit events (`AUDIT_USER_AUTH` through `AUDIT_LAST_USER_MSG2`), and writes
-/// them to `/var/log/katana/audit.log` (or `/run/katana/audit.log`).
-///
-/// Rate limit: 4096 events/second with an 8192-entry backlog ring buffer.
-///
-/// Note: This requires `CAP_AUDIT_READ` which PID 1 has by default.
+//! Linux kernel audit log consumer (J: Audit Logging).
+//!
+//! Opens an `AF_NETLINK` socket for `NETLINK_AUDIT`, subscribes to user-space
+//! audit events (`AUDIT_USER_AUTH` through `AUDIT_LAST_USER_MSG2`), and writes
+//! them to `/var/log/katana/audit.log` (or `/run/katana/audit.log`).
+//!
+//! Rate limit: 4096 events/second with an 8192-entry backlog ring buffer.
+//!
+//! Note: This requires `CAP_AUDIT_READ` which PID 1 has by default.
+
+#![allow(unsafe_code)] // raw libc + netlink socket / sockaddr_nl construction
+
 use std::os::unix::io::RawFd;
 
 use tracing::{info, warn};

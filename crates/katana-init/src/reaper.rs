@@ -1,3 +1,11 @@
+//! SIGCHLD reaper: self-pipe trick.
+//!
+//! Async-signal-safe handler writes one byte to a pipe; the supervision loop
+//! drains it via [`Receiver::try_recv`].  The handler MUST NOT call waitpid —
+//! see comments in `controllers/service_reconciler::reap_orphans` for why.
+
+#![allow(unsafe_code)] // sigaction / signal-handler / async-signal-safe libc::write
+
 use std::os::unix::io::{AsRawFd, OwnedFd};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 

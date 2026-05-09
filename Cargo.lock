@@ -1669,6 +1669,7 @@ dependencies = [
  "comfy-table",
  "hex",
  "hyper-util",
+ "katana-common",
  "katana-proto",
  "rcgen",
  "rpassword",

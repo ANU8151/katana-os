@@ -79,7 +79,10 @@ fn configure_static_ip(iface: &str) -> bool {
         std::thread::sleep(std::time::Duration::from_millis(250));
     }
     if !up {
-        tracing::warn!(iface, "failed to bring interface up after 20 attempts — interface may be DOWN");
+        tracing::warn!(
+            iface,
+            "failed to bring interface up after 20 attempts — interface may be DOWN"
+        );
     }
 
     // Assign IP address.
@@ -180,7 +183,10 @@ pub(crate) fn configure_dhcp() -> Result<(), PlatformError> {
             .map(|s| s.success())
             .unwrap_or(false);
         if !up {
-            tracing::warn!(iface, "ip link set up failed — skipping DHCP on this interface");
+            tracing::warn!(
+                iface,
+                "ip link set up failed — skipping DHCP on this interface"
+            );
             continue;
         }
 
@@ -200,7 +206,10 @@ pub(crate) fn configure_dhcp() -> Result<(), PlatformError> {
             std::thread::sleep(std::time::Duration::from_millis(150));
         }
         if !carrier {
-            tracing::warn!(iface, "interface did not reach operstate=up after 3s — attempting DHCP anyway");
+            tracing::warn!(
+                iface,
+                "interface did not reach operstate=up after 3s — attempting DHCP anyway"
+            );
         }
 
         // -n : exit if no lease obtained

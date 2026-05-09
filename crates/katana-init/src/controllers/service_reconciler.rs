@@ -8,6 +8,7 @@ use serde::Deserialize;
 use tokio::io::AsyncBufReadExt;
 use tokio::process::{Child, Command};
 use tokio::sync::broadcast;
+use tokio::task::JoinHandle;
 use tracing::{error, info, warn};
 
 use crate::event_log::{EventKind, EventRingBuffer, ServiceHistoryEvent};
@@ -66,8 +67,11 @@ struct ManagedService {
     child: Option<Child>,
     restart_attempt: u32,
     event_log: EventRingBuffer,
-    #[allow(dead_code)]
-    healthy: bool,
+    /// Handle to the health-watcher task, if one was started.  Aborted when
+    /// the service is permanently stopped (no further restarts) so the watcher
+    /// does not keep probing a dead endpoint and writing stale entries to
+    /// `registry.service_health`.
+    health_handle: Option<JoinHandle<()>>,
 }
 
 impl ManagedService {
@@ -78,8 +82,21 @@ impl ManagedService {
             child: None,
             restart_attempt: 0,
             event_log: EventRingBuffer::new(),
-            healthy: false,
+            health_handle: None,
         }
+    }
+
+    /// Cancel any running health-watcher task and clear its slot.
+    fn abort_health(&mut self) {
+        if let Some(h) = self.health_handle.take() {
+            h.abort();
+        }
+    }
+}
+
+impl Drop for ManagedService {
+    fn drop(&mut self) {
+        self.abort_health();
     }
 }
 
@@ -131,6 +148,23 @@ pub struct ServiceReconciler {
     reaper_rx: reaper::Receiver,
     stop_requested: bool,
     registry: Arc<Registry>,
+    /// Guard for `add_extension_services` — the call leaks strings to
+    /// `'static`, so it must be one-shot.
+    extensions_loaded: bool,
+}
+
+/// Promote a `String` to a `&'static str` (one-time leak).  Centralised so
+/// every extension-related leak goes through this single audit point.
+#[inline]
+fn leak_str(s: String) -> &'static str {
+    Box::leak(s.into_boxed_str())
+}
+
+/// Promote a `Vec<String>` to a `&'static [&'static str]`.
+#[inline]
+fn leak_str_slice(v: Vec<String>) -> &'static [&'static str] {
+    let promoted: Vec<&'static str> = v.into_iter().map(leak_str).collect();
+    Box::leak(promoted.into_boxed_slice())
 }
 
 impl ServiceReconciler {
@@ -164,33 +198,42 @@ impl ServiceReconciler {
             reaper_rx,
             stop_requested: false,
             registry,
+            extensions_loaded: false,
         }
     }
 
-    /// Register extension services.  Must be called before `run()`.
+    /// Register extension services.
+    ///
+    /// **MUST be called at most once per process lifetime** — the strings
+    /// loaded from each YAML file are promoted to `'static` to fit the
+    /// `ServiceEntry` definition, so calling this twice would leak again.
+    /// The guard panics rather than silently leaking on repeat calls; the
+    /// boot path in `main.rs` calls it exactly once after the reconciler is
+    /// constructed.
     pub fn add_extension_services(&mut self, specs: Vec<ExtensionServiceSpec>) {
+        if self.extensions_loaded {
+            panic!(
+                "ServiceReconciler::add_extension_services called twice — \
+                    extension entries leak strings to satisfy the &'static \
+                    bound on ServiceEntry, so this must be a one-shot operation"
+            );
+        }
+        self.extensions_loaded = true;
+
         for spec in specs {
             let policy = match spec.restart_policy.as_str() {
                 "on-failure" => RestartPolicy::OnFailure,
                 "never" => RestartPolicy::Never,
                 _ => RestartPolicy::Always,
             };
-            let name: &'static str = Box::leak(spec.name.into_boxed_str());
-            let bin: &'static str = Box::leak(spec.bin.into_boxed_str());
-            let args: &'static [&'static str] = Box::leak(
-                spec.args
-                    .into_iter()
-                    .map(|a| -> &'static str { Box::leak(a.into_boxed_str()) })
-                    .collect::<Vec<_>>()
-                    .into_boxed_slice(),
-            );
-            let depends: &'static [&'static str] = Box::leak(
-                spec.depends_on
-                    .into_iter()
-                    .map(|d| -> &'static str { Box::leak(d.into_boxed_str()) })
-                    .collect::<Vec<_>>()
-                    .into_boxed_slice(),
-            );
+            // Bounded one-time leak: the strings live for the rest of the
+            // PID-1 process lifetime.  Centralised here so it's audit-able
+            // and so future refactors (Cow<'static, str> on ServiceEntry)
+            // have a single touchpoint.
+            let name: &'static str = leak_str(spec.name);
+            let bin: &'static str = leak_str(spec.bin);
+            let args: &'static [&'static str] = leak_str_slice(spec.args);
+            let depends: &'static [&'static str] = leak_str_slice(spec.depends_on);
             let entry = ServiceEntry {
                 name,
                 bin_path: bin,
@@ -225,6 +268,9 @@ impl ServiceReconciler {
 
     pub fn stop_all(&mut self) {
         self.stop_requested = true;
+        // Wake the reconcile loop immediately so shutdown doesn't wait up to
+        // 1 s for the next ticker before checking `stop_requested`.
+        self.registry.notify();
     }
 
     pub fn request_restart(&mut self, name: &str) {
@@ -251,6 +297,9 @@ impl ServiceReconciler {
                     let old = svc.state.clone();
                     svc.state = ServiceState::Stopped { exit_code: None };
                     transition = Some((old, svc.state.clone(), pid));
+                    // Permanent stop — release the health-watcher so it
+                    // doesn't keep probing a dead endpoint.
+                    svc.abort_health();
                 }
                 break;
             }
@@ -287,8 +336,8 @@ impl ServiceReconciler {
         }
     }
 
-    pub fn sigterm_all(&self) {
-        for svc in &self.services {
+    pub fn sigterm_all(&mut self) {
+        for svc in &mut self.services {
             if let ServiceState::Running { pid } = svc.state {
                 info!(service = svc.entry.name, pid, "sending SIGTERM");
                 let _ = nix::sys::signal::kill(
@@ -296,11 +345,15 @@ impl ServiceReconciler {
                     nix::sys::signal::Signal::SIGTERM,
                 );
             }
+            // Stop probing health endpoints during shutdown — services are
+            // about to disappear and we don't want their last few cycles
+            // overwriting the registry with stale "unhealthy" entries.
+            svc.abort_health();
         }
     }
 
-    pub fn sigkill_all(&self) {
-        for svc in &self.services {
+    pub fn sigkill_all(&mut self) {
+        for svc in &mut self.services {
             if let ServiceState::Running { pid } = svc.state {
                 warn!(service = svc.entry.name, pid, "sending SIGKILL");
                 let _ = nix::sys::signal::kill(
@@ -308,6 +361,7 @@ impl ServiceReconciler {
                     nix::sys::signal::Signal::SIGKILL,
                 );
             }
+            svc.abort_health();
         }
     }
 
@@ -345,12 +399,26 @@ impl ServiceReconciler {
             }
 
             self.spawn_service(i).await;
-
-            if let Some(hc) = self.services[i].entry.health_check {
-                let timeout = self.services[i].entry.health_timeout;
-                self.start_health_watcher(name, hc, timeout);
-            }
+            self.ensure_health_watcher(i);
         }
+    }
+
+    /// Start a health-watcher for service `i` if one isn't already running.
+    /// The handle is stored on the ManagedService and aborted when the service
+    /// permanently stops.  Idempotent across restarts: a single watcher
+    /// outlives child process restarts because it polls the network endpoint,
+    /// not the PID.
+    fn ensure_health_watcher(&mut self, i: usize) {
+        if self.services[i].health_handle.is_some() {
+            return;
+        }
+        let Some(hc) = self.services[i].entry.health_check else {
+            return;
+        };
+        let timeout = self.services[i].entry.health_timeout;
+        let name = self.services[i].entry.name;
+        let handle = self.spawn_health_watcher(name, hc, timeout);
+        self.services[i].health_handle = Some(handle);
     }
 
     /// Block until ALL named dependencies are satisfied — indefinitely.
@@ -368,7 +436,10 @@ impl ServiceReconciler {
             .filter(|d| {
                 let present = registered.contains(*d);
                 if !present {
-                    info!(dep = *d, "skipping unregistered service dep (deferred/absent)");
+                    info!(
+                        dep = *d,
+                        "skipping unregistered service dep (deferred/absent)"
+                    );
                 }
                 present
             })
@@ -428,7 +499,10 @@ impl ServiceReconciler {
                     }
                 }
                 NetworkDep::AddressAssigned => {
-                    if matches!(*self.registry.address.borrow(), AddressStatus::Assigned { .. }) {
+                    if matches!(
+                        *self.registry.address.borrow(),
+                        AddressStatus::Assigned { .. }
+                    ) {
                         None
                     } else {
                         Some("address-assigned")
@@ -455,9 +529,11 @@ impl ServiceReconciler {
             self.services.iter().map(|s| s.entry.name).collect();
 
         let hs = self.registry.service_health.read().await;
-        let svc_deps_ok = svc.entry.depends_on.iter().all(|d| {
-            !registered.contains(*d) || *hs.get(*d).unwrap_or(&false)
-        });
+        let svc_deps_ok = svc
+            .entry
+            .depends_on
+            .iter()
+            .all(|d| !registered.contains(*d) || *hs.get(*d).unwrap_or(&false));
         drop(hs);
 
         let net_deps_ok = self.unmet_network_deps(svc.entry.network_deps).is_empty();
@@ -465,9 +541,16 @@ impl ServiceReconciler {
         svc_deps_ok && net_deps_ok
     }
 
-    /// Health-watcher task: polls `hc` every 5s, updates `registry.service_health`,
-    /// and calls `registry.notify()` on any state transition.
-    fn start_health_watcher(&self, name: &'static str, hc: HealthCheckKind, timeout: Duration) {
+    /// Spawn a health-watcher task: polls `hc` every 5s, updates
+    /// `registry.service_health`, and calls `registry.notify()` on any
+    /// state transition.  Returns the `JoinHandle` so the caller can `abort()`
+    /// it when the service is permanently stopped.
+    fn spawn_health_watcher(
+        &self,
+        name: &'static str,
+        hc: HealthCheckKind,
+        timeout: Duration,
+    ) -> JoinHandle<()> {
         let health = Arc::clone(&self.registry.service_health);
         let registry = Arc::clone(&self.registry);
         tokio::spawn(async move {
@@ -486,7 +569,7 @@ impl ServiceReconciler {
                     registry.notify();
                 }
             }
-        });
+        })
     }
 
     async fn spawn_service(&mut self, idx: usize) {
@@ -535,6 +618,8 @@ impl ServiceReconciler {
                     .push(ServiceHistoryEvent::new(EventKind::Started));
                 self.emit_event(name, old, self.services[idx].state.clone());
                 info!("running service={name} pid={pid}");
+                // Idempotent — re-attaches a watcher only if there isn't one yet.
+                self.ensure_health_watcher(idx);
             }
             Err(e) => {
                 let old = self.services[idx].state.clone();
@@ -543,6 +628,9 @@ impl ServiceReconciler {
                 self.services[idx].state = ServiceState::Failed {
                     reason: reason.clone(),
                 };
+                // Failed is terminal in the current state machine — release
+                // the watcher.
+                self.services[idx].abort_health();
                 self.emit_event(name, old, ServiceState::Failed { reason });
             }
         }
@@ -665,7 +753,10 @@ impl ServiceReconciler {
             return;
         }
         let count = self.deferred.len();
-        info!(count, "maintenance mode exited — activating deferred services");
+        info!(
+            count,
+            "maintenance mode exited — activating deferred services"
+        );
         let _ = std::fs::remove_file("/run/katana/first-boot");
         let deferred = std::mem::take(&mut self.deferred);
         for mut svc in deferred {
@@ -674,13 +765,12 @@ impl ServiceReconciler {
                 next_restart_at: Utc::now(),
             };
             let name = svc.entry.name;
-            let hc = svc.entry.health_check;
-            let hc_timeout = svc.entry.health_timeout;
             info!(service = name, "activating deferred service");
             self.services.push(svc);
-            if let Some(kind) = hc {
-                self.start_health_watcher(name, kind, hc_timeout);
-            }
+            // Watcher is attached to the new index; ensure_health_watcher is
+            // idempotent so it's safe to call before the first spawn.
+            let new_idx = self.services.len() - 1;
+            self.ensure_health_watcher(new_idx);
         }
     }
 
@@ -706,7 +796,8 @@ impl ServiceReconciler {
                 let registered: std::collections::HashSet<&str> =
                     self.services.iter().map(|s| s.entry.name).collect();
                 let hs = self.registry.service_health.read().await;
-                deps.iter().all(|d| !registered.contains(d) || *hs.get(*d).unwrap_or(&false))
+                deps.iter()
+                    .all(|d| !registered.contains(d) || *hs.get(*d).unwrap_or(&false))
             };
             let net_deps_ok = self.unmet_network_deps(net_deps).is_empty();
 
@@ -723,11 +814,69 @@ impl ServiceReconciler {
         }
     }
 
+    /// Reap zombie processes that have been reparented to us (PID 1) but are
+    /// **not** managed by the reconciler.
+    ///
+    /// This must NEVER call `waitpid(-1)` — that would race with tokio's
+    /// `Child::try_wait()` for our managed services and leave them stuck in
+    /// `Running` forever after the kernel hands the exit status to the orphan
+    /// reaper instead of tokio.  Instead we walk `/proc/<pid>/stat`, find
+    /// zombies whose parent PID is ours, exclude PIDs we own, and reap each
+    /// individually via `waitpid(<pid>, WNOHANG)`.
     fn reap_orphans(&self) {
-        loop {
-            match waitpid(Pid::from_raw(-1), Some(WaitPidFlag::WNOHANG)) {
-                Ok(WaitStatus::StillAlive) | Err(_) => break,
-                Ok(status) => warn!(status = ?status, "reaped orphaned process"),
+        let owned: std::collections::HashSet<i32> = self
+            .services
+            .iter()
+            .filter_map(|s| match s.state {
+                ServiceState::Running { pid } => Some(pid as i32),
+                _ => None,
+            })
+            .collect();
+
+        let self_pid = std::process::id() as i32;
+        let Ok(entries) = std::fs::read_dir("/proc") else {
+            return;
+        };
+
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            let Ok(pid) = name_str.parse::<i32>() else {
+                continue;
+            };
+            if owned.contains(&pid) || pid == self_pid {
+                continue;
+            }
+
+            // /proc/<pid>/stat format: "pid (comm) state ppid ...".  We only
+            // care about state and ppid.  The comm field can contain spaces
+            // and parens, so split on the LAST ')' to be safe.
+            let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+                continue;
+            };
+            let Some(after_comm) = stat.rsplit_once(')').map(|x| x.1) else {
+                continue;
+            };
+            let mut fields = after_comm.split_whitespace();
+            let state = fields.next();
+            let ppid: Option<i32> = fields.next().and_then(|s| s.parse().ok());
+
+            if state != Some("Z") {
+                continue;
+            }
+            if ppid != Some(self_pid) {
+                continue;
+            }
+
+            // Reap exactly this PID — never wildcard, never racy.
+            match waitpid(Pid::from_raw(pid), Some(WaitPidFlag::WNOHANG)) {
+                Ok(WaitStatus::StillAlive) => {}
+                Ok(status) => {
+                    warn!(pid, status = ?status, "reaped orphaned process");
+                }
+                Err(_) => {} // ECHILD — already gone, nothing to do
             }
         }
     }
@@ -759,8 +908,8 @@ impl ServiceReconciler {
                     if should_restart {
                         svc.restart_attempt += 1;
                         let delay = backoff_duration(svc.restart_attempt);
-                        let next = Utc::now()
-                            + chrono::Duration::from_std(delay).unwrap_or_default();
+                        let next =
+                            Utc::now() + chrono::Duration::from_std(delay).unwrap_or_default();
                         svc.event_log
                             .push(ServiceHistoryEvent::new(EventKind::Restarted {
                                 attempt: svc.restart_attempt,
@@ -780,12 +929,16 @@ impl ServiceReconciler {
                                 exit_code: code,
                             }));
                         svc.state = ServiceState::Stopped { exit_code: code };
+                        // Permanent stop — release the health-watcher.
+                        svc.abort_health();
                     }
 
                     self.emit_event(name, old, self.services[i].state.clone());
                 }
                 Ok(None) => {}
-                Err(e) => error!(service = self.services[i].entry.name, error = %e, "try_wait failed"),
+                Err(e) => {
+                    error!(service = self.services[i].entry.name, error = %e, "try_wait failed")
+                }
             }
         }
     }
@@ -856,4 +1009,3 @@ impl ServiceReconciler {
         }
     }
 }
-

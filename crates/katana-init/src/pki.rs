@@ -413,10 +413,10 @@ fn read_operator_ca() -> Option<(String, String)> {
     let config = katana_common::machine_config::parse_machine_config(&yaml).ok()?;
     let ca_spec = config.machine.security.ca?;
 
-    let crt_pem = decode_base64(ca_spec.crt.trim())
-        .and_then(|bytes| String::from_utf8(bytes).ok())?;
-    let key_pem = decode_base64(ca_spec.key.trim())
-        .and_then(|bytes| String::from_utf8(bytes).ok())?;
+    let crt_pem =
+        decode_base64(ca_spec.crt.trim()).and_then(|bytes| String::from_utf8(bytes).ok())?;
+    let key_pem =
+        decode_base64(ca_spec.key.trim()).and_then(|bytes| String::from_utf8(bytes).ok())?;
 
     Some((crt_pem, key_pem))
 }

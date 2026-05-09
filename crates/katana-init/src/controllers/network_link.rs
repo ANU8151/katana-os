@@ -1,3 +1,5 @@
+#![allow(unsafe_code)] // raw netlink socket / sockaddr_nl + recv() / send()
+
 use std::os::fd::FromRawFd;
 use std::sync::Arc;
 
@@ -17,16 +19,16 @@ use crate::registry::{LinkStatus, Registry};
 ///      Wrapped in `AsyncFd` — zero CPU while waiting for kernel push events.
 ///      Parses `RTM_NEWLINK` / `RTM_DELLINK` for `IFLA_OPERSTATE` changes.
 ///      Also detects newly-appearing admin-DOWN physical NICs (hotplug) and brings them UP.
-///   4. Sysfs polling fallback if the netlink socket cannot be opened.
+///   4. Outer retry loop: if the netlink socket fails (transient ENOMEM,
+///      EMFILE, etc.) we run sysfs polling for one backoff window then
+///      try to reopen — never permanently degrading to polling.
 ///
 /// Called by `main.rs` as a detached tokio task.
 pub async fn run(registry: Arc<Registry>) {
     // ── 0. Bring all physical NICs UP ─────────────────────────────────────────
     // send+recv are blocking syscalls; run on the blocking thread pool so we
     // don't stall the tokio executor.
-    tokio::task::spawn_blocking(scan_and_bring_up)
-        .await
-        .ok();
+    tokio::task::spawn_blocking(scan_and_bring_up).await.ok();
 
     // Give the kernel a moment to process the IFF_UP flag change and emit
     // RTM_NEWLINK notifications so the fast-path sysfs check sees operstate=up.
@@ -39,7 +41,39 @@ pub async fn run(registry: Arc<Registry>) {
         registry.notify();
     }
 
-    // ── 2. Open RTMGRP_LINK monitoring socket ─────────────────────────────────
+    // ── 2. Reopen-retry loop ──────────────────────────────────────────────────
+    // Backoff doubles on each failure, capped at 30 s.  Each iteration tries
+    // to open the AF_NETLINK socket and run the event loop until it errors.
+    // When the event loop returns we briefly poll sysfs (so we don't go blind
+    // entirely) and then try the netlink open again.
+    let mut backoff_secs: u64 = 1;
+    loop {
+        match run_netlink_session(&registry).await {
+            Ok(()) => {
+                // Event loop returned cleanly (registry channel closed) — exit.
+                return;
+            }
+            Err(reason) => {
+                warn!(
+                    reason,
+                    backoff_secs,
+                    "NetworkLinkController: netlink session ended — \
+                     sysfs-polling for backoff window then reopening socket"
+                );
+                run_sysfs_poll_for(
+                    Arc::clone(&registry),
+                    std::time::Duration::from_secs(backoff_secs),
+                )
+                .await;
+                backoff_secs = (backoff_secs * 2).min(30);
+            }
+        }
+    }
+}
+
+/// One netlink monitoring session.  Returns `Err(reason)` when the session
+/// should be restarted, `Ok(())` when the watcher should exit cleanly.
+async fn run_netlink_session(registry: &Arc<Registry>) -> Result<(), &'static str> {
     let fd = unsafe {
         libc::socket(
             libc::AF_NETLINK,
@@ -48,9 +82,7 @@ pub async fn run(registry: Arc<Registry>) {
         )
     };
     if fd < 0 {
-        warn!("NetworkLinkController: AF_NETLINK socket failed — falling back to sysfs poll");
-        run_sysfs_poll(registry).await;
-        return;
+        return Err("AF_NETLINK socket() failed");
     }
 
     let mut nl_addr: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
@@ -66,30 +98,19 @@ pub async fn run(registry: Arc<Registry>) {
     };
     if bind_rc < 0 {
         unsafe { libc::close(fd) };
-        warn!("NetworkLinkController: bind RTMGRP_LINK failed — falling back to sysfs poll");
-        run_sysfs_poll(registry).await;
-        return;
+        return Err("bind RTMGRP_LINK failed");
     }
 
     let owned = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) };
-    let async_fd = match tokio::io::unix::AsyncFd::new(owned) {
-        Ok(f) => f,
-        Err(e) => {
-            warn!(error = %e, "NetworkLinkController: AsyncFd::new failed — falling back to sysfs poll");
-            run_sysfs_poll(registry).await;
-            return;
-        }
-    };
+    let async_fd = tokio::io::unix::AsyncFd::new(owned).map_err(|_| "AsyncFd::new failed")?;
 
     info!("NetworkLinkController: monitoring RTMGRP_LINK (event-driven, zero CPU)");
     let mut buf = vec![0u8; 8192];
 
-    // ── 3. Event loop ──────────────────────────────────────────────────────────
     loop {
         match async_fd.readable().await {
-            Err(e) => {
-                warn!(error = %e, "NetworkLinkController: AsyncFd error — restarting as sysfs poll");
-                break;
+            Err(_) => {
+                return Err("AsyncFd readable error");
             }
             Ok(mut guard) => {
                 let result = guard.try_io(|inner| {
@@ -111,7 +132,7 @@ pub async fn run(registry: Arc<Registry>) {
                 match result {
                     Ok(Ok(n)) => {
                         // Returns any newly-discovered admin-DOWN physical NICs.
-                        let to_bring_up = process_netlink_messages(&registry, &buf[..n]);
+                        let to_bring_up = process_netlink_messages(registry, &buf[..n]);
                         if !to_bring_up.is_empty() {
                             tokio::task::spawn_blocking(move || {
                                 for (name, ifindex) in to_bring_up {
@@ -127,8 +148,6 @@ pub async fn run(registry: Arc<Registry>) {
             }
         }
     }
-
-    run_sysfs_poll(registry).await;
 }
 
 // ── Startup scan and bring-up ─────────────────────────────────────────────────
@@ -197,15 +216,15 @@ fn bring_up_via_netlink(name: &str, ifindex: u32) {
 
     // Build the 32-byte request.
     let mut req = [0u8; 32];
-    req[0..4].copy_from_slice(&32u32.to_ne_bytes());                            // nlmsg_len
-    req[4..6].copy_from_slice(&RTM_NEWLINK.to_ne_bytes());                      // nlmsg_type
-    req[6..8].copy_from_slice(&(NLM_F_REQUEST | NLM_F_ACK).to_ne_bytes());     // nlmsg_flags
-    req[8..12].copy_from_slice(&1u32.to_ne_bytes());                            // nlmsg_seq
-    // nlmsghdr(16) + ifi_family(1) + ifi_pad(1) + ifi_type(2) = offset 20 for ifi_index
-    req[20..24].copy_from_slice(&ifindex.to_ne_bytes());                        // ifi_index
-    // offset 24: ifi_flags, offset 28: ifi_change
-    req[24..28].copy_from_slice(&IFF_UP.to_ne_bytes());                        // ifi_flags
-    req[28..32].copy_from_slice(&IFF_UP.to_ne_bytes());                        // ifi_change
+    req[0..4].copy_from_slice(&32u32.to_ne_bytes()); // nlmsg_len
+    req[4..6].copy_from_slice(&RTM_NEWLINK.to_ne_bytes()); // nlmsg_type
+    req[6..8].copy_from_slice(&(NLM_F_REQUEST | NLM_F_ACK).to_ne_bytes()); // nlmsg_flags
+    req[8..12].copy_from_slice(&1u32.to_ne_bytes()); // nlmsg_seq
+                                                     // nlmsghdr(16) + ifi_family(1) + ifi_pad(1) + ifi_type(2) = offset 20 for ifi_index
+    req[20..24].copy_from_slice(&ifindex.to_ne_bytes()); // ifi_index
+                                                         // offset 24: ifi_flags, offset 28: ifi_change
+    req[24..28].copy_from_slice(&IFF_UP.to_ne_bytes()); // ifi_flags
+    req[28..32].copy_from_slice(&IFF_UP.to_ne_bytes()); // ifi_change
 
     // Dedicated blocking NETLINK_ROUTE socket for this one request.
     let fd = unsafe {
@@ -340,12 +359,11 @@ fn process_netlink_messages(registry: &Registry, buf: &[u8]) -> Vec<(String, u32
                 let attrs = &msg[attrs_start..nlmsg_len];
                 let mut pos = 0usize;
                 while pos + 4 <= attrs.len() {
-                    let rta_len = u16::from_ne_bytes(
-                        attrs[pos..pos + 2].try_into().unwrap_or([0; 2]),
-                    ) as usize;
-                    let rta_type = u16::from_ne_bytes(
-                        attrs[pos + 2..pos + 4].try_into().unwrap_or([0; 2]),
-                    );
+                    let rta_len =
+                        u16::from_ne_bytes(attrs[pos..pos + 2].try_into().unwrap_or([0; 2]))
+                            as usize;
+                    let rta_type =
+                        u16::from_ne_bytes(attrs[pos + 2..pos + 4].try_into().unwrap_or([0; 2]));
                     if rta_len < 4 || pos + rta_len > attrs.len() {
                         break;
                     }
@@ -388,9 +406,7 @@ fn process_netlink_messages(registry: &Registry, buf: &[u8]) -> Vec<(String, u32
                     }
                 } else if operstate == IF_OPER_UP && !current_up {
                     info!(iface = %iface_name, "NetworkLinkController: physical NIC operstate UP");
-                    let _ = registry.link.send(LinkStatus::Up {
-                        iface: iface_name,
-                    });
+                    let _ = registry.link.send(LinkStatus::Up { iface: iface_name });
                     registry.notify();
                 }
             }
@@ -408,10 +424,16 @@ fn process_netlink_messages(registry: &Registry, buf: &[u8]) -> Vec<(String, u32
 
 // ── Sysfs poll fallback ───────────────────────────────────────────────────────
 
-async fn run_sysfs_poll(registry: Arc<Registry>) {
+/// Bounded sysfs polling.  Used as a transient backstop while we wait to retry
+/// the netlink socket — never as a permanent degradation path.
+async fn run_sysfs_poll_for(registry: Arc<Registry>, duration: std::time::Duration) {
+    let deadline = tokio::time::Instant::now() + duration;
     let mut interval = tokio::time::interval(std::time::Duration::from_millis(500));
     loop {
         interval.tick().await;
+        if tokio::time::Instant::now() >= deadline {
+            return;
+        }
         let up = sysfs_any_link_up();
         let was_up = matches!(*registry.link.borrow(), LinkStatus::Up { .. });
         match (was_up, up) {
