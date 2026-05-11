@@ -497,6 +497,8 @@ fn partition_disk(disk: &str) -> anyhow::Result<()> {
         "installer: native GPT written"
     );
 
+    // BLKRRPART can fail with EBUSY if the GPT writer fd is still open with
+    // write access. Reopen read-only before asking the kernel to re-scan.
     drop(disk_file);
     let reread_file = fs::File::open(disk)
         .map_err(|e| anyhow::anyhow!("open target disk {disk} read-only for BLKRRPART: {e}"))?;
