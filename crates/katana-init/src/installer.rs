@@ -22,6 +22,7 @@ use std::os::unix::io::AsRawFd;
 use std::path::Path;
 use std::process::Command;
 
+use gpt::mbr::ProtectiveMBR;
 use tracing::{error, info, warn};
 
 // ── Source artifact paths (squashfs-embedded) ─────────────────────────────────
@@ -442,6 +443,13 @@ fn partition_disk(disk: &str) -> anyhow::Result<()> {
         .write(true)
         .open(disk)
         .map_err(|e| anyhow::anyhow!("open target disk {disk} read/write: {e}"))?;
+    let disk_size_bytes = if size_sectors > 0 {
+        size_sectors * 512
+    } else {
+        file.metadata()
+            .map(|m| m.len())
+            .map_err(|e| anyhow::anyhow!("stat target disk {disk}: {e}"))?
+    };
 
     wipe_disk_edges(&mut file, disk, size_sectors)?;
 
@@ -483,9 +491,14 @@ fn partition_disk(disk: &str) -> anyhow::Result<()> {
         .add_partition("katana-data", data_bytes, linux_type, 0, None)
         .map_err(|e| anyhow::anyhow!("add katana-data GPT partition: {e}"))?;
 
-    let disk_file = gpt_disk
+    let mut disk_file = gpt_disk
         .write()
         .map_err(|e| anyhow::anyhow!("write GPT to {disk}: {e}"))?;
+    let total_blocks = disk_size_bytes / 512;
+    let pmbr_size = u32::try_from(total_blocks.saturating_sub(1)).unwrap_or(u32::MAX);
+    let mbr = ProtectiveMBR::with_lb_size(pmbr_size);
+    mbr.overwrite_lba0(&mut disk_file)
+        .map_err(|e| anyhow::anyhow!("write Protective MBR to LBA 0 on {disk}: {e}"))?;
     disk_file
         .sync_all()
         .map_err(|e| anyhow::anyhow!("sync GPT writes to {disk}: {e}"))?;
@@ -494,7 +507,8 @@ fn partition_disk(disk: &str) -> anyhow::Result<()> {
         efi = efi_id,
         root = root_id,
         data = data_id,
-        "installer: native GPT written"
+        pmbr_size,
+        "installer: native GPT + Protective MBR written"
     );
 
     // BLKRRPART can fail with EBUSY if the GPT writer fd is still open with
