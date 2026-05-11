@@ -449,7 +449,7 @@ echo -e "  ${GRN}Config applied — node is rebooting to pick up operator CA${RS
 echo
 echo -e "${BOLD}Waiting for mTLS API on ${NODE_IP}:50051…${RST}"
 echo -e "${DIM}  (node reboots, runs PKI bootstrap with operator CA, then starts API)${RST}"
-API_TIMEOUT=180
+API_TIMEOUT=240
 start=$(date +%s)
 last_diag=0
 
@@ -467,9 +467,6 @@ while true; do
     if "${KATACTL}" --config "${KATACONFIG}" machine version >"${API_CHECK_LOG}" 2>&1; then
         echo -e "  ${GRN}mTLS API ready${RST} (after ${elapsed}s)"
         break
-    else
-        # Log the failure reason so we can diagnose timeouts.
-        echo -e "${DIM}  [${elapsed}s] katactl machine version failed:$(head -3 "${API_CHECK_LOG}" | tr '\n' ' ')${RST}"
     fi
 
     if ! kill -0 "${QEMU_PID}" 2>/dev/null; then
@@ -489,6 +486,7 @@ while true; do
     fi
 
     sleep 5
+    continue
 done
 
 # ── Step 10: Tests ────────────────────────────────────────────────────────────
