@@ -25,6 +25,18 @@ use std::process::Command;
 use gpt::mbr::ProtectiveMBR;
 use tracing::{error, info, warn};
 
+fn install_debug_log(message: impl AsRef<str>) {
+    for path in [
+        "/var/log/katana-install-debug.log",
+        "/tmp/katana-install-debug.log",
+    ] {
+        if let Ok(mut file) = fs::OpenOptions::new().create(true).append(true).open(path) {
+            let _ = writeln!(file, "{}", message.as_ref());
+            return;
+        }
+    }
+}
+
 // ── Source artifact paths (squashfs-embedded) ─────────────────────────────────
 //
 // All artifacts copied to the target disk live at these paths inside the
@@ -491,25 +503,40 @@ fn partition_disk(disk: &str) -> anyhow::Result<()> {
         .add_partition("katana-data", data_bytes, linux_type, 0, None)
         .map_err(|e| anyhow::anyhow!("add katana-data GPT partition: {e}"))?;
 
+    let msg = format!("{disk}: installer: writing GPT structures to disk");
+    install_debug_log(&msg);
     info!(disk, "installer: writing GPT structures to disk");
     let mut disk_file = gpt_disk
         .write()
         .map_err(|e| anyhow::anyhow!("write GPT to {disk}: {e}"))?;
+    install_debug_log(format!(
+        "{disk}: installer: GPT structures written by gpt crate"
+    ));
     info!(disk, "installer: GPT structures written by gpt crate");
     let total_blocks = disk_size_bytes / 512;
     let pmbr_size = u32::try_from(total_blocks.saturating_sub(1)).unwrap_or(u32::MAX);
     let mbr = ProtectiveMBR::with_lb_size(pmbr_size);
+    install_debug_log(format!(
+        "{disk}: installer: writing Protective MBR to LBA 0 total_blocks={total_blocks} pmbr_size={pmbr_size}"
+    ));
     info!(
         disk,
         total_blocks, pmbr_size, "installer: writing Protective MBR to LBA 0"
     );
     mbr.overwrite_lba0(&mut disk_file)
         .map_err(|e| anyhow::anyhow!("write Protective MBR to LBA 0 on {disk}: {e}"))?;
+    install_debug_log(format!(
+        "{disk}: installer: Protective MBR written to LBA 0"
+    ));
     info!(disk, "installer: Protective MBR written to LBA 0");
+    install_debug_log(format!("{disk}: installer: syncing GPT + PMBR writes"));
     info!(disk, "installer: syncing GPT + PMBR writes");
     disk_file
         .sync_all()
         .map_err(|e| anyhow::anyhow!("sync GPT writes to {disk}: {e}"))?;
+    install_debug_log(format!(
+        "{disk}: installer: sync_all completed for GPT + PMBR writes"
+    ));
     info!(disk, "installer: sync_all completed for GPT + PMBR writes");
     info!(
         disk,
@@ -519,29 +546,51 @@ fn partition_disk(disk: &str) -> anyhow::Result<()> {
         pmbr_size,
         "installer: native GPT + Protective MBR written"
     );
+    install_debug_log(format!(
+        "{disk}: installer: native GPT + Protective MBR written efi={efi_id} root={root_id} data={data_id} pmbr_size={pmbr_size}"
+    ));
 
     // BLKRRPART can fail with EBUSY if the GPT writer fd is still open with
     // write access. Reopen read-only before asking the kernel to re-scan.
+    install_debug_log(format!(
+        "{disk}: installer: dropping GPT write fd before BLKRRPART"
+    ));
     info!(disk, "installer: dropping GPT write fd before BLKRRPART");
     drop(disk_file);
+    install_debug_log(format!("{disk}: installer: GPT write fd dropped"));
     info!(disk, "installer: GPT write fd dropped");
+    install_debug_log(format!(
+        "{disk}: installer: reopening disk read-only for BLKRRPART"
+    ));
     info!(disk, "installer: reopening disk read-only for BLKRRPART");
     let reread_file = fs::File::open(disk)
         .map_err(|e| anyhow::anyhow!("open target disk {disk} read-only for BLKRRPART: {e}"))?;
+    install_debug_log(format!(
+        "{disk}: installer: disk reopened read-only for BLKRRPART fd={}",
+        reread_file.as_raw_fd()
+    ));
     info!(
         disk,
         fd = reread_file.as_raw_fd(),
         "installer: disk reopened read-only for BLKRRPART"
     );
     reread_partition_table(reread_file.as_raw_fd(), disk)?;
+    install_debug_log(format!(
+        "{disk}: installer: dropping read-only BLKRRPART fd"
+    ));
     info!(disk, "installer: dropping read-only BLKRRPART fd");
     drop(reread_file);
+    install_debug_log(format!("{disk}: installer: read-only BLKRRPART fd dropped"));
     info!(disk, "installer: read-only BLKRRPART fd dropped");
+    install_debug_log(format!(
+        "{disk}: installer: sleeping after BLKRRPART before polling partition nodes"
+    ));
     info!(
         disk,
         "installer: sleeping after BLKRRPART before polling partition nodes"
     );
     sleep_after_partition_reread(std::time::Duration::from_secs(1));
+    install_debug_log(format!("{disk}: installer: post-BLKRRPART sleep complete"));
     info!(disk, "installer: post-BLKRRPART sleep complete");
 
     // ── Wait for the kernel to create partition device nodes ──────────────────
@@ -608,12 +657,21 @@ fn reread_partition_table(fd: std::os::unix::io::RawFd, disk: &str) -> anyhow::R
     #[cfg(not(target_env = "musl"))]
     const BLKRRPART: libc::c_ulong = 0x125f;
 
+    install_debug_log(format!(
+        "{disk}: installer: issuing BLKRRPART ioctl fd={fd}"
+    ));
     info!(disk, fd, "installer: issuing BLKRRPART ioctl");
     let rc = unsafe { libc::ioctl(fd, BLKRRPART) };
+    install_debug_log(format!(
+        "{disk}: installer: BLKRRPART ioctl returned fd={fd} rc={rc}"
+    ));
     info!(disk, fd, rc, "installer: BLKRRPART ioctl returned");
     dump_dmesg_tail_after_blkrrepart(disk);
     if rc < 0 {
         let errno = std::io::Error::last_os_error();
+        install_debug_log(format!(
+            "{disk}: installer: BLKRRPART ioctl failed fd={fd} rc={rc} error={errno}"
+        ));
         error!(
             disk,
             fd,
@@ -644,6 +702,12 @@ fn dump_dmesg_tail_after_blkrrepart(disk: &str) {
                 .rev()
                 .collect::<Vec<_>>()
                 .join("\n");
+            install_debug_log(format!(
+                "{disk}: installer: dmesg tail after BLKRRPART status={:?} stderr={} stdout_tail=\n{}",
+                output.status,
+                stderr.trim(),
+                tail
+            ));
             info!(
                 disk,
                 status = ?output.status,
@@ -653,6 +717,9 @@ fn dump_dmesg_tail_after_blkrrepart(disk: &str) {
             );
         }
         Err(e) => {
+            install_debug_log(format!(
+                "{disk}: installer: failed to execute dmesg after BLKRRPART error={e}"
+            ));
             warn!(
                 disk,
                 error = %e,
@@ -672,6 +739,11 @@ fn wait_for_partition_device(
     let dev = partition_dev(disk, n);
     for i in 0..attempts {
         let exists = Path::new(&dev).exists();
+        install_debug_log(format!(
+            "{disk}: installer: polling partition device node device={dev} attempt={}/{} exists={exists}",
+            i + 1,
+            attempts
+        ));
         info!(
             disk,
             device = %dev,
@@ -681,6 +753,10 @@ fn wait_for_partition_device(
             "installer: polling partition device node"
         );
         if exists {
+            install_debug_log(format!(
+                "{disk}: installer: partition device node ready device={dev} elapsed_ms={}",
+                i as u128 * delay.as_millis()
+            ));
             info!(
                 disk,
                 device = %dev,
