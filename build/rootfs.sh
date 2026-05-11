@@ -56,6 +56,8 @@ initrd_path: /usr/lib/katana/kernel/initrd.img
 kernel_params: "console=ttyS1 agent.log_vport=1025"
 virtiofsd_path: /usr/local/bin/virtiofsd
 shim_path: /usr/local/bin/containerd-shim-kata-v2
+kata_runtime_path: /usr/local/bin/kata-runtime
+dragonball_path: /usr/local/bin/dragonball
 default_vcpus: 1
 default_memory_mb: 256
 vsock_cid_base: 100
@@ -71,15 +73,64 @@ ln -sf /run/resolv.conf       "${ROOTFS}/etc/resolv.conf"
 ln -sf /run/katana/machine-id "${ROOTFS}/etc/machine-id"
 
 # Binaries
-mkdir -p "${ROOTFS}/usr/local/bin"
+mkdir -p "${ROOTFS}/usr/local/bin" "${ROOTFS}/lib/x86_64-linux-gnu"
 for bin in ${KATANA_BINS}; do
     cp "${CARGO_RELEASE}/${bin}" "${ROOTFS}/usr/local/bin/${bin}"
 done
+
+copy_shared_lib_deps() {
+    bin_path="$1"
+    [ -s "${bin_path}" ] || return 0
+    file "${bin_path}" | grep -q "ELF" || return 0
+    file "${bin_path}" | grep -q "statically linked" && return 0
+
+    ldd "${bin_path}" 2>/dev/null \
+        | (grep -oE '/[^ ]+\.so[^ ]*' || true) \
+        | while read -r lib; do
+            [ -f "${lib}" ] || continue
+            libname="$(basename "${lib}")"
+            dest="${ROOTFS}/lib/x86_64-linux-gnu/${libname}"
+            if [ ! -f "${dest}" ]; then
+                cp "${lib}" "${dest}"
+                echo "  dep: ${libname}"
+            fi
+        done
+}
+
+bundle_external_binary() {
+    name="$1"
+    dest="${ROOTFS}/usr/local/bin/${name}"
+    if [ -f "${BUILD_DIR}/external/${name}" ]; then
+        cp "${BUILD_DIR}/external/${name}" "${dest}"
+        chmod 0755 "${dest}"
+        echo "  bundled: ${name}"
+        copy_shared_lib_deps "${dest}"
+        return 0
+    fi
+    return 1
+}
+
+bundle_kata_binary() {
+    name="$1"
+    dest="${ROOTFS}/usr/local/bin/${name}"
+    if [ -f "${KATA_TAR}" ]; then
+        kata_path="$(zstdcat "${KATA_TAR}" | tar -t 2>/dev/null | grep -E "/${name}$" | head -1 || true)"
+        if [ -n "${kata_path}" ]; then
+            zstdcat "${KATA_TAR}" | tar -xO "${kata_path}" > "${dest}" 2>/dev/null
+            chmod 0755 "${dest}"
+            echo "  bundled: ${name} (${kata_path})"
+            copy_shared_lib_deps "${dest}"
+            return 0
+        fi
+    fi
+    bundle_external_binary "${name}"
+}
 
 # External binaries (placeholders — these are downloaded in Dockerfile.builder)
 for ext_bin in containerd virtiofsd; do
     if [ -f "${BUILD_DIR}/external/${ext_bin}" ]; then
         cp "${BUILD_DIR}/external/${ext_bin}" "${ROOTFS}/usr/local/bin/${ext_bin}"
+        copy_shared_lib_deps "${ROOTFS}/usr/local/bin/${ext_bin}"
     else
         echo "WARN: External binary not found: ${ext_bin} (placeholder created)" >&2
         touch "${ROOTFS}/usr/local/bin/${ext_bin}"
@@ -87,20 +138,16 @@ for ext_bin in containerd virtiofsd; do
     fi
 done
 
-# runtime-rs shim — extract from kata-static.tar.zst (static-pie, no glibc needed).
+# Kata runtime binaries — extract from kata-static.tar.zst when available,
+# otherwise fall back to pre-extracted files in build/external.
 KATA_TAR="${BUILD_DIR}/external/kata-static.tar.zst"
-if [ -f "${KATA_TAR}" ]; then
-    zstdcat "${KATA_TAR}" | tar -xO \
-        ./opt/kata/runtime-rs/bin/containerd-shim-kata-v2 \
-        > "${ROOTFS}/usr/local/bin/containerd-shim-kata-v2" 2>/dev/null
-    chmod 0755 "${ROOTFS}/usr/local/bin/containerd-shim-kata-v2"
-elif [ -f "${BUILD_DIR}/external/containerd-shim-kata-v2" ]; then
-    cp "${BUILD_DIR}/external/containerd-shim-kata-v2" "${ROOTFS}/usr/local/bin/containerd-shim-kata-v2"
-else
-    echo "WARN: containerd-shim-kata-v2 not found (placeholder created)" >&2
-    touch "${ROOTFS}/usr/local/bin/containerd-shim-kata-v2"
-    chmod 0755 "${ROOTFS}/usr/local/bin/containerd-shim-kata-v2"
-fi
+for kata_bin in containerd-shim-kata-v2 kata-runtime dragonball; do
+    if ! bundle_kata_binary "${kata_bin}"; then
+        echo "WARN: ${kata_bin} not found (placeholder created)" >&2
+        touch "${ROOTFS}/usr/local/bin/${kata_bin}"
+        chmod 0755 "${ROOTFS}/usr/local/bin/${kata_bin}"
+    fi
+done
 
 # Kata guest kernel + initrd
 # NOTE: /usr/lib/ not /var/lib/ — STATE ext4 is mounted at /var/lib/katana at
@@ -270,22 +317,22 @@ for bin_path in "${ROOTFS}"/usr/local/bin/*; do
     fi
 done
 
-# ── Step E: Verify no glibc linkage ─────────────────────────────────────────
+# ── Step E: Verify dynamic external binaries have bundled libraries ─────────
 
-echo "==> Verifying static linkage..."
+echo "==> Verifying binary linkage..."
 LINK_FAIL=0
 for bin_path in "${ROOTFS}"/usr/local/bin/*; do
     if [ -s "${bin_path}" ] && file "${bin_path}" | grep -q "ELF"; then
         LDD_OUT="$(ldd "${bin_path}" 2>&1 || true)"
-        if echo "${LDD_OUT}" | grep -q "libc.so\|libgcc_s\|libpthread\|libdl\|libm.so"; then
-            echo "ERROR: ${bin_path} links to glibc:" >&2
+        if echo "${LDD_OUT}" | grep -q "not found"; then
+            echo "ERROR: ${bin_path} has unresolved shared library dependencies:" >&2
             echo "${LDD_OUT}" >&2
             LINK_FAIL=1
         fi
     fi
 done
 if [ "${LINK_FAIL}" -eq 1 ]; then
-    echo "ERROR: Binaries must be statically linked (musl). Aborting." >&2
+    echo "ERROR: unresolved shared library dependencies. Aborting." >&2
     exit 1
 fi
 

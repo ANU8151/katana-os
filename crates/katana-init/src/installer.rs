@@ -6,8 +6,8 @@
 //!   Used when the node boots from ISO and the user only wants persistent
 //!   storage without installing the OS to disk.
 //!
-//! - **Full install**: partitions the target disk into 4 GPT partitions
-//!   (EFI, BOOT-A, BOOT-B, STATE), copies the running squashfs + bootloader
+//! - **Full install**: partitions the target disk into 3 GPT partitions
+//!   (EFI, ROOT-A, DATA/STATE), copies the running squashfs + bootloader
 //!   files, and returns `Ok(true)` to signal the caller to reboot.
 //!
 //! The full install requires the following artifacts in the running squashfs:
@@ -16,8 +16,9 @@
 //! - `/usr/lib/katana/efi/systemd-bootx64.efi` — EFI binary (bundled by iso.sh)
 
 use std::fs;
-use std::io::{self, BufRead, BufWriter, Read, Write};
+use std::io::{self, BufRead, BufWriter, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::io::AsRawFd;
 use std::path::Path;
 use std::process::Command;
 
@@ -47,16 +48,17 @@ const MNT_STATE_CFG: &str = "/mnt/katana-state-cfg";
 
 // ── Layout constants ─────────────────────────────────────────────────────────
 
-/// Minimum disk size required for the full install.  256 MiB ESP + 1 GiB BOOT-A
-/// + 1 GiB BOOT-B + a bit of slack for the GPT itself ≈ 2.3 GiB.  The 2.5 GiB
-///   floor leaves a tiny STATE partition (≤200 MiB) on a 2.5 GiB disk; not
-///   useful for production but enough to validate the install path on test VMs.
+/// Minimum disk size required for the full install.  256 MiB ESP + 1 GiB ROOT-A
+/// + a bit of slack for the GPT itself ≈ 1.3 GiB.  The 2.5 GiB floor leaves a
+/// useful DATA/STATE partition on small test VMs.
 const MIN_DISK_GIB: f64 = 2.5;
 
-/// Each BOOT-A / BOOT-B partition holds the raw squashfs image.  Anything
+/// ROOT-A holds the raw squashfs image.  Anything
 /// larger than this would overflow the 1 GiB partition; the installer aborts
 /// with a clear error rather than truncating.
 const BOOT_PARTITION_BYTES: u64 = 1024 * 1024 * 1024;
+const EFI_PARTITION_BYTES: u64 = 256 * 1024 * 1024;
+const WIPE_BYTES: u64 = 4 * 1024 * 1024;
 
 // ── Mount guard ──────────────────────────────────────────────────────────────
 
@@ -280,11 +282,11 @@ fn find_squashfs_loop_device() -> Option<String> {
 }
 
 /// Copy a block device (or regular file) to `dst_path`, reading in 4 MiB chunks.
-/// Used to stream the squashfs from a loop device to a file on BOOT-A.
+/// Used to stream the squashfs from a loop device to a file on ROOT-A.
 ///
 /// Calls `fsync(2)` on the destination after the buffered write completes:
 /// without that, the data sits in the kernel page cache and a power loss
-/// before the global `sync` at the end of the install would leave BOOT-A
+/// before the global `sync` at the end of the install would leave ROOT-A
 /// silently corrupt (kernel boots, but loop-mounting the squashfs fails).
 fn copy_to_file(src: &str, dst: &str) -> anyhow::Result<u64> {
     let mut src_file = fs::File::open(src)?;
@@ -394,11 +396,11 @@ fn format_state_disk(device: &str) -> bool {
 /// | # | Label         | Size | Type                        |
 /// |---|---------------|------|-----------------------------|
 /// | 1 | KATANA_EFI    | 256M | FAT32 (EFI system)          |
-/// | 2 | KATANA_BOOT_A | 1G   | raw squashfs (active slot)  |
-/// | 3 | KATANA_BOOT_B | 1G   | raw squashfs (standby slot) |
-/// | 4 | KATANA_STATE  | rest | ext4 (persistent state)     |
+/// | 2 | katana-root | 1G   | raw squashfs (active root)    |
+/// | 3 | katana-data | rest | ext4 (persistent state)       |
 ///
-/// Total minimum disk size: ~2.3 GiB.  Fits inside the 4 GiB test disk.
+/// Total minimum disk size: ~1.3 GiB plus usable DATA/STATE space. Fits inside
+/// the 4 GiB test disk.
 fn partition_disk(disk: &str) -> anyhow::Result<()> {
     // ── Pre-flight: verify device exists and is large enough ──────────────────
     if !Path::new(disk).exists() {
@@ -430,144 +432,67 @@ fn partition_disk(disk: &str) -> anyhow::Result<()> {
         );
     }
 
-    // ── Wipe all existing signatures (GPT primary + backup, MBR, fs headers) ───
-    // NVMe and SSDs that had a prior OS carry a GPT backup header at the last
-    // sector.  A 4 MiB dd-zero only clears the primary header; sfdisk sees the
-    // backup and may refuse or produce a corrupt table.  wipefs -a destroys
-    // every signature the kernel knows about, making sfdisk start from a clean
-    // slate.  Always run wipefs FIRST, then dd for belt-and-suspenders coverage.
-    info!(
-        disk,
-        "installer: running wipefs -a to destroy all existing signatures"
-    );
-    match Command::new("wipefs")
-        .args(["-a", "--force", disk])
-        .output()
-    {
-        Ok(o) if o.status.success() => {
-            info!(
-                disk,
-                "installer: wipefs: all partition/filesystem signatures destroyed"
-            );
-        }
-        Ok(o) => {
-            let stderr = String::from_utf8_lossy(&o.stderr);
-            warn!(
-                disk,
-                exit = %o.status,
-                stderr = %stderr.trim(),
-                "installer: wipefs returned non-zero (continuing — dd will follow)"
-            );
-        }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            warn!(
-                disk,
-                "installer: wipefs not found in PATH — relying on dd wipe only"
-            );
-        }
-        Err(e) => {
-            warn!(disk, error = %e, "installer: wipefs failed (continuing)");
-        }
-    }
+    let mut file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(disk)
+        .map_err(|e| anyhow::anyhow!("open target disk {disk} read/write: {e}"))?;
 
-    // Zero the first 4 MiB for belt-and-suspenders coverage of any remaining
-    // in-band metadata that wipefs may not recognise.
-    match Command::new("dd")
-        .args([
-            "if=/dev/zero",
-            &format!("of={disk}"),
-            "bs=1M",
-            "count=4",
-            "conv=fsync",
-        ])
-        .output()
-    {
-        Ok(o) if o.status.success() => info!(disk, "installer: dd: first 4 MiB zeroed"),
-        Ok(o) => warn!(
-            disk,
-            stderr = %String::from_utf8_lossy(&o.stderr).trim(),
-            "installer: dd wipe returned non-zero (continuing)"
-        ),
-        Err(e) => warn!(disk, error = %e, "installer: dd not found — skipping secondary wipe"),
-    }
+    wipe_disk_edges(&mut file, disk, size_sectors)?;
 
     // ── Write GPT partition table ──────────────────────────────────────────────
-    // Sizes chosen to fit in a 4 GiB disk (256M + 1G + 1G + rest ≈ 1.75G).
-    // BOOT-A/B hold raw squashfs images (≤86 MiB for the current ISO); 1G gives
-    // >10× headroom for future growth.  TYPE codes: U = EFI, L = Linux data.
-    let script = "label: gpt\n\
-                  size=256M, type=U, name=KATANA_EFI\n\
-                  size=1G,   type=L, name=KATANA_BOOT_A\n\
-                  size=1G,   type=L, name=KATANA_BOOT_B\n\
-                  name=KATANA_STATE\n";
+    info!(disk, "installer: writing native GPT");
+    let efi_type = gpt::partition_types::Type {
+        guid: uuid::Uuid::parse_str("C12A7328-F81F-11D2-BA4B-00A0C93EC93B")?,
+        os: gpt::partition_types::OperatingSystem::None,
+    };
+    let linux_type = gpt::partition_types::Type {
+        guid: uuid::Uuid::parse_str("0FC63DAF-8483-4772-8E79-3D69D8477DE4")?,
+        os: gpt::partition_types::OperatingSystem::Linux,
+    };
+    let mut gpt_disk = gpt::GptConfig::new()
+        .writable(true)
+        .logical_block_size(gpt::disk::LogicalBlockSize::Lb512)
+        .create_from_device(file, None)
+        .map_err(|e| anyhow::anyhow!("initialize blank GPT on {disk}: {e}"))?;
 
-    info!(disk, script = %script.trim(), "installer: running sfdisk");
+    let efi_id = gpt_disk
+        .add_partition("EFI", EFI_PARTITION_BYTES, efi_type, 0, None)
+        .map_err(|e| anyhow::anyhow!("add EFI GPT partition: {e}"))?;
+    let root_id = gpt_disk
+        .add_partition(
+            "katana-root",
+            BOOT_PARTITION_BYTES,
+            linux_type.clone(),
+            0,
+            None,
+        )
+        .map_err(|e| anyhow::anyhow!("add katana-root GPT partition: {e}"))?;
+    let data_bytes = gpt_disk
+        .find_free_sectors()
+        .into_iter()
+        .map(|(_start, len)| len * 512)
+        .max()
+        .ok_or_else(|| anyhow::anyhow!("GPT has no remaining usable space for katana-data"))?;
+    let data_id = gpt_disk
+        .add_partition("katana-data", data_bytes, linux_type, 0, None)
+        .map_err(|e| anyhow::anyhow!("add katana-data GPT partition: {e}"))?;
 
-    let mut child = Command::new("sfdisk")
-        .arg("--no-reread")
-        .arg("--force")
-        .arg(disk)
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .map_err(|e| anyhow::anyhow!("sfdisk not found — install util-linux: {e}"))?;
+    let file = gpt_disk
+        .write()
+        .map_err(|e| anyhow::anyhow!("write GPT to {disk}: {e}"))?;
+    file.sync_all()
+        .map_err(|e| anyhow::anyhow!("sync GPT writes to {disk}: {e}"))?;
+    info!(
+        disk,
+        efi = efi_id,
+        root = root_id,
+        data = data_id,
+        "installer: native GPT written"
+    );
 
-    // Explicitly close stdin after writing so sfdisk sees EOF and never blocks
-    // waiting for interactive confirmation prompts.
-    {
-        let mut stdin = child.stdin.take().expect("stdin was piped");
-        stdin.write_all(script.as_bytes())?;
-        // drop(stdin) closes the pipe here
-    }
-    let out = child.wait_with_output()?;
-    let stdout_str = String::from_utf8_lossy(&out.stdout);
-    let stderr_str = String::from_utf8_lossy(&out.stderr);
-
-    // Always log sfdisk output — it's our only window into what happened.
-    if !stdout_str.trim().is_empty() {
-        info!(disk, output = %stdout_str.trim(), "sfdisk stdout");
-    }
-    if !stderr_str.trim().is_empty() {
-        info!(disk, output = %stderr_str.trim(), "sfdisk stderr");
-    }
-
-    if !out.status.success() {
-        error!(
-            disk,
-            exit = %out.status,
-            stdout = %stdout_str.trim(),
-            stderr = %stderr_str.trim(),
-            "installer: sfdisk FAILED"
-        );
-        anyhow::bail!(
-            "sfdisk failed (exit={})\n  stdout: {}\n  stderr: {}",
-            out.status,
-            stdout_str.trim(),
-            stderr_str.trim()
-        );
-    }
-    info!(disk, "installer: sfdisk succeeded");
-
-    // ── Ask kernel to re-read the new partition table ──────────────────────────
-    for cmd in &[
-        &["blockdev", "--rereadpt", disk] as &[&str],
-        &["partprobe", disk],
-    ] {
-        match Command::new(cmd[0]).args(&cmd[1..]).output() {
-            Ok(o) if o.status.success() => {
-                info!(disk, tool = cmd[0], "installer: partition table re-read OK");
-                break;
-            }
-            Ok(o) => warn!(
-                disk,
-                tool = cmd[0],
-                stderr = %String::from_utf8_lossy(&o.stderr).trim(),
-                "installer: partition re-read returned non-zero"
-            ),
-            Err(e) => warn!(disk, tool = cmd[0], error = %e, "installer: re-read tool not found"),
-        }
-    }
+    reread_partition_table(file.as_raw_fd(), disk)?;
+    sleep_after_partition_reread();
 
     // ── Wait for the kernel to create partition device nodes ──────────────────
     let part1 = partition_dev(disk, 1);
@@ -575,11 +500,74 @@ fn partition_disk(disk: &str) -> anyhow::Result<()> {
         error!(
             disk,
             device = %part1,
-            "installer: partition device nodes never appeared after sfdisk"
+            "installer: partition device nodes never appeared after GPT write"
         );
     })?;
     info!(disk, "installer: all partition device nodes are ready");
     Ok(())
+}
+
+fn wipe_disk_edges(file: &mut fs::File, disk: &str, size_sectors: u64) -> anyhow::Result<()> {
+    let disk_bytes = if size_sectors > 0 {
+        size_sectors * 512
+    } else {
+        file.metadata()
+            .map(|m| m.len())
+            .map_err(|e| anyhow::anyhow!("stat target disk {disk}: {e}"))?
+    };
+    if disk_bytes < WIPE_BYTES * 2 {
+        anyhow::bail!("disk {disk} is too small to wipe GPT header regions safely");
+    }
+
+    let zeroes = vec![0u8; 1024 * 1024];
+    file.seek(SeekFrom::Start(0))?;
+    write_zeroes(file, &zeroes, WIPE_BYTES)?;
+    file.seek(SeekFrom::Start(disk_bytes.saturating_sub(WIPE_BYTES)))?;
+    write_zeroes(file, &zeroes, WIPE_BYTES)?;
+    file.sync_all()?;
+    info!(
+        disk,
+        wipe_mib = WIPE_BYTES / 1_048_576,
+        "installer: wiped first and last disk regions"
+    );
+    Ok(())
+}
+
+fn write_zeroes(file: &mut fs::File, zeroes: &[u8], mut bytes: u64) -> anyhow::Result<()> {
+    while bytes > 0 {
+        let n = zeroes.len().min(bytes as usize);
+        file.write_all(&zeroes[..n])?;
+        bytes -= n as u64;
+    }
+    Ok(())
+}
+
+fn reread_partition_table(fd: std::os::unix::io::RawFd, disk: &str) -> anyhow::Result<()> {
+    #[cfg(target_env = "musl")]
+    const BLKRRPART: libc::c_int = 0x125f;
+    #[cfg(not(target_env = "musl"))]
+    const BLKRRPART: libc::c_ulong = 0x125f;
+
+    let rc = unsafe { libc::ioctl(fd, BLKRRPART) };
+    if rc < 0 {
+        let errno = std::io::Error::last_os_error();
+        error!(disk, error = %errno, "installer: BLKRRPART ioctl failed");
+        anyhow::bail!("BLKRRPART ioctl failed for {disk}: {errno}");
+    }
+    info!(
+        disk,
+        "installer: kernel partition table re-read requested via BLKRRPART"
+    );
+    Ok(())
+}
+
+fn sleep_after_partition_reread() {
+    let delay = std::time::Duration::from_secs(2);
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        tokio::task::block_in_place(|| handle.block_on(tokio::time::sleep(delay)));
+    } else {
+        std::thread::sleep(delay);
+    }
 }
 
 /// Poll until `dev` exists (kernel creates device nodes after partition re-read).
@@ -593,20 +581,20 @@ fn wait_for_device(dev: &str, timeout_secs: u64) -> anyhow::Result<()> {
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
     anyhow::bail!(
-        "partition device {dev} did not appear within {timeout_secs}s after sfdisk; \
+        "partition device {dev} did not appear within {timeout_secs}s after GPT write; \
          kernel may not have re-read the partition table"
     )
 }
 
 /// Format the EFI and STATE partitions on `disk`.
 ///
-/// BOOT-A and BOOT-B are NOT formatted here — they receive the raw squashfs
-/// image written directly to the block device by `install_squashfs()`.  The
-/// disk-boot loader mounts them directly as squashfs via `katana.squashfs=`
+/// ROOT-A is NOT formatted here — it receives the raw squashfs image written
+/// directly to the block device by `install_squashfs()`.  The disk-boot loader
+/// mounts it directly as squashfs via `katana.squashfs=`
 /// in the kernel cmdline, so no filesystem layer is needed.
 fn format_partitions(disk: &str) -> anyhow::Result<()> {
     let esp = partition_dev(disk, 1);
-    let state = partition_dev(disk, 4);
+    let state = partition_dev(disk, 3);
 
     // Verify partition device nodes exist before attempting to format them.
     // If they are missing, partitioning failed silently.
@@ -615,10 +603,10 @@ fn format_partitions(disk: &str) -> anyhow::Result<()> {
             error!(
                 disk,
                 device = %dev,
-                "installer: partition device node missing before format — sfdisk or re-read failed"
+                "installer: partition device node missing before format — GPT write or re-read failed"
             );
             anyhow::bail!(
-                "partition device {dev} does not exist; sfdisk or kernel partition re-read likely failed"
+                "partition device {dev} does not exist; GPT write or kernel partition re-read likely failed"
             );
         }
         info!(disk, device = %dev, "installer: partition device node confirmed present");
@@ -654,7 +642,7 @@ fn format_partitions(disk: &str) -> anyhow::Result<()> {
 
 /// Run a mkfs command with one retry on EBUSY-style failure.
 ///
-/// Right after `sfdisk` + `partprobe`, udev / kernel is sometimes still
+/// Right after GPT write + `BLKRRPART`, udev / kernel is sometimes still
 /// holding the device for IDENTIFY / probing, and mkfs fails with
 /// "Device or resource busy".  A single 1-second backoff and retry is
 /// nearly always enough to clear it.
@@ -767,7 +755,6 @@ fn preflight_source_artifacts() -> anyhow::Result<()> {
 fn install_efi(
     esp_dev: &str,
     boot_a_dev: &str,
-    boot_b_dev: &str,
     state_dev: &str,
     extra_kernel_args: &[String],
 ) -> anyhow::Result<()> {
@@ -795,7 +782,7 @@ fn install_efi(
     // loader.conf
     fs::write(
         format!("{MNT_EFI}/loader/loader.conf"),
-        "default        katana-slot-a.conf\ntimeout        3\neditor         yes\n",
+        "default        katana-root.conf\ntimeout        3\neditor         yes\n",
     )?;
 
     // Build base kernel cmdline.
@@ -809,22 +796,11 @@ fn install_efi(
          katana.state={state_dev} KATANA_CGROUP_DIR=/sys/fs/cgroup/katana \
          panic=10 loglevel=3{extra}"
     );
-    let base_b = format!(
-        "console=ttyS0,115200 console=tty0 katana.squashfs={boot_b_dev} \
-         katana.state={state_dev} KATANA_CGROUP_DIR=/sys/fs/cgroup/katana \
-         panic=10 loglevel=3{extra}"
-    );
 
-    // Slot-A entry (default).
+    // Root-A entry (default).
     fs::write(
-        format!("{MNT_EFI}/loader/entries/katana-slot-a.conf"),
-        format!("title   Katana OS [slot-a]\nlinux   /katana/vmlinuz\ninitrd  /katana/initrd\noptions {base_a} katana.slot=a\n"),
-    )?;
-
-    // Slot-B entry.
-    fs::write(
-        format!("{MNT_EFI}/loader/entries/katana-slot-b.conf"),
-        format!("title   Katana OS [slot-b]\nlinux   /katana/vmlinuz\ninitrd  /katana/initrd\noptions {base_b} katana.slot=b\n"),
+        format!("{MNT_EFI}/loader/entries/katana-root.conf"),
+        format!("title   Katana OS\nlinux   /katana/vmlinuz\ninitrd  /katana/initrd\noptions {base_a} katana.slot=a\n"),
     )?;
 
     // Surface umount errors instead of silently swallowing them — a failed
@@ -833,14 +809,14 @@ fn install_efi(
     Ok(())
 }
 
-/// Stream the running squashfs directly to the raw BOOT-A block device.
+/// Stream the running squashfs directly to the raw ROOT-A block device.
 ///
-/// BOOT-A is a raw partition (no filesystem): the squashfs image is written
+/// ROOT-A is a raw partition (no filesystem): the squashfs image is written
 /// byte-for-byte to the device.  The disk-boot `katana-loader` reads
-/// `katana.squashfs=/dev/sdaX` from the kernel cmdline and mounts BOOT-A
+/// `katana.squashfs=/dev/sdaX` from the kernel cmdline and mounts ROOT-A
 /// directly as squashfs — no intermediate ext4 layer is needed.
 ///
-/// Pre-flight: verifies the running squashfs fits inside BOOT-A.  If it does
+/// Pre-flight: verifies the running squashfs fits inside ROOT-A.  If it does
 /// not, the install aborts BEFORE writing — partial writes leave the
 /// partition with a half-truncated squashfs which the disk-boot loader
 /// silently fails on (kernel mounts the device, mount returns EINVAL because
@@ -857,7 +833,7 @@ fn install_squashfs(boot_a_dev: &str) -> anyhow::Result<()> {
         )
     })?;
 
-    // Size pre-flight — refuse to start if squashfs > BOOT-A capacity.
+    // Size pre-flight — refuse to start if squashfs > ROOT-A capacity.
     let src_bytes = file_or_block_size(&loop_dev)?;
     let dst_bytes = file_or_block_size(boot_a_dev).unwrap_or(BOOT_PARTITION_BYTES);
     if src_bytes > dst_bytes {
@@ -866,11 +842,11 @@ fn install_squashfs(boot_a_dev: &str) -> anyhow::Result<()> {
             dst = %boot_a_dev,
             src_bytes,
             dst_bytes,
-            "installer: squashfs is LARGER than BOOT-A partition — refusing to truncate"
+            "installer: squashfs is LARGER than ROOT-A partition — refusing to truncate"
         );
         anyhow::bail!(
-            "squashfs size {} bytes ({:.1} MiB) exceeds BOOT-A partition size {} bytes \
-             ({:.1} MiB) — increase BOOT-A partition size or shrink the rootfs",
+            "squashfs size {} bytes ({:.1} MiB) exceeds ROOT-A partition size {} bytes \
+             ({:.1} MiB) — increase ROOT-A partition size or shrink the rootfs",
             src_bytes,
             src_bytes as f64 / 1_048_576.0,
             dst_bytes,
@@ -883,21 +859,21 @@ fn install_squashfs(boot_a_dev: &str) -> anyhow::Result<()> {
         src_mib = src_bytes as f64 / 1_048_576.0,
         dst = %boot_a_dev,
         dst_mib = dst_bytes as f64 / 1_048_576.0,
-        "installer: writing squashfs to raw BOOT-A"
+        "installer: writing squashfs to raw ROOT-A"
     );
     let bytes = copy_to_file(&loop_dev, boot_a_dev).inspect_err(|e| {
         error!(
             src = %loop_dev,
             dst = %boot_a_dev,
             error = %e,
-            "installer: squashfs copy to BOOT-A FAILED"
+            "installer: squashfs copy to ROOT-A FAILED"
         );
     })?;
     info!(
         dst = %boot_a_dev,
         bytes,
         mib = bytes as f64 / 1_048_576.0,
-        "installer: squashfs written and fsynced to BOOT-A"
+        "installer: squashfs written and fsynced to ROOT-A"
     );
     Ok(())
 }
@@ -1001,7 +977,7 @@ pub fn run_full_install(
         anyhow::bail!("target disk {disk} does not exist");
     }
 
-    // Verify the source squashfs fits in BOOT-A BEFORE wiping the disk.
+    // Verify the source squashfs fits in ROOT-A BEFORE wiping the disk.
     // (install_squashfs re-checks this against the actual partition once
     // it exists, but we want to fail-fast on a clearly oversized image.)
     if let Some(loop_dev) = find_squashfs_loop_device() {
@@ -1011,11 +987,11 @@ pub fn run_full_install(
                     loop_dev,
                     bytes = sz,
                     limit = BOOT_PARTITION_BYTES,
-                    "installer: squashfs exceeds BOOT-A partition size — aborting BEFORE wipe"
+                    "installer: squashfs exceeds ROOT-A partition size — aborting BEFORE wipe"
                 );
                 anyhow::bail!(
                     "running squashfs is {} bytes ({:.1} MiB) — \
-                     larger than BOOT-A capacity {} bytes ({:.1} MiB)",
+                     larger than ROOT-A capacity {} bytes ({:.1} MiB)",
                     sz,
                     sz as f64 / 1_048_576.0,
                     BOOT_PARTITION_BYTES,
@@ -1036,15 +1012,13 @@ pub fn run_full_install(
 
     // Compute partition device paths up front — used throughout the steps.
     let esp_dev = partition_dev(disk, 1);
-    let boot_a_dev = partition_dev(disk, 2);
-    let boot_b_dev = partition_dev(disk, 3);
-    let state_dev = partition_dev(disk, 4);
+    let root_dev = partition_dev(disk, 2);
+    let state_dev = partition_dev(disk, 3);
 
     info!(
         disk,
         esp = %esp_dev,
-        boot_a = %boot_a_dev,
-        boot_b = %boot_b_dev,
+        root = %root_dev,
         state = %state_dev,
         "installer: partition device paths"
     );
@@ -1054,7 +1028,7 @@ pub fn run_full_install(
         "  Target : {} ({:.1} GiB, {}, {})",
         disk_info.dev, disk_info.size_gib, disk_info.kind, disk_info.model
     );
-    println!("  Layout : EFI(256M) + BOOT-A(1G) + BOOT-B(1G) + STATE(rest)");
+    println!("  Layout : EFI(256M) + ROOT-A(1G) + DATA/STATE(rest)");
     println!();
 
     // ── Step 1: GPT partitioning ──────────────────────────────────────────────
@@ -1097,27 +1071,20 @@ pub fn run_full_install(
     // ── Step 3: EFI bootloader ────────────────────────────────────────────────
     println!("[3/5] Installing bootloader to {}...", esp_dev);
     info!(disk, esp = %esp_dev, "installer: STEP 3/5 — installing EFI bootloader");
-    install_efi(
-        &esp_dev,
-        &boot_a_dev,
-        &boot_b_dev,
-        &state_dev,
-        extra_kernel_args,
-    )
-    .map_err(|e| {
+    install_efi(&esp_dev, &root_dev, &state_dev, extra_kernel_args).map_err(|e| {
         error!(disk, esp = %esp_dev, error = %e, "installer: STEP 3 FAILED — EFI install");
         e
     })?;
     info!(disk, esp = %esp_dev, "installer: STEP 3/5 complete — EFI bootloader installed");
 
-    // ── Step 4: Write squashfs to BOOT-A ─────────────────────────────────────
-    println!("[4/5] Writing OS image to raw BOOT-A ({})...", boot_a_dev);
-    info!(disk, boot_a = %boot_a_dev, "installer: STEP 4/5 — writing squashfs to BOOT-A");
-    install_squashfs(&boot_a_dev).map_err(|e| {
-        error!(disk, boot_a = %boot_a_dev, error = %e, "installer: STEP 4 FAILED — squashfs write");
+    // ── Step 4: Write squashfs to ROOT-A ─────────────────────────────────────
+    println!("[4/5] Writing OS image to raw ROOT-A ({})...", root_dev);
+    info!(disk, root = %root_dev, "installer: STEP 4/5 — writing squashfs to ROOT-A");
+    install_squashfs(&root_dev).map_err(|e| {
+        error!(disk, root = %root_dev, error = %e, "installer: STEP 4 FAILED — squashfs write");
         e
     })?;
-    info!(disk, boot_a = %boot_a_dev, "installer: STEP 4/5 complete — squashfs written");
+    info!(disk, root = %root_dev, "installer: STEP 4/5 complete — squashfs written");
 
     // ── Step 5: Sync ──────────────────────────────────────────────────────────
     println!("[5/5] Syncing disks...");

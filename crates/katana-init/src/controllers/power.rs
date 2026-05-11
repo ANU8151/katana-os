@@ -1,3 +1,5 @@
+#![allow(unsafe_code)]
+
 use evdev::{EventSummary, KeyCode};
 use tracing::{info, warn};
 
@@ -8,9 +10,7 @@ use tracing::{info, warn};
 ///
 /// On `KEY_POWER` (code 116) press (value == 1):
 ///   1. Logs the event via `tracing::info!` → KmsgLayer → `/dev/kmsg`.
-///   2. Writes `/run/katana/poweroff-requested` so the main `tokio::select!`
-///      loop wakes, runs the graceful service shutdown, and calls
-///      `LINUX_REBOOT_CMD_POWER_OFF`.
+///   2. Syncs disks and calls `LINUX_REBOOT_CMD_POWER_OFF`.
 pub fn spawn() {
     // evdev 0.13 has no tokio feature, so we cannot use into_event_stream().
     // spawn_blocking hands the closure to tokio's dedicated blocking thread pool,
@@ -101,8 +101,12 @@ fn drain_stale_events(dev: &mut evdev::Device, path: &str) {
 }
 
 fn handle_power_press() {
-    info!("PowerController: KEY_POWER pressed — requesting graceful power-off");
+    info!("PowerController: KEY_POWER pressed — syncing and powering off");
     crate::runfs::write_secure("poweroff-requested", "1");
+    unsafe {
+        libc::sync();
+        libc::reboot(libc::LINUX_REBOOT_CMD_POWER_OFF);
+    }
 }
 
 /// Scan `/dev/input/event*` and return the path and device for the first entry

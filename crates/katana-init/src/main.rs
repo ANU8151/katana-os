@@ -332,7 +332,7 @@ async fn main() -> anyhow::Result<()> {
     // ConnectivityController: registry.address → TCP probe → registry.connectivity.
     tokio::spawn(controllers::connectivity::run(Arc::clone(&registry)));
 
-    // PowerController: /dev/input/event* → KEY_POWER → /run/katana/poweroff-requested.
+    // PowerController: /dev/input/event* → KEY_POWER → sync + ACPI power-off.
     // Runs on a dedicated OS thread; evdev reads are blocking.
     controllers::power::spawn();
 
@@ -584,6 +584,15 @@ async fn main() -> anyhow::Result<()> {
             }
             false
         }
+        result = watch_ctrl_alt_delete() => {
+            if let Err(e) = result {
+                error!(error = %e, "Ctrl+Alt+Delete signal handler failed");
+                false
+            } else {
+                info!("Ctrl+Alt+Delete received — syncing and rebooting");
+                do_reboot()
+            }
+        }
         _ = watch_reboot_after_apply() => {
             info!("apply-config reboot signal received — rebooting to apply new config");
             reconciler.stop_all();
@@ -767,6 +776,19 @@ async fn watch_reboot_after_apply() {
             return;
         }
     }
+}
+
+async fn watch_ctrl_alt_delete() -> anyhow::Result<()> {
+    use tokio::signal::unix::{signal, SignalKind};
+
+    let mut sigint =
+        signal(SignalKind::interrupt()).map_err(|e| anyhow::anyhow!("SIGINT handler: {e}"))?;
+    sigint.recv().await;
+    unsafe {
+        libc::sync();
+        libc::reboot(libc::LINUX_REBOOT_CMD_RESTART);
+    }
+    Ok(())
 }
 
 async fn watch_install_pending() -> String {

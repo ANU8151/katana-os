@@ -241,6 +241,54 @@ for bin in katactl; do
 done
 
 # External binaries from build cache.
+copy_shared_lib_deps() {
+    bin_path="$1"
+    [ -s "${bin_path}" ] || return 0
+    file "${bin_path}" | grep -q "ELF" || return 0
+    file "${bin_path}" | grep -q "statically linked" && return 0
+
+    ldd "${bin_path}" 2>/dev/null \
+        | (grep -oE '/[^ ]+\.so[^ ]*' || true) \
+        | while read -r lib; do
+            [ -f "${lib}" ] || continue
+            libname="$(basename "${lib}")"
+            dest="${ROOTFS_DIR}/lib/x86_64-linux-gnu/${libname}"
+            if [ ! -f "${dest}" ]; then
+                cp "${lib}" "${dest}"
+                echo "    dep: ${libname}"
+            fi
+        done
+}
+
+bundle_external_binary() {
+    name="$1"
+    dest="${ROOTFS_DIR}/usr/local/bin/${name}"
+    if [ -f "${BUILD_DIR}/external/${name}" ]; then
+        cp "${BUILD_DIR}/external/${name}" "${dest}"
+        chmod 0755 "${dest}"
+        echo "  bundled: ${name}"
+        copy_shared_lib_deps "${dest}"
+        return 0
+    fi
+    return 1
+}
+
+bundle_kata_binary() {
+    name="$1"
+    dest="${ROOTFS_DIR}/usr/local/bin/${name}"
+    if [ -f "${KATA_TAR}" ]; then
+        kata_path="$(zstdcat "${KATA_TAR}" | tar -t 2>/dev/null | grep -E "/${name}$" | head -1 || true)"
+        if [ -n "${kata_path}" ]; then
+            zstdcat "${KATA_TAR}" | tar -xO "${kata_path}" > "${dest}" 2>/dev/null
+            chmod 0755 "${dest}"
+            echo "  bundled: ${name} (${kata_path})"
+            copy_shared_lib_deps "${dest}"
+            return 0
+        fi
+    fi
+    bundle_external_binary "${name}"
+}
+
 for ext_bin in containerd virtiofsd; do
     if [ -f "${BUILD_DIR}/external/${ext_bin}" ]; then
         cp "${BUILD_DIR}/external/${ext_bin}" "${ROOTFS_DIR}/usr/local/bin/${ext_bin}"
@@ -272,20 +320,14 @@ if [ -f "${ROOTFS_DIR}/usr/local/bin/containerd" ]; then
 fi
 # virtiofsd is a static Rust binary — no shared lib deps needed.
 
-# runtime-rs shim — extract from kata-static.tar.zst (static-pie, no glibc needed).
+# Kata runtime binaries — extract from kata-static.tar.zst when available,
+# otherwise fall back to pre-extracted files in build/external.
 KATA_TAR="${BUILD_DIR}/external/kata-static.tar.zst"
-if [ -f "${KATA_TAR}" ]; then
-    zstdcat "${KATA_TAR}" | tar -xO \
-        ./opt/kata/runtime-rs/bin/containerd-shim-kata-v2 \
-        > "${ROOTFS_DIR}/usr/local/bin/containerd-shim-kata-v2" 2>/dev/null
-    chmod 0755 "${ROOTFS_DIR}/usr/local/bin/containerd-shim-kata-v2"
-    echo "  bundled: containerd-shim-kata-v2 (runtime-rs, static-pie)"
-elif [ -f "${BUILD_DIR}/external/containerd-shim-kata-v2" ]; then
-    cp "${BUILD_DIR}/external/containerd-shim-kata-v2" "${ROOTFS_DIR}/usr/local/bin/containerd-shim-kata-v2"
-    echo "  bundled: containerd-shim-kata-v2 (fallback from external/)"
-else
-    echo "  WARN: containerd-shim-kata-v2 not found — workload runtime will be unavailable"
-fi
+for kata_bin in containerd-shim-kata-v2 kata-runtime dragonball; do
+    if ! bundle_kata_binary "${kata_bin}"; then
+        echo "  WARN: ${kata_bin} not found — workload runtime will be unavailable"
+    fi
+done
 
 # Extract ctr from containerd tarball.
 if [ -f "${BUILD_DIR}/external/containerd.tar.gz" ]; then
@@ -307,14 +349,14 @@ fi
 # Kata runtime-rs configuration.
 cat > "${ROOTFS_DIR}/etc/kata-containers/runtime-rs/configuration.toml" << KATAEOF
 [hypervisor.dragonball]
-path = ""
+path = "/usr/local/bin/dragonball"
 ctlpath = ""
 kernel = "/usr/lib/katana/kernel/vmlinux.bin"
 initrd = "/usr/lib/katana/kernel/initrd.img"
 rootfs_type = "ext4"
 vm_rootfs_driver = "virtio-blk-pci"
 enable_annotations = ["enable_iommu", "virtio_fs_extra_args", "kernel_params", "kernel_verity_params", "default_vcpus", "default_memory"]
-valid_hypervisor_paths = []
+valid_hypervisor_paths = ["/usr/local/bin/dragonball"]
 valid_ctlpaths = []
 kernel_params = "console=ttyS1 agent.log_vport=1025"
 firmware = ""
@@ -872,13 +914,7 @@ else
     echo "  WARN: systemd-bootx64.efi not found — disk installer EFI boot unavailable" >&2
 fi
 
-# Installer tools: sfdisk (GPT partitioning) + mkfs.fat (ESP formatting).
-for sfdisk_candidate in /usr/sbin/sfdisk /sbin/sfdisk /usr/bin/sfdisk; do
-    if [ -x "${sfdisk_candidate}" ]; then
-        copy_elf "${sfdisk_candidate}" 2>/dev/null && echo "  bundled: sfdisk" || true
-        break
-    fi
-done
+# Installer tools: mkfs.fat (ESP formatting). GPT partitioning is native Rust.
 for mkfat_candidate in /usr/sbin/mkfs.fat /sbin/mkfs.fat /usr/bin/mkfs.fat \
                        /usr/sbin/mkdosfs /sbin/mkdosfs; do
     if [ -x "${mkfat_candidate}" ]; then
@@ -917,7 +953,7 @@ fi
 # A lightweight cpio.gz that contains only the katana-loader binary and the
 # minimum kernel modules (loop, squashfs) needed to mount a raw squashfs
 # block partition.  No squashfs image is embedded — the disk-boot loader reads
-# `katana.squashfs=/dev/sdaX` from the kernel cmdline and mounts BOOT-A
+# `katana.squashfs=/dev/sdaX` from the kernel cmdline and mounts ROOT-A
 # directly.  This initrd is embedded in the squashfs rootfs at
 # /usr/lib/katana/kernel/initrd so the installer can copy it to the ESP.
 echo "==> Building disk-boot initrd (no squashfs embedded)..."
