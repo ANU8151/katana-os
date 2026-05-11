@@ -393,6 +393,101 @@ fn find_squashfs_loop_device() -> Option<String> {
     None
 }
 
+fn dm_name_from_dev_path(dev: &str) -> Option<String> {
+    if let Some(name) = dev.strip_prefix("/dev/mapper/") {
+        let sys_path = format!("/sys/block/dm-*/dm/name");
+        let entries = fs::read_dir("/sys/block").ok()?;
+        for entry in entries.flatten() {
+            let dm = entry.file_name().to_string_lossy().to_string();
+            if !dm.starts_with("dm-") {
+                continue;
+            }
+            let Ok(dm_name) = fs::read_to_string(entry.path().join("dm/name")) else {
+                continue;
+            };
+            if dm_name.trim() == name {
+                return Some(dm);
+            }
+        }
+        install_debug_log(format!(
+            "{dev}: installer: STEP 4 dm mapper name not found via {sys_path}"
+        ));
+    }
+
+    dev.strip_prefix("/dev/").and_then(|name| {
+        if name.starts_with("dm-") {
+            Some(name.to_string())
+        } else {
+            None
+        }
+    })
+}
+
+fn first_loop_slave(dm_block: &str) -> Option<String> {
+    for base in ["/sys/class/block", "/sys/block"] {
+        let slaves = Path::new(base).join(dm_block).join("slaves");
+        let Ok(entries) = fs::read_dir(&slaves) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            install_debug_log(format!(
+                "{dm_block}: installer: STEP 4 dm slave candidate {name} from {}",
+                slaves.display()
+            ));
+            if name.starts_with("loop") {
+                return Some(format!("/dev/{name}"));
+            }
+        }
+    }
+    None
+}
+
+fn find_squashfs_source_device() -> String {
+    if let Some(loop_dev) = find_squashfs_loop_device() {
+        install_debug_log(format!(
+            "{loop_dev}: installer: STEP 4 found squashfs loop source directly in /proc/mounts"
+        ));
+        return loop_dev;
+    }
+
+    install_debug_log(
+        "installer: STEP 4 direct squashfs loop source not found in /proc/mounts; checking dm-verity slaves",
+    );
+    if let Ok(mounts) = fs::read_to_string("/proc/mounts") {
+        for line in mounts.lines() {
+            let mut parts = line.split_whitespace();
+            let Some(dev) = parts.next() else { continue };
+            let Some(mountpoint) = parts.next() else {
+                continue;
+            };
+            let Some(fstype) = parts.next() else { continue };
+            if mountpoint != "/" || fstype != "squashfs" {
+                continue;
+            }
+            install_debug_log(format!(
+                "{dev}: installer: STEP 4 root squashfs mount uses non-loop source; tracing dm slaves"
+            ));
+            if let Some(dm_block) = dm_name_from_dev_path(dev) {
+                if let Some(loop_dev) = first_loop_slave(&dm_block) {
+                    install_debug_log(format!(
+                        "{dev}: installer: STEP 4 resolved dm root source to {loop_dev}"
+                    ));
+                    return loop_dev;
+                }
+            }
+        }
+    }
+
+    install_debug_log(
+        "installer: STEP 4 Falling back to default source device /dev/loop0 because dm-verity hides squashfs mount in /proc/mounts",
+    );
+    warn!(
+        "installer: falling back to /dev/loop0 for squashfs source because dm-verity hides the loop device in /proc/mounts"
+    );
+    "/dev/loop0".to_string()
+}
+
 /// Copy a block device (or regular file) to `dst_path`, reading in 4 MiB chunks.
 /// Used to stream the squashfs from a loop device to a file on ROOT-A.
 ///
@@ -1410,19 +1505,7 @@ fn install_squashfs(boot_a_dev: &str) -> anyhow::Result<()> {
     install_debug_log(format!(
         "{boot_a_dev}: installer: STEP 4 locating running squashfs source from /proc/mounts"
     ));
-    let loop_dev = find_squashfs_loop_device().ok_or_else(|| {
-        install_debug_log(format!(
-            "{boot_a_dev}: installer: STEP 4 cannot find squashfs loop device in /proc/mounts"
-        ));
-        error!(
-            "installer: cannot find squashfs loop device in /proc/mounts — \
-             is the rootfs mounted as squashfs?"
-        );
-        anyhow::anyhow!(
-            "cannot find squashfs loop device in /proc/mounts; \
-            rootfs may not be a squashfs (check that / is mounted from /dev/loopN)"
-        )
-    })?;
+    let loop_dev = find_squashfs_source_device();
     install_debug_log(format!(
         "{boot_a_dev}: installer: STEP 4 squashfs source resolved src={loop_dev}"
     ));
