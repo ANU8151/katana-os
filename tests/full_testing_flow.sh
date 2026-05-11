@@ -13,10 +13,9 @@
 #   5. Run all tests using pre-generated client certs from kataconfig
 #
 # Usage:
-#   sudo ./tests/full_testing_flow.sh [--no-build] [--keep-vm] [--mem MiB]
+#   sudo ./tests/full_testing_flow.sh [--keep-vm] [--mem MiB]
 #
 # Flags:
-#   --no-build   Skip ISO rebuild (use existing build/dist/katana.iso)
 #   --keep-vm    Don't destroy the VM after tests
 #   --mem MiB    Guest RAM in MiB (default: 2048)
 #
@@ -33,13 +32,11 @@ set -euo pipefail
 
 # ── CLI arguments ─────────────────────────────────────────────────────────────
 
-BUILD=1
 KEEP_VM=0
 GUEST_MEM=2048
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        --no-build)  BUILD=0; shift ;;
         --keep-vm)   KEEP_VM=1; shift ;;
         --mem)       GUEST_MEM="$2"; shift 2 ;;
         *) echo "Unknown option: $1" >&2; exit 2 ;;
@@ -290,16 +287,11 @@ if [[ ! -f "${KATACTL}" ]]; then
     exit 2
 fi
 
-# ── Step 1: Build ISO ─────────────────────────────────────────────────────────
-
-if [[ $BUILD -eq 1 ]]; then
-    echo -e "${BOLD}Building ISO…${RST}"
-    make -C "${WORKSPACE}/build" iso
-    echo
-fi
+# ── Step 1: Verify prebuilt artifacts ─────────────────────────────────────────
 
 if [[ ! -f "${ISO}" ]]; then
     echo -e "${RED}ERROR:${RST} ISO not found at ${ISO}"
+    echo "  Build it first: make -C build iso"
     exit 2
 fi
 

@@ -497,8 +497,12 @@ fn partition_disk(disk: &str) -> anyhow::Result<()> {
         "installer: native GPT written"
     );
 
-    reread_partition_table(disk_file.as_raw_fd(), disk)?;
     drop(disk_file);
+    let reread_file = fs::File::open(disk)
+        .map_err(|e| anyhow::anyhow!("open target disk {disk} read-only for BLKRRPART: {e}"))?;
+    reread_partition_table(reread_file.as_raw_fd(), disk)?;
+    drop(reread_file);
+    sleep_after_partition_reread(std::time::Duration::from_secs(1));
 
     // ── Wait for the kernel to create partition device nodes ──────────────────
     wait_for_partition_device(disk, 1, 20, std::time::Duration::from_millis(500)).inspect_err(
@@ -513,6 +517,14 @@ fn partition_disk(disk: &str) -> anyhow::Result<()> {
     )?;
     info!(disk, "installer: all partition device nodes are ready");
     Ok(())
+}
+
+fn sleep_after_partition_reread(delay: std::time::Duration) {
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        tokio::task::block_in_place(|| handle.block_on(tokio::time::sleep(delay)));
+    } else {
+        std::thread::sleep(delay);
+    }
 }
 
 fn wipe_disk_edges(file: &mut fs::File, disk: &str, size_sectors: u64) -> anyhow::Result<()> {
