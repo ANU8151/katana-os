@@ -491,17 +491,26 @@ fn partition_disk(disk: &str) -> anyhow::Result<()> {
         .add_partition("katana-data", data_bytes, linux_type, 0, None)
         .map_err(|e| anyhow::anyhow!("add katana-data GPT partition: {e}"))?;
 
+    info!(disk, "installer: writing GPT structures to disk");
     let mut disk_file = gpt_disk
         .write()
         .map_err(|e| anyhow::anyhow!("write GPT to {disk}: {e}"))?;
+    info!(disk, "installer: GPT structures written by gpt crate");
     let total_blocks = disk_size_bytes / 512;
     let pmbr_size = u32::try_from(total_blocks.saturating_sub(1)).unwrap_or(u32::MAX);
     let mbr = ProtectiveMBR::with_lb_size(pmbr_size);
+    info!(
+        disk,
+        total_blocks, pmbr_size, "installer: writing Protective MBR to LBA 0"
+    );
     mbr.overwrite_lba0(&mut disk_file)
         .map_err(|e| anyhow::anyhow!("write Protective MBR to LBA 0 on {disk}: {e}"))?;
+    info!(disk, "installer: Protective MBR written to LBA 0");
+    info!(disk, "installer: syncing GPT + PMBR writes");
     disk_file
         .sync_all()
         .map_err(|e| anyhow::anyhow!("sync GPT writes to {disk}: {e}"))?;
+    info!(disk, "installer: sync_all completed for GPT + PMBR writes");
     info!(
         disk,
         efi = efi_id,
@@ -513,12 +522,27 @@ fn partition_disk(disk: &str) -> anyhow::Result<()> {
 
     // BLKRRPART can fail with EBUSY if the GPT writer fd is still open with
     // write access. Reopen read-only before asking the kernel to re-scan.
+    info!(disk, "installer: dropping GPT write fd before BLKRRPART");
     drop(disk_file);
+    info!(disk, "installer: GPT write fd dropped");
+    info!(disk, "installer: reopening disk read-only for BLKRRPART");
     let reread_file = fs::File::open(disk)
         .map_err(|e| anyhow::anyhow!("open target disk {disk} read-only for BLKRRPART: {e}"))?;
+    info!(
+        disk,
+        fd = reread_file.as_raw_fd(),
+        "installer: disk reopened read-only for BLKRRPART"
+    );
     reread_partition_table(reread_file.as_raw_fd(), disk)?;
+    info!(disk, "installer: dropping read-only BLKRRPART fd");
     drop(reread_file);
+    info!(disk, "installer: read-only BLKRRPART fd dropped");
+    info!(
+        disk,
+        "installer: sleeping after BLKRRPART before polling partition nodes"
+    );
     sleep_after_partition_reread(std::time::Duration::from_secs(1));
+    info!(disk, "installer: post-BLKRRPART sleep complete");
 
     // ── Wait for the kernel to create partition device nodes ──────────────────
     wait_for_partition_device(disk, 1, 20, std::time::Duration::from_millis(500)).inspect_err(
@@ -584,10 +608,19 @@ fn reread_partition_table(fd: std::os::unix::io::RawFd, disk: &str) -> anyhow::R
     #[cfg(not(target_env = "musl"))]
     const BLKRRPART: libc::c_ulong = 0x125f;
 
+    info!(disk, fd, "installer: issuing BLKRRPART ioctl");
     let rc = unsafe { libc::ioctl(fd, BLKRRPART) };
+    info!(disk, fd, rc, "installer: BLKRRPART ioctl returned");
+    dump_dmesg_tail_after_blkrrepart(disk);
     if rc < 0 {
         let errno = std::io::Error::last_os_error();
-        error!(disk, error = %errno, "installer: BLKRRPART ioctl failed");
+        error!(
+            disk,
+            fd,
+            rc,
+            error = %errno,
+            "installer: BLKRRPART ioctl failed"
+        );
         anyhow::bail!("BLKRRPART ioctl failed for {disk}: {errno}");
     }
     info!(
@@ -595,6 +628,38 @@ fn reread_partition_table(fd: std::os::unix::io::RawFd, disk: &str) -> anyhow::R
         "installer: kernel partition table re-read requested via BLKRRPART"
     );
     Ok(())
+}
+
+fn dump_dmesg_tail_after_blkrrepart(disk: &str) {
+    match Command::new("dmesg").output() {
+        Ok(output) => {
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let tail = stdout
+                .lines()
+                .rev()
+                .take(20)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect::<Vec<_>>()
+                .join("\n");
+            info!(
+                disk,
+                status = ?output.status,
+                stdout_tail = %tail,
+                stderr = %stderr.trim(),
+                "installer: dmesg tail after BLKRRPART"
+            );
+        }
+        Err(e) => {
+            warn!(
+                disk,
+                error = %e,
+                "installer: failed to execute dmesg after BLKRRPART"
+            );
+        }
+    }
 }
 
 /// Poll until partition `n` exists (kernel creates device nodes after re-read).
@@ -606,7 +671,16 @@ fn wait_for_partition_device(
 ) -> anyhow::Result<()> {
     let dev = partition_dev(disk, n);
     for i in 0..attempts {
-        if Path::new(&dev).exists() {
+        let exists = Path::new(&dev).exists();
+        info!(
+            disk,
+            device = %dev,
+            attempt = i + 1,
+            attempts,
+            exists,
+            "installer: polling partition device node"
+        );
+        if exists {
             info!(
                 disk,
                 device = %dev,
