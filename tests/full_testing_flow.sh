@@ -166,15 +166,16 @@ assert_contains() {
     fi
 }
 
-# ── katactl wrapper (mTLS via kataconfig) ─────────────────────────────────────
-# KatanaConfig::load() reads IKATA_CONFIG env var (falls back to ~/.katana/config.yaml).
-# There is no --config CLI flag; the config path is env-var only.
+# ── katactl wrappers ──────────────────────────────────────────────────────────
 
 k() {
-    IKATA_CONFIG="${KATACONFIG}" \
-        "${KATACTL}" \
-        --node "${NODE}" \
-        "$@"
+    echo -e "${DIM}  katactl --config ${KATACONFIG} $*${RST}" >&2
+    "${KATACTL}" --config "${KATACONFIG}" "$@"
+}
+
+katactl_maintenance() {
+    echo -e "${DIM}  katactl $*${RST}" >&2
+    "${KATACTL}" "$@"
 }
 
 # ── Diagnostic snapshot ───────────────────────────────────────────────────────
@@ -521,9 +522,15 @@ TAIL_PID=""
 
 echo
 echo -e "${BOLD}Applying config (Talos-style: config → auto-reboot)…${RST}"
-"${KATACTL}" machine apply-config \
+if ! katactl_maintenance machine config \
+    --insecure \
     --node "${NODE_IP}" \
-    --file "${MACHINECONFIG}"
+    --file "${MACHINECONFIG}"; then
+    echo -e "${RED}ERROR:${RST} katactl machine config failed"
+    diag_snapshot "apply-config-failed"
+    tail -80 "${SERIAL_LOG}" 2>/dev/null || true
+    exit 2
+fi
 echo -e "  ${GRN}Config applied — node is rebooting to pick up operator CA${RST}"
 
 # ── Step 9: Wait for mTLS API on port 50051 ──────────────────────────────────
@@ -547,7 +554,8 @@ while true; do
     fi
 
     API_CHECK_LOG="${LOG_DIR}/api-check-${elapsed}s.log"
-    if k machine version >"${API_CHECK_LOG}" 2>&1; then
+    echo -e "${DIM}  [${elapsed}s] polling: katactl --config ${KATACONFIG} machine version${RST}"
+    if "${KATACTL}" --config "${KATACONFIG}" machine version >"${API_CHECK_LOG}" 2>&1; then
         echo -e "  ${GRN}mTLS API ready${RST} (after ${elapsed}s)"
         break
     else

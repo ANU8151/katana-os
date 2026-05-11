@@ -127,7 +127,13 @@ async fn main() -> anyhow::Result<()> {
         "katana-init: PID 1 running (controller architecture)"
     );
 
-    // ── 2a. Tighten /run/katana permissions BEFORE any controller runs ─────
+    // ── 2a. Mount /run before creating PID-1 runtime state ─────────────────
+    if let Err(e) = mounts::setup_run() {
+        error!(error = %e, "failed to mount /run tmpfs");
+        return Err(e.into());
+    }
+
+    // ── 2b. Tighten /run/katana permissions BEFORE any controller runs ─────
     // Several files under /run/katana trigger privileged operations
     // (install-pending → disk wipe, poweroff-requested → power off, etc.)
     // so the directory and those files must be 0700/0600 before anything

@@ -135,6 +135,31 @@ fn ensure_dir(path: &str) -> Result<(), MountError> {
     Ok(())
 }
 
+/// Ensure `/run` is mounted as tmpfs before PID 1 creates runtime state.
+pub fn setup_run() -> Result<(), MountError> {
+    ensure_dir("/run")?;
+    if is_mounted("/run") {
+        info!(target: "mounts", mount = "/run", "already mounted, skipping");
+        return Ok(());
+    }
+
+    mount(
+        Some("tmpfs"),
+        "/run",
+        Some("tmpfs"),
+        MsFlags::MS_NOSUID.union(MsFlags::MS_NODEV),
+        Some("mode=0755"),
+    )
+    .map_err(|e| MountError::MountFailed {
+        target: "/run".into(),
+        fstype: "tmpfs".into(),
+        source: e,
+    })?;
+
+    info!(target: "mounts", source = "tmpfs", mount = "/run", fstype = "tmpfs", "mounted");
+    Ok(())
+}
+
 /// Mount all required filesystems for Katana boot.
 ///
 /// Each mount is idempotent — already-mounted targets are skipped.

@@ -255,10 +255,15 @@ fn probe_disk(dev: &str) -> DiskInfo {
 
 /// Return the partition device path for partition number `n` on `disk`.
 ///
-/// NVMe / eMMC use a `p` separator: `/dev/nvme0n1` → `/dev/nvme0n1p1`.
-/// All other devices append the number directly: `/dev/sda` → `/dev/sda1`.
+/// NVMe / eMMC / loop devices use a `p` separator:
+/// `/dev/nvme0n1` -> `/dev/nvme0n1p1`, `/dev/loop0` -> `/dev/loop0p1`.
+/// All other devices append the number directly: `/dev/sda` -> `/dev/sda1`.
 pub fn partition_dev(disk: &str, n: u8) -> String {
-    if disk.contains("nvme") || disk.contains("mmcblk") {
+    if disk.contains("nvme")
+        || disk.contains("mmcblk")
+        || disk.contains("loop")
+        || disk.chars().last().is_some_and(|c| c.is_ascii_digit())
+    {
         format!("{disk}p{n}")
     } else {
         format!("{disk}{n}")
@@ -478,10 +483,11 @@ fn partition_disk(disk: &str) -> anyhow::Result<()> {
         .add_partition("katana-data", data_bytes, linux_type, 0, None)
         .map_err(|e| anyhow::anyhow!("add katana-data GPT partition: {e}"))?;
 
-    let file = gpt_disk
+    let disk_file = gpt_disk
         .write()
         .map_err(|e| anyhow::anyhow!("write GPT to {disk}: {e}"))?;
-    file.sync_all()
+    disk_file
+        .sync_all()
         .map_err(|e| anyhow::anyhow!("sync GPT writes to {disk}: {e}"))?;
     info!(
         disk,
@@ -491,18 +497,20 @@ fn partition_disk(disk: &str) -> anyhow::Result<()> {
         "installer: native GPT written"
     );
 
-    reread_partition_table(file.as_raw_fd(), disk)?;
-    sleep_after_partition_reread();
+    reread_partition_table(disk_file.as_raw_fd(), disk)?;
+    drop(disk_file);
 
     // ── Wait for the kernel to create partition device nodes ──────────────────
-    let part1 = partition_dev(disk, 1);
-    wait_for_device(&part1, 15).inspect_err(|_e| {
-        error!(
-            disk,
-            device = %part1,
-            "installer: partition device nodes never appeared after GPT write"
-        );
-    })?;
+    wait_for_partition_device(disk, 1, 20, std::time::Duration::from_millis(500)).inspect_err(
+        |_e| {
+            let part1 = partition_dev(disk, 1);
+            error!(
+                disk,
+                device = %part1,
+                "installer: partition device nodes never appeared after GPT write"
+            );
+        },
+    )?;
     info!(disk, "installer: all partition device nodes are ready");
     Ok(())
 }
@@ -561,28 +569,34 @@ fn reread_partition_table(fd: std::os::unix::io::RawFd, disk: &str) -> anyhow::R
     Ok(())
 }
 
-fn sleep_after_partition_reread() {
-    let delay = std::time::Duration::from_secs(2);
-    if let Ok(handle) = tokio::runtime::Handle::try_current() {
-        tokio::task::block_in_place(|| handle.block_on(tokio::time::sleep(delay)));
-    } else {
-        std::thread::sleep(delay);
-    }
-}
-
-/// Poll until `dev` exists (kernel creates device nodes after partition re-read).
-/// Returns Err after `timeout_secs` with a descriptive message.
-fn wait_for_device(dev: &str, timeout_secs: u64) -> anyhow::Result<()> {
-    for i in 0..timeout_secs * 10 {
-        if Path::new(dev).exists() {
-            info!(device = %dev, elapsed_ms = i * 100, "installer: device node ready");
+/// Poll until partition `n` exists (kernel creates device nodes after re-read).
+fn wait_for_partition_device(
+    disk: &str,
+    n: u8,
+    attempts: u32,
+    delay: std::time::Duration,
+) -> anyhow::Result<()> {
+    let dev = partition_dev(disk, n);
+    for i in 0..attempts {
+        if Path::new(&dev).exists() {
+            info!(
+                disk,
+                device = %dev,
+                elapsed_ms = i as u128 * delay.as_millis(),
+                "installer: partition device node ready"
+            );
             return Ok(());
         }
-        std::thread::sleep(std::time::Duration::from_millis(100));
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            tokio::task::block_in_place(|| handle.block_on(tokio::time::sleep(delay)));
+        } else {
+            std::thread::sleep(delay);
+        }
     }
     anyhow::bail!(
-        "partition device {dev} did not appear within {timeout_secs}s after GPT write; \
-         kernel may not have re-read the partition table"
+        "partition device {dev} did not appear within {}ms after GPT write; \
+         kernel may not have re-read the partition table",
+        attempts as u128 * delay.as_millis()
     )
 }
 

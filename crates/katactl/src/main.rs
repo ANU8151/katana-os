@@ -8,6 +8,7 @@ mod multi_node;
 mod output;
 
 use clap::Parser;
+use std::path::PathBuf;
 
 use commands::Command;
 use config::KatanaConfig;
@@ -24,6 +25,10 @@ struct Cli {
     /// Override active context
     #[arg(long, global = true)]
     context: Option<String>,
+
+    /// Path to katactl config file
+    #[arg(long, global = true)]
+    config: Option<PathBuf>,
 
     /// Override node endpoint for this invocation
     #[arg(long, global = true)]
@@ -73,6 +78,9 @@ async fn main() {
 
 async fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
+    if let Some(ref path) = cli.config {
+        std::env::set_var("IKATA_CONFIG", path);
+    }
     let fmt = cli.output;
 
     // Context, completion, gen-config, bootstrap, and apply-config don't need a gRPC connection.
@@ -112,6 +120,15 @@ async fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
         }
         Command::Machine(commands::machine::MachineCmd::ApplyConfig { ref node, ref file }) => {
             commands::machine::handle_apply_config(node, file).await?;
+            return Ok(());
+        }
+        Command::Machine(commands::machine::MachineCmd::ConfigApply {
+            ref file,
+            dry_run: false,
+            ref mode,
+            warnings_as_errors: false,
+        }) if cli.insecure && cli.node.is_some() && mode == "no-reboot" => {
+            commands::machine::handle_apply_config(cli.node.as_deref().unwrap(), file).await?;
             return Ok(());
         }
         // IssueCert without --internal → maintenance endpoint (port 50000, no mTLS required).
