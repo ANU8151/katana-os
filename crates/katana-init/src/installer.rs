@@ -400,28 +400,100 @@ fn find_squashfs_loop_device() -> Option<String> {
 /// without that, the data sits in the kernel page cache and a power loss
 /// before the global `sync` at the end of the install would leave ROOT-A
 /// silently corrupt (kernel boots, but loop-mounting the squashfs fails).
-fn copy_to_file(src: &str, dst: &str) -> anyhow::Result<u64> {
-    let mut src_file = fs::File::open(src)?;
-    let dst_file = fs::File::create(dst)?;
+fn copy_to_file(src: &str, dst: &str, label: &str) -> anyhow::Result<u64> {
+    install_debug_log(format!(
+        "{dst}: installer: STEP 4 opening source label={label} src={src}"
+    ));
+    let mut src_file = fs::File::open(src).map_err(|e| {
+        install_debug_log(format!(
+            "{dst}: installer: STEP 4 source open FAILED label={label} src={src} error={e}"
+        ));
+        anyhow::anyhow!("open STEP 4 source {src}: {e}")
+    })?;
+    install_debug_log(format!(
+        "{dst}: installer: STEP 4 source opened label={label} src={src}"
+    ));
+
+    install_debug_log(format!(
+        "{dst}: installer: STEP 4 opening ROOT-A target for write label={label} dst={dst}"
+    ));
+    let dst_file = fs::OpenOptions::new().write(true).open(dst).map_err(|e| {
+        install_debug_log(format!(
+            "{dst}: installer: STEP 4 target open FAILED label={label} dst={dst} error={e}"
+        ));
+        anyhow::anyhow!("open STEP 4 target {dst}: {e}")
+    })?;
+    install_debug_log(format!(
+        "{dst}: installer: STEP 4 target opened label={label} dst={dst}"
+    ));
+
     let mut writer = BufWriter::with_capacity(4 * 1024 * 1024, dst_file);
     let mut buf = vec![0u8; 4 * 1024 * 1024];
     let mut total: u64 = 0;
+    let mut next_progress: u64 = 32 * 1024 * 1024;
+    install_debug_log(format!(
+        "{dst}: installer: STEP 4 Copying rootfs.squashfs to {dst} - THIS WILL TAKE TIME"
+    ));
     loop {
-        let n = src_file.read(&mut buf)?;
+        let n = src_file.read(&mut buf).map_err(|e| {
+            install_debug_log(format!(
+                "{dst}: installer: STEP 4 read FAILED label={label} src={src} total={total} error={e}"
+            ));
+            anyhow::anyhow!("read STEP 4 source {src} after {total} bytes: {e}")
+        })?;
         if n == 0 {
             break;
         }
-        writer.write_all(&buf[..n])?;
+        writer.write_all(&buf[..n]).map_err(|e| {
+            install_debug_log(format!(
+                "{dst}: installer: STEP 4 write FAILED label={label} dst={dst} total={total} chunk={n} error={e}"
+            ));
+            anyhow::anyhow!("write STEP 4 target {dst} after {total} bytes: {e}")
+        })?;
         total += n as u64;
+        if total >= next_progress {
+            install_debug_log(format!(
+                "{dst}: installer: STEP 4 copy progress label={label} bytes={total} mib={:.1}",
+                total as f64 / 1_048_576.0
+            ));
+            next_progress += 32 * 1024 * 1024;
+        }
     }
-    writer.flush()?;
+    install_debug_log(format!(
+        "{dst}: installer: STEP 4 copy loop completed label={label} bytes={total}"
+    ));
+    writer.flush().map_err(|e| {
+        install_debug_log(format!(
+            "{dst}: installer: STEP 4 flush FAILED label={label} dst={dst} bytes={total} error={e}"
+        ));
+        anyhow::anyhow!("flush STEP 4 target {dst}: {e}")
+    })?;
+    install_debug_log(format!(
+        "{dst}: installer: STEP 4 buffered writer flushed label={label} bytes={total}"
+    ));
+
     // Recover the underlying File so we can fsync it explicitly.
-    let dst_file = writer
-        .into_inner()
-        .map_err(|e| anyhow::anyhow!("BufWriter into_inner: {e}"))?;
-    dst_file
-        .sync_all()
-        .map_err(|e| anyhow::anyhow!("fsync {dst}: {e}"))?;
+    install_debug_log(format!(
+        "{dst}: installer: STEP 4 recovering target file for sync_all label={label}"
+    ));
+    let dst_file = writer.into_inner().map_err(|e| {
+        install_debug_log(format!(
+            "{dst}: installer: STEP 4 BufWriter into_inner FAILED label={label} error={e}"
+        ));
+        anyhow::anyhow!("BufWriter into_inner for STEP 4 target {dst}: {e}")
+    })?;
+    install_debug_log(format!(
+        "{dst}: installer: STEP 4 sync_all starting label={label} bytes={total}"
+    ));
+    dst_file.sync_all().map_err(|e| {
+        install_debug_log(format!(
+            "{dst}: installer: STEP 4 sync_all FAILED label={label} dst={dst} error={e}"
+        ));
+        anyhow::anyhow!("fsync STEP 4 target {dst}: {e}")
+    })?;
+    install_debug_log(format!(
+        "{dst}: installer: STEP 4 sync_all completed label={label} bytes={total}"
+    ));
     Ok(total)
 }
 
@@ -1332,21 +1404,53 @@ fn install_efi(
 /// silently fails on (kernel mounts the device, mount returns EINVAL because
 /// the squashfs trailer is missing).
 fn install_squashfs(boot_a_dev: &str) -> anyhow::Result<()> {
+    install_debug_log(format!(
+        "{boot_a_dev}: installer: STEP 4 install_squashfs starting"
+    ));
+    install_debug_log(format!(
+        "{boot_a_dev}: installer: STEP 4 locating running squashfs source from /proc/mounts"
+    ));
     let loop_dev = find_squashfs_loop_device().ok_or_else(|| {
+        install_debug_log(format!(
+            "{boot_a_dev}: installer: STEP 4 cannot find squashfs loop device in /proc/mounts"
+        ));
         error!(
             "installer: cannot find squashfs loop device in /proc/mounts — \
              is the rootfs mounted as squashfs?"
         );
         anyhow::anyhow!(
             "cannot find squashfs loop device in /proc/mounts; \
-             rootfs may not be a squashfs (check that / is mounted from /dev/loopN)"
+            rootfs may not be a squashfs (check that / is mounted from /dev/loopN)"
         )
     })?;
+    install_debug_log(format!(
+        "{boot_a_dev}: installer: STEP 4 squashfs source resolved src={loop_dev}"
+    ));
 
     // Size pre-flight — refuse to start if squashfs > ROOT-A capacity.
-    let src_bytes = file_or_block_size(&loop_dev)?;
+    install_debug_log(format!(
+        "{boot_a_dev}: installer: STEP 4 reading source size src={loop_dev}"
+    ));
+    let src_bytes = file_or_block_size(&loop_dev).map_err(|e| {
+        install_debug_log(format!(
+            "{boot_a_dev}: installer: STEP 4 source size FAILED src={loop_dev} error={e}"
+        ));
+        e
+    })?;
+    install_debug_log(format!(
+        "{boot_a_dev}: installer: STEP 4 source size bytes={src_bytes}"
+    ));
+    install_debug_log(format!(
+        "{boot_a_dev}: installer: STEP 4 reading ROOT-A target size"
+    ));
     let dst_bytes = file_or_block_size(boot_a_dev).unwrap_or(BOOT_PARTITION_BYTES);
+    install_debug_log(format!(
+        "{boot_a_dev}: installer: STEP 4 ROOT-A target size bytes={dst_bytes}"
+    ));
     if src_bytes > dst_bytes {
+        install_debug_log(format!(
+            "{boot_a_dev}: installer: STEP 4 aborting because squashfs is larger than ROOT-A src_bytes={src_bytes} dst_bytes={dst_bytes}"
+        ));
         error!(
             src = %loop_dev,
             dst = %boot_a_dev,
@@ -1371,7 +1475,13 @@ fn install_squashfs(boot_a_dev: &str) -> anyhow::Result<()> {
         dst_mib = dst_bytes as f64 / 1_048_576.0,
         "installer: writing squashfs to raw ROOT-A"
     );
-    let bytes = copy_to_file(&loop_dev, boot_a_dev).inspect_err(|e| {
+    install_debug_log(format!(
+        "{boot_a_dev}: installer: STEP 4 starting pure Rust copy src={loop_dev} dst={boot_a_dev} src_bytes={src_bytes} dst_bytes={dst_bytes}"
+    ));
+    let bytes = copy_to_file(&loop_dev, boot_a_dev, "rootfs squashfs").inspect_err(|e| {
+        install_debug_log(format!(
+            "{boot_a_dev}: installer: STEP 4 squashfs copy FAILED error={e}"
+        ));
         error!(
             src = %loop_dev,
             dst = %boot_a_dev,
@@ -1379,12 +1489,18 @@ fn install_squashfs(boot_a_dev: &str) -> anyhow::Result<()> {
             "installer: squashfs copy to ROOT-A FAILED"
         );
     })?;
+    install_debug_log(format!(
+        "{boot_a_dev}: installer: STEP 4 pure Rust copy completed bytes={bytes}"
+    ));
     info!(
         dst = %boot_a_dev,
         bytes,
         mib = bytes as f64 / 1_048_576.0,
         "installer: squashfs written and fsynced to ROOT-A"
     );
+    install_debug_log(format!(
+        "{boot_a_dev}: installer: STEP 4 install_squashfs completed successfully"
+    ));
     Ok(())
 }
 
@@ -1691,11 +1807,20 @@ pub fn run_full_install(
 
     // ── Step 4: Write squashfs to ROOT-A ─────────────────────────────────────
     println!("[4/5] Writing OS image to raw ROOT-A ({})...", root_dev);
+    install_debug_log(format!(
+        "{disk}: installer: STEP 4/5 starting — writing squashfs to ROOT-A root={root_dev}"
+    ));
     info!(disk, root = %root_dev, "installer: STEP 4/5 — writing squashfs to ROOT-A");
     install_squashfs(&root_dev).map_err(|e| {
         error!(disk, root = %root_dev, error = %e, "installer: STEP 4 FAILED — squashfs write");
+        install_debug_log(format!(
+            "{disk}: installer: STEP 4 FAILED — squashfs write root={root_dev} error={e}"
+        ));
         e
     })?;
+    install_debug_log(format!(
+        "{disk}: installer: STEP 4/5 complete — squashfs written root={root_dev}"
+    ));
     info!(disk, root = %root_dev, "installer: STEP 4/5 complete — squashfs written");
 
     // ── Step 5: Sync ──────────────────────────────────────────────────────────
