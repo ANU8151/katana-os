@@ -788,6 +788,7 @@ fn wait_for_partition_device(
 /// in the kernel cmdline, so no filesystem layer is needed.
 fn format_partitions(disk: &str) -> anyhow::Result<()> {
     let esp = partition_dev(disk, 1);
+    let root = partition_dev(disk, 2);
     let state = partition_dev(disk, 3);
 
     // Verify partition device nodes exist before attempting to format them.
@@ -830,6 +831,21 @@ fn format_partitions(disk: &str) -> anyhow::Result<()> {
         disk,
         state, "installer: STATE partition formatted OK (ext4)"
     );
+    install_debug_log(format!(
+        "{disk}: installer: STATE partition format returned success state={state}"
+    ));
+
+    // ROOT-A intentionally stays raw. Step 4 writes the verified squashfs image
+    // directly to this partition, so formatting it here would destroy the
+    // expected disk-boot layout.
+    info!(
+        disk,
+        root,
+        "installer: ROOT-A intentionally not formatted; squashfs will be written raw in STEP 4"
+    );
+    install_debug_log(format!(
+        "{disk}: installer: ROOT-A intentionally not formatted root={root}; continuing after STEP 2"
+    ));
 
     Ok(())
 }
@@ -1176,15 +1192,37 @@ fn install_squashfs(boot_a_dev: &str) -> anyhow::Result<()> {
 /// the YAML is written, `chmod`ed to `0600` (it may carry the operator CA
 /// private key), and synced before the mount is released via `MountGuard`.
 fn save_config_to_state(state_dev: &str, config_yaml: &str) -> anyhow::Result<()> {
+    install_debug_log(format!(
+        "{state_dev}: installer: save_config_to_state starting"
+    ));
+    info!(
+        state_dev,
+        "installer: mounting STATE to persist operator config"
+    );
     let guard = MountGuard::mount(state_dev, MNT_STATE_CFG, "ext4")?;
+    install_debug_log(format!(
+        "{state_dev}: installer: STATE mounted at {MNT_STATE_CFG}"
+    ));
+    info!(
+        state_dev,
+        mountpoint = MNT_STATE_CFG,
+        "installer: STATE mounted for operator config persistence"
+    );
 
     // 0700 on the etc-katana directory so even root-owned listings are clean
     // and any future world-readable directory mode inheritance is suppressed.
     let etc_dir = format!("{MNT_STATE_CFG}/etc-katana");
+    install_debug_log(format!(
+        "{state_dev}: installer: creating STATE config directory {etc_dir}"
+    ));
     fs::create_dir_all(&etc_dir)?;
     fs::set_permissions(&etc_dir, fs::Permissions::from_mode(0o700))?;
 
     let cfg_path = format!("{etc_dir}/config.yaml");
+    install_debug_log(format!(
+        "{state_dev}: installer: writing operator config to {cfg_path} bytes={}",
+        config_yaml.len()
+    ));
     fs::write(&cfg_path, config_yaml).map_err(|e| anyhow::anyhow!("write config to STATE: {e}"))?;
     // 0600 — the YAML may carry the operator CA private key under
     // machine.security.ca.key.  A wider mode would expose it to any
@@ -1196,13 +1234,25 @@ fn save_config_to_state(state_dev: &str, config_yaml: &str) -> anyhow::Result<()
     // maintenance.rs normally writes this flag but cannot reach /var/lib/katana
     // during live ISO boot (STATE not yet mounted).
     if !config_yaml.is_empty() {
+        install_debug_log(format!(
+            "{state_dev}: installer: parsing operator config before node-configured flag"
+        ));
         match katana_common::machine_config::parse_machine_config(config_yaml) {
             Ok(cfg) => {
+                install_debug_log(format!(
+                    "{state_dev}: installer: operator config parsed successfully"
+                ));
                 if cfg.machine.security.ca.is_some() {
                     let flag_path = format!("{MNT_STATE_CFG}/node-configured");
+                    install_debug_log(format!(
+                        "{state_dev}: installer: writing node-configured flag to {flag_path}"
+                    ));
                     fs::write(&flag_path, b"1")?;
                     fs::set_permissions(&flag_path, fs::Permissions::from_mode(0o600))?;
                     info!("installer: node-configured flag written to STATE (operator CA present)");
+                    install_debug_log(format!(
+                        "{state_dev}: installer: node-configured flag written"
+                    ));
                 }
             }
             Err(e) => {
@@ -1215,11 +1265,20 @@ fn save_config_to_state(state_dev: &str, config_yaml: &str) -> anyhow::Result<()
                     "installer: operator config YAML is invalid — \
                      node-configured flag NOT written, node will boot into maintenance mode"
                 );
+                install_debug_log(format!(
+                    "{state_dev}: installer: operator config parse failed error={e}"
+                ));
             }
         }
     }
 
+    install_debug_log(format!(
+        "{state_dev}: installer: syncing and unmounting STATE config mount"
+    ));
     guard.sync_and_release()?;
+    install_debug_log(format!(
+        "{state_dev}: installer: STATE config mount synced and unmounted"
+    ));
 
     info!(
         state_dev,
@@ -1333,9 +1392,18 @@ pub fn run_full_install(
     info!(disk, "installer: STEP 2/5 — formatting partitions");
     format_partitions(disk).map_err(|e| {
         error!(disk, error = %e, "installer: STEP 2 FAILED — format");
+        install_debug_log(format!(
+            "{disk}: installer: STEP 2 FAILED — format error={e}"
+        ));
         e
     })?;
+    install_debug_log(format!(
+        "{disk}: installer: STEP 2 format_partitions returned Ok"
+    ));
     info!(disk, "installer: STEP 2/5 complete — EFI+STATE formatted");
+    install_debug_log(format!(
+        "{disk}: installer: STEP 2/5 complete — EFI+STATE formatted; preparing to persist config before STEP 3"
+    ));
 
     // Persist operator config to STATE now — before anything is overwritten.
     // Config passed in-memory (staged at /run/katana/install-config by ApplyConfig).
@@ -1351,13 +1419,31 @@ pub fn run_full_install(
             "installer: persisting operator config to STATE"
         );
     }
+    install_debug_log(format!(
+        "{disk}: installer: calling save_config_to_state state={state_dev} config_len={}",
+        config_yaml.len()
+    ));
     save_config_to_state(&state_dev, config_yaml).map_err(|e| {
         error!(disk, state = %state_dev, error = %e, "installer: FAILED to persist config to STATE");
+        install_debug_log(format!(
+            "{disk}: installer: FAILED to persist config to STATE state={state_dev} error={e}"
+        ));
         e
     })?;
+    install_debug_log(format!(
+        "{disk}: installer: save_config_to_state returned Ok; entering STEP 3"
+    ));
+    info!(
+        disk,
+        state = %state_dev,
+        "installer: config persisted to STATE; entering STEP 3"
+    );
 
     // ── Step 3: EFI bootloader ────────────────────────────────────────────────
     println!("[3/5] Installing bootloader to {}...", esp_dev);
+    install_debug_log(format!(
+        "{disk}: installer: STEP 3/5 starting — installing EFI bootloader esp={esp_dev}"
+    ));
     info!(disk, esp = %esp_dev, "installer: STEP 3/5 — installing EFI bootloader");
     install_efi(&esp_dev, &root_dev, &state_dev, extra_kernel_args).map_err(|e| {
         error!(disk, esp = %esp_dev, error = %e, "installer: STEP 3 FAILED — EFI install");
