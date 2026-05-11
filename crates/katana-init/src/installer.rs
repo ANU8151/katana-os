@@ -58,8 +58,8 @@ const SRC_SYSTEMD_BOOT: &str = "/usr/lib/katana/efi/systemd-bootx64.efi";
 
 // ── Mountpoints used during install ──────────────────────────────────────────
 
-const MNT_EFI: &str = "/mnt/katana-efi";
-const MNT_STATE_CFG: &str = "/mnt/katana-state-cfg";
+const MNT_EFI: &str = "/run/katana-installer/efi";
+const MNT_STATE_CFG: &str = "/run/katana-installer/state";
 
 // ── Layout constants ─────────────────────────────────────────────────────────
 
@@ -94,17 +94,109 @@ struct MountGuard {
     active: bool,
 }
 
+fn mount_options_for(target: &str) -> Option<String> {
+    let mounts = fs::read_to_string("/proc/mounts").ok()?;
+    mounts.lines().find_map(|line| {
+        let mut fields = line.split_whitespace();
+        let _source = fields.next()?;
+        let mountpoint = fields.next()?;
+        let _fstype = fields.next()?;
+        let options = fields.next()?;
+        if mountpoint == target {
+            Some(options.to_string())
+        } else {
+            None
+        }
+    })
+}
+
 impl MountGuard {
     fn mount(source: &str, target: &'static str, fstype: &str) -> anyhow::Result<Self> {
-        fs::create_dir_all(target)?;
-        nix::mount::mount(
-            Some(source),
-            target,
-            Some(fstype),
-            nix::mount::MsFlags::empty(),
-            None::<&str>,
-        )
-        .map_err(|e| anyhow::anyhow!("mount {source} → {target} ({fstype}): {e}"))?;
+        install_debug_log(format!(
+            "{source}: installer: preparing mountpoint target={target} fstype={fstype}"
+        ));
+        fs::create_dir_all(target)
+            .map_err(|e| anyhow::anyhow!("create mountpoint {target}: {e}"))?;
+
+        let mut mounted = false;
+        let mut mount_errors = Vec::new();
+        for mount_bin in ["/bin/mount", "mount", "/usr/bin/mount", "/sbin/mount"] {
+            install_debug_log(format!(
+                "{source}: installer: running mount command={mount_bin} args=\"-t {fstype} -o rw {source} {target}\""
+            ));
+            match Command::new(mount_bin)
+                .arg("-t")
+                .arg(fstype)
+                .arg("-o")
+                .arg("rw")
+                .arg(source)
+                .arg(target)
+                .output()
+            {
+                Ok(out) if out.status.success() => {
+                    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                    install_debug_log(format!(
+                        "{source}: installer: mount command succeeded command={mount_bin} target={target} stdout={stdout:?} stderr={stderr:?}"
+                    ));
+                    mounted = true;
+                    break;
+                }
+                Ok(out) => {
+                    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                    let err = format!(
+                        "{mount_bin} exit={} stdout={stdout:?} stderr={stderr:?}",
+                        out.status
+                    );
+                    install_debug_log(format!(
+                        "{source}: installer: mount command failed target={target} error={err}"
+                    ));
+                    mount_errors.push(err);
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    install_debug_log(format!(
+                        "{source}: installer: mount command not found command={mount_bin}"
+                    ));
+                }
+                Err(e) => {
+                    let err = format!("{mount_bin} spawn error: {e}");
+                    install_debug_log(format!(
+                        "{source}: installer: mount command spawn failed target={target} error={err}"
+                    ));
+                    mount_errors.push(err);
+                }
+            }
+        }
+
+        if !mounted {
+            install_debug_log(format!(
+                "{source}: installer: falling back to nix mount with explicit rw data target={target}"
+            ));
+            nix::mount::mount(
+                Some(source),
+                target,
+                Some(fstype),
+                nix::mount::MsFlags::empty(),
+                Some("rw"),
+            )
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "mount {source} → {target} ({fstype}, rw): {e}; command attempts: {}",
+                    mount_errors.join("; ")
+                )
+            })?;
+        }
+
+        let options = mount_options_for(target).unwrap_or_else(|| "(not found)".to_string());
+        install_debug_log(format!(
+            "{source}: installer: mounted target={target} fstype={fstype} options={options}"
+        ));
+        if !options.split(',').any(|opt| opt == "rw") {
+            let _ = nix::mount::umount(target);
+            anyhow::bail!("mount {source} → {target} is not read-write; options={options}");
+        }
+
         Ok(Self {
             target,
             active: true,
@@ -1215,19 +1307,39 @@ fn save_config_to_state(state_dev: &str, config_yaml: &str) -> anyhow::Result<()
     install_debug_log(format!(
         "{state_dev}: installer: creating STATE config directory {etc_dir}"
     ));
-    fs::create_dir_all(&etc_dir)?;
-    fs::set_permissions(&etc_dir, fs::Permissions::from_mode(0o700))?;
+    fs::create_dir_all(&etc_dir).map_err(|e| {
+        install_debug_log(format!(
+            "{state_dev}: installer: failed to create STATE config directory {etc_dir} error={e}"
+        ));
+        anyhow::anyhow!("create STATE config directory {etc_dir}: {e}")
+    })?;
+    fs::set_permissions(&etc_dir, fs::Permissions::from_mode(0o700)).map_err(|e| {
+        install_debug_log(format!(
+            "{state_dev}: installer: failed to chmod STATE config directory {etc_dir} error={e}"
+        ));
+        anyhow::anyhow!("chmod STATE config directory {etc_dir}: {e}")
+    })?;
 
     let cfg_path = format!("{etc_dir}/config.yaml");
     install_debug_log(format!(
         "{state_dev}: installer: writing operator config to {cfg_path} bytes={}",
         config_yaml.len()
     ));
-    fs::write(&cfg_path, config_yaml).map_err(|e| anyhow::anyhow!("write config to STATE: {e}"))?;
+    fs::write(&cfg_path, config_yaml).map_err(|e| {
+        install_debug_log(format!(
+            "{state_dev}: installer: failed to write operator config to {cfg_path} error={e}"
+        ));
+        anyhow::anyhow!("write config to STATE {cfg_path}: {e}")
+    })?;
     // 0600 — the YAML may carry the operator CA private key under
     // machine.security.ca.key.  A wider mode would expose it to any
     // unprivileged process that obtains the STATE disk in offline analysis.
-    fs::set_permissions(&cfg_path, fs::Permissions::from_mode(0o600))?;
+    fs::set_permissions(&cfg_path, fs::Permissions::from_mode(0o600)).map_err(|e| {
+        install_debug_log(format!(
+            "{state_dev}: installer: failed to chmod operator config {cfg_path} error={e}"
+        ));
+        anyhow::anyhow!("chmod operator config {cfg_path}: {e}")
+    })?;
 
     // If the config carries an operator CA, write node-configured so that the
     // first boot after installation does not re-enter maintenance mode.
@@ -1247,8 +1359,20 @@ fn save_config_to_state(state_dev: &str, config_yaml: &str) -> anyhow::Result<()
                     install_debug_log(format!(
                         "{state_dev}: installer: writing node-configured flag to {flag_path}"
                     ));
-                    fs::write(&flag_path, b"1")?;
-                    fs::set_permissions(&flag_path, fs::Permissions::from_mode(0o600))?;
+                    fs::write(&flag_path, b"1").map_err(|e| {
+                        install_debug_log(format!(
+                            "{state_dev}: installer: failed to write node-configured flag {flag_path} error={e}"
+                        ));
+                        anyhow::anyhow!("write node-configured flag {flag_path}: {e}")
+                    })?;
+                    fs::set_permissions(&flag_path, fs::Permissions::from_mode(0o600)).map_err(
+                        |e| {
+                            install_debug_log(format!(
+                                "{state_dev}: installer: failed to chmod node-configured flag {flag_path} error={e}"
+                            ));
+                            anyhow::anyhow!("chmod node-configured flag {flag_path}: {e}")
+                        },
+                    )?;
                     info!("installer: node-configured flag written to STATE (operator CA present)");
                     install_debug_log(format!(
                         "{state_dev}: installer: node-configured flag written"
