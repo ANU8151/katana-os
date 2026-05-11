@@ -852,49 +852,140 @@ fn run_mkfs_with_retry(
     disk: &str,
     target: &str,
 ) -> anyhow::Result<()> {
-    fn run_one(cmd: &str, args: &[&str]) -> Result<std::process::Output, std::io::Error> {
-        Command::new(cmd).args(args).output()
+    fn command_paths(cmd: &str) -> Vec<String> {
+        let mut paths = Vec::new();
+        for candidate in [
+            cmd.to_string(),
+            format!("/usr/sbin/{cmd}"),
+            format!("/sbin/{cmd}"),
+            format!("/usr/bin/{cmd}"),
+            format!("/bin/{cmd}"),
+        ] {
+            if !paths.contains(&candidate) {
+                paths.push(candidate);
+            }
+        }
+        paths
+    }
+
+    fn format_args(args: &[&str]) -> String {
+        args.join(" ")
     }
 
     let mut last_err: Option<String> = None;
     for attempt in 1..=2 {
-        let out = match run_one(primary, args) {
-            Ok(o) => o,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                if let Some((alt, alt_args)) = fallback {
-                    match run_one(alt, alt_args) {
-                        Ok(o) => o,
-                        Err(e) => anyhow::bail!("neither {primary} nor {alt} found: {e}"),
-                    }
-                } else {
-                    anyhow::bail!("{primary} not found in PATH: {e}");
-                }
-            }
-            Err(e) => anyhow::bail!("{primary} spawn error: {e}"),
-        };
-
-        if out.status.success() {
-            return Ok(());
+        let mut commands: Vec<(&str, &[&str])> = vec![(primary, args)];
+        if let Some((alt, alt_args)) = fallback {
+            commands.push((alt, alt_args));
         }
 
-        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        last_err = Some(format!(
-            "exit={}, stderr={stderr}, stdout={stdout}",
-            out.status
-        ));
+        let mut found_formatter = false;
+        let mut retry_busy = false;
 
-        // Retry only on transient busy errors.  Permanent errors (bad-arg,
-        // no-space) fail immediately.
-        let is_busy = stderr.contains("busy") || stderr.contains("Device or resource busy");
-        if attempt < 2 && is_busy {
+        'commands: for (cmd, cmd_args) in commands {
+            for cmd_path in command_paths(cmd) {
+                install_debug_log(format!(
+                    "{disk}: installer: mkfs attempt={attempt}/2 command={cmd_path} args=\"{}\" target={target}",
+                    format_args(cmd_args)
+                ));
+                info!(
+                    disk,
+                    target,
+                    attempt,
+                    command = %cmd_path,
+                    args = %format_args(cmd_args),
+                    "installer: running formatter"
+                );
+
+                let out = match Command::new(&cmd_path).args(cmd_args).output() {
+                    Ok(o) => {
+                        found_formatter = true;
+                        o
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                        install_debug_log(format!(
+                            "{disk}: installer: mkfs command not found command={cmd_path} error={e}"
+                        ));
+                        continue;
+                    }
+                    Err(e) => {
+                        let err = format!("{cmd_path} spawn error: {e}");
+                        install_debug_log(format!(
+                            "{disk}: installer: mkfs spawn failed command={cmd_path} target={target} error={e}"
+                        ));
+                        error!(disk, target, command = %cmd_path, error = %e, "installer: mkfs spawn failed");
+                        anyhow::bail!(err);
+                    }
+                };
+
+                let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+
+                install_debug_log(format!(
+                    "{disk}: installer: mkfs finished command={cmd_path} target={target} status={} stdout={stdout:?} stderr={stderr:?}",
+                    out.status
+                ));
+
+                if out.status.success() {
+                    info!(
+                        disk,
+                        target,
+                        command = %cmd_path,
+                        stdout = %stdout,
+                        stderr = %stderr,
+                        "installer: formatter succeeded"
+                    );
+                    return Ok(());
+                }
+
+                last_err = Some(format!(
+                    "command={cmd_path}, exit={}, stdout={stdout:?}, stderr={stderr:?}",
+                    out.status
+                ));
+
+                error!(
+                    disk,
+                    target,
+                    command = %cmd_path,
+                    status = %out.status,
+                    stdout = %stdout,
+                    stderr = %stderr,
+                    "installer: formatter failed"
+                );
+
+                // Retry only on transient busy errors.  Permanent errors
+                // (bad-arg, no-space) fail immediately.
+                let combined = format!("{stdout}\n{stderr}").to_ascii_lowercase();
+                retry_busy =
+                    combined.contains("busy") || combined.contains("device or resource busy");
+                break 'commands;
+            }
+        }
+
+        if !found_formatter {
+            let mut tried = command_paths(primary);
+            if let Some((alt, _)) = fallback {
+                tried.extend(command_paths(alt));
+            }
+            let err = format!("no formatter found; tried {}", tried.join(", "));
+            install_debug_log(format!(
+                "{disk}: installer: mkfs failed target={target} error={err}"
+            ));
+            anyhow::bail!(err);
+        }
+
+        if attempt < 2 && retry_busy {
             warn!(
                 disk,
                 target,
                 attempt,
-                stderr = %stderr,
+                error = %last_err.as_deref().unwrap_or("unknown"),
                 "installer: {primary} reports device busy — retrying after 1 s"
             );
+            install_debug_log(format!(
+                "{disk}: installer: mkfs busy target={target} attempt={attempt}/2 retrying after 1s error={}",
+                last_err.as_deref().unwrap_or("unknown")
+            ));
             std::thread::sleep(std::time::Duration::from_secs(1));
             continue;
         }
@@ -902,6 +993,9 @@ fn run_mkfs_with_retry(
     }
 
     let err = last_err.unwrap_or_else(|| "unknown error".into());
+    install_debug_log(format!(
+        "{disk}: installer: {primary} FAILED target={target} error={err}"
+    ));
     error!(disk, target, error = %err, "installer: {primary} FAILED");
     anyhow::bail!("{primary} on {target} failed: {err}");
 }
