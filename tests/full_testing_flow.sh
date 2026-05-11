@@ -20,7 +20,7 @@
 #   --mem MiB    Guest RAM in MiB (default: 2048)
 #
 # Requirements:
-#   libvirt + KVM (virsh, virt-install), qemu-img, nc, katactl (musl release)
+#   KVM + QEMU (qemu-system-x86_64, qemu-img), nc, katactl (musl release)
 #
 # Exit codes:
 #   0  All mandatory tests passed
@@ -55,14 +55,7 @@ GEN_DIR="/tmp/katana-gen-config"
 KATACONFIG="${GEN_DIR}/kataconfig"
 MACHINECONFIG="${GEN_DIR}/machineconfig.yaml"
 VM_NAME="katana-test"
-# libvirt network (katana-net) — NAT bridge with STP=off, no physical NIC.
-# Bridge name comes from katana-net.xml; host gateway is the bridge IP.
-LIBVIRT_NET="katana-net"
-BRIDGE="katana-test-br"
-# Fixed MAC → DHCP reservation in katana-net.xml always assigns this IP.
-# Talos-style: VM gets IP via DHCP, not kernel cmdline.
-VM_MAC="52:54:00:ab:cd:ef"
-NODE_IP_STATIC="10.100.0.231"
+NODE_HOST="127.0.0.1"
 
 # ── Logs — all written here so caller can inspect after the run ───────────────
 
@@ -72,16 +65,14 @@ mkdir -p "${LOG_DIR}"
 chmod 755 "${LOG_DIR}"
 
 SERIAL_LOG="${LOG_DIR}/serial.log"         # QEMU serial console (ttyS0)
-TAP_STATS_LOG="${LOG_DIR}/tap-stats.log"   # /proc/net/dev snapshots every 5 s
-PING_LOG="${LOG_DIR}/ping.log"             # ping attempts during maint wait
-DIAG_LOG="${LOG_DIR}/diagnostics.log"      # misc: ARP, bridge, virsh state
+QEMU_LOG="${LOG_DIR}/qemu.log"             # QEMU stderr/stdout
+DIAG_LOG="${LOG_DIR}/diagnostics.log"      # misc: QEMU process and nc checks
 MAIN_LOG="${LOG_DIR}/test-run.log"         # full stdout of this script
 
 echo "Log directory: ${LOG_DIR}"
 echo "  serial.log       — QEMU ttyS0 boot output"
-echo "  tap-stats.log    — RX/TX packets on tap interface"
-echo "  ping.log         — ICMP connectivity attempts"
-echo "  diagnostics.log  — ARP, bridge, virsh, nc checks"
+echo "  qemu.log         — QEMU process output"
+echo "  diagnostics.log  — QEMU process and nc checks"
 echo "  test-run.log     — full script stdout"
 
 # Tee all stdout+stderr to main log
@@ -90,12 +81,9 @@ exec > >(tee -a "${MAIN_LOG}") 2>&1
 NODE_IP=""
 NODE=""
 
-# TAP monitoring background job PID
-TAP_MONITOR_PID=""
+QEMU_PID=""
 # Background tail -f of the serial log (for live streaming to stdout)
 TAIL_PID=""
-# Whether we started the libvirt network (so cleanup stops it)
-NET_STARTED=0
 
 # ── Colour helpers ────────────────────────────────────────────────────────────
 
@@ -181,19 +169,13 @@ diag_snapshot() {
     local label="${1:-snapshot}"
     {
         echo "=== ${label} @ $(date) ==="
-        echo "--- virsh domstate ---"
-        virsh domstate "${VM_NAME}" 2>&1 || true
-        echo "--- tap /proc/net/dev ---"
-        grep -E "vnet|Inter" /proc/net/dev 2>/dev/null || true
-        echo "--- bridge ---"
-        ip link show "${BRIDGE}" 2>/dev/null || true
-        echo "--- bridge port membership + STP state ---"
-        bridge link show 2>/dev/null | grep -E "${BRIDGE}|vnet" || true
-        echo "--- ARP on bridge ---"
-        ip neigh show dev "${BRIDGE}" 2>/dev/null || true
+        echo "--- qemu process ---"
+        if [[ -n "${QEMU_PID:-}" ]]; then
+            ps -p "${QEMU_PID}" -o pid,stat,etime,cmd 2>&1 || true
+        else
+            echo "QEMU_PID is not set"
+        fi
         if [[ -n "${NODE_IP:-}" ]]; then
-            echo "--- ping ${NODE_IP} ---"
-            ping -c2 -W1 "${NODE_IP}" 2>&1 || true
             echo "--- nc port 50000 ---"
             nc -z -w2 "${NODE_IP}" 50000 2>&1 && echo "PORT 50000 OPEN" || echo "PORT 50000 CLOSED"
             echo "--- nc port 50051 ---"
@@ -204,40 +186,12 @@ diag_snapshot() {
     } >> "${DIAG_LOG}" 2>&1
 }
 
-# ── Start tap statistics monitor (background) ─────────────────────────────────
-
-start_tap_monitor() {
-    (
-        while true; do
-            echo "$(date +%T) $(grep "vnet" /proc/net/dev 2>/dev/null | tail -1)" >> "${TAP_STATS_LOG}"
-            sleep 5
-        done
-    ) &
-    TAP_MONITOR_PID=$!
-}
-
-stop_tap_monitor() {
-    if [[ -n "${TAP_MONITOR_PID}" ]]; then
-        kill "${TAP_MONITOR_PID}" 2>/dev/null || true
-        TAP_MONITOR_PID=""
-    fi
-}
-
 # ── Cleanup handler ───────────────────────────────────────────────────────────
 
 cleanup() {
     local code=$?
     # Stop background serial log tail (must die before the VM does)
     kill "${TAIL_PID:-}" 2>/dev/null || true
-    # Stop tcpdump captures
-    kill "${TCPDUMP_PID:-}" 2>/dev/null || true
-    kill "${TCPDUMP_TXT_PID:-}" 2>/dev/null || true
-    stop_tap_monitor
-    # Stop the libvirt network if we started it
-    if [[ "${NET_STARTED}" -eq 1 ]]; then
-        virsh net-destroy "${LIBVIRT_NET}" 2>/dev/null || true
-        echo -e "${DIM}  libvirt network '${LIBVIRT_NET}' stopped${RST}"
-    fi
 
     # Make logs world-readable so non-root user can inspect them
     chmod -R a+r "${LOG_DIR}" 2>/dev/null || true
@@ -248,20 +202,22 @@ cleanup() {
     if [[ $KEEP_VM -eq 0 ]]; then
         echo
         echo -e "${DIM}Destroying VM '${VM_NAME}'…${RST}"
-        virsh destroy  "${VM_NAME}" 2>/dev/null || true
-        virsh undefine "${VM_NAME}" --nvram 2>/dev/null || true
+        if [[ -n "${QEMU_PID:-}" ]]; then
+            kill "${QEMU_PID}" 2>/dev/null || true
+            wait "${QEMU_PID}" 2>/dev/null || true
+        fi
         rm -f "${STATE_DISK}"
         rm -rf "${GEN_DIR}"
     else
         echo
-        echo -e "${YLW}VM '${VM_NAME}' still running (${NODE_IP:-unknown IP}) — kill manually when done.${RST}"
+        echo -e "${YLW}VM '${VM_NAME}' still running as PID ${QEMU_PID:-unknown} (${NODE_IP:-unknown host}) — kill manually when done.${RST}"
         echo -e "${YLW}kataconfig: ${KATACONFIG}${RST}"
     fi
 
     echo
     echo -e "${DIM}Logs saved to: ${LOG_DIR}${RST}"
     echo -e "${DIM}  serial.log     — $(wc -l < "${SERIAL_LOG}" 2>/dev/null || echo 0) lines${RST}"
-    echo -e "${DIM}  tap-stats.log  — $(wc -l < "${TAP_STATS_LOG}" 2>/dev/null || echo 0) lines${RST}"
+    echo -e "${DIM}  qemu.log       — $(wc -l < "${QEMU_LOG}" 2>/dev/null || echo 0) lines${RST}"
     echo -e "${DIM}  diagnostics.log — $(wc -l < "${DIAG_LOG}" 2>/dev/null || echo 0) lines${RST}"
 
     exit $code
@@ -274,9 +230,9 @@ echo
 echo -e "${BOLD}${MAG}Katana OS — Full Integration Test (Talos-style)${RST}"
 echo
 
-for bin in virsh virt-install nc; do
+for bin in qemu-system-x86_64 qemu-img nc; do
     if ! command -v "${bin}" &>/dev/null; then
-        echo -e "${RED}ERROR:${RST} '${bin}' not found. Install libvirt/KVM tools."
+        echo -e "${RED}ERROR:${RST} '${bin}' not found. Install QEMU/KVM tools."
         exit 2
     fi
 done
@@ -295,6 +251,40 @@ if [[ ! -f "${ISO}" ]]; then
     exit 2
 fi
 
+OVMF_CODE=""
+for candidate in \
+    /usr/share/OVMF/OVMF_CODE_4M.fd \
+    /usr/share/OVMF/OVMF_CODE.fd \
+    /usr/share/edk2/ovmf/OVMF_CODE.fd \
+    /usr/share/qemu/OVMF_CODE.fd; do
+    if [[ -f "${candidate}" ]]; then
+        OVMF_CODE="${candidate}"
+        break
+    fi
+done
+if [[ -z "${OVMF_CODE}" ]]; then
+    echo -e "${RED}ERROR:${RST} OVMF_CODE.fd not found. Install OVMF firmware."
+    exit 2
+fi
+
+OVMF_VARS=""
+for candidate in \
+    /usr/share/OVMF/OVMF_VARS_4M.fd \
+    /usr/share/OVMF/OVMF_VARS.fd \
+    /usr/share/edk2/ovmf/OVMF_VARS.fd \
+    /usr/share/qemu/OVMF_VARS.fd; do
+    if [[ -f "${candidate}" ]]; then
+        OVMF_VARS="${candidate}"
+        break
+    fi
+done
+if [[ -z "${OVMF_VARS}" ]]; then
+    echo -e "${RED}ERROR:${RST} OVMF_VARS.fd not found. Install OVMF firmware."
+    exit 2
+fi
+OVMF_VARS_COPY="${LOG_DIR}/OVMF_VARS.fd"
+cp "${OVMF_VARS}" "${OVMF_VARS_COPY}"
+
 # ── Step 2: gen-config (offline PKI — Talos-style) ───────────────────────────
 
 echo -e "${BOLD}Generating cluster config and PKI offline…${RST}"
@@ -303,7 +293,7 @@ mkdir -p "${GEN_DIR}"
 
 "${KATACTL}" machine gen-config \
     katana-test \
-    "https://${NODE_IP_STATIC}:50051" \
+    "https://${NODE_HOST}:50051" \
     --install-disk /dev/vda \
     --out "${GEN_DIR}"
 
@@ -311,39 +301,7 @@ echo -e "  ${GRN}machineconfig.yaml${RST} — embedded CA + install.disk=/dev/vd
 echo -e "  ${GRN}kataconfig${RST}         — pre-generated client cert (no bootstrap step needed)"
 echo
 
-# ── Step 3: Start libvirt network ────────────────────────────────────────────
-
-echo -e "${BOLD}Starting libvirt network '${LIBVIRT_NET}'…${RST}"
-# Always redefine from repo XML when network is not active (picks up XML changes).
-NET_STATE=$(virsh net-info "${LIBVIRT_NET}" 2>/dev/null | awk '/^Active:/{print $2}')
-if [[ "${NET_STATE}" != "yes" ]]; then
-    virsh net-undefine "${LIBVIRT_NET}" 2>/dev/null || true
-    virsh net-define "${SCRIPT_DIR}/katana-kvm/katana-net.xml"
-    virsh net-start "${LIBVIRT_NET}"
-    NET_STARTED=1
-    echo -e "  ${GRN}Network '${LIBVIRT_NET}' started (bridge: ${BRIDGE})${RST}"
-else
-    echo -e "  ${GRN}Network '${LIBVIRT_NET}' already active${RST}"
-fi
-
-# Wait for the bridge interface to appear
-for i in $(seq 1 10); do
-    ip link show "${BRIDGE}" &>/dev/null && break
-    sleep 1
-done
-if ! ip link show "${BRIDGE}" &>/dev/null; then
-    echo -e "${RED}ERROR:${RST} bridge '${BRIDGE}' did not appear after network start"
-    exit 2
-fi
-echo -e "  ${GRN}Bridge '${BRIDGE}' ready${RST}"
-{
-    echo "=== bridge state at boot ==="
-    ip link show "${BRIDGE}"
-    ip addr show "${BRIDGE}"
-    ip neigh show dev "${BRIDGE}" 2>/dev/null || true
-} >> "${DIAG_LOG}"
-
-# ── Step 4: Fresh state disk ──────────────────────────────────────────────────
+# ── Step 3: Fresh state disk ──────────────────────────────────────────────────
 
 echo -e "${BOLD}Creating blank state disk (4 GiB)…${RST}"
 rm -f "${STATE_DISK}"
@@ -355,89 +313,57 @@ rm -f "${STATE_DISK}"
 qemu-img create -f raw "${STATE_DISK}" 4G
 echo -e "  ${GRN}${STATE_DISK}${RST} (blank — Katana installer will partition it)"
 
-# ── Step 5: Destroy any leftover VM, then boot ───────────────────────────────
+# ── Step 4: Boot VM ───────────────────────────────────────────────────────────
 
 echo
 echo -e "${BOLD}Booting Katana OS in KVM (production mode — no katana.dev=1)…${RST}"
-virsh destroy  "${VM_NAME}" 2>/dev/null || true
-# --nvram removes the UEFI NVRAM file registered with the domain; without it
-# the file stays on disk and libvirt keeps the disk path in its tracking table,
-# causing "already in use" errors on the next virt-install run.
-virsh undefine "${VM_NAME}" --nvram 2>/dev/null || true
 
 # Serial log: pre-create world-writable so qemu (root) can write and we can read.
 touch "${SERIAL_LOG}"
 chmod 666 "${SERIAL_LOG}"
+touch "${QEMU_LOG}"
+chmod 666 "${QEMU_LOG}"
 
-# Boot from ISO via UEFI without Secure Boot → GRUB (3 s timeout) → kernel.
-# firmware.feature flags let libvirt auto-select the correct edk2/OVMF variant
-# for this host rather than hardcoding /usr/share/OVMF/... paths (which differ
-# across distros and break silently when the package layout changes).
-#   enrolled_keys=off  — no PK/KEK/db key database → no Secure Boot enforcement
-#   secure_boot=off    — belt-and-suspenders: disable SB mode explicitly
-# Fixed MAC ensures dnsmasq DHCP reservation assigns NODE_IP_STATIC.
-virt-install \
-    --virt-type kvm \
-    --name      "${VM_NAME}" \
-    --ram       "${GUEST_MEM}" \
-    --vcpus     2 \
-    --cpu       host-model \
-    --disk      "path=${STATE_DISK},bus=virtio,format=raw" \
-    --os-variant linux2022 \
-    --cdrom     "${ISO}" \
-    --network   "network=${LIBVIRT_NET},model=virtio,mac=${VM_MAC}" \
-    --serial    "file,path=${SERIAL_LOG}" \
-    --console   "file,path=${SERIAL_LOG},target.type=serial" \
-    --boot      "firmware=efi,firmware.feature0.name=enrolled-keys,firmware.feature0.enabled=no,firmware.feature1.name=secure-boot,firmware.feature1.enabled=no,hd,cdrom" \
-    --events    on_reboot=restart \
-    --check     path_in_use=off \
-    --noautoconsole
+# Boot through OVMF. Use `once=d,order=c` so the first boot uses the ISO, then
+# guest reboot after install boots the EFI system partition on the disk.
+qemu-system-x86_64 \
+    -name "${VM_NAME}" \
+    -enable-kvm \
+    -m "${GUEST_MEM}" \
+    -smp 2 \
+    -cpu host \
+    -drive "if=pflash,format=raw,readonly=on,file=${OVMF_CODE}" \
+    -drive "if=pflash,format=raw,file=${OVMF_VARS_COPY}" \
+    -drive "file=${STATE_DISK},if=virtio,format=raw" \
+    -cdrom "${ISO}" \
+    -boot once=d,order=c \
+    -netdev user,id=net0,hostfwd=tcp::50000-:50000,hostfwd=tcp::50051-:50051 \
+    -device virtio-net-pci,netdev=net0 \
+    -serial "file:${SERIAL_LOG}" \
+    -display none \
+    -monitor none \
+    >>"${QEMU_LOG}" 2>&1 &
+QEMU_PID=$!
 
-echo -e "${DIM}  VM '${VM_NAME}' created — serial log: ${SERIAL_LOG}${RST}"
-
-# --os-variant can override --events; patch on_reboot directly in the domain XML.
-_TMPXML=$(mktemp)
-virsh dumpxml "${VM_NAME}" \
-    | sed 's|<on_reboot>destroy</on_reboot>|<on_reboot>restart</on_reboot>|' \
-    > "${_TMPXML}"
-virsh define "${_TMPXML}" >/dev/null
-rm -f "${_TMPXML}"
-echo -e "${DIM}  on_reboot patched to restart${RST}"
-
-# Dump full VM XML to see exact QEMU device config libvirt generated
-VMXML_LOG="${LOG_DIR}/vm-domain.xml"
-virsh dumpxml "${VM_NAME}" > "${VMXML_LOG}" 2>/dev/null || true
-echo -e "${DIM}  VM XML dumped to ${VMXML_LOG}${RST}"
-
-# Capture DHCP/ARP from VM on the bridge
-TCPDUMP_LOG="${LOG_DIR}/tcpdump.pcap"
-tcpdump -i "${BRIDGE}" -w "${TCPDUMP_LOG}" -s 0 2>/tmp/tcpdump-stderr.log &
-TCPDUMP_PID=$!
-TCPDUMP_TXT="${LOG_DIR}/tcpdump.txt"
-tcpdump -i "${BRIDGE}" -n -e -s 0 2>/dev/null > "${TCPDUMP_TXT}" &
-TCPDUMP_TXT_PID=$!
-echo -e "${DIM}  tcpdump on ${BRIDGE} started${RST}"
-
-# Start tap monitoring in background immediately after VM creation
-start_tap_monitor
+echo -e "${DIM}  VM '${VM_NAME}' started as PID ${QEMU_PID} — serial log: ${SERIAL_LOG}${RST}"
 
 # Stream serial log to stdout in the background so boot progress is visible
 # without blocking the script. TAIL_PID is killed in the cleanup trap.
 tail -f "${SERIAL_LOG}" &
 TAIL_PID=$!
 
-# ── Step 6: IP is known via DHCP reservation ─────────────────────────────────
+# ── Step 6: API endpoints are forwarded to localhost ─────────────────────────
 
-NODE_IP="${NODE_IP_STATIC}"
+NODE_IP="${NODE_HOST}"
 echo
-echo -e "${BOLD}Node IP: ${CYN}${NODE_IP}${RST} (DHCP reservation for MAC ${VM_MAC})"
+echo -e "${BOLD}Node endpoint: ${CYN}${NODE_IP}${RST} (QEMU usernet port forwarding)"
 NODE="https://${NODE_IP}:50051"
 
 # ── Step 7: Wait for maintenance API (port 50000) ────────────────────────────
 
 echo
 echo -e "${BOLD}Waiting for maintenance API on ${NODE_IP}:50000…${RST}"
-echo -e "${DIM}  (watching serial.log and tap stats in parallel)${RST}"
+echo -e "${DIM}  (watching serial.log in parallel)${RST}"
 MAINT_TIMEOUT=300
 start=$(date +%s)
 last_diag=0
@@ -463,14 +389,7 @@ while true; do
             echo -e "${DIM}  [${elapsed}s] serial log unchanged at ${cur_lines} lines — VM may be stuck${RST}"
         fi
 
-        # Log tap stats inline
-        tap_line=$(grep "vnet" /proc/net/dev 2>/dev/null | tail -1 || true)
-        echo -e "${DIM}  [${elapsed}s] tap: ${tap_line}${RST}"
-        echo "${tap_line}" >> "${PING_LOG}"
     fi
-
-    # Clear stale/failed ARP neighbor so Linux sends a fresh probe each round.
-    ip neigh del "${NODE_IP}" dev "${BRIDGE}" 2>/dev/null || true
 
     # TCP + gRPC check
     if nc -z -w2 "${NODE_IP}" 50000 2>/dev/null; then
@@ -479,7 +398,7 @@ while true; do
         fi
     fi
 
-    if ! virsh domstate "${VM_NAME}" 2>/dev/null | grep -q running; then
+    if ! kill -0 "${QEMU_PID}" 2>/dev/null; then
         echo -e "${RED}ERROR:${RST} VM stopped unexpectedly after ${elapsed}s"
         diag_snapshot "vm-stopped"
         # Print last 80 serial lines to help debug
@@ -493,8 +412,8 @@ while true; do
         diag_snapshot "timeout"
         echo -e "${YLW}--- last 100 lines of serial log ---${RST}"
         tail -100 "${SERIAL_LOG}" 2>/dev/null || echo "(serial log empty)"
-        echo -e "${YLW}--- tap stats log ---${RST}"
-        cat "${TAP_STATS_LOG}" 2>/dev/null || echo "(no tap stats)"
+        echo -e "${YLW}--- qemu log ---${RST}"
+        cat "${QEMU_LOG}" 2>/dev/null || echo "(no qemu log)"
         echo -e "${YLW}--- diagnostics log ---${RST}"
         cat "${DIAG_LOG}" 2>/dev/null || echo "(no diagnostics)"
         exit 2
@@ -541,8 +460,6 @@ while true; do
     if (( elapsed - last_diag >= 20 )); then
         diag_snapshot "api-wait-${elapsed}s"
         last_diag=${elapsed}
-        tap_line=$(grep "vnet" /proc/net/dev 2>/dev/null | tail -1 || true)
-        echo -e "${DIM}  [${elapsed}s] tap: ${tap_line}${RST}"
     fi
 
     API_CHECK_LOG="${LOG_DIR}/api-check-${elapsed}s.log"
@@ -555,15 +472,9 @@ while true; do
         echo -e "${DIM}  [${elapsed}s] katactl machine version failed:$(head -3 "${API_CHECK_LOG}" | tr '\n' ' ')${RST}"
     fi
 
-    vm_state=$(virsh domstate "${VM_NAME}" 2>/dev/null || echo "missing")
-    if [[ "${vm_state}" == "shut off" ]]; then
-        # on_reboot=destroy means libvirt shuts the domain down on guest reboot.
-        # Restart it so the second boot picks up the operator CA.
-        echo -e "${DIM}  VM shut off after reboot — restarting…${RST}"
-        virsh start "${VM_NAME}" >/dev/null 2>&1 || true
-    elif [[ "${vm_state}" != "running" ]]; then
+    if ! kill -0 "${QEMU_PID}" 2>/dev/null; then
         if (( elapsed > 90 )); then
-            echo -e "${RED}ERROR:${RST} VM stopped unexpectedly (state: ${vm_state})"
+            echo -e "${RED}ERROR:${RST} VM stopped unexpectedly"
             diag_snapshot "reboot-stopped"
             tail -50 "${SERIAL_LOG}" 2>/dev/null || true
             exit 2
