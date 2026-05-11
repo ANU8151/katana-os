@@ -489,6 +489,8 @@ echo -e "  ${GRN}Config applied — node is rebooting to pick up operator CA${RS
 
 echo
 echo -e "${BOLD}Waiting for installer VM to exit after reboot…${RST}"
+# Full raw-disk install can be slow under nested KVM or busy hosts. Give the
+# installer enough time to finish EFI writes, rootfs copy, sync, and reboot.
 INSTALL_TIMEOUT=600
 start=$(date +%s)
 last_diag=0
@@ -497,7 +499,7 @@ while true; do
     now=$(date +%s)
     elapsed=$(( now - start ))
 
-    if ! qemu_pid_running "${INSTALL_PID}"; then
+    if ! kill -0 "${INSTALL_PID}" 2>/dev/null || ! qemu_pid_running "${INSTALL_PID}"; then
         wait "${INSTALL_PID}" 2>/dev/null || true
         INSTALL_PID=""
         QEMU_PID=""
@@ -520,7 +522,7 @@ while true; do
         exit 2
     fi
 
-    sleep 5
+    sleep 2
 done
 
 # ── Step 9: Boot installed system ─────────────────────────────────────────────
@@ -535,7 +537,7 @@ echo -e "${DIM}  VM '${VM_NAME}' started as PID ${BOOT_PID} without ISO media${R
 echo
 echo -e "${BOLD}Waiting for mTLS API on ${NODE_IP}:50051…${RST}"
 echo -e "${DIM}  (node reboots, runs PKI bootstrap with operator CA, then starts API)${RST}"
-API_TIMEOUT=240
+API_TIMEOUT=600
 start=$(date +%s)
 last_diag=0
 
