@@ -42,8 +42,10 @@ CARGO_RELEASE = $(WORKSPACE_ROOT)/target/$(RUST_TARGET)/release
 # ── External runtime binary versions (pinned for reproducible builds) ─────────
 
 CONTAINERD_VERSION ?= 1.7.22
-VIRTIOFSD_VERSION  ?= 1.11.0
-KATA_VERSION       ?= 3.10.0
+VIRTIOFSD_VERSION  ?= v1.13.3
+KATA_VERSION       ?= 3.30.0
+VIRTIOFSD_URL      ?= https://gitlab.com/-/project/21523468/uploads/2da76a374dc47de1cf0186724845d5e1/virtiofsd-v1.13.3.zip
+KATA_STATIC_URL    ?= https://github.com/kata-containers/kata-containers/releases/download/3.30.0/kata-static-3.30.0-amd64.tar.xz
 
 # ── Phony targets ────────────────────────────────────────────────────────────
 
@@ -265,7 +267,7 @@ clean-state:
 
 # ── Fetch external runtime binaries ──────────────────────────────────────────
 #
-# Downloads containerd, virtiofsd, and kata-static.tar.zst from GitHub Releases
+# Downloads containerd, virtiofsd, and kata-static.tar.xz from upstream releases
 # and caches them in $(BUILD_DIR)/external/.
 # These are required for workload runtime (microVM creation).
 # Run once before building the ISO: make fetch-external && make iso
@@ -273,6 +275,25 @@ clean-state:
 fetch-external:
 	@mkdir -p $(BUILD_DIR)/external
 	@echo "==> Fetching external runtime binaries..."
+	@echo "  Cleaning empty or HTML error downloads from $(BUILD_DIR)/external..."
+	@find "$(BUILD_DIR)/external" -maxdepth 1 -type f -size 0 -delete
+	@for f in "$(BUILD_DIR)/external"/*.zip "$(BUILD_DIR)/external"/*.tar.gz "$(BUILD_DIR)/external"/*.tar.xz "$(BUILD_DIR)/external"/*.tar.zst; do \
+		[ -f "$$f" ] || continue; \
+		if file "$$f" | grep -qiE 'HTML|ASCII text|Unicode text'; then \
+			echo "    removing corrupt download: $$f"; \
+			rm -f "$$f"; \
+		fi; \
+	done
+	@if [ "$$(cat "$(BUILD_DIR)/external/virtiofsd.version" 2>/dev/null || true)" != "$(VIRTIOFSD_VERSION)" ]; then \
+		rm -f "$(BUILD_DIR)/external/virtiofsd" "$(BUILD_DIR)/external/virtiofsd.zip"; \
+	fi
+	@if [ "$$(cat "$(BUILD_DIR)/external/kata-static.version" 2>/dev/null || true)" != "$(KATA_VERSION)" ]; then \
+		rm -f "$(BUILD_DIR)/external/kata-static.tar.xz" "$(BUILD_DIR)/external/kata-static.tar.zst" \
+		      "$(BUILD_DIR)/external/containerd-shim-kata-v2" "$(BUILD_DIR)/external/kata-runtime" \
+		      "$(BUILD_DIR)/external/dragonball" "$(BUILD_DIR)/external/kata-vmlinux.bin" \
+		      "$(BUILD_DIR)/external/kata-initrd.img"; \
+		rm -rf "$(BUILD_DIR)/external/opt"; \
+	fi
 	@# ── containerd ────────────────────────────────────────────────────────────
 	@if [ ! -f "$(BUILD_DIR)/external/containerd" ]; then \
 		echo "  Downloading containerd v$(CONTAINERD_VERSION)..."; \
@@ -288,40 +309,46 @@ fetch-external:
 	fi
 	@# ── virtiofsd ─────────────────────────────────────────────────────────────
 	@if [ ! -f "$(BUILD_DIR)/external/virtiofsd" ]; then \
-		echo "  Downloading virtiofsd v$(VIRTIOFSD_VERSION)..."; \
-		VFSD_URL="https://github.com/containers/virtiofsd/releases/download/v$(VIRTIOFSD_VERSION)/virtiofsd-v$(VIRTIOFSD_VERSION).zip"; \
-		curl -fSL "$$VFSD_URL" -o "$(BUILD_DIR)/external/virtiofsd.zip"; \
+		echo "  Downloading virtiofsd $(VIRTIOFSD_VERSION)..."; \
+		rm -rf "$(BUILD_DIR)/external/virtiofsd-unzip" "$(BUILD_DIR)/external/virtiofsd.zip"; \
+		curl -fSL "$(VIRTIOFSD_URL)" -o "$(BUILD_DIR)/external/virtiofsd.zip"; \
 		unzip -q "$(BUILD_DIR)/external/virtiofsd.zip" \
 		  -d "$(BUILD_DIR)/external/virtiofsd-unzip"; \
-		find "$(BUILD_DIR)/external/virtiofsd-unzip" -name "virtiofsd" -type f \
+		find "$(BUILD_DIR)/external/virtiofsd-unzip" \( -name "virtiofsd" -o -name "virtiofsd-*" \) -type f \
 		  | head -1 | xargs -I{} cp {} "$(BUILD_DIR)/external/virtiofsd"; \
+		test -s "$(BUILD_DIR)/external/virtiofsd"; \
 		chmod 0755 "$(BUILD_DIR)/external/virtiofsd"; \
 		rm -rf "$(BUILD_DIR)/external/virtiofsd-unzip" "$(BUILD_DIR)/external/virtiofsd.zip"; \
-		echo "  virtiofsd v$(VIRTIOFSD_VERSION): ok"; \
+		echo "$(VIRTIOFSD_VERSION)" > "$(BUILD_DIR)/external/virtiofsd.version"; \
+		echo "  virtiofsd $(VIRTIOFSD_VERSION): ok"; \
 	else \
 		echo "  virtiofsd: already present ($(BUILD_DIR)/external/virtiofsd)"; \
 	fi
 	@# ── kata-static (runtime-rs shim + guest kernel + initrd) ─────────────────
-	@if [ ! -f "$(BUILD_DIR)/external/kata-static.tar.zst" ]; then \
+	@if [ ! -f "$(BUILD_DIR)/external/kata-static.tar.xz" ]; then \
 		echo "  Downloading kata-containers v$(KATA_VERSION)..."; \
-		curl -fSL \
-		  "https://github.com/kata-containers/kata-containers/releases/download/$(KATA_VERSION)/kata-static-$(KATA_VERSION)-amd64.tar.zst" \
-		  -o "$(BUILD_DIR)/external/kata-static.tar.zst"; \
+		rm -f "$(BUILD_DIR)/external/kata-static.tar.zst" "$(BUILD_DIR)/external/kata-static.tar.xz"; \
+		curl -fSL "$(KATA_STATIC_URL)" -o "$(BUILD_DIR)/external/kata-static.tar.xz"; \
+		echo "$(KATA_VERSION)" > "$(BUILD_DIR)/external/kata-static.version"; \
 		echo "  kata-static v$(KATA_VERSION): ok"; \
-		echo "  Extracting guest kernel + initrd..."; \
-		zstdcat "$(BUILD_DIR)/external/kata-static.tar.zst" | tar -x \
-		  -C "$(BUILD_DIR)/external/" \
-		  --strip-components=4 \
-		  ./opt/kata/share/kata-containers/vmlinux.container \
-		  ./opt/kata/share/kata-containers/kata-containers-initrd.img \
-		  2>/dev/null || true; \
-		[ -f "$(BUILD_DIR)/external/vmlinux.container" ] && \
-		  mv "$(BUILD_DIR)/external/vmlinux.container" "$(BUILD_DIR)/external/kata-vmlinux.bin" || true; \
-		[ -f "$(BUILD_DIR)/external/kata-containers-initrd.img" ] && \
-		  mv "$(BUILD_DIR)/external/kata-containers-initrd.img" "$(BUILD_DIR)/external/kata-initrd.img" || true; \
 	else \
-		echo "  kata-static: already present ($(BUILD_DIR)/external/kata-static.tar.zst)"; \
+		echo "  kata-static: already present ($(BUILD_DIR)/external/kata-static.tar.xz)"; \
 	fi
+	@echo "  Extracting Kata runtime binaries + guest kernel/initrd..."
+	@rm -rf "$(BUILD_DIR)/external/opt"
+	@tar -xf "$(BUILD_DIR)/external/kata-static.tar.xz" -C "$(BUILD_DIR)/external/"
+	@find "$(BUILD_DIR)/external/opt/kata" -type f -name containerd-shim-kata-v2 | head -1 | xargs -r -I{} cp {} "$(BUILD_DIR)/external/containerd-shim-kata-v2"
+	@find "$(BUILD_DIR)/external/opt/kata" -type f -name kata-runtime | head -1 | xargs -r -I{} cp {} "$(BUILD_DIR)/external/kata-runtime"
+	@find "$(BUILD_DIR)/external/opt/kata" -type f -name dragonball | head -1 | xargs -r -I{} cp {} "$(BUILD_DIR)/external/dragonball"
+	@find "$(BUILD_DIR)/external/opt/kata/share/kata-containers" -type f \( -name 'vmlinux*dragonball*' -o -name 'vmlinux.container' -o -name 'vmlinux*' \) | head -1 | xargs -r -I{} cp {} "$(BUILD_DIR)/external/kata-vmlinux.bin"
+	@find "$(BUILD_DIR)/external/opt/kata/share/kata-containers" -type f \( -name 'kata-*.initrd' -o -name 'kata-containers-initrd.img' -o -name '*initrd*.img' \) | head -1 | xargs -r -I{} cp {} "$(BUILD_DIR)/external/kata-initrd.img"
+	@chmod 0755 "$(BUILD_DIR)/external/containerd-shim-kata-v2" "$(BUILD_DIR)/external/kata-runtime" "$(BUILD_DIR)/external/dragonball" 2>/dev/null || true
+	@for artifact in containerd-shim-kata-v2 kata-runtime dragonball kata-vmlinux.bin kata-initrd.img; do \
+		if [ ! -s "$(BUILD_DIR)/external/$$artifact" ]; then \
+			echo "ERROR: $$artifact was not found in $(BUILD_DIR)/external/kata-static.tar.xz" >&2; \
+			exit 1; \
+		fi; \
+	done
 	@echo "==> fetch-external done. Contents of $(BUILD_DIR)/external/:"
 	@ls -lh "$(BUILD_DIR)/external/" 2>/dev/null | grep -v '^total'
 
