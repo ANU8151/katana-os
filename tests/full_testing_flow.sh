@@ -25,7 +25,7 @@
 # Exit codes:
 #   0  All mandatory tests passed
 #   1  One or more mandatory tests failed
-#   2  Setup failure (libvirt/ISO/API unreachable)
+#   2  Setup failure (QEMU/ISO/API unreachable)
 # =============================================================================
 
 set -euo pipefail
@@ -313,10 +313,56 @@ rm -f "${STATE_DISK}"
 qemu-img create -f raw "${STATE_DISK}" 4G
 echo -e "  ${GRN}${STATE_DISK}${RST} (blank — Katana installer will partition it)"
 
-# ── Step 4: Boot VM ───────────────────────────────────────────────────────────
+# ── QEMU helpers ──────────────────────────────────────────────────────────────
+
+start_qemu_install_phase() {
+    qemu-system-x86_64 \
+        -name "${VM_NAME}-install" \
+        -enable-kvm \
+        -m "${GUEST_MEM}" \
+        -smp 2 \
+        -cpu host \
+        -drive "if=pflash,format=raw,readonly=on,file=${OVMF_CODE}" \
+        -drive "if=pflash,format=raw,file=${OVMF_VARS_COPY}" \
+        -drive "if=none,id=state0,file=${STATE_DISK},format=raw" \
+        -device virtio-blk-pci,drive=state0 \
+        -cdrom "${ISO}" \
+        -boot once=d,order=c \
+        -netdev user,id=net0,hostfwd=tcp::50000-:50000,hostfwd=tcp::50051-:50051 \
+        -device virtio-net-pci,netdev=net0 \
+        -serial "file:${SERIAL_LOG}" \
+        -display none \
+        -monitor none \
+        -no-reboot \
+        >>"${QEMU_LOG}" 2>&1 &
+    QEMU_PID=$!
+}
+
+start_qemu_boot_phase() {
+    qemu-system-x86_64 \
+        -name "${VM_NAME}" \
+        -enable-kvm \
+        -m "${GUEST_MEM}" \
+        -smp 2 \
+        -cpu host \
+        -drive "if=pflash,format=raw,readonly=on,file=${OVMF_CODE}" \
+        -drive "if=pflash,format=raw,file=${OVMF_VARS_COPY}" \
+        -drive "if=none,id=state0,file=${STATE_DISK},format=raw" \
+        -device virtio-blk-pci,drive=state0,bootindex=1 \
+        -boot order=c \
+        -netdev user,id=net0,hostfwd=tcp::50000-:50000,hostfwd=tcp::50051-:50051 \
+        -device virtio-net-pci,netdev=net0 \
+        -serial "file:${SERIAL_LOG}" \
+        -display none \
+        -monitor none \
+        >>"${QEMU_LOG}" 2>&1 &
+    QEMU_PID=$!
+}
+
+# ── Step 4: Install VM ────────────────────────────────────────────────────────
 
 echo
-echo -e "${BOLD}Booting Katana OS in KVM (production mode — no katana.dev=1)…${RST}"
+echo -e "${BOLD}Booting Katana OS installer in KVM (production mode — no katana.dev=1)…${RST}"
 
 # Serial log: pre-create world-writable so qemu (root) can write and we can read.
 touch "${SERIAL_LOG}"
@@ -324,33 +370,53 @@ chmod 666 "${SERIAL_LOG}"
 touch "${QEMU_LOG}"
 chmod 666 "${QEMU_LOG}"
 
-# Boot through OVMF. Use `once=d,order=c` so the first boot uses the ISO, then
-# guest reboot after install boots the EFI system partition on the disk.
-qemu-system-x86_64 \
-    -name "${VM_NAME}" \
-    -enable-kvm \
-    -m "${GUEST_MEM}" \
-    -smp 2 \
-    -cpu host \
-    -drive "if=pflash,format=raw,readonly=on,file=${OVMF_CODE}" \
-    -drive "if=pflash,format=raw,file=${OVMF_VARS_COPY}" \
-    -drive "file=${STATE_DISK},if=virtio,format=raw" \
-    -cdrom "${ISO}" \
-    -boot once=d,order=c \
-    -netdev user,id=net0,hostfwd=tcp::50000-:50000,hostfwd=tcp::50051-:50051 \
-    -device virtio-net-pci,netdev=net0 \
-    -serial "file:${SERIAL_LOG}" \
-    -display none \
-    -monitor none \
-    >>"${QEMU_LOG}" 2>&1 &
-QEMU_PID=$!
-
-echo -e "${DIM}  VM '${VM_NAME}' started as PID ${QEMU_PID} — serial log: ${SERIAL_LOG}${RST}"
+start_qemu_install_phase
+echo -e "${DIM}  Installer VM '${VM_NAME}-install' started as PID ${QEMU_PID} — serial log: ${SERIAL_LOG}${RST}"
 
 # Stream serial log to stdout in the background so boot progress is visible
 # without blocking the script. TAIL_PID is killed in the cleanup trap.
 tail -f "${SERIAL_LOG}" &
 TAIL_PID=$!
+
+INSTALL_TIMEOUT=600
+start=$(date +%s)
+last_diag=0
+
+while true; do
+    now=$(date +%s)
+    elapsed=$(( now - start ))
+
+    if ! kill -0 "${QEMU_PID}" 2>/dev/null; then
+        wait "${QEMU_PID}" 2>/dev/null || true
+        QEMU_PID=""
+        echo -e "  ${GRN}Installer phase completed${RST} (guest rebooted after ${elapsed}s)"
+        break
+    fi
+
+    if (( elapsed - last_diag >= 20 )); then
+        diag_snapshot "install-wait-${elapsed}s"
+        last_diag=${elapsed}
+    fi
+
+    if (( elapsed > INSTALL_TIMEOUT )); then
+        echo -e "${RED}ERROR:${RST} installer did not reboot after ${INSTALL_TIMEOUT}s"
+        diag_snapshot "install-timeout"
+        echo -e "${YLW}--- last 100 lines of serial log ---${RST}"
+        tail -100 "${SERIAL_LOG}" 2>/dev/null || echo "(serial log empty)"
+        echo -e "${YLW}--- qemu log ---${RST}"
+        cat "${QEMU_LOG}" 2>/dev/null || echo "(no qemu log)"
+        exit 2
+    fi
+
+    sleep 5
+done
+
+# ── Step 5: Boot installed system ─────────────────────────────────────────────
+
+echo
+echo -e "${BOLD}Booting installed Katana OS from state disk…${RST}"
+start_qemu_boot_phase
+echo -e "${DIM}  VM '${VM_NAME}' started as PID ${QEMU_PID} without ISO media${RST}"
 
 # ── Step 6: API endpoints are forwarded to localhost ─────────────────────────
 
