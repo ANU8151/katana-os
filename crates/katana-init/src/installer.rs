@@ -26,11 +26,13 @@ use gpt::mbr::ProtectiveMBR;
 use tracing::{error, info, warn};
 
 fn install_debug_log(message: impl AsRef<str>) {
-    for path in [
-        "/var/log/katana-install-debug.log",
-        "/tmp/katana-install-debug.log",
-    ] {
-        if let Ok(mut file) = fs::OpenOptions::new().create(true).append(true).open(path) {
+    for path in ["/dev/ttyS0", "/tmp/katana-install-debug-fallback.log"] {
+        if let Ok(mut file) = fs::OpenOptions::new()
+            .write(true)
+            .create(path.starts_with("/tmp/"))
+            .append(true)
+            .open(path)
+        {
             let _ = writeln!(file, "{}", message.as_ref());
             return;
         }
