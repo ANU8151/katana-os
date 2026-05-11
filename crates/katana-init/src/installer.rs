@@ -1154,31 +1154,134 @@ fn install_efi(
     state_dev: &str,
     extra_kernel_args: &[String],
 ) -> anyhow::Result<()> {
+    fn copy_with_trace(esp_dev: &str, src: &str, dst: &str, label: &str) -> anyhow::Result<u64> {
+        let src_bytes = file_or_block_size(src).unwrap_or(0);
+        install_debug_log(format!(
+            "{esp_dev}: installer: EFI copy starting label={label} src={src} dst={dst} src_bytes={src_bytes}"
+        ));
+        info!(
+            esp = esp_dev,
+            label, src, dst, src_bytes, "installer: EFI copy starting"
+        );
+
+        match fs::copy(src, dst) {
+            Ok(bytes) => {
+                install_debug_log(format!(
+                    "{esp_dev}: installer: EFI copy completed label={label} dst={dst} bytes={bytes}"
+                ));
+                info!(
+                    esp = esp_dev,
+                    label, dst, bytes, "installer: EFI copy completed"
+                );
+                Ok(bytes)
+            }
+            Err(e) => {
+                install_debug_log(format!(
+                    "{esp_dev}: installer: EFI copy FAILED label={label} src={src} dst={dst} error={e}"
+                ));
+                error!(
+                    esp = esp_dev,
+                    label,
+                    src,
+                    dst,
+                    error = %e,
+                    "installer: EFI copy failed"
+                );
+                Err(anyhow::anyhow!(
+                    "copy {label} from {src} to {dst} failed: {e}"
+                ))
+            }
+        }
+    }
+
+    fn write_with_trace(
+        esp_dev: &str,
+        path: &str,
+        bytes: &[u8],
+        label: &str,
+    ) -> anyhow::Result<()> {
+        install_debug_log(format!(
+            "{esp_dev}: installer: EFI write starting label={label} path={path} bytes={}",
+            bytes.len()
+        ));
+        fs::write(path, bytes).map_err(|e| {
+            install_debug_log(format!(
+                "{esp_dev}: installer: EFI write FAILED label={label} path={path} error={e}"
+            ));
+            anyhow::anyhow!("write {label} to {path} failed: {e}")
+        })?;
+        install_debug_log(format!(
+            "{esp_dev}: installer: EFI write completed label={label} path={path} bytes={}",
+            bytes.len()
+        ));
+        Ok(())
+    }
+
+    install_debug_log(format!(
+        "{esp_dev}: installer: STEP 3 install_efi starting mountpoint={MNT_EFI}"
+    ));
     let guard = MountGuard::mount(esp_dev, MNT_EFI, "vfat")?;
+    install_debug_log(format!(
+        "{esp_dev}: installer: STEP 3 ESP mounted; beginning directory creation"
+    ));
 
     // Directory structure.
     for dir in &["EFI/BOOT", "EFI/systemd", "loader/entries", "katana"] {
-        fs::create_dir_all(format!("{MNT_EFI}/{dir}"))?;
+        let path = format!("{MNT_EFI}/{dir}");
+        install_debug_log(format!(
+            "{esp_dev}: installer: creating EFI directory {path}"
+        ));
+        fs::create_dir_all(&path).map_err(|e| {
+            install_debug_log(format!(
+                "{esp_dev}: installer: create EFI directory FAILED path={path} error={e}"
+            ));
+            anyhow::anyhow!("create EFI directory {path}: {e}")
+        })?;
+        install_debug_log(format!(
+            "{esp_dev}: installer: created EFI directory {path}"
+        ));
     }
 
     // systemd-boot EFI binary (existence already verified by preflight).
-    fs::copy(SRC_SYSTEMD_BOOT, format!("{MNT_EFI}/EFI/BOOT/BOOTX64.EFI"))?;
-    fs::copy(
+    copy_with_trace(
+        esp_dev,
         SRC_SYSTEMD_BOOT,
-        format!("{MNT_EFI}/EFI/systemd/systemd-bootx64.efi"),
+        &format!("{MNT_EFI}/EFI/BOOT/BOOTX64.EFI"),
+        "BOOTX64.EFI",
+    )?;
+    copy_with_trace(
+        esp_dev,
+        SRC_SYSTEMD_BOOT,
+        &format!("{MNT_EFI}/EFI/systemd/systemd-bootx64.efi"),
+        "systemd-bootx64.efi",
     )?;
     info!(src = SRC_SYSTEMD_BOOT, "EFI: systemd-boot installed");
 
     // Kernel + initrd.
-    fs::copy(SRC_VMLINUZ, format!("{MNT_EFI}/katana/vmlinuz"))?;
+    copy_with_trace(
+        esp_dev,
+        SRC_VMLINUZ,
+        &format!("{MNT_EFI}/katana/vmlinuz"),
+        "kernel vmlinuz",
+    )?;
     info!(src = SRC_VMLINUZ, "EFI: vmlinuz copied");
-    fs::copy(SRC_INITRD, format!("{MNT_EFI}/katana/initrd"))?;
+    install_debug_log(format!(
+        "{esp_dev}: installer: copying disk-boot initrd - THIS MAY TAKE A WHILE"
+    ));
+    copy_with_trace(
+        esp_dev,
+        SRC_INITRD,
+        &format!("{MNT_EFI}/katana/initrd"),
+        "disk-boot initrd",
+    )?;
     info!(src = SRC_INITRD, "EFI: disk-boot initrd copied");
 
     // loader.conf
-    fs::write(
-        format!("{MNT_EFI}/loader/loader.conf"),
-        "default        katana-root.conf\ntimeout        3\neditor         yes\n",
+    write_with_trace(
+        esp_dev,
+        &format!("{MNT_EFI}/loader/loader.conf"),
+        b"default        katana-root.conf\ntimeout        3\neditor         yes\n",
+        "loader.conf",
     )?;
 
     // Build base kernel cmdline.
@@ -1194,14 +1297,25 @@ fn install_efi(
     );
 
     // Root-A entry (default).
-    fs::write(
-        format!("{MNT_EFI}/loader/entries/katana-root.conf"),
-        format!("title   Katana OS\nlinux   /katana/vmlinuz\ninitrd  /katana/initrd\noptions {base_a} katana.slot=a\n"),
+    let entry = format!(
+        "title   Katana OS\nlinux   /katana/vmlinuz\ninitrd  /katana/initrd\noptions {base_a} katana.slot=a\n"
+    );
+    write_with_trace(
+        esp_dev,
+        &format!("{MNT_EFI}/loader/entries/katana-root.conf"),
+        entry.as_bytes(),
+        "katana-root.conf",
     )?;
+    install_debug_log(format!(
+        "{esp_dev}: installer: EFI copy and config write operations completed; syncing ESP"
+    ));
 
     // Surface umount errors instead of silently swallowing them — a failed
     // umount means dirty FAT32 metadata that may render the ESP unbootable.
     guard.sync_and_release()?;
+    install_debug_log(format!(
+        "{esp_dev}: installer: ESP synced and unmounted after EFI install"
+    ));
     Ok(())
 }
 
