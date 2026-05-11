@@ -81,6 +81,8 @@ exec > >(tee -a "${MAIN_LOG}") 2>&1
 NODE_IP=""
 NODE=""
 
+INSTALL_PID=""
+BOOT_PID=""
 QEMU_PID=""
 # Background tail -f of the serial log (for live streaming to stdout)
 TAIL_PID=""
@@ -163,16 +165,32 @@ katactl_maintenance() {
     "${KATACTL}" "$@"
 }
 
+qemu_pid_running() {
+    local pid="$1"
+    local stat
+    if [[ -z "${pid}" ]]; then
+        return 1
+    fi
+    stat=$(ps -p "${pid}" -o stat= 2>/dev/null || true)
+    [[ -n "${stat}" && "${stat}" != Z* ]]
+}
+
 # ── Diagnostic snapshot ───────────────────────────────────────────────────────
 
 diag_snapshot() {
     local label="${1:-snapshot}"
     {
         echo "=== ${label} @ $(date) ==="
-        echo "--- qemu process ---"
-        if [[ -n "${QEMU_PID:-}" ]]; then
-            ps -p "${QEMU_PID}" -o pid,stat,etime,cmd 2>&1 || true
-        else
+        echo "--- qemu processes ---"
+        if [[ -n "${INSTALL_PID:-}" ]]; then
+            echo "install pid: ${INSTALL_PID}"
+            ps -p "${INSTALL_PID}" -o pid,stat,etime,cmd 2>&1 || true
+        fi
+        if [[ -n "${BOOT_PID:-}" ]]; then
+            echo "boot pid: ${BOOT_PID}"
+            ps -p "${BOOT_PID}" -o pid,stat,etime,cmd 2>&1 || true
+        fi
+        if [[ -z "${INSTALL_PID:-}" && -z "${BOOT_PID:-}" ]]; then
             echo "QEMU_PID is not set"
         fi
         if [[ -n "${NODE_IP:-}" ]]; then
@@ -202,15 +220,17 @@ cleanup() {
     if [[ $KEEP_VM -eq 0 ]]; then
         echo
         echo -e "${DIM}Destroying VM '${VM_NAME}'…${RST}"
-        if [[ -n "${QEMU_PID:-}" ]]; then
-            kill "${QEMU_PID}" 2>/dev/null || true
-            wait "${QEMU_PID}" 2>/dev/null || true
-        fi
+        for pid in "${BOOT_PID:-}" "${INSTALL_PID:-}"; do
+            if [[ -n "${pid}" ]]; then
+                kill "${pid}" 2>/dev/null || true
+                wait "${pid}" 2>/dev/null || true
+            fi
+        done
         rm -f "${STATE_DISK}"
         rm -rf "${GEN_DIR}"
     else
         echo
-        echo -e "${YLW}VM '${VM_NAME}' still running as PID ${QEMU_PID:-unknown} (${NODE_IP:-unknown host}) — kill manually when done.${RST}"
+        echo -e "${YLW}VM '${VM_NAME}' still running as PID ${BOOT_PID:-${INSTALL_PID:-unknown}} (${NODE_IP:-unknown host}) — kill manually when done.${RST}"
         echo -e "${YLW}kataconfig: ${KATACONFIG}${RST}"
     fi
 
@@ -335,7 +355,8 @@ start_qemu_install_phase() {
         -monitor none \
         -no-reboot \
         >>"${QEMU_LOG}" 2>&1 &
-    QEMU_PID=$!
+    INSTALL_PID=$!
+    QEMU_PID="${INSTALL_PID}"
 }
 
 start_qemu_boot_phase() {
@@ -356,7 +377,8 @@ start_qemu_boot_phase() {
         -display none \
         -monitor none \
         >>"${QEMU_LOG}" 2>&1 &
-    QEMU_PID=$!
+    BOOT_PID=$!
+    QEMU_PID="${BOOT_PID}"
 }
 
 # ── Step 4: Install VM ────────────────────────────────────────────────────────
@@ -371,61 +393,21 @@ touch "${QEMU_LOG}"
 chmod 666 "${QEMU_LOG}"
 
 start_qemu_install_phase
-echo -e "${DIM}  Installer VM '${VM_NAME}-install' started as PID ${QEMU_PID} — serial log: ${SERIAL_LOG}${RST}"
+echo -e "${DIM}  Installer VM '${VM_NAME}-install' started as PID ${INSTALL_PID} — serial log: ${SERIAL_LOG}${RST}"
 
 # Stream serial log to stdout in the background so boot progress is visible
 # without blocking the script. TAIL_PID is killed in the cleanup trap.
 tail -f "${SERIAL_LOG}" &
 TAIL_PID=$!
 
-INSTALL_TIMEOUT=600
-start=$(date +%s)
-last_diag=0
-
-while true; do
-    now=$(date +%s)
-    elapsed=$(( now - start ))
-
-    if ! kill -0 "${QEMU_PID}" 2>/dev/null; then
-        wait "${QEMU_PID}" 2>/dev/null || true
-        QEMU_PID=""
-        echo -e "  ${GRN}Installer phase completed${RST} (guest rebooted after ${elapsed}s)"
-        break
-    fi
-
-    if (( elapsed - last_diag >= 20 )); then
-        diag_snapshot "install-wait-${elapsed}s"
-        last_diag=${elapsed}
-    fi
-
-    if (( elapsed > INSTALL_TIMEOUT )); then
-        echo -e "${RED}ERROR:${RST} installer did not reboot after ${INSTALL_TIMEOUT}s"
-        diag_snapshot "install-timeout"
-        echo -e "${YLW}--- last 100 lines of serial log ---${RST}"
-        tail -100 "${SERIAL_LOG}" 2>/dev/null || echo "(serial log empty)"
-        echo -e "${YLW}--- qemu log ---${RST}"
-        cat "${QEMU_LOG}" 2>/dev/null || echo "(no qemu log)"
-        exit 2
-    fi
-
-    sleep 5
-done
-
-# ── Step 5: Boot installed system ─────────────────────────────────────────────
-
-echo
-echo -e "${BOLD}Booting installed Katana OS from state disk…${RST}"
-start_qemu_boot_phase
-echo -e "${DIM}  VM '${VM_NAME}' started as PID ${QEMU_PID} without ISO media${RST}"
-
-# ── Step 6: API endpoints are forwarded to localhost ─────────────────────────
+# ── Step 5: API endpoints are forwarded to localhost ─────────────────────────
 
 NODE_IP="${NODE_HOST}"
 echo
 echo -e "${BOLD}Node endpoint: ${CYN}${NODE_IP}${RST} (QEMU usernet port forwarding)"
 NODE="https://${NODE_IP}:50051"
 
-# ── Step 7: Wait for maintenance API (port 50000) ────────────────────────────
+# ── Step 6: Wait for maintenance API (port 50000) ────────────────────────────
 
 echo
 echo -e "${BOLD}Waiting for maintenance API on ${NODE_IP}:50000…${RST}"
@@ -457,14 +439,13 @@ while true; do
 
     fi
 
-    # TCP + gRPC check
+    # TCP check only. The config command below is the real maintenance gRPC
+    # readiness check and will print a concrete failure if the API is not ready.
     if nc -z -w2 "${NODE_IP}" 50000 2>/dev/null; then
-        if "${KATACTL}" machine bootstrap --node "${NODE_IP}" --out "${GEN_DIR}/ca.crt" >/dev/null 2>&1; then
-            break
-        fi
+        break
     fi
 
-    if ! kill -0 "${QEMU_PID}" 2>/dev/null; then
+    if ! qemu_pid_running "${INSTALL_PID}"; then
         echo -e "${RED}ERROR:${RST} VM stopped unexpectedly after ${elapsed}s"
         diag_snapshot "vm-stopped"
         # Print last 80 serial lines to help debug
@@ -490,27 +471,66 @@ done
 
 echo -e "  ${GRN}Maintenance API ready${RST} (after ${elapsed}s)"
 
-# Stop live serial streaming now — the maintenance API is up and we no longer
-# need the console noise interleaved with katactl output.
-kill "${TAIL_PID:-}" 2>/dev/null || true
-TAIL_PID=""
-
-# ── Step 8: apply-config → node saves config and reboots ─────────────────────
+# ── Step 7: apply-config → node saves config and reboots ─────────────────────
 
 echo
 echo -e "${BOLD}Applying config (Talos-style: config → auto-reboot)…${RST}"
-if ! katactl_maintenance machine config \
-    --insecure \
+if ! katactl_maintenance machine apply-config \
     --node "${NODE_IP}" \
     --file "${MACHINECONFIG}"; then
-    echo -e "${RED}ERROR:${RST} katactl machine config failed"
+    echo -e "${RED}ERROR:${RST} katactl machine apply-config failed"
     diag_snapshot "apply-config-failed"
     tail -80 "${SERIAL_LOG}" 2>/dev/null || true
     exit 2
 fi
 echo -e "  ${GRN}Config applied — node is rebooting to pick up operator CA${RST}"
 
-# ── Step 9: Wait for mTLS API on port 50051 ──────────────────────────────────
+# ── Step 8: Wait for installer QEMU exit after guest reboot ──────────────────
+
+echo
+echo -e "${BOLD}Waiting for installer VM to exit after reboot…${RST}"
+INSTALL_TIMEOUT=600
+start=$(date +%s)
+last_diag=0
+
+while true; do
+    now=$(date +%s)
+    elapsed=$(( now - start ))
+
+    if ! qemu_pid_running "${INSTALL_PID}"; then
+        wait "${INSTALL_PID}" 2>/dev/null || true
+        INSTALL_PID=""
+        QEMU_PID=""
+        echo -e "  ${GRN}Installer phase completed${RST} (QEMU exited after ${elapsed}s)"
+        break
+    fi
+
+    if (( elapsed - last_diag >= 20 )); then
+        diag_snapshot "install-exit-wait-${elapsed}s"
+        last_diag=${elapsed}
+    fi
+
+    if (( elapsed > INSTALL_TIMEOUT )); then
+        echo -e "${RED}ERROR:${RST} installer VM did not exit after config apply within ${INSTALL_TIMEOUT}s"
+        diag_snapshot "install-exit-timeout"
+        echo -e "${YLW}--- last 100 lines of serial log ---${RST}"
+        tail -100 "${SERIAL_LOG}" 2>/dev/null || echo "(serial log empty)"
+        echo -e "${YLW}--- qemu log ---${RST}"
+        cat "${QEMU_LOG}" 2>/dev/null || echo "(no qemu log)"
+        exit 2
+    fi
+
+    sleep 5
+done
+
+# ── Step 9: Boot installed system ─────────────────────────────────────────────
+
+echo
+echo -e "${BOLD}Booting installed Katana OS from state disk…${RST}"
+start_qemu_boot_phase
+echo -e "${DIM}  VM '${VM_NAME}' started as PID ${BOOT_PID} without ISO media${RST}"
+
+# ── Step 10: Wait for mTLS API on port 50051 ─────────────────────────────────
 
 echo
 echo -e "${BOLD}Waiting for mTLS API on ${NODE_IP}:50051…${RST}"
@@ -535,7 +555,7 @@ while true; do
         break
     fi
 
-    if ! kill -0 "${QEMU_PID}" 2>/dev/null; then
+    if ! qemu_pid_running "${QEMU_PID}"; then
         if (( elapsed > 90 )); then
             echo -e "${RED}ERROR:${RST} VM stopped unexpectedly"
             diag_snapshot "reboot-stopped"
@@ -555,7 +575,11 @@ while true; do
     continue
 done
 
-# ── Step 10: Tests ────────────────────────────────────────────────────────────
+# Stop live serial streaming once the API is ready so test output stays readable.
+kill "${TAIL_PID:-}" 2>/dev/null || true
+TAIL_PID=""
+
+# ── Step 11: Tests ────────────────────────────────────────────────────────────
 
 section "MACHINE — identity & diagnostics"
 
