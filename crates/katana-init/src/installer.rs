@@ -1154,39 +1154,6 @@ fn install_efi(
     state_dev: &str,
     extra_kernel_args: &[String],
 ) -> anyhow::Result<()> {
-    install_debug_log(format!(
-        "{esp_dev}: installer: loading vfat module before ESP mount"
-    ));
-    match Command::new("modprobe").arg("vfat").output() {
-        Ok(out) => {
-            let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-            install_debug_log(format!(
-                "{esp_dev}: installer: modprobe vfat status={} stdout={stdout:?} stderr={stderr:?}",
-                out.status
-            ));
-            if !out.status.success() {
-                warn!(
-                    esp = esp_dev,
-                    status = %out.status,
-                    stdout = %stdout,
-                    stderr = %stderr,
-                    "installer: modprobe vfat returned non-zero; continuing in case vfat is built-in"
-                );
-            }
-        }
-        Err(e) => {
-            install_debug_log(format!(
-                "{esp_dev}: installer: modprobe vfat spawn failed error={e}; continuing"
-            ));
-            warn!(
-                esp = esp_dev,
-                error = %e,
-                "installer: modprobe vfat failed to spawn; continuing in case vfat is built-in"
-            );
-        }
-    }
-
     let guard = MountGuard::mount(esp_dev, MNT_EFI, "vfat")?;
 
     // Directory structure.
