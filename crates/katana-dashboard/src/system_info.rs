@@ -1,4 +1,5 @@
 use std::ffi::OsString;
+use std::os::unix::fs::PermissionsExt;
 use std::sync::Arc;
 
 use tokio::sync::RwLock;
@@ -46,6 +47,8 @@ pub struct SystemInfoData {
     pub secure_boot: bool,
     pub stage: MachineStage,
     pub process_count: usize,
+    pub containerd_healthy: bool,
+    pub kata_runtime_healthy: bool,
 }
 
 impl Default for SystemInfoData {
@@ -67,6 +70,8 @@ impl Default for SystemInfoData {
             secure_boot: false,
             stage: MachineStage::Booting,
             process_count: 0,
+            containerd_healthy: false,
+            kata_runtime_healthy: false,
         }
     }
 }
@@ -119,6 +124,8 @@ impl SystemInfo {
             let connectivity = check_connectivity().await;
             let secure_boot = check_secure_boot().await;
             let process_count = count_processes().await;
+            let containerd_healthy = check_containerd().await;
+            let kata_runtime_healthy = check_executable("/usr/local/bin/kata-runtime").await;
             let stage = read_stage();
 
             let data = SystemInfoData {
@@ -137,6 +144,8 @@ impl SystemInfo {
                 connectivity,
                 secure_boot,
                 process_count,
+                containerd_healthy,
+                kata_runtime_healthy,
                 stage,
             };
 
@@ -424,6 +433,54 @@ async fn check_secure_boot() -> bool {
                 if data.len() >= 5 {
                     return data[4] == 1;
                 }
+            }
+        }
+    }
+
+    false
+}
+
+async fn check_containerd() -> bool {
+    const SOCK: &str = "/run/containerd/containerd.sock";
+    if tokio::time::timeout(
+        std::time::Duration::from_millis(300),
+        tokio::net::UnixStream::connect(SOCK),
+    )
+    .await
+    .is_ok_and(|r| r.is_ok())
+    {
+        return true;
+    }
+
+    process_running("containerd").await
+}
+
+async fn check_executable(path: &str) -> bool {
+    tokio::fs::metadata(path)
+        .await
+        .map(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
+        .unwrap_or(false)
+}
+
+async fn process_running(name: &str) -> bool {
+    let mut entries = match tokio::fs::read_dir("/proc").await {
+        Ok(e) => e,
+        Err(_) => return false,
+    };
+
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        if !entry
+            .file_name()
+            .to_string_lossy()
+            .chars()
+            .all(|c| c.is_ascii_digit())
+        {
+            continue;
+        }
+        let comm = entry.path().join("comm");
+        if let Ok(content) = tokio::fs::read_to_string(comm).await {
+            if content.trim() == name {
+                return true;
             }
         }
     }

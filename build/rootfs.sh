@@ -193,6 +193,24 @@ bundle_kata_binary() {
     bundle_external_binary "${name}"
 }
 
+strip_kata_kernel_debug() {
+    kernel_path="$1"
+    [ -s "${kernel_path}" ] || return 0
+    before="$(du -h "${kernel_path}" | awk '{print $1}')"
+    if command -v x86_64-linux-musl-strip >/dev/null 2>&1; then
+        x86_64-linux-musl-strip -g "${kernel_path}" 2>/dev/null || true
+    elif command -v strip >/dev/null 2>&1; then
+        strip -g "${kernel_path}" 2>/dev/null || true
+    elif command -v objcopy >/dev/null 2>&1; then
+        objcopy --strip-debug "${kernel_path}" 2>/dev/null || true
+    else
+        echo "WARN: no strip/objcopy found; Kata guest kernel remains unstripped" >&2
+        return 0
+    fi
+    after="$(du -h "${kernel_path}" | awk '{print $1}')"
+    echo "  stripped: kata guest kernel debug symbols (${before} -> ${after})"
+}
+
 # External binaries (placeholders — these are downloaded in Dockerfile.builder)
 for ext_bin in containerd virtiofsd; do
     if [ -f "${BUILD_DIR}/external/${ext_bin}" ]; then
@@ -226,7 +244,8 @@ rm -f "${ROOTFS}/usr/local/bin/cloud-hypervisor" \
 mkdir -p "${ROOTFS}/usr/lib/katana/kernel"
 if [ -f "${BUILD_DIR}/external/kata-vmlinux.bin" ]; then
     cp "${BUILD_DIR}/external/kata-vmlinux.bin" "${ROOTFS}/usr/lib/katana/kernel/vmlinux.bin"
-    echo "  bundled: kata guest kernel ($(du -sh "${BUILD_DIR}/external/kata-vmlinux.bin" | awk '{print $1}'))"
+    strip_kata_kernel_debug "${ROOTFS}/usr/lib/katana/kernel/vmlinux.bin"
+    echo "  bundled: kata guest kernel ($(du -sh "${ROOTFS}/usr/lib/katana/kernel/vmlinux.bin" | awk '{print $1}'))"
 else
     echo "WARN: Kata guest kernel not found (placeholder created)" >&2
     touch "${ROOTFS}/usr/lib/katana/kernel/vmlinux.bin"

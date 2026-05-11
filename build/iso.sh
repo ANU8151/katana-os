@@ -289,6 +289,25 @@ bundle_kata_binary() {
     bundle_external_binary "${name}"
 }
 
+strip_kata_kernel_debug() {
+    local kernel_path="$1"
+    [ -s "${kernel_path}" ] || return 0
+    local before after
+    before="$(du -h "${kernel_path}" | awk '{print $1}')"
+    if command -v x86_64-linux-musl-strip >/dev/null 2>&1; then
+        x86_64-linux-musl-strip -g "${kernel_path}" 2>/dev/null || true
+    elif command -v strip >/dev/null 2>&1; then
+        strip -g "${kernel_path}" 2>/dev/null || true
+    elif command -v objcopy >/dev/null 2>&1; then
+        objcopy --strip-debug "${kernel_path}" 2>/dev/null || true
+    else
+        echo "  WARN: no strip/objcopy found; Kata guest kernel remains unstripped" >&2
+        return 0
+    fi
+    after="$(du -h "${kernel_path}" | awk '{print $1}')"
+    echo "  stripped: kata guest kernel debug symbols (${before} -> ${after})"
+}
+
 for ext_bin in containerd virtiofsd; do
     if [ -f "${BUILD_DIR}/external/${ext_bin}" ]; then
         cp "${BUILD_DIR}/external/${ext_bin}" "${ROOTFS_DIR}/usr/local/bin/${ext_bin}"
@@ -343,7 +362,8 @@ fi
 # Kata guest kernel + initrd.
 if [ -f "${BUILD_DIR}/external/kata-vmlinux.bin" ]; then
     cp "${BUILD_DIR}/external/kata-vmlinux.bin" "${ROOTFS_DIR}/usr/lib/katana/kernel/vmlinux.bin"
-    echo "  bundled: kata guest kernel ($(du -sh "${BUILD_DIR}/external/kata-vmlinux.bin" | awk '{print $1}'))"
+    strip_kata_kernel_debug "${ROOTFS_DIR}/usr/lib/katana/kernel/vmlinux.bin"
+    echo "  bundled: kata guest kernel ($(du -sh "${ROOTFS_DIR}/usr/lib/katana/kernel/vmlinux.bin" | awk '{print $1}'))"
 fi
 if [ -f "${BUILD_DIR}/external/kata-initrd.img" ]; then
     cp "${BUILD_DIR}/external/kata-initrd.img" "${ROOTFS_DIR}/usr/lib/katana/kernel/initrd.img"
@@ -1258,22 +1278,24 @@ if [ -n "${VERITY_ROOT_HASH}" ]; then
 fi
 BASE_OPTS="console=tty1 console=ttyS0,115200${VERITY_PARAM} KATANA_CGROUP_DIR=/sys/fs/cgroup/katana panic=10 loglevel=7 nokaslr init=/usr/local/bin/katana-loader"
 
-# ── Step E2: Build UKI (Unified Kernel Images) ────────────────────────────────
+# ── Step E2: Build UKI (Unified Kernel Image) ─────────────────────────────────
 #
-# Talos-style: one .efi per boot personality, containing kernel + initrd +
-# cmdline baked in as PE sections.  UEFI firmware or systemd-boot loads the
-# .efi directly — no separate kernel/initrd files needed for UEFI boot.
+# Talos-style production .efi containing kernel + initrd + cmdline baked in as
+# PE sections. UEFI firmware or systemd-boot loads the .efi directly — no
+# separate kernel/initrd files needed for direct UEFI boot.
 # SecureBoot: sign the .efi with sbsign after this step (not done here yet).
 #
 # Tools: objcopy (binutils) + linuxx64.efi.stub (systemd-boot-efi)
-# Output: dist/katana.efi (production), dist/katana-dev.efi (dev mode)
+# Output: dist/katana.efi (production)
 
-echo "==> Building UKI (Unified Kernel Images)..."
+echo "==> Building UKI (Unified Kernel Image)..."
 
 UKI_DIR="${BUILD_DIR}/uki"
 UKI_BUILT=false
 UKI_PROD="${UKI_DIR}/katana.efi"
-UKI_DEV="${UKI_DIR}/katana-dev.efi"
+rm -f "${OUTPUT_DIR}/katana-dev.efi" 2>/dev/null \
+    || mv "${OUTPUT_DIR}/katana-dev.efi" "${OUTPUT_DIR}/katana-dev.efi.stale.$$" 2>/dev/null \
+    || true
 
 EFISTUB=""
 for _s in \
@@ -1299,7 +1321,7 @@ else
     printf 'NAME="Katana OS"\nID=katana\nVERSION="%s"\nBUILD_ID="%s"\nPRETTY_NAME="Katana OS %s (%s)"\n' \
         "${VERSION}" "${GIT_SHA}" "${VERSION}" "${GIT_SHA}" > "${_OSREL}"
 
-    # Build one UKI per boot personality.
+    # Build the single production UKI.
     _make_uki() {
         local _label="$1" _cmdline="$2" _out="$3"
         local _cl; _cl=$(mktemp /tmp/katana-cl-XXXXXX)
@@ -1316,19 +1338,15 @@ else
     }
 
     _BASE="${BASE_OPTS}"
-    _make_uki "production" "${_BASE} panic=10"          "${UKI_PROD}"
-    _make_uki "dev"        "${_BASE} katana.dev=1 katana.state.encrypt=0 panic=60" "${UKI_DEV}"
+    _make_uki "production" "${_BASE} panic=10" "${UKI_PROD}"
 
     rm -f "${_OSREL}"
 
     if [ -f "${UKI_PROD}" ]; then
         rm -f "${UKI_OUT}" 2>/dev/null || mv "${UKI_OUT}" "${UKI_OUT}.stale.$$" 2>/dev/null || true
         cp "${UKI_PROD}" "${UKI_OUT}"
-        _DEV_OUT="${OUTPUT_DIR}/katana-dev.efi"
-        rm -f "${_DEV_OUT}" 2>/dev/null || mv "${_DEV_OUT}" "${_DEV_OUT}.stale.$$" 2>/dev/null || true
-        cp "${UKI_DEV}" "${_DEV_OUT}" 2>/dev/null || true
         UKI_BUILT=true
-        echo "  → dist/katana.efi (production), dist/katana-dev.efi"
+        echo "  -> dist/katana.efi (production)"
     fi
 fi
 
@@ -1338,7 +1356,7 @@ fi
 #   EFI/BOOT/BOOTX64.EFI            — systemd-boot binary (UEFI loads this)
 #   EFI/systemd/systemd-bootx64.efi — canonical path (for bootctl)
 #   loader/loader.conf               — default entry + timeout
-#   loader/entries/katana-*.conf   — slot-a, slot-b, dev mode entries
+#   loader/entries/katana.conf     — production entry
 #   katana/vmlinuz                 — kernel
 #   katana/initrd                  — mini-initrd
 #
@@ -1393,25 +1411,19 @@ if [ -n "${SDBOOT_EFI}" ]; then
         "${BASE_OPTS}" > "${IK_ENTRY_CONF}"
     mcopy -i "${ESP_IMG}" "${IK_ENTRY_CONF}" ::/loader/entries/katana.conf
 
-    # Dev mode entry — plain gRPC, no mTLS (for testing/recovery).
-    printf 'title   Katana OS — DEV\nlinux   /katana/vmlinuz\ninitrd  /katana/initrd\noptions %s katana.dev=1 katana.state.encrypt=0 panic=60\n' \
-        "${BASE_OPTS}" > "${IK_ENTRY_CONF}"
-    mcopy -i "${ESP_IMG}" "${IK_ENTRY_CONF}" ::/loader/entries/katana-dev.conf
-
     mcopy -i "${ESP_IMG}" "${KERNEL}" ::/katana/vmlinuz
     mcopy -i "${ESP_IMG}" "${INITRD}" ::/katana/initrd
 
     # UKIs are NOT embedded in the ESP to keep the ISO manageable.
-    # Each UKI (kernel + initrd) ≈ 130 MiB; 3 UKIs would add ~390 MiB.
-    # They are available as standalone dist/ artifacts (dist/katana.efi etc.)
-    # for use on dedicated UEFI USB sticks or Secure Boot deployments.
+    # The UKI is available as standalone dist/katana.efi for use on dedicated
+    # UEFI USB sticks or Secure Boot deployments.
     # systemd-boot uses the loader/entries/*.conf + /katana/{vmlinuz,initrd} instead.
     if [ "${UKI_BUILT}" = true ]; then
-        echo "  UKIs: dist/katana.efi / katana-dev.efi (standalone, not in ISO ESP)"
+        echo "  UKI: dist/katana.efi (standalone, not in ISO ESP)"
     fi
 
     ESP_BUILT=true
-    echo "  systemd-boot ESP: ${ESP_IMG} (${ESP_MB} MiB) — entries: Katana OS, Katana OS DEV"
+    echo "  systemd-boot ESP: ${ESP_IMG} (${ESP_MB} MiB) — entry: Katana OS"
 else
     echo "  WARN: systemd-bootx64.efi not found — EFI will fall back to GRUB" >&2
     echo "        (install: apt install systemd-boot)" >&2

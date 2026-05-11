@@ -9,8 +9,8 @@
 //!  CLUSTER     standalone       KATANA-TRUSTD     √ Healthy      IP            10.0.0.5
 //!  STAGE       Running          KATANA-API        √ Healthy      GW            10.0.0.1
 //!  READY       √ True           KATANA-DASHBOARD  √ Healthy      CONNECTIVITY  √ OK
-//!  SECUREBOOT  x False                                            DNS           8.8.8.8
-//!                                                                NTP           pool.ntp.org
+//!  SECUREBOOT  x False          CONTAINERD        √ Healthy      DNS           8.8.8.8
+//!                              KATA-RUNTIME      √ Healthy      NTP           pool.ntp.org
 //! ```
 
 use ratatui::layout::Rect;
@@ -77,6 +77,14 @@ fn val_magenta(s: &str) -> Span<'static> {
 }
 fn val_dim(s: &str) -> Span<'static> {
     Span::styled(s.to_string(), Style::default().fg(Color::DarkGray))
+}
+
+fn binary_health(ok: bool) -> Span<'static> {
+    if ok {
+        val_green("\u{221a} Healthy")
+    } else {
+        val_red("x Unhealthy")
+    }
 }
 
 /// `√ True` (green) or `x False` (red).
@@ -149,15 +157,20 @@ pub fn render_left(
 
 // ── Column 2: SERVICES ────────────────────────────────────────────────────────
 
-pub fn render_middle(frame: &mut Frame, area: Rect, services: &[ServiceStatus]) {
+pub fn render_middle(
+    frame: &mut Frame,
+    area: Rect,
+    info: &SystemInfoData,
+    services: &[ServiceStatus],
+) {
     // katana-dashboard is always healthy — if this code executes, the process is alive.
     let lines = vec![
         Line::from(vec![key2("TYPE"),             val_dim("controlplane")]),
         Line::from(vec![key2("KATANA-TRUSTD"),    svc_health(services, "katana-trustd")]),
         Line::from(vec![key2("KATANA-API"),       svc_health(services, "katana-api")]),
         Line::from(vec![key2("KATANA-DASHBOARD"), val_green("\u{221a} Healthy")]),
-        Line::from(""),
-        Line::from(""),
+        Line::from(vec![key2("CONTAINERD"),       binary_health(info.containerd_healthy)]),
+        Line::from(vec![key2("KATA-RUNTIME"),     binary_health(info.kata_runtime_healthy)]),
     ];
 
     frame.render_widget(Paragraph::new(lines), area);

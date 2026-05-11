@@ -40,6 +40,20 @@ find "${KATA_EXTRACT}/opt/kata/share/kata-containers" -type f \
 find "${KATA_EXTRACT}/opt/kata/share/kata-containers" -type f \
     \( -name 'kata-*.initrd' -o -name 'kata-containers-initrd.img' -o -name '*initrd*.img' \) \
     | head -1 | xargs -r -I{} cp -f {} "${BUILD_DIR}/external/kata-initrd.img"
+if [ -s "${BUILD_DIR}/external/kata-vmlinux.bin" ]; then
+    before="$(du -h "${BUILD_DIR}/external/kata-vmlinux.bin" | awk '{print $1}')"
+    if command -v x86_64-linux-musl-strip >/dev/null 2>&1; then
+        x86_64-linux-musl-strip -g "${BUILD_DIR}/external/kata-vmlinux.bin" 2>/dev/null || true
+    elif command -v strip >/dev/null 2>&1; then
+        strip -g "${BUILD_DIR}/external/kata-vmlinux.bin" 2>/dev/null || true
+    elif command -v objcopy >/dev/null 2>&1; then
+        objcopy --strip-debug "${BUILD_DIR}/external/kata-vmlinux.bin" 2>/dev/null || true
+    else
+        echo "WARN: no strip/objcopy found; Kata guest kernel remains unstripped" >&2
+    fi
+    after="$(du -h "${BUILD_DIR}/external/kata-vmlinux.bin" | awk '{print $1}')"
+    echo "    stripped kernel debug symbols: ${before} -> ${after}"
+fi
 chmod 0755 "${BUILD_DIR}/external/containerd-shim-kata-v2" \
     "${BUILD_DIR}/external/kata-runtime" 2>/dev/null || true
 

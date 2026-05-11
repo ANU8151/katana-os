@@ -77,7 +77,7 @@ pub async fn run(
             // Fixed top section — always visible regardless of active tab
             panels::top_bar::render(frame, layout.top_bar, &info);
             panels::info_panels::render_left(frame, layout.info_left, &info, services);
-            panels::info_panels::render_middle(frame, layout.info_middle, services);
+            panels::info_panels::render_middle(frame, layout.info_middle, &info, services);
             panels::info_panels::render_right(frame, layout.info_right, &info);
             panels::resource_bar::render_cpu(frame, layout.cpu_gauge, &info);
             panels::resource_bar::render_ram(frame, layout.ram_gauge, &info);
