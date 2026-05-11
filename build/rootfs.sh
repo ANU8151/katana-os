@@ -64,6 +64,74 @@ boot_timeout_ms: 2000
 agent_sock_timeout_ms: 5000
 RTEOF
 
+mkdir -p "${ROOTFS}/etc/kata-containers/runtime-rs"
+cat > "${ROOTFS}/etc/kata-containers/runtime-rs/configuration.toml" << 'KATAEOF'
+[hypervisor.dragonball]
+path = ""
+ctlpath = ""
+kernel = "/usr/lib/katana/kernel/vmlinux.bin"
+initrd = "/usr/lib/katana/kernel/initrd.img"
+rootfs_type = "ext4"
+vm_rootfs_driver = "virtio-blk-pci"
+valid_hypervisor_paths = []
+valid_ctlpaths = []
+kernel_params = "console=ttyS1 agent.log_vport=1025"
+firmware = ""
+default_vcpus = 1
+default_maxvcpus = 0
+default_bridges = 0
+default_memory = 256
+default_maxmemory = 0
+block_device_driver = "virtio-blk-pci"
+enable_debug = false
+log_level = "info"
+disable_nesting_checks = true
+disable_vhost_net = false
+guest_hook_path = ""
+shared_fs = "inline-virtio-fs"
+virtio_fs_cache_size = 0
+virtio_fs_extra_args = ["--thread-pool-size=1", "-o", "announce_submounts"]
+virtio_fs_cache = "auto"
+block_device_cache_direct = false
+queue_size = 128
+num_queues = 1
+network_queues = 1
+enable_hugepages = false
+disable_seccomp = false
+enable_guest_swap = false
+guest_swap_path = "/run/kata-containers/swap"
+
+[agent.kata]
+container_pipe_size = 1
+enable_debug = false
+log_level = "info"
+dial_timeout_ms = 1000
+reconnect_timeout_ms = 1200000
+create_container_timeout = 1800
+
+[runtime]
+default_hypervisor = "dragonball"
+hypervisor_name = "dragonball"
+agent_name = "kata"
+internetworking_model = "none"
+name = "virt_container"
+disable_guest_seccomp = true
+sandbox_cgroup_only = true
+use_passfd_io = true
+experimental = []
+KATAEOF
+awk '
+    /^\[hypervisor\.(qemu|cloud-hypervisor|firecracker)\]/ { skip = 1; next }
+    /^\[/ { skip = 0 }
+    !skip { print }
+' "${ROOTFS}/etc/kata-containers/runtime-rs/configuration.toml" > "${ROOTFS}/etc/kata-containers/runtime-rs/configuration.toml.tmp"
+mv "${ROOTFS}/etc/kata-containers/runtime-rs/configuration.toml.tmp" "${ROOTFS}/etc/kata-containers/runtime-rs/configuration.toml"
+ln -sf runtime-rs/configuration.toml "${ROOTFS}/etc/kata-containers/configuration.toml"
+if grep -Eq '^\[hypervisor\.(qemu|cloud-hypervisor|firecracker)\]' "${ROOTFS}/etc/kata-containers/runtime-rs/configuration.toml"; then
+    echo "ERROR: forbidden Kata hypervisor section in configuration.toml" >&2
+    exit 1
+fi
+
 # Immutable-OS symlinks — both files live on tmpfs; symlinks live in the
 # read-only squashfs so the paths always resolve regardless of root fs state.
 #   /etc/resolv.conf  → /run/resolv.conf        (written by DhcpController)
@@ -147,7 +215,10 @@ for kata_bin in containerd-shim-kata-v2 kata-runtime; do
         chmod 0755 "${ROOTFS}/usr/local/bin/${kata_bin}"
     fi
 done
-bundle_kata_binary cloud-hypervisor || true
+rm -f "${ROOTFS}/usr/local/bin/cloud-hypervisor" \
+    "${ROOTFS}/usr/local/bin/qemu-system-x86_64" \
+    "${ROOTFS}/usr/local/bin/firecracker" \
+    "${ROOTFS}/usr/local/bin/dragonball"
 
 # Kata guest kernel + initrd
 # NOTE: /usr/lib/ not /var/lib/ — STATE ext4 is mounted at /var/lib/katana at

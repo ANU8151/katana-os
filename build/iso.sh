@@ -328,7 +328,10 @@ for kata_bin in containerd-shim-kata-v2 kata-runtime; do
         echo "  WARN: ${kata_bin} not found — workload runtime will be unavailable"
     fi
 done
-bundle_kata_binary cloud-hypervisor || true
+rm -f "${ROOTFS_DIR}/usr/local/bin/cloud-hypervisor" \
+    "${ROOTFS_DIR}/usr/local/bin/qemu-system-x86_64" \
+    "${ROOTFS_DIR}/usr/local/bin/firecracker" \
+    "${ROOTFS_DIR}/usr/local/bin/dragonball"
 
 # Extract ctr from containerd tarball.
 if [ -f "${BUILD_DIR}/external/containerd.tar.gz" ]; then
@@ -398,6 +401,7 @@ enable_debug = ${KATA_ENABLE_DEBUG}
 log_level = "${KATA_LOG_LEVEL}"
 internetworking_model = "none"
 name = "virt_container"
+default_hypervisor = "dragonball"
 hypervisor_name = "dragonball"
 agent_name = "kata"
 disable_guest_seccomp = true
@@ -405,6 +409,17 @@ sandbox_cgroup_only = true
 use_passfd_io = true
 experimental = []
 KATAEOF
+awk '
+    /^\[hypervisor\.(qemu|cloud-hypervisor|firecracker)\]/ { skip = 1; next }
+    /^\[/ { skip = 0 }
+    !skip { print }
+' "${ROOTFS_DIR}/etc/kata-containers/runtime-rs/configuration.toml" > "${ROOTFS_DIR}/etc/kata-containers/runtime-rs/configuration.toml.tmp"
+mv "${ROOTFS_DIR}/etc/kata-containers/runtime-rs/configuration.toml.tmp" "${ROOTFS_DIR}/etc/kata-containers/runtime-rs/configuration.toml"
+ln -sf runtime-rs/configuration.toml "${ROOTFS_DIR}/etc/kata-containers/configuration.toml"
+if grep -Eq '^\[hypervisor\.(qemu|cloud-hypervisor|firecracker)\]' "${ROOTFS_DIR}/etc/kata-containers/runtime-rs/configuration.toml"; then
+    echo "ERROR: forbidden Kata hypervisor section in configuration.toml" >&2
+    exit 1
+fi
 
 # containerd runtime configuration.
 mkdir -p "${ROOTFS_DIR}/etc/containerd"
