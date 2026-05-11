@@ -291,9 +291,10 @@ fetch-external:
 	@if [ "$$(cat "$(BUILD_DIR)/external/kata-static.version" 2>/dev/null || true)" != "$(KATA_VERSION)" ]; then \
 		rm -f "$(BUILD_DIR)/external/kata-static.tar.xz" "$(BUILD_DIR)/external/kata-static.tar.zst" \
 		      "$(BUILD_DIR)/external/containerd-shim-kata-v2" "$(BUILD_DIR)/external/kata-runtime" \
-		      "$(BUILD_DIR)/external/dragonball" "$(BUILD_DIR)/external/kata-vmlinux.bin" \
+		      "$(BUILD_DIR)/external/dragonball" "$(BUILD_DIR)/external/cloud-hypervisor" "$(BUILD_DIR)/external/kata-vmlinux.bin" \
 		      "$(BUILD_DIR)/external/kata-initrd.img"; \
-		rm -rf "$(BUILD_DIR)/external/opt"; \
+		chmod -R u+w "$(BUILD_DIR)/external/opt" 2>/dev/null || true; \
+		rm -rf "$(BUILD_DIR)/external/opt" 2>/dev/null || true; \
 	fi
 	@# ── containerd ────────────────────────────────────────────────────────────
 	@if [ ! -f "$(BUILD_DIR)/external/containerd" ]; then \
@@ -316,7 +317,7 @@ fetch-external:
 		unzip -q "$(BUILD_DIR)/external/virtiofsd.zip" \
 		  -d "$(BUILD_DIR)/external/virtiofsd-unzip"; \
 		find "$(BUILD_DIR)/external/virtiofsd-unzip" \( -name "virtiofsd" -o -name "virtiofsd-*" \) -type f \
-		  | head -1 | xargs -I{} cp {} "$(BUILD_DIR)/external/virtiofsd"; \
+		  | head -1 | xargs -I{} cp -f {} "$(BUILD_DIR)/external/virtiofsd"; \
 		test -s "$(BUILD_DIR)/external/virtiofsd"; \
 		chmod 0755 "$(BUILD_DIR)/external/virtiofsd"; \
 		rm -rf "$(BUILD_DIR)/external/virtiofsd-unzip" "$(BUILD_DIR)/external/virtiofsd.zip"; \
@@ -336,20 +337,30 @@ fetch-external:
 		echo "  kata-static: already present ($(BUILD_DIR)/external/kata-static.tar.zst)"; \
 	fi
 	@echo "  Extracting Kata runtime binaries + guest kernel/initrd..."
-	@rm -rf "$(BUILD_DIR)/external/opt"
-	@tar -I zstd -xf "$(BUILD_DIR)/external/kata-static.tar.zst" -C "$(BUILD_DIR)/external/"
-	@find "$(BUILD_DIR)/external/opt/kata" -type f -name containerd-shim-kata-v2 | head -1 | xargs -r -I{} cp {} "$(BUILD_DIR)/external/containerd-shim-kata-v2"
-	@find "$(BUILD_DIR)/external/opt/kata" -type f -name kata-runtime | head -1 | xargs -r -I{} cp {} "$(BUILD_DIR)/external/kata-runtime"
-	@find "$(BUILD_DIR)/external/opt/kata" -type f -name dragonball | head -1 | xargs -r -I{} cp {} "$(BUILD_DIR)/external/dragonball"
-	@find "$(BUILD_DIR)/external/opt/kata/share/kata-containers" -type f \( -name 'vmlinux*dragonball*' -o -name 'vmlinux.container' -o -name 'vmlinux*' \) | head -1 | xargs -r -I{} cp {} "$(BUILD_DIR)/external/kata-vmlinux.bin"
-	@find "$(BUILD_DIR)/external/opt/kata/share/kata-containers" -type f \( -name 'kata-*.initrd' -o -name 'kata-containers-initrd.img' -o -name '*initrd*.img' \) | head -1 | xargs -r -I{} cp {} "$(BUILD_DIR)/external/kata-initrd.img"
-	@chmod 0755 "$(BUILD_DIR)/external/containerd-shim-kata-v2" "$(BUILD_DIR)/external/kata-runtime" "$(BUILD_DIR)/external/dragonball" 2>/dev/null || true
-	@for artifact in containerd-shim-kata-v2 kata-runtime dragonball kata-vmlinux.bin kata-initrd.img; do \
+	@set -e; \
+	KATA_EXTRACT="$$(mktemp -d "/tmp/katana-kata-extract.XXXXXX")"; \
+	trap 'rm -rf "$$KATA_EXTRACT"' EXIT INT TERM; \
+	tar -I zstd -xf "$(BUILD_DIR)/external/kata-static.tar.zst" -C "$$KATA_EXTRACT"; \
+	find "$$KATA_EXTRACT/opt/kata" -type f -name containerd-shim-kata-v2 | head -1 | xargs -r -I{} cp -f {} "$(BUILD_DIR)/external/containerd-shim-kata-v2"; \
+	find "$$KATA_EXTRACT/opt/kata" -type f -name kata-runtime | head -1 | xargs -r -I{} cp -f {} "$(BUILD_DIR)/external/kata-runtime"; \
+	find "$$KATA_EXTRACT/opt/kata" -type f -name cloud-hypervisor | head -1 | xargs -r -I{} cp -f {} "$(BUILD_DIR)/external/cloud-hypervisor"; \
+	find "$$KATA_EXTRACT/opt/kata/share/kata-containers" -type f \( -name 'vmlinux*dragonball*' -o -name 'vmlinux.container' -o -name 'vmlinux*' \) | head -1 | xargs -r -I{} cp -f {} "$(BUILD_DIR)/external/kata-vmlinux.bin"; \
+	find "$$KATA_EXTRACT/opt/kata/share/kata-containers" -type f \( -name 'kata-*.initrd' -o -name 'kata-containers-initrd.img' -o -name '*initrd*.img' \) | head -1 | xargs -r -I{} cp -f {} "$(BUILD_DIR)/external/kata-initrd.img"; \
+	chmod 0755 "$(BUILD_DIR)/external/containerd-shim-kata-v2" "$(BUILD_DIR)/external/kata-runtime" "$(BUILD_DIR)/external/cloud-hypervisor" 2>/dev/null || true; \
+	if find "$$KATA_EXTRACT/opt/kata" -type f -name dragonball | grep -q .; then \
+		find "$$KATA_EXTRACT/opt/kata" -type f -name dragonball | head -1 | xargs -r -I{} cp -f {} "$(BUILD_DIR)/external/dragonball"; \
+	else \
+		echo "  INFO: kata-static v$(KATA_VERSION) has no standalone dragonball binary; runtime-rs uses hypervisor_name=dragonball with empty path"; \
+	fi
+	@for artifact in containerd-shim-kata-v2 kata-runtime kata-vmlinux.bin kata-initrd.img; do \
 		if [ ! -s "$(BUILD_DIR)/external/$$artifact" ]; then \
 			echo "ERROR: $$artifact was not found in $(BUILD_DIR)/external/kata-static.tar.zst" >&2; \
 			exit 1; \
 		fi; \
 	done
+	@if [ ! -s "$(BUILD_DIR)/external/cloud-hypervisor" ]; then \
+		echo "  WARN: cloud-hypervisor not found in kata-static archive"; \
+	fi
 	@echo "==> fetch-external done. Contents of $(BUILD_DIR)/external/:"
 	@ls -lh "$(BUILD_DIR)/external/" 2>/dev/null | grep -v '^total'
 

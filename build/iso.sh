@@ -323,11 +323,12 @@ fi
 # Kata runtime binaries — extract from kata-static.tar.zst when available,
 # otherwise fall back to pre-extracted files in build/external.
 KATA_TAR="${BUILD_DIR}/external/kata-static.tar.zst"
-for kata_bin in containerd-shim-kata-v2 kata-runtime dragonball; do
+for kata_bin in containerd-shim-kata-v2 kata-runtime; do
     if ! bundle_kata_binary "${kata_bin}"; then
         echo "  WARN: ${kata_bin} not found — workload runtime will be unavailable"
     fi
 done
+bundle_kata_binary cloud-hypervisor || true
 
 # Extract ctr from containerd tarball.
 if [ -f "${BUILD_DIR}/external/containerd.tar.gz" ]; then
@@ -349,14 +350,14 @@ fi
 # Kata runtime-rs configuration.
 cat > "${ROOTFS_DIR}/etc/kata-containers/runtime-rs/configuration.toml" << KATAEOF
 [hypervisor.dragonball]
-path = "/usr/local/bin/dragonball"
+path = ""
 ctlpath = ""
 kernel = "/usr/lib/katana/kernel/vmlinux.bin"
 initrd = "/usr/lib/katana/kernel/initrd.img"
 rootfs_type = "ext4"
 vm_rootfs_driver = "virtio-blk-pci"
 enable_annotations = ["enable_iommu", "virtio_fs_extra_args", "kernel_params", "kernel_verity_params", "default_vcpus", "default_memory"]
-valid_hypervisor_paths = ["/usr/local/bin/dragonball"]
+valid_hypervisor_paths = []
 valid_ctlpaths = []
 kernel_params = "console=ttyS1 agent.log_vport=1025"
 firmware = ""

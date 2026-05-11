@@ -57,7 +57,6 @@ kernel_params: "console=ttyS1 agent.log_vport=1025"
 virtiofsd_path: /usr/local/bin/virtiofsd
 shim_path: /usr/local/bin/containerd-shim-kata-v2
 kata_runtime_path: /usr/local/bin/kata-runtime
-dragonball_path: /usr/local/bin/dragonball
 default_vcpus: 1
 default_memory_mb: 256
 vsock_cid_base: 100
@@ -141,13 +140,14 @@ done
 # Kata runtime binaries — extract from kata-static.tar.zst when available,
 # otherwise fall back to pre-extracted files in build/external.
 KATA_TAR="${BUILD_DIR}/external/kata-static.tar.zst"
-for kata_bin in containerd-shim-kata-v2 kata-runtime dragonball; do
+for kata_bin in containerd-shim-kata-v2 kata-runtime; do
     if ! bundle_kata_binary "${kata_bin}"; then
         echo "WARN: ${kata_bin} not found (placeholder created)" >&2
         touch "${ROOTFS}/usr/local/bin/${kata_bin}"
         chmod 0755 "${ROOTFS}/usr/local/bin/${kata_bin}"
     fi
 done
+bundle_kata_binary cloud-hypervisor || true
 
 # Kata guest kernel + initrd
 # NOTE: /usr/lib/ not /var/lib/ — STATE ext4 is mounted at /var/lib/katana at
