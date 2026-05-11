@@ -1,5 +1,5 @@
 #!/bin/sh
-# Katana OS — Extract pre-built Kata guest artifacts from kata-static.tar.xz
+# Katana OS — Extract pre-built Kata guest artifacts from kata-static.tar.zst
 #
 # Replaces the old from-source build (Linux 6.1.62 + kata-agent compilation).
 # runtime-rs ships its own Dragonball-experimental kernel and Alpine initrd.
@@ -8,13 +8,12 @@
 set -euo pipefail
 
 BUILD_DIR="${1:?Usage: build.sh <build_dir>}"
-KATA_TAR="${BUILD_DIR}/external/kata-static.tar.xz"
-[ -f "${KATA_TAR}" ] || KATA_TAR="${BUILD_DIR}/external/kata-static.tar.zst"
+KATA_TAR="${BUILD_DIR}/external/kata-static.tar.zst"
 
 echo "==> Extracting Kata guest artifacts (runtime-rs)..."
 
 if [ ! -f "${KATA_TAR}" ]; then
-    echo "WARN: kata-static archive not found at ${BUILD_DIR}/external/kata-static.tar.xz" >&2
+    echo "WARN: kata-static archive not found at ${KATA_TAR}" >&2
     echo "WARN: Creating placeholder artifacts — workloads will not start" >&2
     touch "${BUILD_DIR}/external/kata-vmlinux.bin"
     touch "${BUILD_DIR}/external/kata-initrd.img"
@@ -23,7 +22,7 @@ fi
 
 mkdir -p "${BUILD_DIR}/external/opt"
 
-tar -xf "${KATA_TAR}" -C "${BUILD_DIR}/external/"
+tar -I zstd -xf "${KATA_TAR}" -C "${BUILD_DIR}/external/"
 
 # Publish to the paths that iso.sh / rootfs.sh expect.
 find "${BUILD_DIR}/external/opt/kata" -type f -name containerd-shim-kata-v2 \

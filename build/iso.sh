@@ -277,9 +277,9 @@ bundle_kata_binary() {
     name="$1"
     dest="${ROOTFS_DIR}/usr/local/bin/${name}"
     if [ -f "${KATA_TAR}" ]; then
-        kata_path="$(tar -tf "${KATA_TAR}" 2>/dev/null | grep -E "/${name}$" | head -1 || true)"
+        kata_path="$(tar -I zstd -tf "${KATA_TAR}" 2>/dev/null | grep -E "/${name}$" | head -1 || true)"
         if [ -n "${kata_path}" ]; then
-            tar -xOf "${KATA_TAR}" "${kata_path}" > "${dest}" 2>/dev/null
+            tar -I zstd -xOf "${KATA_TAR}" "${kata_path}" > "${dest}" 2>/dev/null
             chmod 0755 "${dest}"
             echo "  bundled: ${name} (${kata_path})"
             copy_shared_lib_deps "${dest}"
@@ -320,10 +320,9 @@ if [ -f "${ROOTFS_DIR}/usr/local/bin/containerd" ]; then
 fi
 # virtiofsd is a static Rust binary — no shared lib deps needed.
 
-# Kata runtime binaries — extract from kata-static.tar.xz when available,
+# Kata runtime binaries — extract from kata-static.tar.zst when available,
 # otherwise fall back to pre-extracted files in build/external.
-KATA_TAR="${BUILD_DIR}/external/kata-static.tar.xz"
-[ -f "${KATA_TAR}" ] || KATA_TAR="${BUILD_DIR}/external/kata-static.tar.zst"
+KATA_TAR="${BUILD_DIR}/external/kata-static.tar.zst"
 for kata_bin in containerd-shim-kata-v2 kata-runtime dragonball; do
     if ! bundle_kata_binary "${kata_bin}"; then
         echo "  WARN: ${kata_bin} not found — workload runtime will be unavailable"
