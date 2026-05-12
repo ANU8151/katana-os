@@ -656,13 +656,18 @@ echo -e "${DIM}  VM '${VM_NAME}' started as PID ${BOOT_PID} without ISO media${R
 echo
 echo -e "${BOLD}Waiting for mTLS API on ${NODE_IP}:50051…${RST}"
 echo -e "${DIM}  (node reboots, runs PKI bootstrap with operator CA, then starts API)${RST}"
-API_TIMEOUT=600
+API_MAX_ATTEMPTS=60
+API_POLL_SLEEP=5
+API_TIMEOUT=900
+API_VM_STOP_GRACE=300
 start=$(date +%s)
 last_diag=0
+api_attempt=0
 
 while true; do
     now=$(date +%s)
     elapsed=$(( now - start ))
+    api_attempt=$((api_attempt + 1))
 
     if (( elapsed - last_diag >= 20 )); then
         diag_snapshot "api-wait-${elapsed}s"
@@ -670,14 +675,14 @@ while true; do
     fi
 
     API_CHECK_LOG="${LOG_DIR}/api-check-${elapsed}s.log"
-    echo -e "${DIM}  [${elapsed}s] polling: katactl --config ${KATACONFIG} machine version${RST}"
+    echo -e "${DIM}  [${elapsed}s] polling (${api_attempt}/${API_MAX_ATTEMPTS}): katactl --config ${KATACONFIG} machine version${RST}"
     if "${KATACTL}" --config "${KATACONFIG}" machine version >"${API_CHECK_LOG}" 2>&1; then
         echo -e "  ${GRN}mTLS API ready${RST} (after ${elapsed}s)"
         break
     fi
 
     if ! qemu_pid_running "${QEMU_PID}"; then
-        if (( elapsed > 90 )); then
+        if (( elapsed > API_VM_STOP_GRACE )); then
             echo -e "${RED}ERROR:${RST} VM stopped unexpectedly"
             diag_snapshot "reboot-stopped"
             tail -50 "${SERIAL_LOG}" 2>/dev/null || true
@@ -685,14 +690,14 @@ while true; do
         fi
     fi
 
-    if (( elapsed > API_TIMEOUT )); then
-        echo -e "${RED}ERROR:${RST} mTLS API not ready after ${API_TIMEOUT}s"
+    if (( elapsed > API_TIMEOUT || api_attempt >= API_MAX_ATTEMPTS )); then
+        echo -e "${RED}ERROR:${RST} mTLS API not ready after ${elapsed}s (${api_attempt} attempts, limit ${API_MAX_ATTEMPTS})"
         diag_snapshot "api-timeout"
         tail -80 "${SERIAL_LOG}" 2>/dev/null || true
         exit 2
     fi
 
-    sleep 5
+    sleep "${API_POLL_SLEEP}"
     continue
 done
 
