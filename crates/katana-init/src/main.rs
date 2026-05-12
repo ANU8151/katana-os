@@ -16,7 +16,6 @@ mod dns_cache;
 mod event_log;
 mod health;
 mod initrd;
-mod installer;
 mod key_manager;
 mod kmsg;
 mod log_rotate;
@@ -193,15 +192,15 @@ async fn main() -> anyhow::Result<()> {
             }
             Some(disk) => {
                 info!(device = disk, "installer: disk pre-selected by loader");
-                installer::run_unattended(disk)
+                katana_installer::run_unattended(disk)
             }
             None => {
                 if let Some(ref disk) = install_disk {
-                    installer::run_unattended(disk)
+                    katana_installer::run_unattended(disk)
                 } else if unattended_install {
-                    installer::run_autoselect()
+                    katana_installer::run_autoselect()
                 } else {
-                    installer::run()
+                    katana_installer::run()
                 }
             }
         };
@@ -650,7 +649,7 @@ async fn main() -> anyhow::Result<()> {
             .map(|c| c.machine.install.map(|i| i.extra_kernel_args).unwrap_or_default())
             .unwrap_or_default();
 
-            match installer::run_full_install(&disk, &config_yaml, &extra_args) {
+            match katana_installer::run_full_install(&disk, &config_yaml, &extra_args) {
                 Ok(()) => {
                     info!("disk install complete — syncing and rebooting");
                     do_reboot()

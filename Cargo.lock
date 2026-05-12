@@ -1858,10 +1858,10 @@ dependencies = [
  "cel-interpreter",
  "chrono",
  "evdev",
- "gpt",
  "katana-bootloader",
  "katana-common",
  "katana-crypto",
+ "katana-installer",
  "katana-platform",
  "libc",
  "nix",
@@ -1873,6 +1873,19 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "katana-installer"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "gpt",
+ "katana-common",
+ "libc",
+ "nix",
+ "tokio",
+ "tracing",
  "uuid",
 ]
 

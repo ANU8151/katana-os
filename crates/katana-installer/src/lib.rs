@@ -8,7 +8,7 @@
 //!
 //! - **Full install**: partitions the target disk into 3 GPT partitions
 //!   (EFI, ROOT-A, DATA/STATE), copies the running squashfs + bootloader
-//!   files, and returns `Ok(true)` to signal the caller to reboot.
+//!   files, and returns `Ok(())` to signal the caller to reboot.
 //!
 //! The full install requires the following artifacts in the running squashfs:
 //! - `/usr/lib/katana/kernel/vmlinuz`    — kernel (embedded by iso.sh)
@@ -298,6 +298,52 @@ struct DiskInfo {
     size_gib: f64,
     model: String,
     kind: &'static str,
+}
+
+/// Enumerate all storage block devices from `/sys/block/`.
+///
+/// Reads the kernel's sysfs block device tree directly, skipping virtual and
+/// optical device classes. Returns whole-disk paths followed by their
+/// partition paths, sorted alphabetically within each group.
+fn enumerate_storage_devices() -> Vec<String> {
+    let mut devices = Vec::new();
+
+    let Ok(block_dir) = fs::read_dir("/sys/block") else {
+        warn!(target: "installer", "cannot read /sys/block");
+        return devices;
+    };
+
+    for disk_entry in block_dir.flatten() {
+        let disk_name = disk_entry.file_name().to_string_lossy().to_string();
+
+        if disk_name.starts_with("loop")
+            || disk_name.starts_with("ram")
+            || disk_name.starts_with("sr")
+            || disk_name.starts_with("zram")
+            || disk_name.starts_with("fd")
+            || disk_name.starts_with("dm-")
+        {
+            continue;
+        }
+
+        devices.push(format!("/dev/{disk_name}"));
+
+        if let Ok(sub_entries) = fs::read_dir(disk_entry.path()) {
+            let mut parts: Vec<String> = sub_entries
+                .flatten()
+                .filter(|e| {
+                    let n = e.file_name().to_string_lossy().to_string();
+                    n.starts_with(&disk_name) && e.path().is_dir()
+                })
+                .map(|e| format!("/dev/{}", e.file_name().to_string_lossy()))
+                .collect();
+            parts.sort();
+            devices.extend(parts);
+        }
+    }
+
+    devices.sort();
+    devices
 }
 
 /// Read the logical block size of a disk (typically 512, 4096 on 4Kn drives).
@@ -1949,7 +1995,7 @@ pub fn run_unattended(disk: &str) -> Option<String> {
 /// countdown warning, then formats it.
 pub fn run_autoselect() -> Option<String> {
     let _printk = PrintkGuard::suppress();
-    let disks: Vec<DiskInfo> = crate::mounts::enumerate_storage_devices()
+    let disks: Vec<DiskInfo> = enumerate_storage_devices()
         .into_iter()
         .filter(|dev| !dev.chars().next_back().is_some_and(|c| c.is_ascii_digit()))
         .map(|dev| probe_disk(&dev))
@@ -1984,7 +2030,7 @@ pub fn run_autoselect() -> Option<String> {
 /// formats it as ext4 with label `KATANA_STATE`, and returns its path.
 /// Returns `None` if the user skips installation.
 pub fn run() -> Option<String> {
-    let disks: Vec<DiskInfo> = crate::mounts::enumerate_storage_devices()
+    let disks: Vec<DiskInfo> = enumerate_storage_devices()
         .into_iter()
         .filter(|dev| !dev.chars().next_back().is_some_and(|c| c.is_ascii_digit()))
         .map(|dev| probe_disk(&dev))

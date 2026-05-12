@@ -12,6 +12,7 @@ members = [
     "crates/katana-gateway",
     "crates/katana-loader",
     "crates/katana-init",
+    "crates/katana-installer",
     "crates/katana-dashboard",
     "crates/katana-secrets",
     "crates/katana-controller",
@@ -90,6 +91,7 @@ katana-runtime = { path = "crates/katana-runtime" }
 katana-scheduler = { path = "crates/katana-scheduler" }
 katana-storage = { path = "crates/katana-storage" }
 katana-gateway = { path = "crates/katana-gateway" }
+katana-installer = { path = "crates/katana-installer" }
 katana-secrets = { path = "crates/katana-secrets" }
 katana-controller = { path = "crates/katana-controller" }
 
