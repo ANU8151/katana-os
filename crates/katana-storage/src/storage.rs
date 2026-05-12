@@ -102,14 +102,33 @@ impl StorageManager {
         encrypted: bool,
         lock_to_state: bool,
     ) -> Result<String> {
+        validate_component("tenant_id", tenant_id)?;
+        validate_volume_name(name)?;
+        if size_gib == 0 {
+            return Err(StorageError::InvalidVolumeRequest(
+                "size_gib must be greater than zero".into(),
+            ));
+        }
+
         let volume_id = Uuid::new_v4().to_string();
         let dm_name = format!("{}{}", self.config.dm_device_prefix, &volume_id[..8]);
 
-        let backing_dir = self.config.tenant_data_dir.join(tenant_id);
-        let backing_path = backing_dir.join(format!("{volume_id}.img"));
+        {
+            let store = self.store.read().await;
+            if store
+                .volumes
+                .values()
+                .any(|v| v.tenant_id == tenant_id && v.name == name)
+            {
+                return Err(StorageError::VolumeAlreadyExists {
+                    tenant_id: tenant_id.to_string(),
+                    name: name.to_string(),
+                });
+            }
+        }
 
         // 1. Create the sparse backing file.
-        crypt::create_backing_file(&backing_path, size_gib)?;
+        let backing_path = self.create_raw_sparse_volume(tenant_id, &volume_id, size_gib)?;
 
         // 2. If encrypted, generate key, format LUKS, optionally seal to TPM.
         let mut tpm_handle = None;
@@ -166,7 +185,7 @@ impl StorageManager {
                 VolumeState::Created
             },
             dm_name: if encrypted { Some(dm_name) } else { None },
-            backing_path,
+            backing_path: backing_path.clone(),
             mount_path: None,
             attached_to: Vec::new(),
             tpm_handle,
@@ -175,7 +194,10 @@ impl StorageManager {
         };
 
         let mut store = self.store.write().await;
-        store.insert_volume(record)?;
+        if let Err(e) = store.insert_volume(record) {
+            let _ = std::fs::remove_file(&backing_path);
+            return Err(e);
+        }
 
         info!(
             volume_id = %volume_id,
@@ -188,6 +210,33 @@ impl StorageManager {
         );
 
         Ok(volume_id)
+    }
+
+    /// Provision the raw sparse file used as a MicroVM disk backing store.
+    ///
+    /// Files are placed under:
+    /// `/var/lib/katana/volumes/<tenant-id>/<volume-id>.img`
+    pub fn create_raw_sparse_volume(
+        &self,
+        tenant_id: &str,
+        volume_id: &str,
+        size_gib: u64,
+    ) -> Result<PathBuf> {
+        validate_component("tenant_id", tenant_id)?;
+        validate_component("volume_id", volume_id)?;
+        if size_gib == 0 {
+            return Err(StorageError::InvalidVolumeRequest(
+                "size_gib must be greater than zero".into(),
+            ));
+        }
+
+        let backing_path = self
+            .config
+            .tenant_data_dir
+            .join(tenant_id)
+            .join(format!("{volume_id}.img"));
+        crypt::create_backing_file(&backing_path, size_gib)?;
+        Ok(backing_path)
     }
 
     /// Delete a volume.
@@ -233,15 +282,27 @@ impl StorageManager {
             }
         }
 
-        // Remove backing file and record.
-        let record = store.remove_volume(volume_id)?;
-        let _ = std::fs::remove_file(&record.backing_path);
-
         // Stop virtiofsd if running.
         let mut handles = self.virtiofsd_handles.write().await;
         if let Some(mut handle) = handles.remove(volume_id) {
             let _ = handle.stop().await;
         }
+        drop(handles);
+
+        let backing_path = store.get_volume(volume_id)?.backing_path.clone();
+        match std::fs::remove_file(&backing_path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(StorageError::StoreIo(format!(
+                    "remove {}: {e}",
+                    backing_path.display()
+                )));
+            }
+        }
+
+        // Remove metadata only after the backing file is gone.
+        let _record = store.remove_volume(volume_id)?;
 
         info!(volume_id, "volume deleted");
         Ok(())
@@ -570,4 +631,23 @@ pub fn volume_used_gib(record: &crate::volume::VolumeRecord) -> u64 {
             bytes / (1024 * 1024 * 1024)
         })
         .unwrap_or(0)
+}
+
+fn validate_component(field: &str, value: &str) -> Result<()> {
+    if value.is_empty()
+        || value == "."
+        || value == ".."
+        || value.contains('/')
+        || value.contains('\\')
+        || value.as_bytes().contains(&0)
+    {
+        return Err(StorageError::InvalidVolumeRequest(format!(
+            "{field} contains invalid path characters"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_volume_name(name: &str) -> Result<()> {
+    validate_component("name", name)
 }

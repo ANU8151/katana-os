@@ -12,6 +12,9 @@ pub enum StorageError {
     #[error("volume already exists: {name} (tenant {tenant_id})")]
     VolumeAlreadyExists { tenant_id: String, name: String },
 
+    #[error("invalid volume request: {0}")]
+    InvalidVolumeRequest(String),
+
     #[error("volume {volume_id} is currently attached to {workload_id}")]
     VolumeInUse {
         volume_id: String,

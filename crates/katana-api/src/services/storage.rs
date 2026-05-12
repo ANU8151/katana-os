@@ -11,6 +11,7 @@ use katana_storage::nas::record::{
 };
 use katana_storage::nas::NasAttachResult;
 use katana_storage::volume::VolumeType as InternalVolumeType;
+use katana_storage::StorageError;
 use katana_storage::{volume_used_gib, StorageManager};
 
 pub struct StorageServiceImpl {
@@ -20,6 +21,17 @@ pub struct StorageServiceImpl {
 impl StorageServiceImpl {
     pub fn new(manager: Arc<StorageManager>) -> Self {
         Self { manager }
+    }
+}
+
+fn storage_err(e: StorageError) -> Status {
+    match e {
+        StorageError::InvalidVolumeRequest(_) | StorageError::VolumeAlreadyExists { .. } => {
+            Status::invalid_argument(e.to_string())
+        }
+        StorageError::VolumeNotFound { .. } => Status::not_found(e.to_string()),
+        StorageError::VolumeInUse { .. } => Status::failed_precondition(e.to_string()),
+        _ => Status::internal(e.to_string()),
     }
 }
 
@@ -47,7 +59,7 @@ impl StorageService for StorageServiceImpl {
                 r.lock_to_state,
             )
             .await
-            .map_err(|e| Status::internal(e.to_string()))?;
+            .map_err(storage_err)?;
 
         Ok(Response::new(CreateVolumeResponse { volume_id }))
     }
@@ -61,7 +73,7 @@ impl StorageService for StorageServiceImpl {
         self.manager
             .delete_volume(&r.volume_id, r.force)
             .await
-            .map_err(|e| Status::internal(e.to_string()))?;
+            .map_err(storage_err)?;
 
         Ok(Response::new(DeleteVolumeResponse {}))
     }

@@ -27,8 +27,15 @@ pub fn create_backing_file(path: &Path, size_gib: u64) -> Result<()> {
     }
 
     // Create sparse file with truncate.
-    let size_bytes = size_gib * 1024 * 1024 * 1024;
-    let file = std::fs::File::create(path)?;
+    let size_bytes = size_gib
+        .checked_mul(1024)
+        .and_then(|v| v.checked_mul(1024))
+        .and_then(|v| v.checked_mul(1024))
+        .ok_or_else(|| StorageError::InvalidVolumeRequest("size_gib overflow".into()))?;
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)?;
     file.set_len(size_bytes)
         .map_err(|e| StorageError::StoreIo(format!("truncate {}: {e}", path.display())))?;
 
