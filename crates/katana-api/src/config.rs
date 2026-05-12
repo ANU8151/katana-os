@@ -27,7 +27,7 @@ pub struct ApiConfig {
     #[serde(default = "default_ca_cert_path")]
     pub ca_cert_path: PathBuf,
     #[serde(default)]
-    pub allowed_client_cns: Vec<String>,
+    pub allowed_client_sans: Vec<String>,
     #[serde(default = "default_max_concurrent_streams")]
     pub max_concurrent_streams: u32,
 }
@@ -59,7 +59,7 @@ impl Default for ApiConfig {
             tls_cert_path: default_tls_cert_path(),
             tls_key_path: default_tls_key_path(),
             ca_cert_path: default_ca_cert_path(),
-            allowed_client_cns: Vec::new(),
+            allowed_client_sans: Vec::new(),
             max_concurrent_streams: default_max_concurrent_streams(),
         }
     }

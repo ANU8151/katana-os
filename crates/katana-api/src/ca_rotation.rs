@@ -226,7 +226,7 @@ fn reissue_server_cert(new_ca_pem: &str, new_ca_key_pem: &str) -> Result<(), Str
     use std::os::unix::fs::PermissionsExt;
 
     use nix::sys::socket::SockaddrLike;
-    use rcgen::{CertificateParams, DnType, ExtendedKeyUsagePurpose, KeyPair, SanType};
+    use rcgen::{CertificateParams, ExtendedKeyUsagePurpose, KeyPair, SanType};
 
     const PKI_DIR: &str = "/var/lib/katana/pki";
 
@@ -290,12 +290,16 @@ fn reissue_server_cert(new_ca_pem: &str, new_ca_key_pem: &str) -> Result<(), Str
     let make_server_cert =
         |cn: &str, dns_names: &[&str], ips: &[IpAddr]| -> Result<(String, String), String> {
             let mut params = CertificateParams::default();
-            params.distinguished_name.push(DnType::CommonName, cn);
             params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
             params.not_before = now;
             params.not_after = now + time::Duration::days(90);
             for name in dns_names {
                 if let Ok(ia5) = rcgen::Ia5String::try_from(*name) {
+                    params.subject_alt_names.push(SanType::DnsName(ia5));
+                }
+            }
+            if params.subject_alt_names.is_empty() {
+                if let Ok(ia5) = rcgen::Ia5String::try_from(cn) {
                     params.subject_alt_names.push(SanType::DnsName(ia5));
                 }
             }

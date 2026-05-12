@@ -1,4 +1,6 @@
-use rcgen::{CertificateParams, DistinguishedName, DnType, IsCa, KeyPair, KeyUsagePurpose};
+use rcgen::{
+    CertificateParams, DistinguishedName, DnType, IsCa, KeyPair, KeyUsagePurpose, SanType,
+};
 use time::OffsetDateTime;
 
 /// Issue a client certificate signed by the node CA.
@@ -23,7 +25,6 @@ pub fn issue_client_cert(
         KeyPair::generate_for(&rcgen::PKCS_ED25519).map_err(|e| format!("gen client key: {e}"))?;
 
     let mut dn = DistinguishedName::new();
-    dn.push(DnType::CommonName, client_id);
     dn.push(DnType::OrganizationName, role);
 
     let now = OffsetDateTime::now_utc();
@@ -36,6 +37,9 @@ pub fn issue_client_cert(
     params.not_after = not_after;
     params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
     params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ClientAuth];
+    let identity = rcgen::Ia5String::try_from(client_id)
+        .map_err(|e| format!("invalid client DNS SAN '{client_id}': {e}"))?;
+    params.subject_alt_names.push(SanType::DnsName(identity));
 
     let client_cert = params
         .signed_by(&client_key, &ca_cert, &ca_key)

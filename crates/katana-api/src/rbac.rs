@@ -1,9 +1,7 @@
 /// Role-based access control for the Katana gRPC API.
 ///
 /// Roles are encoded in the client's mTLS certificate Subject Organization (O)
-/// field — the same approach used by Talos Linux. The TLS layer injects the org
-/// value as the `x-client-cert-org` gRPC metadata header before the interceptor
-/// runs.
+/// field and parsed directly from the peer certificate by the auth interceptor.
 ///
 /// Role hierarchy (highest to lowest): Admin > Operator > Reader
 ///

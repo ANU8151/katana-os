@@ -63,7 +63,7 @@ pub fn generate_node_pki(hostname: &str, extra_ips: &[IpAddr]) -> anyhow::Result
         &ca_cert,
         &ca_key,
     )?;
-    info!(target: "pki", cn = "katana-api", "server cert generated");
+    info!(target: "pki", identity = "DNS:katana-api", "server cert generated");
 
     // ── Gateway cert (1 year) ─────────────────────────────────────────────────
     let (gateway_cert_pem, gateway_key_pem) = signed_server_cert(
@@ -77,7 +77,7 @@ pub fn generate_node_pki(hostname: &str, extra_ips: &[IpAddr]) -> anyhow::Result
         &ca_cert,
         &ca_key,
     )?;
-    info!(target: "pki", cn = "katana-gateway", "gateway cert generated");
+    info!(target: "pki", identity = "DNS:katana-gateway", "gateway cert generated");
 
     Ok(NodePki {
         ca_cert_pem: ca_cert.pem(),
@@ -198,7 +198,6 @@ pub fn issue_client_cert(
     let ca_cert = ca_params.self_signed(&ca_key)?;
 
     let mut params = CertificateParams::default();
-    params.distinguished_name.push(DnType::CommonName, cn);
     if !role.is_empty() {
         params
             .distinguished_name
@@ -210,6 +209,11 @@ pub fn issue_client_cert(
 
     for name in dns_sans {
         if let Ok(ia5) = rcgen::Ia5String::try_from(*name) {
+            params.subject_alt_names.push(SanType::DnsName(ia5));
+        }
+    }
+    if params.subject_alt_names.is_empty() {
+        if let Ok(ia5) = rcgen::Ia5String::try_from(cn) {
             params.subject_alt_names.push(SanType::DnsName(ia5));
         }
     }
@@ -248,13 +252,17 @@ fn signed_server_cert(
     ca_key: &KeyPair,
 ) -> anyhow::Result<(String, String)> {
     let mut params = CertificateParams::default();
-    params.distinguished_name.push(DnType::CommonName, cn);
     params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
     params.not_before = now;
     params.not_after = now + Duration::days(90);
 
     for name in dns_names {
         if let Ok(ia5) = rcgen::Ia5String::try_from(*name) {
+            params.subject_alt_names.push(SanType::DnsName(ia5));
+        }
+    }
+    if params.subject_alt_names.is_empty() {
+        if let Ok(ia5) = rcgen::Ia5String::try_from(cn) {
             params.subject_alt_names.push(SanType::DnsName(ia5));
         }
     }

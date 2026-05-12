@@ -20,7 +20,7 @@ service TrustdService {
 }
 
 message IssueCertRequest {
-    // Certificate subject CN (e.g. "alice", "katana-api")
+    // Certificate identity. If dns_sans is empty, this is emitted as a DNS SAN.
     string name = 1;
     // DNS SANs
     repeated string dns_sans = 2;

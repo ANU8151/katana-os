@@ -60,7 +60,9 @@ fn handle_generate(
     install_disk: Option<&str>,
     output_dir: &str,
 ) -> Result<()> {
-    use rcgen::{CertificateParams, DistinguishedName, DnType, IsCa, KeyPair, KeyUsagePurpose};
+    use rcgen::{
+        CertificateParams, DistinguishedName, DnType, IsCa, KeyPair, KeyUsagePurpose, SanType,
+    };
     use time::OffsetDateTime;
 
     let out = std::path::PathBuf::from(output_dir);
@@ -105,7 +107,6 @@ fn handle_generate(
     let client_key = KeyPair::generate_for(&rcgen::PKCS_ED25519)
         .map_err(|e| KatanaError::Other(format!("gen client key: {e}")))?;
     let mut client_dn = DistinguishedName::new();
-    client_dn.push(DnType::CommonName, "admin");
     client_dn.push(DnType::OrganizationName, "os:admin");
     let mut client_params = CertificateParams::default();
     client_params.distinguished_name = client_dn;
@@ -114,6 +115,11 @@ fn handle_generate(
     client_params.not_after = now + time::Duration::days(365);
     client_params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
     client_params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ClientAuth];
+    let operator_san = rcgen::Ia5String::try_from("katana-operator")
+        .map_err(|e| KatanaError::Other(format!("operator SAN: {e}")))?;
+    client_params
+        .subject_alt_names
+        .push(SanType::DnsName(operator_san));
     let client_cert = client_params
         .signed_by(&client_key, &ca_cert, &ca_key)
         .map_err(|e| KatanaError::Other(format!("sign client cert: {e}")))?;

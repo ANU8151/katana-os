@@ -75,7 +75,7 @@ async fn main() -> anyhow::Result<()> {
     // ── Auth interceptor ─────────────────────────────────────────────────
     let dev_mode = cmdline_dev;
     let auth_interceptor =
-        interceptor::make_auth_interceptor(cfg.allowed_client_cns.clone(), dev_mode);
+        interceptor::make_auth_interceptor(cfg.allowed_client_sans.clone(), dev_mode);
 
     // ── Resolve data root (dev override via KATANA_DATA_DIR) ───────────
     let data_root = std::env::var("KATANA_DATA_DIR")
@@ -452,7 +452,8 @@ async fn main() -> anyhow::Result<()> {
         let ca_path = data_root.join("pki/ca.crt");
         let ca_key_path = data_root.join("pki/ca.key");
         let config_path = std::path::PathBuf::from("/etc/katana/config.yaml");
-        let maint_impl = maintenance::MaintenanceServiceImpl::new(ca_path, ca_key_path, config_path);
+        let maint_impl =
+            maintenance::MaintenanceServiceImpl::new(ca_path, ca_key_path, config_path);
         let maint_addr: std::net::SocketAddr = "[::]:50000".parse().unwrap();
         let mut maint_shutdown = shutdown_rx3.clone();
         info!(
