@@ -616,6 +616,19 @@ impl ServiceReconciler {
         let name = svc.entry.name;
         let bin = svc.entry.bin_path;
 
+        if name == "containerd" {
+            if let Err(e) = ensure_containerd_config() {
+                let old = self.services[idx].state.clone();
+                let reason = format!("containerd config failed: {e}");
+                error!(error = %e, "failed to prepare containerd config");
+                self.services[idx].state = ServiceState::Failed {
+                    reason: reason.clone(),
+                };
+                self.emit_event(name, old, ServiceState::Failed { reason });
+                return;
+            }
+        }
+
         info!("spawning service={name} bin={bin}");
 
         let result = Command::new(bin)
@@ -1042,3 +1055,30 @@ impl ServiceReconciler {
         }
     }
 }
+
+fn ensure_containerd_config() -> std::io::Result<()> {
+    const CONFIG_PATH: &str = "/etc/containerd/config.toml";
+
+    if std::path::Path::new(CONFIG_PATH).exists() {
+        return Ok(());
+    }
+
+    std::fs::create_dir_all("/etc/containerd")?;
+    std::fs::write(CONFIG_PATH, CONTAINERD_CONFIG)
+}
+
+const CONTAINERD_CONFIG: &str = r#"version = 2
+
+[grpc]
+  address = "/run/containerd/containerd.sock"
+
+[plugins."io.containerd.grpc.v1.cri".containerd]
+  snapshotter = "overlayfs"
+  default_runtime_name = "kata"
+
+[plugins."io.containerd.grpc.v1.cri".containerd.runtimes.kata]
+  runtime_type = "io.containerd.kata.v2"
+
+[plugins."io.containerd.grpc.v1.cri".containerd.runtimes.kata.options]
+  ConfigPath = "/etc/kata-containers/runtime-rs/configuration.toml"
+"#;

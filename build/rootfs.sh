@@ -64,6 +64,24 @@ boot_timeout_ms: 2000
 agent_sock_timeout_ms: 5000
 RTEOF
 
+mkdir -p "${ROOTFS}/etc/containerd"
+cat > "${ROOTFS}/etc/containerd/config.toml" << 'CTDEOF'
+version = 2
+
+[grpc]
+  address = "/run/containerd/containerd.sock"
+
+[plugins."io.containerd.grpc.v1.cri".containerd]
+  snapshotter = "overlayfs"
+  default_runtime_name = "kata"
+
+[plugins."io.containerd.grpc.v1.cri".containerd.runtimes.kata]
+  runtime_type = "io.containerd.kata.v2"
+
+[plugins."io.containerd.grpc.v1.cri".containerd.runtimes.kata.options]
+  ConfigPath = "/etc/kata-containers/runtime-rs/configuration.toml"
+CTDEOF
+
 mkdir -p "${ROOTFS}/etc/kata-containers/runtime-rs"
 cat > "${ROOTFS}/etc/kata-containers/runtime-rs/configuration.toml" << 'KATAEOF'
 [hypervisor.dragonball]

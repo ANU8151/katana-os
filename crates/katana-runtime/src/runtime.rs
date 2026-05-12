@@ -57,7 +57,7 @@ pub struct RuntimeManager {
     config: DragonballConfig,
     event_tx: broadcast::Sender<VmEvent>,
     cid_counter: AtomicU32,
-    containerd: Option<Arc<crate::containerd::ContainerdClient>>,
+    containerd: RwLock<Option<Arc<crate::containerd::ContainerdClient>>>,
     self_weak: std::sync::RwLock<Option<Weak<RuntimeManager>>>,
 }
 
@@ -67,9 +67,11 @@ impl RuntimeManager {
         let (event_tx, _) = broadcast::channel(256);
         let cid_base = cfg.vsock_cid_base;
 
-        let containerd = match crate::containerd::ContainerdClient::connect(
-            crate::containerd::CONTAINERD_SOCK,
+        let containerd = match crate::containerd::ContainerdClient::connect_with_retry(
+            crate::containerd::CONTAINERD_ADDR,
             crate::containerd::NAMESPACE,
+            Duration::from_secs(30),
+            Duration::from_millis(500),
         )
         .await
         {
@@ -88,16 +90,29 @@ impl RuntimeManager {
             config: cfg,
             event_tx,
             cid_counter: AtomicU32::new(cid_base),
-            containerd,
+            containerd: RwLock::new(containerd),
             self_weak: std::sync::RwLock::new(None),
         })
     }
 
     /// Return the containerd client, or an error if containerd is unavailable.
-    fn containerd_client(&self) -> Result<Arc<crate::containerd::ContainerdClient>> {
-        self.containerd
-            .clone()
-            .ok_or(KatanaRuntimeError::ContainerdUnavailable)
+    async fn containerd_client(&self) -> Result<Arc<crate::containerd::ContainerdClient>> {
+        if let Some(client) = self.containerd.read().await.clone() {
+            return Ok(client);
+        }
+
+        let client = Arc::new(
+            crate::containerd::ContainerdClient::connect_with_retry(
+                crate::containerd::CONTAINERD_ADDR,
+                crate::containerd::NAMESPACE,
+                Duration::from_secs(10),
+                Duration::from_millis(500),
+            )
+            .await?,
+        );
+        *self.containerd.write().await = Some(Arc::clone(&client));
+        info!("connected to containerd");
+        Ok(client)
     }
 
     /// Register the Arc<Self> so supervise tasks can upgrade back.
@@ -233,7 +248,7 @@ impl RuntimeManager {
         }
 
         // 1. Ensure image is available in containerd.
-        let ctd = self.containerd_client()?;
+        let ctd = self.containerd_client().await?;
         if let Err(e) = ctd.ensure_image(&req.image).await {
             let mut vms = self.vms.write().await;
             vms.remove(&vm_id);
@@ -354,7 +369,7 @@ impl RuntimeManager {
         let vm_id_str = vm_id.to_string();
 
         // Stop via containerd API (best-effort — containerd may be unavailable).
-        if let Some(ref ctd) = self.containerd {
+        if let Some(ctd) = self.containerd.read().await.clone() {
             let _ = ctd.kill_task(&vm_id_str).await;
             tokio::time::sleep(Duration::from_secs(3)).await;
             let _ = ctd.delete_task(&vm_id_str).await;
@@ -415,7 +430,7 @@ impl RuntimeManager {
             *s = VmState::Creating;
         }
 
-        let ctd = self.containerd_client()?;
+        let ctd = self.containerd_client().await?;
 
         // Best-effort cleanup of stale containerd resources.
         let _ = ctd.kill_task(vm_id).await;

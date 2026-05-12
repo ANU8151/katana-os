@@ -157,7 +157,7 @@ pub const SERVICE_TABLE: &[ServiceEntry] = &[
     ServiceEntry {
         name: "containerd",
         bin_path: "/usr/local/bin/containerd",
-        args: &[],
+        args: &["--config", "/etc/containerd/config.toml"],
         restart_policy: RestartPolicy::Always,
         depends_on: &[],
         network_deps: &[],
@@ -180,16 +180,14 @@ pub const SERVICE_TABLE: &[ServiceEntry] = &[
         }),
         health_timeout: Duration::from_secs(5),
     },
-    // katana-api: gRPC control plane.  Depends only on katana-trustd (PKI / leaf
-    // certs).  containerd is a workload runtime dep, NOT a control-plane dep —
-    // the API must serve requests even when containerd is absent (maintenance mode,
-    // nodes without workload capability).  Mirrors Talos's apid/containerd split.
+    // katana-api: gRPC control plane. Waits for katana-trustd (PKI / leaf certs)
+    // and containerd so RuntimeManager initializes against a live workload runtime.
     ServiceEntry {
         name: "katana-api",
         bin_path: "/usr/local/bin/katana-api",
         args: &[],
         restart_policy: RestartPolicy::Always,
-        depends_on: &["katana-trustd"],
+        depends_on: &["containerd", "katana-trustd"],
         network_deps: &[],
         health_check: Some(HealthCheckKind::Tcp {
             addr: "[::1]:50051",

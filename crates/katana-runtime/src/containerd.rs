@@ -4,6 +4,7 @@
 //! to run OCI containers with the `io.containerd.kata.v2` runtime.
 
 use std::collections::HashMap;
+use std::time::{Duration, Instant};
 
 use containerd_client::services::v1::snapshots::{
     snapshots_client::SnapshotsClient, MountsRequest, PrepareSnapshotRequest, RemoveSnapshotRequest,
@@ -27,6 +28,7 @@ use crate::vm::{MicroVm, WorkloadTierExt};
 
 pub const KATA_RUNTIME: &str = "io.containerd.kata.v2";
 pub const CONTAINERD_SOCK: &str = "/run/containerd/containerd.sock";
+pub const CONTAINERD_ADDR: &str = "unix:///run/containerd/containerd.sock";
 pub const NAMESPACE: &str = "katana";
 pub const SNAPSHOTTER: &str = "overlayfs";
 const OCI_SPEC_TYPE_URL: &str = "types.containerd.io/opencontainers/runtime-spec/1/Spec";
@@ -50,14 +52,37 @@ pub struct ContainerdClient {
 
 impl ContainerdClient {
     /// Connect to containerd Unix socket.
-    pub async fn connect(socket_path: &str, namespace: &str) -> Result<Self> {
-        let channel = containerd_client::connect(socket_path)
+    pub async fn connect(socket_addr: &str, namespace: &str) -> Result<Self> {
+        let socket_path = normalize_socket_path(socket_addr);
+        let channel = containerd_client::connect(&socket_path)
             .await
             .map_err(|e| KatanaRuntimeError::ContainerdConnect(e.to_string()))?;
         Ok(Self {
             channel,
             namespace: namespace.to_string(),
         })
+    }
+
+    /// Connect to containerd with bounded retry for boot-time races.
+    pub async fn connect_with_retry(
+        socket_addr: &str,
+        namespace: &str,
+        timeout: Duration,
+        interval: Duration,
+    ) -> Result<Self> {
+        let started = Instant::now();
+
+        loop {
+            match Self::connect(socket_addr, namespace).await {
+                Ok(client) => return Ok(client),
+                Err(e) => {
+                    if started.elapsed() >= timeout {
+                        return Err(e);
+                    }
+                    tokio::time::sleep(interval).await;
+                }
+            }
+        }
     }
 
     fn with_ns<T>(&self, payload: T) -> Request<T> {
@@ -436,6 +461,13 @@ impl ContainerdClient {
             .map_err(|s| KatanaRuntimeError::ContainerdApi(s.to_string()))?;
         Ok(())
     }
+}
+
+fn normalize_socket_path(socket_addr: &str) -> String {
+    socket_addr
+        .strip_prefix("unix://")
+        .unwrap_or(socket_addr)
+        .to_string()
 }
 
 /// Compute the overlayfs chain ID for a set of DiffIDs.
