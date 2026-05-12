@@ -167,9 +167,10 @@ fn leak_str_slice(v: Vec<String>) -> &'static [&'static str] {
 impl ServiceReconciler {
     /// Create a new reconciler.
     ///
-    /// `maintenance_mode` — when true, only `katana-trustd` and `katana-api` start
-    /// immediately; remaining services are deferred until `/run/katana/maintenance` is
-    /// removed (operator exits maintenance mode via `katactl machine maintenance --exit`).
+    /// `maintenance_mode` — when true, only the minimal control-plane services
+    /// start immediately; remaining services are deferred until
+    /// `/run/katana/maintenance` is removed (operator exits maintenance mode via
+    /// `katactl machine maintenance --exit`).
     pub fn new(
         reaper_rx: reaper::Receiver,
         registry: Arc<Registry>,
@@ -187,7 +188,11 @@ impl ServiceReconciler {
                 !maintenance_mode
                     || matches!(
                         s.entry.name,
-                        "katana-dashboard" | "katana-network" | "katana-trustd" | "katana-api"
+                        "katana-dashboard"
+                            | "katana-network"
+                            | "containerd"
+                            | "katana-trustd"
+                            | "katana-api"
                     )
             });
 
