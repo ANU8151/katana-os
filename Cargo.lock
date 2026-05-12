@@ -1861,12 +1861,10 @@ dependencies = [
  "evdev",
  "katana-bootloader",
  "katana-common",
- "katana-crypto",
  "katana-installer",
  "katana-platform",
  "libc",
  "nix",
- "rustls",
  "serde",
  "serde_json",
  "serde_yaml",
@@ -1895,6 +1893,19 @@ name = "katana-loader"
 version = "0.1.0"
 dependencies = [
  "libc",
+]
+
+[[package]]
+name = "katana-pki"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "katana-common",
+ "katana-crypto",
+ "nix",
+ "thiserror 2.0.18",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

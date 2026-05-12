@@ -9,10 +9,12 @@ mod nocloud;
 mod qemu;
 mod vmware;
 
-pub mod controllers;
 pub mod dhcp;
 pub mod firewall;
 
+#[cfg(feature = "controllers")]
+pub mod controllers;
+#[cfg(feature = "controllers")]
 pub use controllers::{
     AddressController, BondController, ClusterConfigController, ClusterEndpointController,
     CpuController, CpuPerfController, DeviceController, DiagnosticsController, DiscoveryController,
@@ -68,6 +70,7 @@ pub trait Platform: Send + Sync {
     /// Controllers read configuration live from `store` (watching the `MachineConfig`
     /// resource key), so they react to `katactl machine config --mode no-reboot`
     /// without requiring a reboot.
+    #[cfg(feature = "controllers")]
     fn network_controllers(
         &self,
         store: std::sync::Arc<katana_controller::ResourceStore>,
@@ -87,6 +90,7 @@ pub trait Platform: Send + Sync {
     }
 
     /// Return block device controllers for disk discovery and mount management.
+    #[cfg(feature = "controllers")]
     fn block_controllers(
         &self,
         store: std::sync::Arc<katana_controller::ResourceStore>,
@@ -109,6 +113,7 @@ pub trait Platform: Send + Sync {
     }
 
     /// Return hardware detection controllers.
+    #[cfg(feature = "controllers")]
     fn hardware_controllers(
         &self,
         store: std::sync::Arc<katana_controller::ResourceStore>,
@@ -128,6 +133,7 @@ pub trait Platform: Send + Sync {
     }
 
     /// Return runtime controllers (kernel modules, sysctls, status, diagnostics, watchdog).
+    #[cfg(feature = "controllers")]
     fn runtime_controllers(
         &self,
         store: std::sync::Arc<katana_controller::ResourceStore>,
@@ -162,6 +168,7 @@ pub trait Platform: Send + Sync {
     }
 
     /// Return security controllers (Secure Boot detection, security posture).
+    #[cfg(feature = "controllers")]
     fn security_controllers(
         &self,
         store: std::sync::Arc<katana_controller::ResourceStore>,
@@ -175,6 +182,7 @@ pub trait Platform: Send + Sync {
     }
 
     /// Return /etc file generation controllers.
+    #[cfg(feature = "controllers")]
     fn files_controllers(
         &self,
         store: std::sync::Arc<katana_controller::ResourceStore>,
@@ -183,6 +191,7 @@ pub trait Platform: Send + Sync {
     }
 
     /// Return time sync controllers.
+    #[cfg(feature = "controllers")]
     fn time_controllers(
         &self,
         store: std::sync::Arc<katana_controller::ResourceStore>,
@@ -191,6 +200,7 @@ pub trait Platform: Send + Sync {
     }
 
     /// Return performance monitoring controllers.
+    #[cfg(feature = "controllers")]
     fn perf_controllers(
         &self,
         store: std::sync::Arc<katana_controller::ResourceStore>,
@@ -204,6 +214,7 @@ pub trait Platform: Send + Sync {
     }
 
     /// Return cluster controllers (node identity, discovery, membership).
+    #[cfg(feature = "controllers")]
     fn cluster_controllers(
         &self,
         store: std::sync::Arc<katana_controller::ResourceStore>,

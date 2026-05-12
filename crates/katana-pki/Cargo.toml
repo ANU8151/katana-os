@@ -1,0 +1,13 @@
+[package]
+name = "katana-pki"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+katana-common = { workspace = true }
+katana-crypto = { workspace = true }
+nix = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+anyhow = { workspace = true }
+thiserror = { workspace = true }

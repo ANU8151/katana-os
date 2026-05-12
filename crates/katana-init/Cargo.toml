@@ -5,15 +5,13 @@ edition = "2021"
 
 [dependencies]
 katana-common = { workspace = true }
-katana-crypto = { workspace = true }
-katana-platform = { path = "../katana-platform" }
+katana-platform = { path = "../katana-platform", default-features = false }
 katana-bootloader = { path = "../katana-bootloader" }
 katana-installer = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 serde_yaml = { workspace = true }
 cel-interpreter = { workspace = true }
-rustls = { workspace = true }
 libc = "0.2"
 evdev = "0.13"
 tokio = { workspace = true }

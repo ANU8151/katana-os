@@ -95,9 +95,6 @@ async fn main() -> anyhow::Result<()> {
         initrd::run(); // never returns
     }
 
-    // ── 0. Install ring as the default rustls crypto provider ─────────────
-    let _ = rustls::crypto::ring::default_provider().install_default();
-
     // ── 1. Verify we are PID 1 ──────────────────────────────────────────────
     let pid = nix::unistd::getpid();
     if pid.as_raw() != 1 {
@@ -463,10 +460,10 @@ async fn main() -> anyhow::Result<()> {
                 first_boot && !node_configured
             }
             Err(e) => {
-                error!(error = %e, "PKI bootstrap failed — entering emergency maintenance mode");
+                error!(error = %e, "PKI bootstrap failed — halting");
                 runfs::write_secure("maintenance", "1");
                 runfs::write_secure("pki-error", e.to_string());
-                false
+                panic!("PKI bootstrap failed: {e}");
             }
         }
     };
