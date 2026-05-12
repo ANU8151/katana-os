@@ -56,6 +56,11 @@ const SRC_INITRD: &str = "/usr/lib/katana/kernel/initrd";
 /// `/EFI/systemd/systemd-bootx64.efi` on the ESP.
 const SRC_SYSTEMD_BOOT: &str = "/usr/lib/katana/efi/systemd-bootx64.efi";
 
+/// Authoritative rootfs payload bind-mounted by `katana-loader` from the ISO
+/// initrd's embedded `/rootfs.squashfs` before `switch_root`.
+const SRC_ROOTFS_SQUASHFS: &str = "/usr/lib/katana/kernel/rootfs.squashfs";
+const SRC_ROOTFS_SQUASHFS_FALLBACK: &str = "/rootfs.squashfs";
+
 // ── Mountpoints used during install ──────────────────────────────────────────
 
 const MNT_EFI: &str = "/run/katana-installer/efi";
@@ -439,103 +444,8 @@ fn find_squashfs_loop_device() -> Option<String> {
     None
 }
 
-fn dm_name_from_dev_path(dev: &str) -> Option<String> {
-    if let Some(name) = dev.strip_prefix("/dev/mapper/") {
-        let sys_path = format!("/sys/block/dm-*/dm/name");
-        let entries = fs::read_dir("/sys/block").ok()?;
-        for entry in entries.flatten() {
-            let dm = entry.file_name().to_string_lossy().to_string();
-            if !dm.starts_with("dm-") {
-                continue;
-            }
-            let Ok(dm_name) = fs::read_to_string(entry.path().join("dm/name")) else {
-                continue;
-            };
-            if dm_name.trim() == name {
-                return Some(dm);
-            }
-        }
-        install_debug_log(format!(
-            "{dev}: installer: STEP 4 dm mapper name not found via {sys_path}"
-        ));
-    }
-
-    dev.strip_prefix("/dev/").and_then(|name| {
-        if name.starts_with("dm-") {
-            Some(name.to_string())
-        } else {
-            None
-        }
-    })
-}
-
-fn first_loop_slave(dm_block: &str) -> Option<String> {
-    for base in ["/sys/class/block", "/sys/block"] {
-        let slaves = Path::new(base).join(dm_block).join("slaves");
-        let Ok(entries) = fs::read_dir(&slaves) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().to_string();
-            install_debug_log(format!(
-                "{dm_block}: installer: STEP 4 dm slave candidate {name} from {}",
-                slaves.display()
-            ));
-            if name.starts_with("loop") {
-                return Some(format!("/dev/{name}"));
-            }
-        }
-    }
-    None
-}
-
-fn find_squashfs_source_device() -> String {
-    if let Some(loop_dev) = find_squashfs_loop_device() {
-        install_debug_log(format!(
-            "{loop_dev}: installer: STEP 4 found squashfs loop source directly in /proc/mounts"
-        ));
-        return loop_dev;
-    }
-
-    install_debug_log(
-        "installer: STEP 4 direct squashfs loop source not found in /proc/mounts; checking dm-verity slaves",
-    );
-    if let Ok(mounts) = fs::read_to_string("/proc/mounts") {
-        for line in mounts.lines() {
-            let mut parts = line.split_whitespace();
-            let Some(dev) = parts.next() else { continue };
-            let Some(mountpoint) = parts.next() else {
-                continue;
-            };
-            let Some(fstype) = parts.next() else { continue };
-            if mountpoint != "/" || fstype != "squashfs" {
-                continue;
-            }
-            install_debug_log(format!(
-                "{dev}: installer: STEP 4 root squashfs mount uses non-loop source; tracing dm slaves"
-            ));
-            if let Some(dm_block) = dm_name_from_dev_path(dev) {
-                if let Some(loop_dev) = first_loop_slave(&dm_block) {
-                    install_debug_log(format!(
-                        "{dev}: installer: STEP 4 resolved dm root source to {loop_dev}"
-                    ));
-                    return loop_dev;
-                }
-            }
-        }
-    }
-
-    install_debug_log(
-        "installer: STEP 4 Falling back to default source device /dev/loop0 because dm-verity hides squashfs mount in /proc/mounts",
-    );
-    warn!(
-        "installer: falling back to /dev/loop0 for squashfs source because dm-verity hides the loop device in /proc/mounts"
-    );
-    "/dev/loop0".to_string()
-}
-
 /// Copy a block device (or regular file) to `dst_path`, reading in 4 MiB chunks.
-/// Used to stream the squashfs from a loop device to a file on ROOT-A.
+/// Used to stream the embedded squashfs payload to raw ROOT-A.
 ///
 /// Calls `fsync(2)` on the destination after the buffered write completes:
 /// without that, the data sits in the kernel page cache and a power loss
@@ -551,8 +461,13 @@ fn copy_to_file(src: &str, dst: &str, label: &str) -> anyhow::Result<u64> {
         ));
         anyhow::anyhow!("open STEP 4 source {src}: {e}")
     })?;
+    let source_len = src_file.metadata().map(|m| m.len()).unwrap_or(0);
+    if source_len == 0 {
+        install_debug_log("FATAL: squashfs source payload image file not found!");
+        panic!("FATAL: squashfs source payload image file not found!");
+    }
     install_debug_log(format!(
-        "{dst}: installer: STEP 4 source opened label={label} src={src}"
+        "{dst}: installer: STEP 4 source opened label={label} src={src} bytes={source_len}"
     ));
 
     install_debug_log(format!(
@@ -603,6 +518,10 @@ fn copy_to_file(src: &str, dst: &str, label: &str) -> anyhow::Result<u64> {
     install_debug_log(format!(
         "{dst}: installer: STEP 4 copy loop completed label={label} bytes={total}"
     ));
+    if total == 0 {
+        install_debug_log("FATAL: squashfs source payload image file not found!");
+        panic!("FATAL: squashfs source payload image file not found!");
+    }
     writer.flush().map_err(|e| {
         install_debug_log(format!(
             "{dst}: installer: STEP 4 flush FAILED label={label} dst={dst} bytes={total} error={e}"
@@ -634,6 +553,9 @@ fn copy_to_file(src: &str, dst: &str, label: &str) -> anyhow::Result<u64> {
     })?;
     install_debug_log(format!(
         "{dst}: installer: STEP 4 sync_all completed label={label} bytes={total}"
+    ));
+    install_debug_log(format!(
+        "{dst}: installer: STEP 4 total bytes copied to ROOT-A: {total}"
     ));
     Ok(total)
 }
@@ -1356,8 +1278,40 @@ fn preflight_source_artifacts() -> anyhow::Result<()> {
         );
     }
 
+    let squashfs_src = squashfs_source_payload_path();
+    info!(
+        path = squashfs_src,
+        "installer pre-flight: rootfs squashfs payload present"
+    );
     info!("installer pre-flight: all source artifacts present");
     Ok(())
+}
+
+fn squashfs_source_payload_path() -> &'static str {
+    for path in [SRC_ROOTFS_SQUASHFS, SRC_ROOTFS_SQUASHFS_FALLBACK] {
+        match fs::metadata(path) {
+            Ok(meta) if meta.len() > 0 => {
+                install_debug_log(format!(
+                    "{path}: installer: STEP 4 selected squashfs source payload bytes={}",
+                    meta.len()
+                ));
+                return path;
+            }
+            Ok(_) => {
+                install_debug_log(format!(
+                    "{path}: installer: STEP 4 squashfs source payload is zero bytes"
+                ));
+            }
+            Err(e) => {
+                install_debug_log(format!(
+                    "{path}: installer: STEP 4 squashfs source payload not available error={e}"
+                ));
+            }
+        }
+    }
+
+    install_debug_log("FATAL: squashfs source payload image file not found!");
+    panic!("FATAL: squashfs source payload image file not found!");
 }
 
 /// Install the EFI bootloader, kernel, initrd, and loader entries to the ESP.
@@ -1532,7 +1486,7 @@ fn install_efi(
     Ok(())
 }
 
-/// Stream the running squashfs directly to the raw ROOT-A block device.
+/// Stream the embedded squashfs payload directly to the raw ROOT-A block device.
 ///
 /// ROOT-A is a raw partition (no filesystem): the squashfs image is written
 /// byte-for-byte to the device.  The disk-boot `katana-loader` reads
@@ -1548,24 +1502,25 @@ fn install_squashfs(boot_a_dev: &str) -> anyhow::Result<()> {
     install_debug_log(format!(
         "{boot_a_dev}: installer: STEP 4 install_squashfs starting"
     ));
+    let squashfs_src = squashfs_source_payload_path();
     install_debug_log(format!(
-        "{boot_a_dev}: installer: STEP 4 locating running squashfs source from /proc/mounts"
-    ));
-    let loop_dev = find_squashfs_source_device();
-    install_debug_log(format!(
-        "{boot_a_dev}: installer: STEP 4 squashfs source resolved src={loop_dev}"
+        "{boot_a_dev}: installer: STEP 4 squashfs source resolved src={squashfs_src}"
     ));
 
     // Size pre-flight — refuse to start if squashfs > ROOT-A capacity.
     install_debug_log(format!(
-        "{boot_a_dev}: installer: STEP 4 reading source size src={loop_dev}"
+        "{boot_a_dev}: installer: STEP 4 reading source size src={squashfs_src}"
     ));
-    let src_bytes = file_or_block_size(&loop_dev).map_err(|e| {
+    let src_bytes = file_or_block_size(squashfs_src).map_err(|e| {
         install_debug_log(format!(
-            "{boot_a_dev}: installer: STEP 4 source size FAILED src={loop_dev} error={e}"
+            "{boot_a_dev}: installer: STEP 4 source size FAILED src={squashfs_src} error={e}"
         ));
         e
     })?;
+    if src_bytes == 0 {
+        install_debug_log("FATAL: squashfs source payload image file not found!");
+        panic!("FATAL: squashfs source payload image file not found!");
+    }
     install_debug_log(format!(
         "{boot_a_dev}: installer: STEP 4 source size bytes={src_bytes}"
     ));
@@ -1581,7 +1536,7 @@ fn install_squashfs(boot_a_dev: &str) -> anyhow::Result<()> {
             "{boot_a_dev}: installer: STEP 4 aborting because squashfs is larger than ROOT-A src_bytes={src_bytes} dst_bytes={dst_bytes}"
         ));
         error!(
-            src = %loop_dev,
+            src = %squashfs_src,
             dst = %boot_a_dev,
             src_bytes,
             dst_bytes,
@@ -1598,26 +1553,32 @@ fn install_squashfs(boot_a_dev: &str) -> anyhow::Result<()> {
     }
 
     info!(
-        src = %loop_dev,
+        src = %squashfs_src,
         src_mib = src_bytes as f64 / 1_048_576.0,
         dst = %boot_a_dev,
         dst_mib = dst_bytes as f64 / 1_048_576.0,
         "installer: writing squashfs to raw ROOT-A"
     );
     install_debug_log(format!(
-        "{boot_a_dev}: installer: STEP 4 starting pure Rust copy src={loop_dev} dst={boot_a_dev} src_bytes={src_bytes} dst_bytes={dst_bytes}"
+        "{boot_a_dev}: installer: STEP 4 starting pure Rust copy src={squashfs_src} dst={boot_a_dev} src_bytes={src_bytes} dst_bytes={dst_bytes}"
     ));
-    let bytes = copy_to_file(&loop_dev, boot_a_dev, "rootfs squashfs").inspect_err(|e| {
+    let bytes = copy_to_file(squashfs_src, boot_a_dev, "rootfs squashfs").inspect_err(|e| {
         install_debug_log(format!(
             "{boot_a_dev}: installer: STEP 4 squashfs copy FAILED error={e}"
         ));
         error!(
-            src = %loop_dev,
+            src = %squashfs_src,
             dst = %boot_a_dev,
             error = %e,
             "installer: squashfs copy to ROOT-A FAILED"
         );
     })?;
+    if bytes != src_bytes {
+        install_debug_log(format!(
+            "{boot_a_dev}: installer: STEP 4 copy byte count mismatch src_bytes={src_bytes} copied={bytes}"
+        ));
+        anyhow::bail!("squashfs copy wrote {bytes} bytes, expected {src_bytes}");
+    }
     install_debug_log(format!(
         "{boot_a_dev}: installer: STEP 4 pure Rust copy completed bytes={bytes}"
     ));

@@ -1021,6 +1021,12 @@ mkdir -p "${ROOTFS_DIR}/usr/lib/katana/kernel"
 cp "${DISK_INITRD}" "${ROOTFS_DIR}/usr/lib/katana/kernel/initrd"
 echo "  embedded: disk initrd → rootfs/usr/lib/katana/kernel/initrd"
 
+# Placeholder bind target. During ISO boot, katana-loader bind-mounts the
+# initrd's embedded /rootfs.squashfs here before switch_root so the installer
+# can copy the authoritative payload into ROOT-A.
+: > "${ROOTFS_DIR}/usr/lib/katana/kernel/rootfs.squashfs"
+echo "  embedded: rootfs squashfs payload bind target placeholder"
+
 # Pack rootfs as squashfs.
 echo "==> Packing squashfs rootfs..."
 rm -f "${SQUASHFS}"
