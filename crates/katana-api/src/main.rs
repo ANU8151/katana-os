@@ -14,8 +14,12 @@ mod services;
 mod tls_watch;
 mod upgrade;
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
+use tokio_stream::wrappers::TcpListenerStream;
 use tonic::transport::{Identity, Server, ServerTlsConfig};
 use tracing::info;
 
@@ -54,6 +58,20 @@ async fn main() -> anyhow::Result<()> {
 
     info!(bind = %cfg.bind_addr, "configuration loaded");
 
+    // ── Resolve data root (dev override via KATANA_DATA_DIR) ───────────
+    let data_root = std::env::var("KATANA_DATA_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| std::path::PathBuf::from("/var/lib/katana"));
+
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+    // Bind and spawn the plain maintenance endpoint before heavier API setup.
+    // Bootstrap clients use this unauthenticated surface to apply first-boot
+    // config, so the socket must exist while TLS, stores, and runtime managers
+    // are still initializing.
+    let maintenance_handle =
+        spawn_maintenance_server(data_root.clone(), shutdown_rx.clone()).await?;
+
     // ── Kernel cmdline / env dev mode check ─────────────────────────────
     // Dev mode is enabled when:
     //   • `katana.dev=1` is present on the kernel cmdline  (production gate)
@@ -76,11 +94,6 @@ async fn main() -> anyhow::Result<()> {
     let dev_mode = cmdline_dev;
     let auth_interceptor =
         interceptor::make_auth_interceptor(cfg.allowed_client_sans.clone(), dev_mode);
-
-    // ── Resolve data root (dev override via KATANA_DATA_DIR) ───────────
-    let data_root = std::env::var("KATANA_DATA_DIR")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|_| std::path::PathBuf::from("/var/lib/katana"));
 
     // ── Initialize tenant manager ─────────────────────────────────────────
     let tenant_config = katana_tenant::config::TenantEngineConfig {
@@ -293,10 +306,8 @@ async fn main() -> anyhow::Result<()> {
         let _ = std::fs::create_dir_all(parent);
     }
 
-    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let mut shutdown_rx1 = shutdown_rx.clone();
     let mut shutdown_rx2 = shutdown_rx.clone();
-    let shutdown_rx3 = shutdown_rx.clone();
 
     // ── Events sink forwarder ─────────────────────────────────────────────────
     {
@@ -443,30 +454,6 @@ async fn main() -> anyhow::Result<()> {
             })
     };
 
-    // ── Maintenance gRPC endpoint (:50000, plain gRPC — no TLS) ─────────────
-    // Analogous to Talos's machined maintenance API.  Exposes two RPCs:
-    //   GetCACert   → public CA cert for out-of-band fingerprint verification
-    //   ApplyConfig → write machineconfig.yaml (maintenance mode only)
-    // No TLS — this is the pre-bootstrap surface; the operator has no certs yet.
-    let maintenance_fut = {
-        let ca_path = data_root.join("pki/ca.crt");
-        let ca_key_path = data_root.join("pki/ca.key");
-        let config_path = std::path::PathBuf::from("/etc/katana/config.yaml");
-        let maint_impl =
-            maintenance::MaintenanceServiceImpl::new(ca_path, ca_key_path, config_path);
-        let maint_addr: std::net::SocketAddr = "[::]:50000".parse().unwrap();
-        let mut maint_shutdown = shutdown_rx3.clone();
-        info!(
-            addr = "[::]:50000",
-            "maintenance gRPC server starting (plain gRPC, no TLS)"
-        );
-        Server::builder()
-            .add_service(MaintenanceServiceServer::new(maint_impl))
-            .serve_with_shutdown(maint_addr, async move {
-                maint_shutdown.changed().await.ok();
-            })
-    };
-
     // Run all three servers concurrently.
     tokio::try_join!(
         async {
@@ -480,9 +467,9 @@ async fn main() -> anyhow::Result<()> {
                 .map_err(|e| anyhow::anyhow!("external server: {e}"))
         },
         async {
-            maintenance_fut
+            maintenance_handle
                 .await
-                .map_err(|e| anyhow::anyhow!("maintenance server: {e}"))
+                .map_err(|e| anyhow::anyhow!("maintenance task join: {e}"))?
         },
     )?;
 
@@ -491,6 +478,41 @@ async fn main() -> anyhow::Result<()> {
 
     info!("katana-api stopped");
     Ok(())
+}
+
+async fn spawn_maintenance_server(
+    data_root: PathBuf,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> anyhow::Result<JoinHandle<anyhow::Result<()>>> {
+    // ── Maintenance gRPC endpoint (:50000, plain gRPC — no TLS) ─────────────
+    // Analogous to Talos's machined maintenance API.  Exposes two RPCs:
+    //   GetCACert   → public CA cert for out-of-band fingerprint verification
+    //   ApplyConfig → write machineconfig.yaml (maintenance mode only)
+    // No TLS — this is the pre-bootstrap surface; the operator has no certs yet.
+    let ca_path = data_root.join("pki/ca.crt");
+    let ca_key_path = data_root.join("pki/ca.key");
+    let config_path = PathBuf::from("/etc/katana/config.yaml");
+    let maint_impl = maintenance::MaintenanceServiceImpl::new(ca_path, ca_key_path, config_path);
+    let maint_addr: std::net::SocketAddr = "[::]:50000".parse().unwrap();
+    let listener = tokio::net::TcpListener::bind(maint_addr)
+        .await
+        .map_err(|e| anyhow::anyhow!("maintenance bind {maint_addr}: {e}"))?;
+    let incoming = TcpListenerStream::new(listener);
+
+    info!(
+        addr = "[::]:50000",
+        "maintenance gRPC server starting (plain gRPC, no TLS)"
+    );
+
+    Ok(tokio::spawn(async move {
+        Server::builder()
+            .add_service(MaintenanceServiceServer::new(maint_impl))
+            .serve_with_incoming_shutdown(incoming, async move {
+                shutdown_rx.changed().await.ok();
+            })
+            .await
+            .map_err(|e| anyhow::anyhow!("maintenance server: {e}"))
+    }))
 }
 
 /// Load TLS certificates and build ServerTlsConfig.
