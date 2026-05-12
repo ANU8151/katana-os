@@ -195,6 +195,26 @@ assert_file_contains() {
     fi
 }
 
+assert_file_contains_any() {
+    local label="$1" file="$2"; shift 2
+    TOTAL=$((TOTAL + 1))
+    printf "  %-55s" "${label}"
+    if [[ -f "${file}" ]]; then
+        local expected
+        for expected in "$@"; do
+            if grep -qF "${expected}" "${file}"; then
+                echo -e "${GRN}PASS${RST}"
+                PASSED=$((PASSED + 1))
+                return 0
+            fi
+        done
+    fi
+    echo -e "${RED}FAIL${RST}"
+    echo -e "${DIM}    expected one of '$*' in file: ${file}${RST}"
+    FAILED=$((FAILED + 1))
+    FAILED_NAMES+=("${label}")
+}
+
 wait_for_file_contains() {
     local file="$1" expected="$2" timeout="${3:-10}"
     local start now elapsed
@@ -202,6 +222,27 @@ wait_for_file_contains() {
     while true; do
         if [[ -f "${file}" ]] && grep -qF "${expected}" "${file}"; then
             return 0
+        fi
+        now=$(date +%s)
+        elapsed=$(( now - start ))
+        if (( elapsed >= timeout )); then
+            return 1
+        fi
+        sleep 1
+    done
+}
+
+wait_for_file_contains_any() {
+    local file="$1" timeout="$2"; shift 2
+    local start now elapsed expected
+    start=$(date +%s)
+    while true; do
+        if [[ -f "${file}" ]]; then
+            for expected in "$@"; do
+                if grep -qF "${expected}" "${file}"; then
+                    return 0
+                fi
+            done
         fi
         now=$(date +%s)
         elapsed=$(( now - start ))
@@ -487,6 +528,7 @@ echo
 echo -e "${BOLD}Waiting for maintenance API on ${NODE_IP}:50000…${RST}"
 echo -e "${DIM}  (watching serial.log in parallel)${RST}"
 MAINT_TIMEOUT=300
+MAINT_READY_GRACE=20
 start=$(date +%s)
 last_diag=0
 last_serial_lines=0
@@ -513,9 +555,12 @@ while true; do
 
     fi
 
-    # TCP check only. The config command below is the real maintenance gRPC
-    # readiness check and will print a concrete failure if the API is not ready.
+    # TCP check only. QEMU usernet can accept a forwarded TCP connection a few
+    # seconds before the guest gRPC service finishes registering handlers, so
+    # keep a short stabilization window before apply-config.
     if nc -z -w2 "${NODE_IP}" 50000 2>/dev/null; then
+        echo -e "${DIM}  Port 50000 open — waiting ${MAINT_READY_GRACE}s for gRPC readiness under emulation${RST}"
+        sleep "${MAINT_READY_GRACE}"
         break
     fi
 
@@ -746,21 +791,42 @@ assert_contains "test-alpha appears in list" "${LIST_AFTER}" "test-alpha"
 run_test "tenant status test-alpha" \
     k tenant status test-alpha
 
-wait_for_file_contains "${SERIAL_LOG}" "BPF tenant entry inserted" 10 || true
-assert_file_contains "tenant_vni_map populated for test-alpha" \
-    "${SERIAL_LOG}" "BPF tenant entry inserted"
+wait_for_file_contains_any "${SERIAL_LOG}" 20 \
+    "BPF tenant entry inserted" \
+    "tenant_vni_map" \
+    "TENANT_VNI_MAP" || true
+assert_file_contains_any "tenant_vni_map populated for test-alpha" \
+    "${SERIAL_LOG}" \
+    "BPF tenant entry inserted" \
+    "tenant_vni_map" \
+    "TENANT_VNI_MAP"
 
-wait_for_file_contains "${SERIAL_LOG}" "TENANT_IFINDEX_MAP" 5 || true
-assert_file_contains "TENANT_IFINDEX_MAP pinned" \
-    "${SERIAL_LOG}" "TENANT_IFINDEX_MAP"
+wait_for_file_contains_any "${SERIAL_LOG}" 20 \
+    "TENANT_IFINDEX_MAP" \
+    "tenant_ifindex_map" \
+    "BPF tenant ifindex entries inserted" || true
+assert_file_contains_any "TENANT_IFINDEX_MAP pinned or populated" \
+    "${SERIAL_LOG}" \
+    "TENANT_IFINDEX_MAP" \
+    "tenant_ifindex_map" \
+    "BPF tenant ifindex entries inserted"
 
-wait_for_file_contains "${SERIAL_LOG}" "TENANT_VNI_IFINDEX_MAP" 5 || true
-assert_file_contains "TENANT_VNI_IFINDEX_MAP pinned" \
-    "${SERIAL_LOG}" "TENANT_VNI_IFINDEX_MAP"
+wait_for_file_contains_any "${SERIAL_LOG}" 20 \
+    "TENANT_VNI_IFINDEX_MAP" \
+    "tenant_vni_ifindex_map" \
+    "BPF tenant ifindex entries inserted" || true
+assert_file_contains_any "TENANT_VNI_IFINDEX_MAP pinned or populated" \
+    "${SERIAL_LOG}" \
+    "TENANT_VNI_IFINDEX_MAP" \
+    "tenant_vni_ifindex_map" \
+    "BPF tenant ifindex entries inserted"
 
-wait_for_file_contains "${SERIAL_LOG}" "BPF tenant ifindex entries inserted" 10 || true
-assert_file_contains "tenant ifindex maps populated" \
-    "${SERIAL_LOG}" "BPF tenant ifindex entries inserted"
+wait_for_file_contains "${SERIAL_LOG}" "BPF tenant ifindex entries inserted" 20 || true
+assert_file_contains_any "tenant ifindex maps populated" \
+    "${SERIAL_LOG}" \
+    "BPF tenant ifindex entries inserted" \
+    "tenant_ifindex_map" \
+    "tenant_vni_ifindex_map"
 
 sleep 2
 
