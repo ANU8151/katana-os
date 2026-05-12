@@ -85,6 +85,8 @@ pub struct GatewayStats {
 /// Userspace manager for all eBPF maps used by the gateway.
 pub struct GatewayMaps {
     tenant_vni: Mutex<AyaHashMap<MapData, u32, TenantVniEntry>>,
+    tenant_ifindex: Mutex<AyaHashMap<MapData, u32, u32>>,
+    tenant_vni_ifindex: Mutex<AyaHashMap<MapData, u32, u32>>,
     rate_limit: Mutex<AyaHashMap<MapData, u32, RateLimitEntry>>,
     conn_track: Mutex<AyaHashMap<MapData, ConnTrackKey, ConnTrackEntry>>,
     dnat: Mutex<AyaHashMap<MapData, u32, DnatEntry>>,
@@ -96,6 +98,8 @@ impl GatewayMaps {
     /// Extract all maps from a loaded eBPF object.
     pub fn from_bpf(bpf: &mut aya::Ebpf) -> Result<Self> {
         let tenant_vni = take_hash_map(bpf, "TENANT_VNI_MAP")?;
+        let tenant_ifindex = take_hash_map(bpf, "TENANT_IFINDEX_MAP")?;
+        let tenant_vni_ifindex = take_hash_map(bpf, "TENANT_VNI_IFINDEX_MAP")?;
         let rate_limit = take_hash_map(bpf, "RATE_LIMIT_MAP")?;
         let conn_track = take_hash_map(bpf, "CONN_TRACK_MAP")?;
         let dnat = take_hash_map(bpf, "DNAT_MAP")?;
@@ -110,6 +114,8 @@ impl GatewayMaps {
 
         Ok(Self {
             tenant_vni: Mutex::new(tenant_vni),
+            tenant_ifindex: Mutex::new(tenant_ifindex),
+            tenant_vni_ifindex: Mutex::new(tenant_vni_ifindex),
             rate_limit: Mutex::new(rate_limit),
             conn_track: Mutex::new(conn_track),
             dnat: Mutex::new(dnat),
@@ -133,6 +139,28 @@ impl GatewayMaps {
         map.remove(&vni)
             .map_err(|e| GatewayError::MapError(format!("remove tenant_vni: {e}")))?;
         info!(vni, "tenant removed from BPF map");
+        Ok(())
+    }
+
+    pub async fn bind_tenant_ifindex(&self, ifindex: u32, vni: u32) -> Result<()> {
+        let mut by_ifindex = self.tenant_ifindex.lock().await;
+        by_ifindex
+            .insert(ifindex, vni, 0)
+            .map_err(|e| GatewayError::MapError(format!("bind tenant ifindex: {e}")))?;
+        let mut by_vni = self.tenant_vni_ifindex.lock().await;
+        by_vni
+            .insert(vni, ifindex, 0)
+            .map_err(|e| GatewayError::MapError(format!("bind tenant redirect ifindex: {e}")))?;
+        info!(ifindex, vni, "tenant interface bound to VNI");
+        Ok(())
+    }
+
+    pub async fn unbind_tenant_ifindex(&self, ifindex: u32, vni: u32) -> Result<()> {
+        let mut by_ifindex = self.tenant_ifindex.lock().await;
+        let _ = by_ifindex.remove(&ifindex);
+        let mut by_vni = self.tenant_vni_ifindex.lock().await;
+        let _ = by_vni.remove(&vni);
+        info!(ifindex, vni, "tenant interface unbound from VNI");
         Ok(())
     }
 

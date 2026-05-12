@@ -65,38 +65,58 @@ impl EbpfLoader {
         // Add clsact qdisc (idempotent — ignores "already exists" errors).
         let _ = tc::qdisc_add_clsact(iface);
 
-        let tc_program: &mut aya::programs::SchedClassifier = ebpf
+        let tc_egress_program: &mut aya::programs::SchedClassifier = ebpf
             .program_mut("tc_egress")
             .ok_or_else(|| GatewayError::EbpfLoad("tc_egress program not found".into()))?
             .try_into()
             .map_err(|e| GatewayError::EbpfLoad(format!("tc cast: {e}")))?;
 
-        tc_program
+        tc_egress_program
             .load()
-            .map_err(|e| GatewayError::EbpfLoad(format!("tc load: {e}")))?;
+            .map_err(|e| GatewayError::EbpfLoad(format!("tc egress load: {e}")))?;
 
-        tc_program
+        tc_egress_program
             .attach(iface, TcAttachType::Egress)
-            .map_err(|e| GatewayError::ProgramAttach(format!("tc attach to {iface}: {e}")))?;
+            .map_err(|e| {
+                GatewayError::ProgramAttach(format!("tc egress attach to {iface}: {e}"))
+            })?;
 
         info!(iface, "TC egress program attached");
 
+        let tc_ingress_program: &mut aya::programs::SchedClassifier = ebpf
+            .program_mut("tc_ingress")
+            .ok_or_else(|| GatewayError::EbpfLoad("tc_ingress program not found".into()))?
+            .try_into()
+            .map_err(|e| GatewayError::EbpfLoad(format!("tc ingress cast: {e}")))?;
+
+        tc_ingress_program
+            .load()
+            .map_err(|e| GatewayError::EbpfLoad(format!("tc ingress load: {e}")))?;
+
+        tc_ingress_program
+            .attach(iface, TcAttachType::Ingress)
+            .map_err(|e| {
+                GatewayError::ProgramAttach(format!("tc ingress attach to {iface}: {e}"))
+            })?;
+
+        info!(iface, "TC ingress program attached");
+
         // ── Pin the tenant VNI map for sharing with katana-tenant ──
-        if let Some(map) = ebpf.map_mut("TENANT_VNI_MAP") {
-            let pin_path = cfg.bpf_map_dir.join("tenant_vni_map");
-            if let Some(parent) = pin_path.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            if let Err(e) = map.pin(&pin_path) {
-                tracing::warn!(
-                    path = ?pin_path,
-                    error = %e,
-                    "failed to pin tenant_vni_map (may already exist)"
-                );
-            } else {
-                info!(path = ?pin_path, "tenant_vni_map pinned");
-            }
-        }
+        pin_map(
+            &mut ebpf,
+            "TENANT_VNI_MAP",
+            &cfg.bpf_map_dir.join("tenant_vni_map"),
+        )?;
+        pin_map(
+            &mut ebpf,
+            "TENANT_IFINDEX_MAP",
+            &cfg.bpf_map_dir.join("tenant_ifindex_map"),
+        )?;
+        pin_map(
+            &mut ebpf,
+            "TENANT_VNI_IFINDEX_MAP",
+            &cfg.bpf_map_dir.join("tenant_vni_ifindex_map"),
+        )?;
 
         // ── Extract maps ─────────────────────────────────────────────
         let maps = GatewayMaps::from_bpf(&mut ebpf)?;
@@ -108,4 +128,24 @@ impl EbpfLoader {
     pub fn is_available() -> bool {
         !EBPF_BYTES.is_empty()
     }
+}
+
+fn pin_map(ebpf: &mut Ebpf, map_name: &str, pin_path: &std::path::Path) -> Result<()> {
+    let map = ebpf
+        .map_mut(map_name)
+        .ok_or_else(|| GatewayError::MapNotFound(map_name.into()))?;
+    if let Some(parent) = pin_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    if let Err(e) = map.pin(pin_path) {
+        tracing::warn!(
+            map = map_name,
+            path = ?pin_path,
+            error = %e,
+            "failed to pin BPF map (may already exist)"
+        );
+    } else {
+        info!(map = map_name, path = ?pin_path, "BPF map pinned");
+    }
+    Ok(())
 }

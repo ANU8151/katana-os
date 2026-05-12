@@ -20,6 +20,12 @@ static TENANT_VNI_MAP: HashMap<u32, TenantVniEntry> =
     HashMap::with_max_entries(1024, 0);
 
 #[map]
+static TENANT_IFINDEX_MAP: HashMap<u32, u32> = HashMap::with_max_entries(4096, 0);
+
+#[map]
+static TENANT_VNI_IFINDEX_MAP: HashMap<u32, u32> = HashMap::with_max_entries(4096, 0);
+
+#[map]
 static RATE_LIMIT_MAP: HashMap<u32, RateLimitEntry> =
     HashMap::with_max_entries(65536, 0);
 
