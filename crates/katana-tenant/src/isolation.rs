@@ -1,5 +1,6 @@
 #![allow(unsafe_code)]
 
+use ipnet::Ipv4Net;
 use nix::libc;
 use tracing::{info, warn};
 
@@ -13,7 +14,8 @@ use crate::error::{TenantError, TenantResult};
 #[derive(Debug, Clone)]
 pub struct BpfTenantEntry {
     pub vni: u32,
-    pub tenant_id_bytes: [u8; 16],
+    pub tenant_id: String,
+    pub subnet: Ipv4Net,
     pub flags: u32,
 }
 
@@ -27,9 +29,15 @@ pub fn insert_bpf_entry(entry: &BpfTenantEntry) -> TenantResult<()> {
     let map_fd = open_bpf_map()?;
 
     let key = entry.vni.to_ne_bytes();
-    let mut value = [0u8; 20]; // 16 bytes tenant_id + 4 bytes flags
-    value[..16].copy_from_slice(&entry.tenant_id_bytes);
-    value[16..20].copy_from_slice(&entry.flags.to_ne_bytes());
+    let mut value = [0u8; 48]; // tenant_id[36] + subnet_ip + subnet_mask + flags
+    let tenant_bytes = entry.tenant_id.as_bytes();
+    let tenant_len = tenant_bytes.len().min(36);
+    value[..tenant_len].copy_from_slice(&tenant_bytes[..tenant_len]);
+    value[36..40]
+        .copy_from_slice(&u32::from_be_bytes(entry.subnet.network().octets()).to_ne_bytes());
+    value[40..44]
+        .copy_from_slice(&u32::from_be_bytes(entry.subnet.netmask().octets()).to_ne_bytes());
+    value[44..48].copy_from_slice(&entry.flags.to_ne_bytes());
 
     bpf_map_update(map_fd, &key, &value)?;
 

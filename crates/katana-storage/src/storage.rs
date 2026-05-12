@@ -110,8 +110,12 @@ impl StorageManager {
             ));
         }
 
+        if !encrypted {
+            info!("unencrypted volume request upgraded to LUKS2 encryption");
+        }
+        let encrypted = true;
         let volume_id = Uuid::new_v4().to_string();
-        let dm_name = format!("{}{}", self.config.dm_device_prefix, &volume_id[..8]);
+        let dm_name = dm_name(tenant_id, &volume_id);
 
         {
             let store = self.store.read().await;
@@ -130,45 +134,22 @@ impl StorageManager {
         // 1. Create the sparse backing file.
         let backing_path = self.create_raw_sparse_volume(tenant_id, &volume_id, size_gib)?;
 
-        // 2. If encrypted, generate key, format LUKS, optionally seal to TPM.
-        let mut tpm_handle = None;
-
-        if encrypted {
-            let key_size_bytes = (self.config.luks_key_bits / 8) as usize;
-
-            // For state-locked volumes derive the key from the STATE UUID.
-            // The key is never stored — it is re-derived on each open.
-            let guard = if lock_to_state {
-                let raw = state_lock::derive_state_locked_key(&volume_id)?;
-                KeyGuard::new(raw.to_vec())
-            } else {
-                KeyGuard::new(crypt::generate_key(key_size_bytes)?)
-            };
-
-            // Format with LUKS2.
-            crypt::luks_format(&backing_path, &guard.key, &self.config)?;
-
-            // Seal key to TPM if not state-locked and TPM is available.
-            if !lock_to_state && self.config.tpm_enabled && tpm::is_tpm_available() {
-                let handle = self.next_tpm_handle().await;
-                tpm::seal_key(&guard.key, handle)?;
-                tpm_handle = Some(handle);
-                info!(volume_id = %volume_id, handle, "key sealed to TPM2");
-            }
-
-            if lock_to_state {
-                info!(volume_id = %volume_id, "key derived from STATE UUID (lock_to_state=true)");
-            }
-
-            // Open the LUKS volume.
-            crypt::luks_open(&backing_path, &dm_name, &guard.key)?;
-
-            // Create filesystem.
-            crypt::mkfs(&dm_name)?;
-
-            // Key is zeroized on guard drop.
-            drop(guard);
+        // 2. Format sparse backing file as LUKS2 and expose a dm-crypt mapper.
+        let loop_dev = crypt::setup_loop_device(&backing_path)?;
+        let guard = self.derive_volume_key(tenant_id, &volume_id, lock_to_state)?;
+        if let Err(e) =
+            crypt::luks_format(std::path::Path::new(&loop_dev), &guard.key, &self.config)
+                .and_then(|_| {
+                    crypt::luks_open(std::path::Path::new(&loop_dev), &dm_name, &guard.key)
+                })
+                .and_then(|_| crypt::mkfs(&dm_name))
+        {
+            let _ = crypt::luks_close(&dm_name);
+            let _ = crypt::teardown_loop_device(&loop_dev);
+            let _ = std::fs::remove_file(&backing_path);
+            return Err(e);
         }
+        drop(guard);
 
         // 3. Create the volume record.
         let record = VolumeRecord {
@@ -179,22 +160,20 @@ impl StorageManager {
             size_gib,
             encrypted,
             lock_to_state,
-            state: if encrypted {
-                VolumeState::Opened
-            } else {
-                VolumeState::Created
-            },
-            dm_name: if encrypted { Some(dm_name) } else { None },
+            state: VolumeState::Opened,
+            dm_name: Some(dm_name.clone()),
             backing_path: backing_path.clone(),
             mount_path: None,
             attached_to: Vec::new(),
-            tpm_handle,
+            tpm_handle: None,
             created_at: Utc::now(),
             updated_at: Utc::now(),
         };
 
         let mut store = self.store.write().await;
         if let Err(e) = store.insert_volume(record) {
+            let _ = crypt::luks_close(&dm_name);
+            let _ = crypt::teardown_loop_device(&loop_dev);
             let _ = std::fs::remove_file(&backing_path);
             return Err(e);
         }
@@ -239,57 +218,119 @@ impl StorageManager {
         Ok(backing_path)
     }
 
+    /// Open an encrypted volume and return the decrypted mapper path.
+    pub async fn open_volume(&self, volume_id: &str) -> Result<PathBuf> {
+        let (canonical_id, tenant_id, backing_path, dm_name, lock_to_state, encrypted) = {
+            let store = self.store.read().await;
+            let canonical_id = store.resolve_volume_id(volume_id)?;
+            let vol = store.get_volume(&canonical_id)?;
+            (
+                canonical_id,
+                vol.tenant_id.clone(),
+                vol.backing_path.clone(),
+                vol.dm_name
+                    .clone()
+                    .unwrap_or_else(|| dm_name(&vol.tenant_id, &vol.id)),
+                vol.lock_to_state,
+                vol.encrypted,
+            )
+        };
+
+        if !encrypted {
+            return Ok(backing_path);
+        }
+
+        let mapper_path = PathBuf::from(format!("/dev/mapper/{dm_name}"));
+        if mapper_path.exists() {
+            return Ok(mapper_path);
+        }
+
+        let loop_dev = crypt::setup_loop_device(&backing_path)?;
+        let guard = self.derive_volume_key(&tenant_id, &canonical_id, lock_to_state)?;
+        if let Err(e) = crypt::luks_open(std::path::Path::new(&loop_dev), &dm_name, &guard.key) {
+            let _ = crypt::teardown_loop_device(&loop_dev);
+            return Err(e);
+        }
+        drop(guard);
+
+        let mut store = self.store.write().await;
+        let vol = store.get_volume_mut(&canonical_id)?;
+        vol.dm_name = Some(dm_name.clone());
+        vol.state = VolumeState::Opened;
+        vol.updated_at = Utc::now();
+        store.save()?;
+
+        Ok(mapper_path)
+    }
+
+    /// Close an encrypted volume mapper and detach its loop device.
+    pub async fn close_volume(&self, volume_id: &str) -> Result<()> {
+        let (canonical_id, backing_path, dm_name, mount_path, encrypted) = {
+            let store = self.store.read().await;
+            let canonical_id = store.resolve_volume_id(volume_id)?;
+            let vol = store.get_volume(&canonical_id)?;
+            (
+                canonical_id,
+                vol.backing_path.clone(),
+                vol.dm_name.clone(),
+                vol.mount_path.clone(),
+                vol.encrypted,
+            )
+        };
+
+        if !encrypted {
+            return Ok(());
+        }
+
+        if let Some(mount_path) = mount_path {
+            let _ = crypt::umount(&mount_path);
+        }
+        if let Some(dm_name) = dm_name {
+            let mapper_path = PathBuf::from(format!("/dev/mapper/{dm_name}"));
+            if mapper_path.exists() {
+                crypt::luks_close(&dm_name)?;
+            }
+        }
+        if let Some(loop_dev) = crypt::find_loop_device(&backing_path)? {
+            crypt::teardown_loop_device(&loop_dev)?;
+        }
+
+        let mut store = self.store.write().await;
+        let vol = store.get_volume_mut(&canonical_id)?;
+        vol.state = VolumeState::Closed;
+        vol.mount_path = None;
+        vol.updated_at = Utc::now();
+        store.save()
+    }
+
     /// Delete a volume.
     pub async fn delete_volume(&self, volume_id: &str, force: bool) -> Result<()> {
-        let mut store = self.store.write().await;
-        let volume_id = store.resolve_volume_id(volume_id)?;
-        let volume_id = volume_id.as_str();
-
-        {
-            let vol = store.get_volume(volume_id)?;
-
-            // Check if attached.
+        let (canonical_id, backing_path, tpm_handle) = {
+            let store = self.store.read().await;
+            let canonical_id = store.resolve_volume_id(volume_id)?;
+            let vol = store.get_volume(&canonical_id)?;
             if !vol.attached_to.is_empty() && !force {
                 return Err(StorageError::VolumeInUse {
-                    volume_id: volume_id.to_string(),
+                    volume_id: canonical_id,
                     workload_id: vol.attached_to[0].clone(),
                 });
             }
-        }
+            (canonical_id, vol.backing_path.clone(), vol.tpm_handle)
+        };
 
-        // Close dm device if open.
-        {
-            let vol = store.get_volume(volume_id)?;
-            if let Some(ref dm_name) = vol.dm_name {
-                if matches!(
-                    vol.state,
-                    VolumeState::Opened | VolumeState::Attached | VolumeState::Detached
-                ) {
-                    // Unmount if mounted.
-                    if let Some(ref mount_path) = vol.mount_path {
-                        let _ = crypt::umount(mount_path);
-                    }
-                    let _ = crypt::luks_close(dm_name);
-                }
-            }
-        }
+        let _ = self.close_volume(&canonical_id).await;
 
-        // Evict TPM handle if present.
-        {
-            let vol = store.get_volume(volume_id)?;
-            if let Some(handle) = vol.tpm_handle {
-                let _ = tpm::evict_handle(handle);
-            }
+        if let Some(handle) = tpm_handle {
+            let _ = tpm::evict_handle(handle);
         }
 
         // Stop virtiofsd if running.
         let mut handles = self.virtiofsd_handles.write().await;
-        if let Some(mut handle) = handles.remove(volume_id) {
+        if let Some(mut handle) = handles.remove(&canonical_id) {
             let _ = handle.stop().await;
         }
         drop(handles);
 
-        let backing_path = store.get_volume(volume_id)?.backing_path.clone();
         match std::fs::remove_file(&backing_path) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -302,9 +343,10 @@ impl StorageManager {
         }
 
         // Remove metadata only after the backing file is gone.
-        let _record = store.remove_volume(volume_id)?;
+        let mut store = self.store.write().await;
+        let _record = store.remove_volume(&canonical_id)?;
 
-        info!(volume_id, "volume deleted");
+        info!(volume_id = %canonical_id, "volume deleted");
         Ok(())
     }
 
@@ -316,7 +358,7 @@ impl StorageManager {
         mount_path: &str,
         read_only: bool,
     ) -> Result<()> {
-        let mut store = self.store.write().await;
+        let store = self.store.write().await;
         let volume_id = store.resolve_volume_id(volume_id)?;
         let volume_id = volume_id.as_str();
 
@@ -341,18 +383,23 @@ impl StorageManager {
             }
         }
 
-        // For block volumes, mount the dm device.
-        let vol = store.get_volume(volume_id)?;
-        if vol.volume_type == VolumeType::Block {
-            if let Some(ref dm_name) = vol.dm_name {
-                let mp = std::path::PathBuf::from(mount_path);
-                crypt::mount_volume(dm_name, &mp)?;
-            }
+        let (vol_type, backing_path, encrypted) = {
+            let vol = store.get_volume(volume_id)?;
+            (vol.volume_type, vol.backing_path.clone(), vol.encrypted)
+        };
+        drop(store);
+
+        if encrypted {
+            let _ = self.open_volume(volume_id).await?;
         }
 
+        let mut store = self.store.write().await;
+        let volume_id = store.resolve_volume_id(volume_id)?;
+        let volume_id = volume_id.as_str();
+
         // For file volumes, spawn virtiofsd.
-        if vol.volume_type == VolumeType::File {
-            let shared_dir = vol.backing_path.parent().unwrap_or(&vol.backing_path);
+        if vol_type == VolumeType::File {
+            let shared_dir = backing_path.parent().unwrap_or(&backing_path);
             let handle = VirtiofsdHandle::spawn(shared_dir, volume_id, &self.config).await?;
 
             let mut handles = self.virtiofsd_handles.write().await;
@@ -603,17 +650,35 @@ impl StorageManager {
 
     // ── Internal helpers ─────────────────────────────────────────────────
 
-    /// Get the next available TPM handle.
-    async fn next_tpm_handle(&self) -> u32 {
-        let store = self.store.read().await;
-        let max_handle = store
-            .volumes
-            .values()
-            .filter_map(|v| v.tpm_handle)
-            .max()
-            .unwrap_or(self.config.tpm_handle_base.saturating_sub(1));
+    fn derive_volume_key(
+        &self,
+        tenant_id: &str,
+        volume_id: &str,
+        lock_to_state: bool,
+    ) -> Result<KeyGuard> {
+        if lock_to_state {
+            let raw = state_lock::derive_state_locked_key(volume_id)?;
+            info!(
+                volume_id,
+                "key derived from STATE UUID (lock_to_state=true)"
+            );
+            return Ok(KeyGuard::new(raw.to_vec()));
+        }
 
-        max_handle + 1
+        // Architecture hook for katana-secrets-backed volume keys: the stable
+        // tenant/volume context is the secret material identity. Once the
+        // secrets service exposes a local key-unseal API, this derivation point
+        // can swap from deterministic KDF input to an unsealed tenant key.
+        let material = format!("tenant={tenant_id};volume={volume_id};purpose=luks2");
+        let key = blake3::derive_key(
+            "katana-secrets:tenant-volume-luks2-passphrase:v1",
+            material.as_bytes(),
+        );
+        info!(
+            tenant_id,
+            volume_id, "key derived from tenant volume context"
+        );
+        Ok(KeyGuard::new(key.to_vec()))
     }
 }
 
@@ -650,4 +715,18 @@ fn validate_component(field: &str, value: &str) -> Result<()> {
 
 fn validate_volume_name(name: &str) -> Result<()> {
     validate_component("name", name)
+}
+
+fn dm_name(tenant_id: &str, volume_id: &str) -> String {
+    let tenant_part: String = tenant_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .take(8)
+        .collect();
+    let volume_part: String = volume_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .take(8)
+        .collect();
+    format!("katana-tenant-{tenant_part}-vol-{volume_part}")
 }

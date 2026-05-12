@@ -106,8 +106,9 @@ impl TenantManager {
         // Step 4: Insert BPF isolation entry (best-effort).
         let bpf_entry = BpfTenantEntry {
             vni,
-            tenant_id_bytes: *tenant_id.as_bytes(),
-            flags: 0,
+            tenant_id: id_str.clone(),
+            subnet,
+            flags: 0b11,
         };
         if let Err(e) = crate::isolation::insert_bpf_entry(&bpf_entry) {
             warn!(tenant_id = %id_str, error = %e, "BPF entry insertion failed (non-fatal)");
@@ -270,8 +271,9 @@ impl TenantManager {
             // Re-insert BPF entry (best-effort).
             let bpf_entry = BpfTenantEntry {
                 vni: record.vni,
-                tenant_id_bytes: *record.id.as_bytes(),
-                flags: 0,
+                tenant_id: id_str.clone(),
+                subnet: record.subnet,
+                flags: 0b11,
             };
             if let Err(e) = crate::isolation::insert_bpf_entry(&bpf_entry) {
                 warn!(tenant_id = %id_str, error = %e, "BPF reconciliation skipped");

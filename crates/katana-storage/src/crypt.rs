@@ -85,6 +85,74 @@ pub fn luks_format(backing_path: &Path, key: &[u8], cfg: &StorageConfig) -> Resu
     Ok(())
 }
 
+/// Attach a sparse file to a loop device and return the loop path.
+pub fn setup_loop_device(backing_path: &Path) -> Result<String> {
+    let output = Command::new("losetup")
+        .arg("--find")
+        .arg("--show")
+        .arg(backing_path)
+        .output()
+        .map_err(|e| StorageError::CryptsetupFailed(format!("losetup spawn: {e}")))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(StorageError::CryptsetupFailed(format!(
+            "losetup {}: {stderr}",
+            backing_path.display()
+        )));
+    }
+
+    let loop_dev = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if loop_dev.is_empty() {
+        return Err(StorageError::CryptsetupFailed(
+            "losetup returned empty loop device".into(),
+        ));
+    }
+
+    info!(path = ?backing_path, loop_dev, "loop device attached");
+    Ok(loop_dev)
+}
+
+/// Find the loop device currently attached to a backing file.
+pub fn find_loop_device(backing_path: &Path) -> Result<Option<String>> {
+    let output = Command::new("losetup")
+        .arg("-j")
+        .arg(backing_path)
+        .output()
+        .map_err(|e| StorageError::CryptsetupFailed(format!("losetup -j spawn: {e}")))?;
+
+    if !output.status.success() {
+        return Ok(None);
+    }
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    Ok(stdout
+        .lines()
+        .next()
+        .and_then(|line| line.split(':').next())
+        .filter(|dev| !dev.is_empty())
+        .map(ToString::to_string))
+}
+
+/// Detach a loop device.
+pub fn teardown_loop_device(loop_dev: &str) -> Result<()> {
+    let output = Command::new("losetup")
+        .arg("-d")
+        .arg(loop_dev)
+        .output()
+        .map_err(|e| StorageError::CryptsetupFailed(format!("losetup -d spawn: {e}")))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(StorageError::CryptsetupFailed(format!(
+            "losetup -d {loop_dev}: {stderr}"
+        )));
+    }
+
+    info!(loop_dev, "loop device detached");
+    Ok(())
+}
+
 /// Open a LUKS2 volume (creates a dm device).
 pub fn luks_open(backing_path: &Path, dm_name: &str, key: &[u8]) -> Result<()> {
     let output = Command::new("cryptsetup")
