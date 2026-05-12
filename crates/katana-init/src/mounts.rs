@@ -792,36 +792,41 @@ pub fn mount_state() -> bool {
         }
     }
 
-    // Seed STATE/etc-katana with squashfs defaults on first use.
+    // Seed STATE/etc-katana with missing squashfs defaults on first use.
     //
     // The bind-mount below overlays STATE/etc-katana onto /etc/katana, hiding the
-    // squashfs copies of api.yaml, runtime.yaml, etc. On a fresh STATE disk the
-    // directory is empty, so services would start without any config.  We copy the
-    // squashfs defaults into STATE/etc-katana before mounting so they are visible
-    // after the overlay is applied.  Existing files in STATE are never overwritten.
+    // squashfs copies of api.yaml, runtime.yaml, etc. On an installed STATE disk,
+    // the installer may have written only config.yaml, so the directory is not
+    // empty but still lacks service defaults. Copy any missing defaults before
+    // mounting so they are visible after the overlay is applied. Existing files
+    // in STATE are never overwritten.
     {
         let state_etc = format!("{STATE_MOUNT}/etc-katana");
         let squashfs_etc = "/etc/katana";
-        let is_empty = fs::read_dir(&state_etc)
-            .map(|mut d| d.next().is_none())
-            .unwrap_or(false);
-        if is_empty {
-            if let Ok(entries) = fs::read_dir(squashfs_etc) {
-                for entry in entries.flatten() {
-                    let dst = std::path::PathBuf::from(&state_etc).join(entry.file_name());
-                    if !dst.exists() {
-                        if let Err(e) = fs::copy(entry.path(), &dst) {
-                            warn!(
-                                target: "mounts",
-                                src = %entry.path().display(),
-                                dst = %dst.display(),
-                                error = %e,
-                                "failed to seed etc-katana default"
-                            );
-                        }
+        if let Ok(entries) = fs::read_dir(squashfs_etc) {
+            let mut seeded = 0usize;
+            for entry in entries.flatten() {
+                let dst = std::path::PathBuf::from(&state_etc).join(entry.file_name());
+                if !dst.exists() {
+                    if let Err(e) = fs::copy(entry.path(), &dst) {
+                        warn!(
+                            target: "mounts",
+                            src = %entry.path().display(),
+                            dst = %dst.display(),
+                            error = %e,
+                            "failed to seed etc-katana default"
+                        );
+                    } else {
+                        seeded += 1;
                     }
                 }
-                info!(target: "mounts", "seeded STATE/etc-katana with squashfs defaults");
+            }
+            if seeded > 0 {
+                info!(
+                    target: "mounts",
+                    seeded,
+                    "seeded missing STATE/etc-katana squashfs defaults"
+                );
             }
         }
     }
