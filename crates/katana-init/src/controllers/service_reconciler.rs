@@ -187,7 +187,7 @@ impl ServiceReconciler {
                 !maintenance_mode
                     || matches!(
                         s.entry.name,
-                        "katana-network" | "katana-trustd" | "katana-api"
+                        "katana-dashboard" | "katana-network" | "katana-trustd" | "katana-api"
                     )
             });
 

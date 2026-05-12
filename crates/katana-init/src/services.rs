@@ -102,6 +102,18 @@ pub struct ServiceEvent {
 /// and `network_deps` before spawning.  The ordering here is also the restart
 /// priority order — earlier entries restart first.
 pub const SERVICE_TABLE: &[ServiceEntry] = &[
+    // katana-dashboard: owns all VGA TUI setup/rendering. It exits cleanly on
+    // headless nodes, so only restart it after failures.
+    ServiceEntry {
+        name: "katana-dashboard",
+        bin_path: "/usr/local/bin/katana-dashboard",
+        args: &[],
+        restart_policy: RestartPolicy::OnFailure,
+        depends_on: &[],
+        network_deps: &[],
+        health_check: None,
+        health_timeout: Duration::from_secs(5),
+    },
     // katana-network: owns link monitoring, DHCP, DNS, and connectivity probes.
     // PID 1 supervises it like any other daemon and observes readiness via
     // /run/katana/network markers.

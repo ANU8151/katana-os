@@ -4,8 +4,7 @@
 // Adding `unsafe` to any other module fails to compile — preventing accidental
 // unsafe creep.
 #![deny(unsafe_code)]
-// main.rs itself uses unsafe for tty dup2 (early VGA console) and the
-// reboot(2) syscall in do_reboot().  Both are isolated to a few blocks
+// main.rs itself uses unsafe for reboot(2). It is isolated to a few blocks
 // commented at the call site.
 #![allow(unsafe_code)]
 
@@ -28,10 +27,8 @@ mod runfs;
 mod sequencer;
 mod services;
 mod shutdown;
-mod tui;
 mod watchdog;
 
-use std::ffi::CString;
 use std::sync::Arc;
 
 use serde::Deserialize;
@@ -337,75 +334,6 @@ async fn main() -> anyhow::Result<()> {
     // Runs on a dedicated OS thread; evdev reads are blocking.
     controllers::power::spawn();
 
-    // ── 5d+. Spawn dashboard NOW — before any blocking wait ────────────────
-    //
-    // The PKI bootstrap below blocks until DHCP assigns an address.  The dashboard
-    // must be running before that wait so the operator sees a live UI during the
-    // network-bring-up phase.  We open /dev/tty1 explicitly (not /dev/console
-    // which with console=tty1 console=ttyS0,115200 maps to ttyS0) and dup2 it
-    // onto katana-init's own stdin/stdout so the child inherits the right fds.
-    kmsg("step 5d+: binding /dev/tty1 and spawning katana-dashboard");
-    let vga_tty = ["/dev/tty1", "/dev/tty0"]
-        .iter()
-        .find(|p| std::path::Path::new(p).exists())
-        .copied();
-
-    let has_vga = if let Some(tty_path) = vga_tty {
-        let tty_c = CString::new(tty_path).unwrap();
-        let fd = unsafe { libc::open(tty_c.as_ptr(), libc::O_RDWR | libc::O_NOCTTY) };
-        if fd >= 0 {
-            unsafe {
-                libc::dup2(fd, libc::STDIN_FILENO);
-                libc::dup2(fd, libc::STDOUT_FILENO);
-                libc::close(fd);
-            }
-            kmsg(&format!("stdin/stdout redirected to {tty_path}"));
-            info!("VGA console detected — stdin/stdout redirected to {tty_path}");
-            true
-        } else {
-            warn!("open({tty_path}) failed — running headless");
-            false
-        }
-    } else {
-        false
-    };
-
-    if has_vga {
-        // Suppress kernel printk on the VGA console so log spam doesn't
-        // corrupt the TUI.  Serial (ttyS0) still gets all messages.
-        let _ = std::fs::write("/proc/sys/kernel/printk", "3 4 1 4\n");
-        kmsg("kernel log level → 3 on VGA (TUI owns the framebuffer)");
-    }
-
-    let dashboard_child = Arc::new(tokio::sync::Mutex::new({
-        match tokio::process::Command::new("/usr/local/bin/katana-dashboard")
-            .stdin(std::process::Stdio::inherit())
-            .stdout(std::process::Stdio::inherit())
-            .stderr(std::process::Stdio::null())
-            .env("TERM", "linux")
-            .env("COLORTERM", "truecolor")
-            .spawn()
-        {
-            Ok(child) => {
-                kmsg(&format!(
-                    "katana-dashboard spawned pid={}",
-                    child.id().unwrap_or(0)
-                ));
-                info!("katana-dashboard spawned (pid={})", child.id().unwrap_or(0));
-                Some(child)
-            }
-            Err(e) => {
-                warn!(error = %e, "katana-dashboard spawn failed — running headless");
-                if has_vga {
-                    // Restore printk so boot logs remain visible without the TUI.
-                    let _ = std::fs::write("/proc/sys/kernel/printk", "7 4 1 7\n");
-                }
-                None
-            }
-        }
-    }));
-    let dashboard_child_shutdown = dashboard_child.clone();
-
     // ── 5e. Bootstrap PKI — wait for address assignment ───────────────────
     //
     // PKI must run AFTER DHCP so the real node IP is included in the server cert
@@ -551,8 +479,8 @@ async fn main() -> anyhow::Result<()> {
         let _ = std::fs::write("/run/katana/boot-attempts", "0");
     }
 
-    // ── 9. (Dashboard already spawned at step 5d+, before PKI wait) ──────────
-    kmsg("step 9: reached — dashboard running, entering service reconciler");
+    // ── 9. Enter service reconciler ─────────────────────────────────────────
+    kmsg("step 9: reached — entering service reconciler");
 
     // ── 10. Run reconciler + OS signals ────────────────────────────────────
     let mut poweroff_requested = false;
@@ -658,15 +586,6 @@ async fn main() -> anyhow::Result<()> {
     if reboot_triggered {
         do_reboot();
     }
-
-    {
-        let mut guard = dashboard_child_shutdown.lock().await;
-        if let Some(child) = guard.as_mut() {
-            let _ = child.kill().await;
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        }
-    }
-    let _ = std::fs::write("/proc/sys/kernel/printk", "7 4 1 7\n");
 
     // ── 11. Graceful shutdown ───────────────────────────────────────────────
     seq.transition(sequencer::Phase::Shutdown);
