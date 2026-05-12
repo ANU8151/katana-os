@@ -167,7 +167,8 @@ pub const SERVICE_TABLE: &[ServiceEntry] = &[
         health_timeout: Duration::from_secs(5),
     },
     // katana-trustd: PKI daemon — holds CA key in memory, issues leaf certs
-    // over a Unix socket.  Must start before katana-api.
+    // over a Unix socket. Must start before katana-api, but under QEMU the
+    // low-level crypto path can lag after bind, so readiness is the socket path.
     ServiceEntry {
         name: "katana-trustd",
         bin_path: "/usr/local/bin/katana-trustd",
@@ -175,8 +176,8 @@ pub const SERVICE_TABLE: &[ServiceEntry] = &[
         restart_policy: RestartPolicy::Always,
         depends_on: &[],
         network_deps: &[],
-        health_check: Some(HealthCheckKind::UnixSocket {
-            path: "/run/katana/trustd.sock",
+        health_check: Some(HealthCheckKind::Paths {
+            paths: &["/run/katana/trustd.sock"],
         }),
         health_timeout: Duration::from_secs(5),
     },
