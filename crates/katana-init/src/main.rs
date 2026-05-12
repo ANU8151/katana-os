@@ -84,6 +84,9 @@ fn kmsg(msg: &str) {
     if let Ok(mut f) = std::fs::OpenOptions::new().write(true).open("/dev/kmsg") {
         let _ = f.write_all(line.as_bytes());
     }
+    if let Ok(mut f) = std::fs::OpenOptions::new().write(true).open("/dev/ttyS0") {
+        let _ = f.write_all(line.as_bytes());
+    }
 }
 
 #[tokio::main]

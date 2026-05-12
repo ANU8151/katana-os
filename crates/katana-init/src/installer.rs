@@ -1458,9 +1458,9 @@ fn install_efi(
         format!(" {}", extra_kernel_args.join(" "))
     };
     let base_a = format!(
-        "console=ttyS0,115200 console=tty0 katana.squashfs={boot_a_dev} \
+        "console=tty0 console=ttyS0,115200 katana.squashfs={boot_a_dev} \
          katana.state={state_dev} KATANA_CGROUP_DIR=/sys/fs/cgroup/katana \
-         panic=10 loglevel=3{extra}"
+         panic=10 loglevel=7{extra}"
     );
 
     // Root-A entry (default).

@@ -23,19 +23,30 @@ fn syslog_priority(level: &Level) -> &'static str {
 ///
 /// Format: `<PRIORITY>katana-init: [RFC3339] [TARGET] MESSAGE\n`
 pub struct KmsgLayer {
-    writer: Mutex<Box<dyn Write + Send>>,
+    writers: Mutex<Vec<Box<dyn Write + Send>>>,
 }
 
 impl KmsgLayer {
-    /// Open /dev/kmsg for writing. Falls back to stderr if /dev/kmsg is unavailable.
+    /// Open boot log sinks for writing.  /dev/kmsg feeds kernel consoles when
+    /// printk allows it; /dev/ttyS0 keeps serial boot diagnostics visible even
+    /// when PID 1 lowers printk for the VGA dashboard.
     pub fn new() -> Self {
-        let writer: Box<dyn Write + Send> = match OpenOptions::new().write(true).open("/dev/kmsg") {
-            Ok(f) => Box::new(f),
-            Err(_) => Box::new(std::io::stderr()),
-        };
+        let mut writers: Vec<Box<dyn Write + Send>> = Vec::new();
+
+        if let Ok(f) = OpenOptions::new().write(true).open("/dev/kmsg") {
+            writers.push(Box::new(f));
+        }
+
+        if let Ok(f) = OpenOptions::new().write(true).open("/dev/ttyS0") {
+            writers.push(Box::new(f));
+        }
+
+        if writers.is_empty() {
+            writers.push(Box::new(std::io::stderr()));
+        }
 
         Self {
-            writer: Mutex::new(writer),
+            writers: Mutex::new(writers),
         }
     }
 }
@@ -83,8 +94,10 @@ impl<S: Subscriber> Layer<S> for KmsgLayer {
             msg = visitor.message,
         );
 
-        if let Ok(mut w) = self.writer.lock() {
-            let _ = w.write_all(line.as_bytes());
+        if let Ok(mut writers) = self.writers.lock() {
+            for writer in writers.iter_mut() {
+                let _ = writer.write_all(line.as_bytes());
+            }
         }
     }
 }
