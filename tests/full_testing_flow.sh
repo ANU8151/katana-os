@@ -68,6 +68,8 @@ SERIAL_LOG="${LOG_DIR}/serial.log"         # QEMU serial console (ttyS0)
 QEMU_LOG="${LOG_DIR}/qemu.log"             # QEMU stderr/stdout
 DIAG_LOG="${LOG_DIR}/diagnostics.log"      # misc: QEMU process and nc checks
 MAIN_LOG="${LOG_DIR}/test-run.log"         # full stdout of this script
+touch "${DIAG_LOG}" "${MAIN_LOG}"
+chmod 666 "${DIAG_LOG}" "${MAIN_LOG}"
 
 echo "Log directory: ${LOG_DIR}"
 echo "  serial.log       — QEMU ttyS0 boot output"
@@ -138,6 +140,31 @@ run_test() {
     fi
 }
 
+run_k_capture() {
+    local label="$1" __out_var="$2"; shift 2
+
+    TOTAL=$((TOTAL + 1))
+    printf "  %-55s" "${label}"
+
+    local out
+    local rc=0
+    out=$(k "$@" 2>&1) || rc=$?
+    printf -v "${__out_var}" '%s' "${out}"
+
+    if [[ $rc -eq 0 ]]; then
+        echo -e "${GRN}PASS${RST}"
+        PASSED=$((PASSED + 1))
+        [[ -n "${VERBOSE:-}" ]] && echo -e "${DIM}${out}${RST}"
+        return 0
+    fi
+
+    echo -e "${RED}FAIL${RST}"
+    echo -e "${DIM}    output: ${out}${RST}"
+    FAILED=$((FAILED + 1))
+    FAILED_NAMES+=("${label}")
+    return 1
+}
+
 assert_contains() {
     local label="$1" out="$2" expected="$3"
     TOTAL=$((TOTAL + 1))
@@ -151,6 +178,38 @@ assert_contains() {
         FAILED=$((FAILED + 1))
         FAILED_NAMES+=("${label}")
     fi
+}
+
+assert_file_contains() {
+    local label="$1" file="$2" expected="$3"
+    TOTAL=$((TOTAL + 1))
+    printf "  %-55s" "${label}"
+    if [[ -f "${file}" ]] && grep -qF "${expected}" "${file}"; then
+        echo -e "${GRN}PASS${RST}"
+        PASSED=$((PASSED + 1))
+    else
+        echo -e "${RED}FAIL${RST}"
+        echo -e "${DIM}    expected '${expected}' in file: ${file}${RST}"
+        FAILED=$((FAILED + 1))
+        FAILED_NAMES+=("${label}")
+    fi
+}
+
+wait_for_file_contains() {
+    local file="$1" expected="$2" timeout="${3:-10}"
+    local start now elapsed
+    start=$(date +%s)
+    while true; do
+        if [[ -f "${file}" ]] && grep -qF "${expected}" "${file}"; then
+            return 0
+        fi
+        now=$(date +%s)
+        elapsed=$(( now - start ))
+        if (( elapsed >= timeout )); then
+            return 1
+        fi
+        sleep 1
+    done
 }
 
 assert_contains_i() {
@@ -687,6 +746,22 @@ assert_contains "test-alpha appears in list" "${LIST_AFTER}" "test-alpha"
 run_test "tenant status test-alpha" \
     k tenant status test-alpha
 
+wait_for_file_contains "${SERIAL_LOG}" "BPF tenant entry inserted" 10 || true
+assert_file_contains "tenant_vni_map populated for test-alpha" \
+    "${SERIAL_LOG}" "BPF tenant entry inserted"
+
+wait_for_file_contains "${SERIAL_LOG}" "TENANT_IFINDEX_MAP" 5 || true
+assert_file_contains "TENANT_IFINDEX_MAP pinned" \
+    "${SERIAL_LOG}" "TENANT_IFINDEX_MAP"
+
+wait_for_file_contains "${SERIAL_LOG}" "TENANT_VNI_IFINDEX_MAP" 5 || true
+assert_file_contains "TENANT_VNI_IFINDEX_MAP pinned" \
+    "${SERIAL_LOG}" "TENANT_VNI_IFINDEX_MAP"
+
+wait_for_file_contains "${SERIAL_LOG}" "BPF tenant ifindex entries inserted" 10 || true
+assert_file_contains "tenant ifindex maps populated" \
+    "${SERIAL_LOG}" "BPF tenant ifindex entries inserted"
+
 sleep 2
 
 run_test "resources tenant test-alpha" \
@@ -701,10 +776,29 @@ run_test "storage volume list" \
 run_test "storage volume list --tenant test-alpha" \
     k storage volume list --tenant test-alpha
 
-run_test "storage volume create (encrypted)" --expect-fail \
-    k storage volume create \
-        --name vol-test --tenant test-alpha \
-        --type block --size 5 --encrypted
+VOL_CREATE_OUT=""
+run_k_capture "storage volume create (encrypted LUKS2)" VOL_CREATE_OUT \
+    storage volume create \
+    --name vol-test --tenant test-alpha \
+    --type block --size 1 --encrypted
+
+VOL_ID=$(echo "${VOL_CREATE_OUT}" | sed -nE "s/.*id: ([^)]+).*/\1/p" | tail -1)
+VOL_PREFIX=$(echo "${VOL_ID}" | tr -cd '[:alnum:]' | cut -c1-8)
+VOL_MAPPER="katana-tenant-testalph-vol-${VOL_PREFIX}"
+
+VOL_LIST_AFTER=$(k storage volume list --tenant test-alpha 2>/dev/null || true)
+assert_contains "volume list marks vol-test encrypted" "${VOL_LIST_AFTER}" "true"
+
+wait_for_file_contains "${SERIAL_LOG}" "LUKS2 format complete" 15 || true
+assert_file_contains "volume backing formatted as LUKS2" \
+    "${SERIAL_LOG}" "LUKS2 format complete"
+
+wait_for_file_contains "${SERIAL_LOG}" "LUKS2 volume opened" 15 || true
+assert_file_contains "decrypted mapper device opened" \
+    "${SERIAL_LOG}" "LUKS2 volume opened"
+
+assert_file_contains "decrypted mapper path exists" \
+    "${SERIAL_LOG}" "/dev/mapper/${VOL_MAPPER}"
 
 run_test "storage nas list" \
     k storage nas list

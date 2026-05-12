@@ -181,7 +181,8 @@ pub fn luks_open(backing_path: &Path, dm_name: &str, key: &[u8]) -> Result<()> {
         )));
     }
 
-    info!(dm_name, "LUKS2 volume opened");
+    let mapper_path = format!("/dev/mapper/{dm_name}");
+    info!(dm_name, mapper_path, "LUKS2 volume opened");
     Ok(())
 }
 

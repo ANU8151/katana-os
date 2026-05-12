@@ -21,6 +21,8 @@ pub struct BpfTenantEntry {
 
 /// BPF map path convention for the tenant isolation map.
 const TENANT_MAP_PATH: &str = "/sys/fs/bpf/katana/tenant_vni_map";
+const TENANT_IFINDEX_MAP_PATH: &str = "/sys/fs/bpf/katana/tenant_ifindex_map";
+const TENANT_VNI_IFINDEX_MAP_PATH: &str = "/sys/fs/bpf/katana/tenant_vni_ifindex_map";
 
 /// Insert a tenant VNI entry into the BPF map.
 ///
@@ -42,6 +44,14 @@ pub fn insert_bpf_entry(entry: &BpfTenantEntry) -> TenantResult<()> {
     bpf_map_update(map_fd, &key, &value)?;
 
     info!(vni = entry.vni, "BPF tenant entry inserted");
+    Ok(())
+}
+
+/// Insert tenant interface index mappings used by the TC data plane.
+pub fn insert_bpf_ifindex_entries(vni: u32, ifindex: u32) -> TenantResult<()> {
+    insert_u32_map_entry(TENANT_IFINDEX_MAP_PATH, ifindex, vni)?;
+    insert_u32_map_entry(TENANT_VNI_IFINDEX_MAP_PATH, vni, ifindex)?;
+    info!(vni, ifindex, "BPF tenant ifindex entries inserted");
     Ok(())
 }
 
@@ -71,18 +81,32 @@ pub fn remove_bpf_entry(vni: u32) -> TenantResult<()> {
     Ok(())
 }
 
+/// Remove tenant interface index mappings used by the TC data plane.
+pub fn remove_bpf_ifindex_entries(vni: u32, ifindex: Option<u32>) -> TenantResult<()> {
+    if let Some(ifindex) = ifindex {
+        let _ = delete_u32_map_entry(TENANT_IFINDEX_MAP_PATH, ifindex);
+    }
+    let _ = delete_u32_map_entry(TENANT_VNI_IFINDEX_MAP_PATH, vni);
+    info!(vni, ?ifindex, "BPF tenant ifindex entries removed");
+    Ok(())
+}
+
 /// Open the pinned BPF map by path.
 fn open_bpf_map() -> TenantResult<i32> {
+    open_bpf_map_at(TENANT_MAP_PATH)
+}
+
+fn open_bpf_map_at(map_path: &str) -> TenantResult<i32> {
     use std::ffi::CString;
     use std::path::Path;
 
-    if !Path::new(TENANT_MAP_PATH).exists() {
+    if !Path::new(map_path).exists() {
         return Err(TenantError::Isolation {
-            message: format!("BPF map not found at {TENANT_MAP_PATH}"),
+            message: format!("BPF map not found at {map_path}"),
         });
     }
 
-    let path = CString::new(TENANT_MAP_PATH).map_err(|_| TenantError::Isolation {
+    let path = CString::new(map_path).map_err(|_| TenantError::Isolation {
         message: "invalid BPF map path".into(),
     })?;
 
@@ -118,6 +142,22 @@ fn open_bpf_map() -> TenantResult<i32> {
     }
 
     Ok(fd as i32)
+}
+
+fn insert_u32_map_entry(map_path: &str, key: u32, value: u32) -> TenantResult<()> {
+    let map_fd = open_bpf_map_at(map_path)?;
+    let result = bpf_map_update(map_fd, &key.to_ne_bytes(), &value.to_ne_bytes());
+    // SAFETY: map_fd is a valid file descriptor obtained from bpf(BPF_OBJ_GET).
+    unsafe { libc::close(map_fd) };
+    result
+}
+
+fn delete_u32_map_entry(map_path: &str, key: u32) -> TenantResult<()> {
+    let map_fd = open_bpf_map_at(map_path)?;
+    let result = bpf_map_delete(map_fd, &key.to_ne_bytes());
+    // SAFETY: map_fd is a valid file descriptor obtained from bpf(BPF_OBJ_GET).
+    unsafe { libc::close(map_fd) };
+    result
 }
 
 /// Update an element in a BPF map.

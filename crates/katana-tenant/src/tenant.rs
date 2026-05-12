@@ -86,11 +86,14 @@ impl TenantManager {
         })?;
 
         // Step 2: Setup VXLAN overlay.
-        if let Err(e) = vxlan::setup_vxlan(vni, subnet, &netns_name) {
-            warn!(tenant_id = %id_str, error = %e, "VXLAN setup failed, cleaning up netns");
-            let _ = crate::netns::delete_netns(&netns_name);
-            return Err(e);
-        }
+        let tunnel = match vxlan::setup_vxlan(vni, subnet, &netns_name) {
+            Ok(tunnel) => tunnel,
+            Err(e) => {
+                warn!(tenant_id = %id_str, error = %e, "VXLAN setup failed, cleaning up netns");
+                let _ = crate::netns::delete_netns(&netns_name);
+                return Err(e);
+            }
+        };
 
         // Step 3: Generate tenant CA.
         let ca = match TenantCa::generate(&id_str, &self.config.pki_dir) {
@@ -112,6 +115,9 @@ impl TenantManager {
         };
         if let Err(e) = crate::isolation::insert_bpf_entry(&bpf_entry) {
             warn!(tenant_id = %id_str, error = %e, "BPF entry insertion failed (non-fatal)");
+        }
+        if let Err(e) = crate::isolation::insert_bpf_ifindex_entries(vni, tunnel.ifindex) {
+            warn!(tenant_id = %id_str, ifindex = tunnel.ifindex, error = %e, "BPF ifindex insertion failed (non-fatal)");
         }
 
         // Step 5: Persist tenant record.
@@ -161,6 +167,9 @@ impl TenantManager {
         // Step 1: Remove BPF entry (best-effort).
         if let Err(e) = crate::isolation::remove_bpf_entry(record.vni) {
             warn!(tenant_id, error = %e, "BPF entry removal failed");
+        }
+        if let Err(e) = crate::isolation::remove_bpf_ifindex_entries(record.vni, None) {
+            warn!(tenant_id, error = %e, "BPF ifindex entry removal failed");
         }
 
         // Step 2: Delete PKI (best-effort).
@@ -263,8 +272,17 @@ impl TenantManager {
                 }
 
                 // Re-create VXLAN.
-                if let Err(e) = vxlan::setup_vxlan(record.vni, record.subnet, &record.netns_name) {
-                    error!(tenant_id = %id_str, error = %e, "VXLAN reconciliation failed");
+                match vxlan::setup_vxlan(record.vni, record.subnet, &record.netns_name) {
+                    Ok(tunnel) => {
+                        if let Err(e) =
+                            crate::isolation::insert_bpf_ifindex_entries(record.vni, tunnel.ifindex)
+                        {
+                            warn!(tenant_id = %id_str, ifindex = tunnel.ifindex, error = %e, "BPF ifindex reconciliation skipped");
+                        }
+                    }
+                    Err(e) => {
+                        error!(tenant_id = %id_str, error = %e, "VXLAN reconciliation failed");
+                    }
                 }
             }
 

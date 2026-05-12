@@ -16,6 +16,7 @@ pub struct VxlanTunnel {
     pub interface: String,
     pub subnet: Ipv4Net,
     pub netns: String,
+    pub ifindex: u32,
 }
 
 /// Allocate the next available VNI from the pool.
@@ -64,14 +65,16 @@ pub fn setup_vxlan(vni: u32, subnet: Ipv4Net, netns_name: &str) -> TenantResult<
     create_vxlan_netlink(&iface, vni)?;
     move_iface_to_netns(&iface, netns_name)?;
     configure_iface_in_netns(&iface, subnet, netns_name)?;
+    let ifindex = crate::netns::run_in_netns(netns_name, || get_ifindex(&iface))?;
 
-    info!(vni, %iface, %subnet, netns = netns_name, "VXLAN tunnel created");
+    info!(vni, %iface, ifindex, %subnet, netns = netns_name, "VXLAN tunnel created");
 
     Ok(VxlanTunnel {
         vni,
         interface: iface,
         subnet,
         netns: netns_name.to_string(),
+        ifindex: ifindex as u32,
     })
 }
 
