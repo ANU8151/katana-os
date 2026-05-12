@@ -9,6 +9,7 @@ use katana_controller::{ResourceEntry, ResourceStore};
 use katana_proto::resource::resource_service_server::ResourceService;
 use katana_proto::resource::*;
 use katana_runtime::RuntimeManager;
+use katana_scheduler::error::SchedulerError;
 use katana_scheduler::ResourceScheduler;
 use katana_storage::StorageManager;
 use katana_tenant::TenantManager;
@@ -94,11 +95,32 @@ impl ResourceService for ResourceServiceImpl {
     ) -> Result<Response<TenantQuotaResponse>, Status> {
         let r = req.into_inner();
 
-        let quota = self
-            .scheduler
-            .get_tenant_quota(&r.tenant_id)
-            .await
-            .map_err(|e| Status::not_found(e.to_string()))?;
+        let quota = match self.scheduler.get_tenant_quota(&r.tenant_id).await {
+            Ok(quota) => quota,
+            Err(SchedulerError::TenantNotFound(_)) => {
+                let tenant = self
+                    .tenant
+                    .get_status(&r.tenant_id)
+                    .await
+                    .map_err(|e| match &e {
+                        katana_tenant::TenantError::NotFound { .. } => {
+                            Status::not_found(e.to_string())
+                        }
+                        _ => Status::internal(e.to_string()),
+                    })?;
+
+                return Ok(Response::new(TenantQuotaResponse {
+                    tenant_id: r.tenant_id,
+                    max_vcpus: tenant.max_vcpus,
+                    max_memory_mb: tenant.max_memory_mb,
+                    max_storage_gib: tenant.max_storage_gib,
+                    used_vcpus: 0.0,
+                    used_memory_mb: 0,
+                    used_storage_gib: 0,
+                }));
+            }
+            Err(e) => return Err(Status::internal(e.to_string())),
+        };
 
         Ok(Response::new(TenantQuotaResponse {
             tenant_id: r.tenant_id,
