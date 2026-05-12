@@ -324,7 +324,7 @@ impl StorageManager {
             let vol = store.get_volume(volume_id)?;
 
             match vol.state {
-                VolumeState::Opened | VolumeState::Detached => {}
+                VolumeState::Created | VolumeState::Opened | VolumeState::Detached => {}
                 VolumeState::Attached => {
                     // Allow multiple attachments (shared volumes).
                     if vol.attached_to.contains(&workload_id.to_string()) {

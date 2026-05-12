@@ -47,6 +47,7 @@ pub struct WorkloadSummary {
     pub memory_mb: u32,
     pub vsock_cid: u32,
     pub started_at: Option<Instant>,
+    pub volume_ids: Vec<String>,
 }
 
 // ── RuntimeManager ─────────────────────────────────────────────────────────
@@ -513,10 +514,50 @@ impl RuntimeManager {
                 memory_mb: locked.memory_mb_max,
                 vsock_cid: locked.vsock_cid,
                 started_at,
+                volume_ids: locked
+                    .block_devices
+                    .iter()
+                    .map(|bd| bd.serial.clone())
+                    .collect(),
             });
         }
 
         summaries
+    }
+
+    pub async fn get_workload(&self, vm_id: &str) -> Result<WorkloadSummary> {
+        let vm = {
+            let vms = self.vms.read().await;
+            vms.get(vm_id)
+                .cloned()
+                .ok_or_else(|| KatanaRuntimeError::VmStop {
+                    vm_id: vm_id.to_string(),
+                    reason: "not found".to_string(),
+                })?
+        };
+
+        let locked = vm.lock().await;
+        let state = locked.state.read().await;
+        let started_at = match &*state {
+            VmState::Running { started_at, .. } => Some(*started_at),
+            _ => None,
+        };
+
+        Ok(WorkloadSummary {
+            vm_id: locked.id.clone(),
+            tenant: locked.tenant.clone(),
+            workload_name: locked.workload_name.clone(),
+            state: state.to_string(),
+            vcpus: locked.vcpus,
+            memory_mb: locked.memory_mb_max,
+            vsock_cid: locked.vsock_cid,
+            started_at,
+            volume_ids: locked
+                .block_devices
+                .iter()
+                .map(|bd| bd.serial.clone())
+                .collect(),
+        })
     }
 
     /// Subscribe to VM lifecycle events.

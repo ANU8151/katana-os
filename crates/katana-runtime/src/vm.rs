@@ -56,6 +56,7 @@ impl WorkloadTierExt for WorkloadTier {
 #[derive(Debug, Clone)]
 pub struct BlockDevice {
     pub path: PathBuf,
+    pub guest_path: PathBuf,
     pub read_only: bool,
     pub serial: String,
 }

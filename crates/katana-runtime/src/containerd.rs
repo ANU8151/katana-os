@@ -490,6 +490,7 @@ fn compute_chain_id(diff_ids: &[String]) -> String {
 /// Build the OCI runtime spec for a kata/Dragonball workload.
 pub fn build_oci_spec(vm: &MicroVm, cfg: &DragonballConfig) -> Result<serde_json::Value> {
     use nix::sys::stat::stat as nix_stat;
+    use std::os::unix::fs::FileTypeExt;
 
     let memory_limit = (vm.memory_mb_max as i64) * 1024 * 1024;
     let cpu_quota = (vm.vcpus as i64) * 100_000;
@@ -515,24 +516,46 @@ pub fn build_oci_spec(vm: &MicroVm, cfg: &DragonballConfig) -> Result<serde_json
     let mut cgroup_devices: Vec<serde_json::Value> = Vec::new();
 
     for (i, bd) in vm.block_devices.iter().enumerate() {
-        // Get the major:minor numbers for the block device.
+        let metadata = std::fs::metadata(&bd.path).map_err(|e| {
+            KatanaRuntimeError::BlockDeviceSetup(format!("metadata {}: {e}", bd.path.display()))
+        })?;
+        let dest = if bd.guest_path.as_os_str().is_empty() {
+            format!("/dev/katana-volume-{i}")
+        } else {
+            bd.guest_path.to_string_lossy().into_owned()
+        };
+
+        if !dest.starts_with('/') {
+            return Err(KatanaRuntimeError::BlockDeviceSetup(format!(
+                "volume {} guest path must be absolute: {dest}",
+                bd.serial
+            )));
+        }
+
+        let mut options = vec!["rbind", "nosuid", "noexec"];
+        options.push(if bd.read_only { "ro" } else { "rw" });
+
+        mounts.push(serde_json::json!({
+            "destination": dest,
+            "type": "bind",
+            "source": bd.path.to_string_lossy(),
+            "options": options
+        }));
+
+        if !metadata.file_type().is_block_device() {
+            continue;
+        }
+
+        // Real host block devices additionally need OCI linux.devices and
+        // cgroup device allow rules. Sparse .img files are regular files and
+        // are intentionally delivered as bind mounts.
         let stat = nix_stat(&bd.path).map_err(|e| {
             KatanaRuntimeError::BlockDeviceSetup(format!("stat {}: {e}", bd.path.display()))
         })?;
 
         let major = nix::sys::stat::major(stat.st_rdev);
         let minor = nix::sys::stat::minor(stat.st_rdev);
-
-        let dest = format!("/dev/block{i}");
         let access = if bd.read_only { "r" } else { "rwm" };
-
-        // Mount entry binding the host block device into the container.
-        mounts.push(serde_json::json!({
-            "destination": dest,
-            "type": "bind",
-            "source": bd.path.to_string_lossy(),
-            "options": ["rbind", "nosuid", "noexec", if bd.read_only { "ro" } else { "rw" }]
-        }));
 
         // linux.devices entry.
         linux_devices.push(serde_json::json!({

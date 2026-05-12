@@ -14,6 +14,7 @@ use katana_runtime::runtime::{RuntimeManager, WorkloadSummary};
 use katana_runtime::vm::BlockDevice;
 use katana_scheduler::ResourceScheduler;
 use katana_secrets::policy::PolicyStore;
+use katana_storage::volume::VolumeType;
 use katana_storage::StorageManager;
 use katana_tenant::TenantManager;
 
@@ -135,6 +136,7 @@ impl WorkloadService for WorkloadServiceImpl {
 
         // Resolve storage mounts → block devices.
         let mut block_devices: Vec<BlockDevice> = Vec::new();
+        let mut attached_volume_ids: Vec<String> = Vec::new();
         for mount in &r.storage_mounts {
             let vol = self
                 .storage
@@ -142,17 +144,50 @@ impl WorkloadService for WorkloadServiceImpl {
                 .await
                 .map_err(storage_err)?;
 
-            // Use the dm device (or backing path) as the block device.
-            let dev_path = vol
+            if vol.tenant_id != r.tenant {
+                return Err(Status::permission_denied(format!(
+                    "volume '{}' does not belong to tenant '{}'",
+                    mount.volume_id, r.tenant
+                )));
+            }
+
+            let host_path = vol
                 .dm_name
                 .as_deref()
                 .map(|n| PathBuf::from(format!("/dev/mapper/{n}")))
-                .unwrap_or(vol.backing_path);
+                .unwrap_or_else(|| vol.backing_path.clone());
+
+            let guest_path = if mount.mount_path.is_empty() {
+                match vol.volume_type {
+                    VolumeType::Block => PathBuf::from(format!("/dev/katana-{}", vol.id)),
+                    VolumeType::File => PathBuf::from(format!("/mnt/katana/{}", vol.name)),
+                }
+            } else {
+                PathBuf::from(&mount.mount_path)
+            };
+
+            if let Err(e) = self
+                .storage
+                .attach_volume(
+                    &vol.id,
+                    &r.name,
+                    &guest_path.to_string_lossy(),
+                    mount.read_only,
+                )
+                .await
+            {
+                for volume_id in attached_volume_ids {
+                    let _ = self.storage.detach_volume(&volume_id, &r.name).await;
+                }
+                return Err(storage_err(e));
+            }
+            attached_volume_ids.push(vol.id.clone());
 
             block_devices.push(BlockDevice {
-                path: dev_path,
+                path: host_path,
+                guest_path,
                 read_only: mount.read_only,
-                serial: mount.volume_id.clone(),
+                serial: vol.id,
             });
         }
 
@@ -167,11 +202,20 @@ impl WorkloadService for WorkloadServiceImpl {
             "creating workload"
         );
 
-        let vm_id = self
+        let workload_name = r.name.clone();
+        let vm_id = match self
             .runtime
             .create_workload(r, &netns_path, &rootfs_path, block_devices)
             .await
-            .map_err(runtime_err)?;
+        {
+            Ok(vm_id) => vm_id,
+            Err(e) => {
+                for volume_id in attached_volume_ids {
+                    let _ = self.storage.detach_volume(&volume_id, &workload_name).await;
+                }
+                return Err(runtime_err(e));
+            }
+        };
 
         Ok(Response::new(CreateWorkloadResponse { workload_id: vm_id }))
     }
@@ -199,10 +243,23 @@ impl WorkloadService for WorkloadServiceImpl {
     ) -> Result<Response<DeleteWorkloadResponse>, Status> {
         let r = req.into_inner();
 
+        let summary = self
+            .runtime
+            .get_workload(&r.workload_id)
+            .await
+            .map_err(runtime_err)?;
+
         self.runtime
             .delete_workload(&r.workload_id)
             .await
             .map_err(runtime_err)?;
+
+        for volume_id in summary.volume_ids {
+            let _ = self
+                .storage
+                .detach_volume(&volume_id, &summary.workload_name)
+                .await;
+        }
 
         Ok(Response::new(DeleteWorkloadResponse {}))
     }
