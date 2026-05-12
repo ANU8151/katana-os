@@ -11,6 +11,8 @@ pub enum HealthCheckKind {
     UnixSocket { path: &'static str },
     /// Open a TCP connection to the given address (e.g. "[::1]:50051").
     Tcp { addr: &'static str },
+    /// Verify that all required filesystem paths exist.
+    Paths { paths: &'static [&'static str] },
 }
 
 #[derive(Debug, Error)]
@@ -42,6 +44,12 @@ impl HealthCheckKind {
                     .parse()
                     .map_err(|e| HealthError::BadAddr(addr.to_string(), format!("{e}")))?;
                 TcpStream::connect(sock_addr).await?;
+                Ok(())
+            }
+            HealthCheckKind::Paths { paths } => {
+                for path in paths {
+                    tokio::fs::metadata(path).await?;
+                }
                 Ok(())
             }
         }

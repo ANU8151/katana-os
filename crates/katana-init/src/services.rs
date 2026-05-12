@@ -180,22 +180,10 @@ pub const SERVICE_TABLE: &[ServiceEntry] = &[
         }),
         health_timeout: Duration::from_secs(5),
     },
-    // katana-api: gRPC control plane. Waits for katana-trustd (PKI / leaf certs)
-    // and containerd so RuntimeManager initializes against a live workload runtime.
-    ServiceEntry {
-        name: "katana-api",
-        bin_path: "/usr/local/bin/katana-api",
-        args: &[],
-        restart_policy: RestartPolicy::Always,
-        depends_on: &["containerd", "katana-trustd"],
-        network_deps: &[],
-        health_check: Some(HealthCheckKind::Tcp {
-            addr: "[::1]:50051",
-        }),
-        health_timeout: Duration::from_secs(5),
-    },
     // katana-gateway: eBPF/XDP network gateway.  Needs an assigned address so
-    // it can install per-tenant forwarding rules using the node's IP.
+    // it can install per-tenant forwarding rules using the node's IP. It is
+    // health-checked on pinned BPF maps because katana-api accepts tenant
+    // creation requests that immediately write tenant metadata into those maps.
     ServiceEntry {
         name: "katana-gateway",
         bin_path: "/usr/local/bin/katana-gateway",
@@ -203,7 +191,28 @@ pub const SERVICE_TABLE: &[ServiceEntry] = &[
         restart_policy: RestartPolicy::Always,
         depends_on: &[],
         network_deps: &[NetworkDep::AddressAssigned],
-        health_check: None,
+        health_check: Some(HealthCheckKind::Paths {
+            paths: &[
+                "/sys/fs/bpf/katana/tenant_vni_map",
+                "/sys/fs/bpf/katana/tenant_ifindex_map",
+                "/sys/fs/bpf/katana/tenant_vni_ifindex_map",
+            ],
+        }),
+        health_timeout: Duration::from_secs(5),
+    },
+    // katana-api: gRPC control plane. Waits for katana-trustd (PKI / leaf certs)
+    // containerd, and katana-gateway so RuntimeManager initializes against a
+    // live workload runtime and tenant orchestration cannot race BPF map pinning.
+    ServiceEntry {
+        name: "katana-api",
+        bin_path: "/usr/local/bin/katana-api",
+        args: &[],
+        restart_policy: RestartPolicy::Always,
+        depends_on: &["containerd", "katana-trustd", "katana-gateway"],
+        network_deps: &[],
+        health_check: Some(HealthCheckKind::Tcp {
+            addr: "[::1]:50051",
+        }),
         health_timeout: Duration::from_secs(5),
     },
 ];

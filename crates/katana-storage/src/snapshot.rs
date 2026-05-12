@@ -133,7 +133,7 @@ pub fn merge_snapshot(origin_dm_name: &str, snapshot_dm_name: &str) -> Result<()
 // ── Internal helpers ─────────────────────────────────────────────────────────
 
 fn setup_loop_device(file: &Path) -> Result<String> {
-    let output = Command::new("losetup")
+    let output = crate::crypt::losetup_command()
         .arg("--find")
         .arg("--show")
         .arg(file)
@@ -150,7 +150,7 @@ fn setup_loop_device(file: &Path) -> Result<String> {
 }
 
 fn teardown_loop_device(loop_dev: &str) -> Result<()> {
-    let output = Command::new("losetup")
+    let output = crate::crypt::losetup_command()
         .arg("-d")
         .arg(loop_dev)
         .output()

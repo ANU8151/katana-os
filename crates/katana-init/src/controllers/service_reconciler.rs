@@ -192,6 +192,7 @@ impl ServiceReconciler {
                             | "katana-network"
                             | "containerd"
                             | "katana-trustd"
+                            | "katana-gateway"
                             | "katana-api"
                     )
             });

@@ -11,6 +11,21 @@ use zeroize::Zeroize;
 use crate::config::StorageConfig;
 use crate::error::{Result, StorageError};
 
+pub(crate) fn losetup_command() -> Command {
+    let candidates = [
+        "/sbin/losetup",
+        "/usr/sbin/losetup",
+        "/bin/losetup",
+        "/usr/bin/losetup",
+    ];
+    let program = candidates
+        .iter()
+        .find(|candidate| std::path::Path::new(candidate).exists())
+        .copied()
+        .unwrap_or("losetup");
+    Command::new(program)
+}
+
 /// Generate a random encryption key.
 pub fn generate_key(key_bytes: usize) -> Result<Vec<u8>> {
     let mut key = vec![0u8; key_bytes];
@@ -87,7 +102,7 @@ pub fn luks_format(backing_path: &Path, key: &[u8], cfg: &StorageConfig) -> Resu
 
 /// Attach a sparse file to a loop device and return the loop path.
 pub fn setup_loop_device(backing_path: &Path) -> Result<String> {
-    let output = Command::new("losetup")
+    let output = losetup_command()
         .arg("--find")
         .arg("--show")
         .arg(backing_path)
@@ -115,7 +130,7 @@ pub fn setup_loop_device(backing_path: &Path) -> Result<String> {
 
 /// Find the loop device currently attached to a backing file.
 pub fn find_loop_device(backing_path: &Path) -> Result<Option<String>> {
-    let output = Command::new("losetup")
+    let output = losetup_command()
         .arg("-j")
         .arg(backing_path)
         .output()
@@ -136,7 +151,7 @@ pub fn find_loop_device(backing_path: &Path) -> Result<Option<String>> {
 
 /// Detach a loop device.
 pub fn teardown_loop_device(loop_dev: &str) -> Result<()> {
-    let output = Command::new("losetup")
+    let output = losetup_command()
         .arg("-d")
         .arg(loop_dev)
         .output()
