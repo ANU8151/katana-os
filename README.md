@@ -7,7 +7,7 @@ Katana OS is a Talos Linux-inspired immutable operating system designed for runn
 - **Immutable Design**: No SSH, no shell — everything is managed via a gRPC API with mTLS.
 - **Workload Isolation**: Runs workloads in Kata/Dragonball microVMs via runtime-rs (Rust-based Kata shim). Block devices (dm-crypt LUKS2 volumes) are hot-plugged into VMs via OCI spec bind mounts and cgroup device allowlist entries.
 - **Multi-Tenancy**: Per-tenant network isolation (netns, VXLAN) and encrypted storage.
-- **Security**: mTLS mandatory in production (hard-fail if certs missing), TPM2-based attestation, dm-crypt encrypted STATE disk (key from EFI NVRAM or kernel cmdline), zero-downtime 4-phase CA rotation. `workload create` is gated behind an attestation policy check. Dev mode requires explicit `katana.dev=1` on the kernel cmdline.
+- **Security**: mTLS mandatory in production (hard-fail if certs missing), with client authorization based on X.509 Subject Alternative Name (SAN) identities such as `DNS:katana-operator` instead of legacy Subject CN checks. Also includes TPM2-based attestation, dm-crypt encrypted STATE disk (key from EFI NVRAM or kernel cmdline), and zero-downtime 4-phase CA rotation. `workload create` is gated behind an attestation policy check. Dev mode requires explicit `katana.dev=1` on the kernel cmdline.
 - **Networking**: High-performance eBPF-based networking (XDP/TC) and L7 proxying. `NetworkService` gRPC API: interface listing (with CIDR addresses), DNS configuration (`set_dns` → `/etc/resolv.conf`), and WireGuard peer management (`add`/`remove`/`status`) via the kernel UAPI socket — no external `wg` binary required.
 - **Init System**: Custom Rust PID 1 (`katana-init`) with service supervision, LUKS2 STATE disk mount, PKI bootstrap, and NTP sync. A separate `katana-dashboard` binary renders a Ratatui TUI on the VGA console.
 - **VM Auto-Restart**: `RuntimeManager` supervises workloads and automatically restarts crashed VMs via containerd re-create flow.
@@ -141,7 +141,7 @@ katactl CLI ──gRPC/mTLS──► katana-api ──► manager crates ──�
 **Boot sequence:**
 1. GRUB → kernel + initrd → `/init` (busybox)
 2. `katana-init` (PID 1): mounts proc/sys/dev/cgroup, STATE disk (LUKS2), PKI bootstrap
-3. PKI bootstrap: if `machine.security.ca` is present in `/etc/katana/config.yaml` (operator-supplied via `katactl gen-config`), uses that CA; otherwise self-generates an Ed25519 CA. Leaf certs regenerated on every boot to reflect current DHCP IP in SAN.
+3. PKI bootstrap: if `machine.security.ca` is present in `/etc/katana/config.yaml` (operator-supplied via `katactl gen-config`), uses that CA; otherwise self-generates an Ed25519 CA. Leaf cert identities are encoded in SAN DNS/IP entries and regenerated on every boot to reflect current DHCP IP.
 4. `katana-trustd` started (CA key in memory, issues certs over Unix socket)
 5. `katana-api`, `katana-gateway`, `containerd`, `ntpd` started and supervised
 6. `katana-dashboard` spawned with stdout redirected to `/dev/tty0` (VGA console)
@@ -150,6 +150,7 @@ katactl CLI ──gRPC/mTLS──► katana-api ──► manager crates ──�
 ```
 katactl machine gen-config --cluster-name prod --endpoint https://<IP>:50051
 # → machineconfig.yaml (CA embedded) + kataconfig (client cert pre-populated)
+# → operator client identity is carried as DNS:katana-operator in the cert SAN
 
 katactl machine apply-config --node <IP> --file machineconfig.yaml
 # → node saves config, auto-reboots, comes up with mTLS
@@ -157,7 +158,7 @@ katactl machine apply-config --node <IP> --file machineconfig.yaml
 katactl --config kataconfig machine version   # direct mTLS, no bootstrap step
 ```
 
-**Security model:** mTLS is mandatory — `build_tls_config()` hard-fails if certs are absent. Dev mode (`katana.dev=1` on kernel cmdline) is the only bypass and emits a `WARN` log per request. PKI bootstrap failure halts boot. STATE disk encryption key sourced from kernel cmdline → EFI NVRAM → generated via `/dev/urandom` (no fallback).
+**Security model:** mTLS is mandatory — `build_tls_config()` hard-fails if certs are absent. Client identity authorization parses DNS/URI SAN entries from the peer certificate and does not rely on Subject CN. Dev mode (`katana.dev=1` on kernel cmdline) is the only bypass and emits a `WARN` log per request. PKI bootstrap failure halts boot. STATE disk encryption key sourced from kernel cmdline → EFI NVRAM → generated via `/dev/urandom` (no fallback).
 
 **CA rotation:** 4-phase zero-downtime rotation (AddNewCA → ReissueLeaf → SwapPrimary → RemoveOld). State persisted to `/var/lib/katana/pki/ca-rotation.json` for crash recovery. `reissue_server_cert()` generates fresh ECDSA P-256 leaf certs signed by the new CA with atomic rename semantics.
 

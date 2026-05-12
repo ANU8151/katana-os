@@ -10,7 +10,10 @@ target/
 # Build artifacts
 build/_build/
 build/dist/
+build/kernel/
 build/squashfs-root/
+build/katana-serial.log
+*.o
 
 # Downloaded packages
 *.deb
@@ -29,6 +32,12 @@ test/qemu-serial.log
 /tmp/ironkata-prod-test-certs/
 /tmp/ironkata-test/
 
+# Local generated cluster/test state
+test-cluster/
+
 # Editor / OS
 *.orig
 *~
+
+# Local assistant/tool state
+.claude/
