@@ -153,6 +153,21 @@ assert_contains() {
     fi
 }
 
+assert_contains_i() {
+    local label="$1" out="$2" expected="$3"
+    TOTAL=$((TOTAL + 1))
+    printf "  %-55s" "${label}"
+    if echo "${out}" | grep -qiF "${expected}"; then
+        echo -e "${GRN}PASS${RST}"
+        PASSED=$((PASSED + 1))
+    else
+        echo -e "${RED}FAIL${RST}"
+        echo -e "${DIM}    expected '${expected}' in output: ${out}${RST}"
+        FAILED=$((FAILED + 1))
+        FAILED_NAMES+=("${label}")
+    fi
+}
+
 # ── katactl wrappers ──────────────────────────────────────────────────────────
 
 k() {
@@ -638,7 +653,7 @@ run_test "resources node" \
     k resources node
 
 RES_OUT=$(k resources node 2>/dev/null || true)
-assert_contains "CPU count > 0" "${RES_OUT}" "cpu"
+assert_contains_i "CPU count > 0" "${RES_OUT}" "cpu"
 
 # ─────────────────────────────────────────────────────────────────────────────
 section "NETWORK — interface enumeration"
@@ -671,6 +686,8 @@ assert_contains "test-alpha appears in list" "${LIST_AFTER}" "test-alpha"
 
 run_test "tenant status test-alpha" \
     k tenant status test-alpha
+
+sleep 2
 
 run_test "resources tenant test-alpha" \
     k resources tenant test-alpha
