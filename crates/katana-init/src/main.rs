@@ -85,67 +85,13 @@ fn kmsg(msg: &str) {
     }
 }
 
-fn state_has_valid_operator_config() -> bool {
-    const CONFIG_PATHS: &[&str] = &[
-        "/var/lib/katana/etc-katana/config.yaml",
-        "/etc/katana/config.yaml",
-    ];
-
-    for path in CONFIG_PATHS {
-        let Ok(yaml) = std::fs::read_to_string(path) else {
-            continue;
-        };
-
-        match katana_common::machine_config::parse_machine_config(&yaml) {
-            Ok(cfg) if cfg.machine.security.ca.is_some() => {
-                info!(path, "installed operator config found on STATE");
-                return true;
-            }
-            Ok(_) => {
-                warn!(
-                    path,
-                    "machine config found without operator CA — maintenance may be required"
-                );
-            }
-            Err(e) => {
-                warn!(path, error = %e, "invalid machine config found on STATE");
-            }
-        }
-    }
-
-    false
-}
-
 fn node_configured_from_state() -> bool {
     let marker = std::path::Path::new("/var/lib/katana/node-configured");
     if marker.exists() {
         info!(path = %marker.display(), "node-configured marker found on STATE");
         return true;
     }
-
-    if !state_has_valid_operator_config() {
-        return false;
-    }
-
-    if let Err(e) = std::fs::write(marker, b"1") {
-        warn!(
-            path = %marker.display(),
-            error = %e,
-            "installed operator config is valid but node-configured marker could not be written"
-        );
-    } else {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(marker, std::fs::Permissions::from_mode(0o600));
-        }
-        info!(
-            path = %marker.display(),
-            "recovered missing node-configured marker from installed operator config"
-        );
-    }
-
-    true
+    false
 }
 
 fn spawn_katana_network() -> anyhow::Result<tokio::process::Child> {
@@ -467,7 +413,7 @@ async fn main() -> anyhow::Result<()> {
 
     // ── 7. Create ServiceReconciler ─────────────────────────────────────────
     let node_configured = node_configured_from_state();
-    let effective_maintenance = maintenance_mode || (first_boot_pki && !node_configured);
+    let effective_maintenance = !node_configured && (maintenance_mode || first_boot_pki);
     if effective_maintenance {
         seq.transition(sequencer::Phase::Maintenance);
         if maintenance_mode {
