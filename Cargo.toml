@@ -13,6 +13,7 @@ members = [
     "crates/katana-loader",
     "crates/katana-init",
     "crates/katana-pki",
+    "crates/katana-network",
     "crates/katana-installer",
     "crates/katana-dashboard",
     "crates/katana-secrets",

@@ -1,8 +1,8 @@
-// Crate-wide default: forbid unsafe.  Modules that must use libc / netlink /
+// Crate-wide default: forbid unsafe. Modules that must use libc /
 // signal-handling tighten this with a module-level `#![allow(unsafe_code)]`
-// at the top of the file (currently: audit, initrd, main, reaper, watchdog,
-// controllers::network_link).  Adding `unsafe` to any other module fails to
-// compile — preventing accidental unsafe creep.
+// at the top of the file (currently: audit, initrd, main, reaper, watchdog).
+// Adding `unsafe` to any other module fails to compile — preventing accidental
+// unsafe creep.
 #![deny(unsafe_code)]
 // main.rs itself uses unsafe for tty dup2 (early VGA console) and the
 // reboot(2) syscall in do_reboot().  Both are isolated to a few blocks
@@ -40,7 +40,7 @@ use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::EnvFilter;
 
-use registry::{AddressStatus, Registry};
+use registry::Registry;
 
 /// Minimal staged-upgrade record (matches katana-api's StagedUpgrade struct).
 #[derive(Debug, Deserialize)]
@@ -86,6 +86,18 @@ fn kmsg(msg: &str) {
     if let Ok(mut f) = std::fs::OpenOptions::new().write(true).open("/dev/ttyS0") {
         let _ = f.write_all(line.as_bytes());
     }
+}
+
+fn spawn_katana_network() -> anyhow::Result<tokio::process::Child> {
+    let child = tokio::process::Command::new("/usr/local/bin/katana-network")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::inherit())
+        .stderr(std::process::Stdio::inherit())
+        .spawn()?;
+    let pid = child.id().unwrap_or(0);
+    kmsg(&format!("katana-network spawned pid={pid}"));
+    info!(pid, "katana-network spawned");
+    Ok(child)
 }
 
 #[tokio::main]
@@ -311,31 +323,15 @@ async fn main() -> anyhow::Result<()> {
         let _ = std::process::Command::new("modprobe").arg(kmod).output();
     }
 
-    // ── 5d. Create the Registry and spawn network controllers ──────────────
-    kmsg("step 5d: spawning NetworkLinkController / DhcpController / ConnectivityController");
-    info!("katana-init: starting controller architecture (NetworkLink / DHCP / Connectivity)");
-    //
-    // Controller architecture (Talos-style):
-    //
-    //   NetworkLinkController ──── AF_NETLINK RTMGRP_LINK ────► registry.link
-    //   DhcpController        ──── watches registry.link   ────► registry.address
-    //   ConnectivityController ─── watches registry.address ───► registry.connectivity
-    //   ServiceReconciler     ──── watches all registry channels ─► service processes
-    //
-    // No polling.  No sleeps.  Every controller reacts to watch::Receiver::changed().
-    // registry.notify() is the universal wake-up: any state change wakes all waiters.
+    // ── 5d. Create the service registry ────────────────────────────────────
+    kmsg("step 5d: creating service registry; katana-network owns network controllers");
+    info!("katana-init: network stack delegated to katana-network service");
     let registry = Registry::new();
 
-    // NetworkLinkController: Netlink RTMGRP_LINK → registry.link.
-    // Replaces the old blocking wait_for_link_up() call in the boot sequence.
-    tokio::spawn(controllers::network_link::run(Arc::clone(&registry)));
-
-    // DhcpController: registry.link (Up) → dhcp_acquire() → registry.address.
-    // Replaces platform.configure_network() + the blocking wait-for-link gate.
-    tokio::spawn(controllers::dhcp::run(Arc::clone(&registry)));
-
-    // ConnectivityController: registry.address → TCP probe → registry.connectivity.
-    tokio::spawn(controllers::connectivity::run(Arc::clone(&registry)));
+    let mut katana_network_child = Some(spawn_katana_network().map_err(|e| {
+        error!(error = %e, "failed to spawn katana-network");
+        anyhow::anyhow!("katana-network: {e}")
+    })?);
 
     // PowerController: /dev/input/event* → KEY_POWER → sync + ACPI power-off.
     // Runs on a dedicated OS thread; evdev reads are blocking.
@@ -410,39 +406,24 @@ async fn main() -> anyhow::Result<()> {
     }));
     let dashboard_child_shutdown = dashboard_child.clone();
 
-    // ── 5e. Bootstrap PKI — wait for address assignment (event-driven) ─────
+    // ── 5e. Bootstrap PKI — wait for address assignment ───────────────────
     //
     // PKI must run AFTER DHCP so the real node IP is included in the server cert
-    // SAN.  In the controller model this is expressed as an event-driven wait on
-    // registry.address — zero CPU, woken by DhcpController when the lease is acquired.
+    // SAN.  katana-network writes /run/katana/network/address-assigned once
+    // DHCP has configured an address.
     //
     // Skip in dev mode (no mTLS).
     let first_boot_pki = if dev_mode {
         warn!("katana.dev=1 — skipping PKI bootstrap, services will run WITHOUT mTLS");
         false
     } else {
-        // Event-driven wait: park until DhcpController populates registry.address.
         info!("katana-init: waiting for DHCP address before PKI bootstrap...");
-        {
-            let mut addr_rx = registry.address.subscribe();
-            loop {
-                if matches!(*addr_rx.borrow(), AddressStatus::Assigned { .. }) {
-                    break;
-                }
-                if addr_rx.changed().await.is_err() {
-                    break; // channel closed (shutdown)
-                }
-            }
-            let assigned = addr_rx.borrow().clone();
-            match &assigned {
-                AddressStatus::Assigned { ip, .. } => {
-                    info!(ip = %ip, "address assigned — proceeding with PKI bootstrap");
-                }
-                _ => {
-                    warn!("address channel closed before assignment — PKI may use wrong IP");
-                }
-            }
+        let address_marker = std::path::Path::new("/run/katana/network/address-assigned");
+        while !address_marker.exists() {
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
         }
+        let address = std::fs::read_to_string(address_marker).unwrap_or_default();
+        info!(address = %address.trim(), "address assigned — proceeding with PKI bootstrap");
 
         match pki::bootstrap() {
             Ok(first_boot) => {
@@ -533,6 +514,9 @@ async fn main() -> anyhow::Result<()> {
         Arc::clone(&registry),
         effective_maintenance,
     );
+    if let Some(child) = katana_network_child.take() {
+        reconciler.adopt_running_child("katana-network", child);
+    }
     reconciler.add_extension_services(extension_specs);
 
     // ── 8. Start control socket + sequencer ────────────────────────────────

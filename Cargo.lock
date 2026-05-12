@@ -1896,6 +1896,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "katana-network"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "katana-platform",
+ "libc",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "katana-pki"
 version = "0.1.0"
 dependencies = [

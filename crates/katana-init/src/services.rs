@@ -8,18 +8,18 @@ use crate::health::HealthCheckKind;
 
 /// A registry-level dependency that a service may declare.
 ///
-/// The `ServiceReconciler` checks these against the `Registry` before spawning
-/// or restarting a service.  If a dep is lost while the service is running,
+/// The `ServiceReconciler` checks these against the katana-network readiness
+/// markers before spawning or restarting a service. If a dep is lost while the service is running,
 /// `check_dep_violations()` SIGTERMs the service and transitions it to
 /// `Restarting` — it will not restart until the dep is satisfied again.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[allow(dead_code)] // all variants matched in service_reconciler; not all used in SERVICE_TABLE yet
 pub enum NetworkDep {
-    /// Physical NIC link must be UP (`registry.link = LinkStatus::Up`).
+    /// Physical NIC link must be UP (`/run/katana/network/link-up` exists).
     LinkUp,
-    /// A DHCP IP address must be assigned (`registry.address = AddressStatus::Assigned`).
+    /// A DHCP IP address must be assigned (`/run/katana/network/address-assigned` exists).
     AddressAssigned,
-    /// External TCP connectivity must be confirmed (`registry.connectivity = Connected`).
+    /// External TCP connectivity must be confirmed (`/run/katana/network/connectivity-connected` exists).
     Connected,
 }
 
@@ -102,6 +102,19 @@ pub struct ServiceEvent {
 /// and `network_deps` before spawning.  The ordering here is also the restart
 /// priority order — earlier entries restart first.
 pub const SERVICE_TABLE: &[ServiceEntry] = &[
+    // katana-network: owns link monitoring, DHCP, DNS, and connectivity probes.
+    // PID 1 supervises it like any other daemon and observes readiness via
+    // /run/katana/network markers.
+    ServiceEntry {
+        name: "katana-network",
+        bin_path: "/usr/local/bin/katana-network",
+        args: &[],
+        restart_policy: RestartPolicy::Always,
+        depends_on: &[],
+        network_deps: &[],
+        health_check: None,
+        health_timeout: Duration::from_secs(5),
+    },
     // ntpd: NTP time sync via busybox.  Starts first for accurate timestamps.
     // OnFailure: if the busybox ntpd applet is absent (exits 127) we don't retry.
     // AddressAssigned: ntpd is useless without an IP — wait for DHCP before starting

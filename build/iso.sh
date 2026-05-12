@@ -176,7 +176,7 @@ echo "==> Kernel: ${KERNEL}"
 
 # ── Step B: Verify Katana binaries ─────────────────────────────────────────
 
-REQUIRED_BINS="katana-init katana-pki katana-api katana-gateway katana-trustd katana-dashboard"
+REQUIRED_BINS="katana-init katana-pki katana-network katana-api katana-gateway katana-trustd katana-dashboard"
 for bin in ${REQUIRED_BINS}; do
     if [ ! -f "${CARGO_RELEASE}/${bin}" ]; then
         echo "ERROR: Missing binary: ${CARGO_RELEASE}/${bin}" >&2
@@ -230,7 +230,7 @@ chmod 1777 "${ROOTFS_DIR}/tmp"
 ln -sfn /run "${ROOTFS_DIR}/var/run"
 
 # Katana service binaries.
-for bin in katana-init katana-pki katana-api katana-gateway katana-trustd katana-dashboard; do
+for bin in katana-init katana-pki katana-network katana-api katana-gateway katana-trustd katana-dashboard; do
     cp "${CARGO_RELEASE}/${bin}" "${ROOTFS_DIR}/usr/local/bin/${bin}"
 done
 # Optional extras.
@@ -891,6 +891,7 @@ fi
 _SBOM_PKGS=""
 _SBOM_PKGS="${_SBOM_PKGS}$(spdx_pkg katana-init "${VERSION}" Apache-2.0 "${ROOTFS_DIR}/usr/local/bin/katana-init"),"
 _SBOM_PKGS="${_SBOM_PKGS}$(spdx_pkg katana-pki "${VERSION}" Apache-2.0 "${ROOTFS_DIR}/usr/local/bin/katana-pki"),"
+_SBOM_PKGS="${_SBOM_PKGS}$(spdx_pkg katana-network "${VERSION}" Apache-2.0 "${ROOTFS_DIR}/usr/local/bin/katana-network"),"
 _SBOM_PKGS="${_SBOM_PKGS}$(spdx_pkg katana-api "${VERSION}" Apache-2.0 "${ROOTFS_DIR}/usr/local/bin/katana-api"),"
 _SBOM_PKGS="${_SBOM_PKGS}$(spdx_pkg katana-gateway "${VERSION}" Apache-2.0 "${ROOTFS_DIR}/usr/local/bin/katana-gateway"),"
 _SBOM_PKGS="${_SBOM_PKGS}$(spdx_pkg katana-trustd "${VERSION}" Apache-2.0 "${ROOTFS_DIR}/usr/local/bin/katana-trustd"),"

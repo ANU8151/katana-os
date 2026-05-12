@@ -9,6 +9,7 @@ mod nocloud;
 mod qemu;
 mod vmware;
 
+#[cfg(feature = "dhcp")]
 pub mod dhcp;
 pub mod firewall;
 

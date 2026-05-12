@@ -1,0 +1,12 @@
+[package]
+name = "katana-network"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+katana-platform = { path = "../katana-platform", default-features = false, features = ["dhcp"] }
+tokio = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+anyhow = { workspace = true }
+libc = "0.2"

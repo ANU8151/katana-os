@@ -16,7 +16,7 @@ echo "==> Building rootfs..."
 
 # ── Step A: Verify Rust binaries exist ───────────────────────────────────────
 
-KATANA_BINS="katana-init katana-pki katana-api katana-gateway katana-trustd katana-scheduler \
+KATANA_BINS="katana-init katana-pki katana-network katana-api katana-gateway katana-trustd katana-scheduler \
                katana-runtime katana-storage katana-tenant katana-dashboard katactl"
 
 for bin in ${KATANA_BINS}; do

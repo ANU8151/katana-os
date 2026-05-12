@@ -14,7 +14,7 @@ use tracing::{error, info, warn};
 use crate::event_log::{EventKind, EventRingBuffer, ServiceHistoryEvent};
 use crate::health::HealthCheckKind;
 use crate::reaper;
-use crate::registry::{AddressStatus, ConnectivityStatus, LinkStatus, Registry};
+use crate::registry::Registry;
 use crate::services::{NetworkDep, RestartPolicy, ServiceEntry, ServiceEvent, ServiceState};
 
 // ── Extension services ────────────────────────────────────────────────────────
@@ -118,9 +118,6 @@ fn backoff_duration(attempt: u32) -> Duration {
 /// ```text
 /// tokio::select! {
 ///   _ = registry.health_gen.subscribe().changed()  => {}  // service health changed
-///   _ = registry.link.subscribe().changed()         => {}  // NIC link changed
-///   _ = registry.address.subscribe().changed()      => {}  // DHCP address changed
-///   _ = registry.connectivity.subscribe().changed() => {}  // connectivity changed
 ///   _ = tick (1s)                                   => {}  // handle restarts / reaping
 /// }
 /// ```
@@ -187,7 +184,11 @@ impl ServiceReconciler {
             .copied()
             .map(ManagedService::new)
             .partition(|s| {
-                !maintenance_mode || matches!(s.entry.name, "katana-trustd" | "katana-api")
+                !maintenance_mode
+                    || matches!(
+                        s.entry.name,
+                        "katana-network" | "katana-trustd" | "katana-api"
+                    )
             });
 
         Self {
@@ -247,6 +248,36 @@ impl ServiceReconciler {
             self.services.push(ManagedService::new(entry));
             info!(name, bin_path = bin, "extension service registered");
         }
+    }
+
+    pub fn adopt_running_child(&mut self, name: &str, child: Child) {
+        let pid = child.id().unwrap_or(0);
+        for idx in 0..self.services.len() {
+            if self.services[idx].entry.name != name {
+                continue;
+            }
+
+            let old = self.services[idx].state.clone();
+            self.services[idx].child = Some(child);
+            self.services[idx].state = ServiceState::Running { pid };
+            self.services[idx].restart_attempt = 0;
+            self.services[idx]
+                .event_log
+                .push(ServiceHistoryEvent::new(EventKind::Started));
+            self.emit_event(
+                self.services[idx].entry.name,
+                old,
+                self.services[idx].state.clone(),
+            );
+            info!(service = name, pid, "adopted already-running service");
+            self.ensure_health_watcher(idx);
+            return;
+        }
+
+        warn!(
+            service = name,
+            pid, "adopt_running_child: service not found"
+        );
     }
 
     #[allow(dead_code)]
@@ -388,6 +419,11 @@ impl ServiceReconciler {
             let service_deps = self.services[i].entry.depends_on;
             let network_deps = self.services[i].entry.network_deps;
 
+            if matches!(self.services[i].state, ServiceState::Running { .. }) {
+                self.ensure_health_watcher(i);
+                continue;
+            }
+
             if !service_deps.is_empty() || !network_deps.is_empty() {
                 info!(
                     service = name,
@@ -481,38 +517,41 @@ impl ServiceReconciler {
                 last_log_secs = elapsed;
             }
 
-            // Park until any controller calls registry.notify() — zero CPU.
-            let _ = gen_rx.changed().await;
+            if network_deps.is_empty() {
+                // Park until any controller calls registry.notify() — zero CPU.
+                let _ = gen_rx.changed().await;
+            } else {
+                // Network readiness is now owned by katana-network and exposed
+                // through /run markers, so wake periodically while waiting.
+                tokio::select! {
+                    _ = gen_rx.changed() => {}
+                    _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+                }
+            }
         }
     }
 
-    /// Returns unmet network deps as debug strings, based on current registry state.
+    /// Returns unmet network deps as debug strings, based on katana-network markers.
     fn unmet_network_deps(&self, network_deps: &[NetworkDep]) -> Vec<&'static str> {
         network_deps
             .iter()
             .filter_map(|dep| match dep {
                 NetworkDep::LinkUp => {
-                    if matches!(*self.registry.link.borrow(), LinkStatus::Up { .. }) {
+                    if std::path::Path::new("/run/katana/network/link-up").exists() {
                         None
                     } else {
                         Some("link-up")
                     }
                 }
                 NetworkDep::AddressAssigned => {
-                    if matches!(
-                        *self.registry.address.borrow(),
-                        AddressStatus::Assigned { .. }
-                    ) {
+                    if std::path::Path::new("/run/katana/network/address-assigned").exists() {
                         None
                     } else {
                         Some("address-assigned")
                     }
                 }
                 NetworkDep::Connected => {
-                    if matches!(
-                        *self.registry.connectivity.borrow(),
-                        ConnectivityStatus::Connected
-                    ) {
+                    if std::path::Path::new("/run/katana/network/connectivity-connected").exists() {
                         None
                     } else {
                         Some("connected")
@@ -640,24 +679,18 @@ impl ServiceReconciler {
 
     /// The main event-driven loop.
     ///
-    /// Wakes on ANY registry state change (health, link, address, connectivity) OR
-    /// on a 1s ticker (for restart timers and child reaping).  No sleep inside the
-    /// loop body — all waiting is done via `tokio::select!` on watch channels.
+    /// Wakes on ANY registry state change or on a 1s ticker (for restart timers,
+    /// child reaping, and katana-network readiness marker checks). No sleep
+    /// inside the loop body — all waiting is done via `tokio::select!`.
     async fn reconcile_loop(&mut self) {
         let mut gen_rx = self.registry.health_gen.subscribe();
-        let mut link_rx = self.registry.link.subscribe();
-        let mut addr_rx = self.registry.address.subscribe();
-        let mut conn_rx = self.registry.connectivity.subscribe();
         let mut ticker = tokio::time::interval(Duration::from_secs(1));
 
         loop {
             tokio::select! {
                 // Wake on ANY registry state change.
                 _ = gen_rx.changed() => {}
-                _ = link_rx.changed() => {}
-                _ = addr_rx.changed() => {}
-                _ = conn_rx.changed() => {}
-                // 1-second tick for restart timers and periodic reaping.
+                // 1-second tick for restart timers, marker checks, and periodic reaping.
                 _ = ticker.tick() => {}
             }
 
@@ -681,8 +714,8 @@ impl ServiceReconciler {
     ///
     /// Examples that trigger this:
     ///   - `katana-api` running, then `katana-trustd` health check starts failing.
-    ///   - A service with `NetworkDep::AddressAssigned` running when the DHCP lease
-    ///     expires and the address is cleared by the DhcpController.
+    ///   - A service with `NetworkDep::AddressAssigned` running when katana-network
+    ///     removes the DHCP readiness marker.
     async fn check_dep_violations(&mut self) {
         let now = Utc::now();
         let mut violations: Vec<(usize, Vec<String>)> = Vec::new();
