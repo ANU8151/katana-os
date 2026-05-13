@@ -163,23 +163,16 @@ for bin in ${KATANA_BINS}; do
     cp "${CARGO_RELEASE}/${bin}" "${ROOTFS}/usr/local/bin/${bin}"
 done
 
-copy_shared_lib_deps() {
+elf_dep_paths() {
     bin_path="$1"
-    [ -s "${bin_path}" ] || return 0
-    file "${bin_path}" | grep -q "ELF" || return 0
-    file "${bin_path}" | grep -q "statically linked" && return 0
-
-    ldd "${bin_path}" 2>/dev/null \
-        | (grep -oE '/[^ ]+\.so[^ ]*' || true) \
-        | while read -r lib; do
-            [ -f "${lib}" ] || continue
-            libname="$(basename "${lib}")"
-            dest="${ROOTFS}/lib/x86_64-linux-gnu/${libname}"
-            if [ ! -f "${dest}" ]; then
-                cp "${lib}" "${dest}"
-                echo "  dep: ${libname}"
-            fi
-        done
+    # ldd finds DT_NEEDED libraries; readelf finds the ELF interpreter, which
+    # ldd output can omit on some libc/toolchain combinations.
+    {
+        ldd "${bin_path}" 2>/dev/null || true
+        readelf -l "${bin_path}" 2>/dev/null | grep 'Requesting program interpreter' || true
+    } | grep -oE '/[^ ]+' | sed 's/[])]*$//' | while read -r dep; do
+        [ -f "${dep}" ] && printf '%s\n' "${dep}"
+    done
 }
 
 copy_runtime_lib_deps() {
@@ -188,19 +181,45 @@ copy_runtime_lib_deps() {
     file "${bin_path}" | grep -q "ELF" || return 0
     file "${bin_path}" | grep -q "statically linked" && return 0
 
-    ldd "${bin_path}" 2>/dev/null \
-        | (grep -oE '/[^ ]+\.so[^ ]*' || true) \
-        | while read -r lib; do
-            [ -f "${lib}" ] || continue
-            dest="${ROOTFS}${lib}"
-            mkdir -p "$(dirname "${dest}")"
-            [ -f "${dest}" ] || cp "${lib}" "${dest}"
+    dep_queue="${BUILD_DIR}/.rootfs-deps-queue.$$"
+    dep_seen="${BUILD_DIR}/.rootfs-deps-seen.$$"
+    : > "${dep_queue}"
+    : > "${dep_seen}"
 
-            compat_dest="${ROOTFS}/lib/x86_64-linux-gnu/$(basename "${lib}")"
-            mkdir -p "$(dirname "${compat_dest}")"
-            [ -f "${compat_dest}" ] || cp "${lib}" "${compat_dest}"
-            echo "  dep: $(basename "${lib}")"
-        done
+    elf_dep_paths "${bin_path}" >> "${dep_queue}"
+    while [ -s "${dep_queue}" ]; do
+        dep="$(head -n 1 "${dep_queue}")"
+        tail -n +2 "${dep_queue}" > "${dep_queue}.next" || true
+        mv "${dep_queue}.next" "${dep_queue}"
+
+        [ -f "${dep}" ] || continue
+        grep -Fxq "${dep}" "${dep_seen}" && continue
+        printf '%s\n' "${dep}" >> "${dep_seen}"
+
+        dest="${ROOTFS}${dep}"
+        mkdir -p "$(dirname "${dest}")"
+        if [ ! -f "${dest}" ]; then
+            cp "${dep}" "${dest}"
+            echo "  dep: ${dep}"
+        fi
+
+        # Keep the legacy lib dir populated too; older rootfs code expected
+        # dynamic dependencies there, while the runtime linker needs original
+        # absolute paths like /lib64/ld-linux-x86-64.so.2.
+        compat_dest="${ROOTFS}/lib/x86_64-linux-gnu/$(basename "${dep}")"
+        mkdir -p "$(dirname "${compat_dest}")"
+        [ -f "${compat_dest}" ] || cp "${dep}" "${compat_dest}"
+
+        if file "${dep}" | grep -q "ELF" && ! file "${dep}" | grep -q "statically linked"; then
+            elf_dep_paths "${dep}" >> "${dep_queue}"
+        fi
+    done
+
+    rm -f "${dep_queue}" "${dep_queue}.next" "${dep_seen}"
+}
+
+copy_shared_lib_deps() {
+    copy_runtime_lib_deps "$1"
 }
 
 bundle_external_binary() {
@@ -258,6 +277,17 @@ bundle_host_tool() {
     copy_runtime_lib_deps "${dest}"
     ln -sf "../local/bin/${name}" "${ROOTFS}/usr/sbin/${name}"
     echo "  bundled: ${name} (${src})"
+
+    for extra_dir in "/usr/lib/${name}" "/lib/${name}" "/etc/${name}"; do
+        if [ -d "${extra_dir}" ]; then
+            mkdir -p "${ROOTFS}$(dirname "${extra_dir}")"
+            cp -a "${extra_dir}" "${ROOTFS}${extra_dir}"
+            echo "  bundled: ${extra_dir}/"
+            find "${extra_dir}" -type f | while read -r extra_file; do
+                copy_runtime_lib_deps "${extra_file}"
+            done
+        fi
+    done
 }
 
 strip_kata_kernel_debug() {

@@ -643,6 +643,7 @@ impl ServiceReconciler {
 
         let result = Command::new(bin)
             .args(svc.entry.args)
+            .env("PATH", "/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
