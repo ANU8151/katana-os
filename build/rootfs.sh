@@ -167,10 +167,18 @@ elf_dep_paths() {
     bin_path="$1"
     # ldd finds DT_NEEDED libraries; readelf finds the ELF interpreter, which
     # ldd output can omit on some libc/toolchain combinations.
+    readelf_cmd=""
+    if command -v readelf >/dev/null 2>&1; then
+        readelf_cmd="$(command -v readelf)"
+    elif command -v eu-readelf >/dev/null 2>&1; then
+        readelf_cmd="$(command -v eu-readelf)"
+    fi
     {
         ldd "${bin_path}" 2>/dev/null || true
-        readelf -l "${bin_path}" 2>/dev/null | grep 'Requesting program interpreter' || true
-    } | grep -oE '/[^ ]+' | sed 's/[])]*$//' | while read -r dep; do
+        if [ -n "${readelf_cmd}" ]; then
+            "${readelf_cmd}" -l "${bin_path}" 2>/dev/null | grep 'Requesting program interpreter' || true
+        fi
+    } | (grep -oE '/[^ ]+' || true) | sed 's/[])]*$//' | while read -r dep; do
         [ -f "${dep}" ] && printf '%s\n' "${dep}"
     done
 }
@@ -256,17 +264,23 @@ bundle_host_tool() {
     shift
 
     src=""
+    if command -v "${name}" >/dev/null 2>&1; then
+        src="$(command -v "${name}")"
+    fi
     for candidate in "$@"; do
+        [ -n "${src}" ] && break
         if [ -f "${candidate}" ]; then
             src="${candidate}"
             break
         fi
     done
-    if [ -z "${src}" ] && command -v "${name}" >/dev/null 2>&1; then
-        src="$(command -v "${name}")"
-    fi
 
     if [ -z "${src}" ] || [ ! -f "${src}" ]; then
+        if [ "${name}" = "cryptsetup" ]; then
+            echo "ERROR: cryptsetup is required on the host to build the rootfs." >&2
+            echo "       Install cryptsetup (for example: apt install cryptsetup-bin, apk add cryptsetup)." >&2
+            exit 1
+        fi
         echo "WARN: ${name} not found — storage feature may be unavailable" >&2
         return 0
     fi
@@ -323,6 +337,10 @@ done
 # Production storage tools. katana-storage spawns these by basename, so place
 # them in /usr/local/bin where Katana services already run from, and expose
 # /usr/sbin symlinks for helper scripts.
+case "$-" in
+    *x*) _storage_xtrace_was_on=1 ;;
+    *) _storage_xtrace_was_on=0; set -x ;;
+esac
 mkdir -p "${ROOTFS}/usr/sbin" "${ROOTFS}/usr/bin"
 bundle_host_tool cryptsetup \
     "${BUILD_DIR}/external/cryptsetup" \
@@ -354,6 +372,10 @@ bundle_host_tool losetup \
     /usr/sbin/losetup \
     /sbin/losetup \
     /usr/bin/losetup
+if [ "${_storage_xtrace_was_on}" -eq 0 ]; then
+    set +x
+fi
+unset _storage_xtrace_was_on
 
 # Kata runtime binaries — extract from kata-static.tar.zst when available,
 # otherwise fall back to pre-extracted files in build/external.
