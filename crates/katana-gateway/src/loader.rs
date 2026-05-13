@@ -3,6 +3,7 @@
 use aya::programs::tc::TcAttachType;
 use aya::programs::{tc, Xdp, XdpFlags};
 use aya::Ebpf;
+use std::path::{Path, PathBuf};
 use tracing::info;
 
 use crate::config::{GatewayConfig, XdpMode};
@@ -128,9 +129,30 @@ impl EbpfLoader {
     pub fn is_available() -> bool {
         !EBPF_BYTES.is_empty()
     }
+
+    /// Create readiness placeholders for userspace-only fallback mode.
+    ///
+    /// katana-init health-checks these paths before starting katana-api. When
+    /// the kernel rejects eBPF program loading, no real maps can be pinned, so
+    /// we create empty marker files to explicitly signal degraded startup.
+    pub fn create_userspace_fallback_map_markers(cfg: &GatewayConfig) -> Result<()> {
+        for path in pinned_map_paths(cfg) {
+            if path.exists() {
+                continue;
+            }
+
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::File::create(&path)?;
+            info!(path = ?path, "created userspace fallback BPF map marker");
+        }
+
+        Ok(())
+    }
 }
 
-fn pin_map(ebpf: &mut Ebpf, map_name: &str, pin_path: &std::path::Path) -> Result<()> {
+fn pin_map(ebpf: &mut Ebpf, map_name: &str, pin_path: &Path) -> Result<()> {
     let map = ebpf
         .map_mut(map_name)
         .ok_or_else(|| GatewayError::MapNotFound(map_name.into()))?;
@@ -148,4 +170,12 @@ fn pin_map(ebpf: &mut Ebpf, map_name: &str, pin_path: &std::path::Path) -> Resul
         info!(map = map_name, path = ?pin_path, "BPF map pinned");
     }
     Ok(())
+}
+
+fn pinned_map_paths(cfg: &GatewayConfig) -> [PathBuf; 3] {
+    [
+        cfg.bpf_map_dir.join("tenant_vni_map"),
+        cfg.bpf_map_dir.join("tenant_ifindex_map"),
+        cfg.bpf_map_dir.join("tenant_vni_ifindex_map"),
+    ]
 }

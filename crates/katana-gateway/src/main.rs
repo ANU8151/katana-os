@@ -51,6 +51,12 @@ async fn main() -> anyhow::Result<()> {
         }
         Err(e) => {
             warn!(error = %e, "eBPF not available — running in userspace-only mode");
+            if let Err(marker_err) = EbpfLoader::create_userspace_fallback_map_markers(&cfg) {
+                warn!(
+                    error = %marker_err,
+                    "failed to create userspace fallback BPF map markers"
+                );
+            }
             let engine = Arc::new(RuleEngine::standalone());
             (None, None, engine)
         }

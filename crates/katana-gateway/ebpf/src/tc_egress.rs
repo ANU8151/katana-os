@@ -303,8 +303,12 @@ fn ipv4_checksum(total_len_be: u16, src: u32, dst: u32) -> u16 {
     sum += 0x4011;
     sum += ((src >> 16) & 0xffff) + (src & 0xffff);
     sum += ((dst >> 16) & 0xffff) + (dst & 0xffff);
-    while (sum >> 16) != 0 {
-        sum = (sum & 0xffff) + (sum >> 16);
-    }
+
+    // The verifier is strict about data-dependent loops in TC programs. This
+    // checksum covers a fixed-size IPv4 header, so two folds are sufficient
+    // for the maximum possible sum and compile without a loop back edge.
+    sum = (sum & 0xffff) + (sum >> 16);
+    sum = (sum & 0xffff) + (sum >> 16);
+
     (!(sum as u16)).to_be()
 }
