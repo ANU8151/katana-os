@@ -4,7 +4,7 @@ use aya::programs::tc::TcAttachType;
 use aya::programs::{tc, Xdp, XdpFlags};
 use aya::Ebpf;
 use std::path::{Path, PathBuf};
-use tracing::info;
+use tracing::{info, warn};
 
 use crate::config::{GatewayConfig, XdpMode};
 use crate::error::{GatewayError, Result};
@@ -141,15 +141,55 @@ impl EbpfLoader {
                 continue;
             }
 
-            if let Some(parent) = path.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            std::fs::File::create(&path)?;
-            info!(path = ?path, "created userspace fallback BPF map marker");
+            create_fallback_marker(&path)?;
         }
 
         Ok(())
     }
+}
+
+fn create_fallback_marker(path: &Path) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+
+    match std::fs::File::create(path) {
+        Ok(_) => {
+            write_fallback_sidecar(path);
+            info!(path = ?path, "created userspace fallback BPF map file marker");
+            Ok(())
+        }
+        Err(file_err) => {
+            warn!(
+                path = ?path,
+                error = %file_err,
+                "failed to create fallback BPF map file marker; trying directory marker"
+            );
+            std::fs::create_dir(path)?;
+            write_fallback_sidecar(path);
+            info!(path = ?path, "created userspace fallback BPF map directory marker");
+            Ok(())
+        }
+    }
+}
+
+fn write_fallback_sidecar(path: &Path) {
+    let sidecar = fallback_sidecar_path(path);
+    if let Err(e) = std::fs::write(&sidecar, b"userspace-fallback\n") {
+        warn!(
+            path = ?sidecar,
+            error = %e,
+            "failed to write userspace fallback sidecar marker"
+        );
+    }
+}
+
+fn fallback_sidecar_path(path: &Path) -> PathBuf {
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("map");
+    path.with_file_name(format!(".{name}.userspace-fallback"))
 }
 
 fn pin_map(ebpf: &mut Ebpf, map_name: &str, pin_path: &Path) -> Result<()> {

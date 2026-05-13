@@ -4,7 +4,7 @@
 /// `cargo +nightly build --target bpfel-unknown-none ...` run), copy it
 /// directly.  Otherwise try to build it, falling back to an empty
 /// placeholder so `include_bytes!()` still compiles.
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 fn main() {
@@ -15,9 +15,7 @@ fn main() {
     println!("cargo:rerun-if-changed=ebpf/Cargo.toml");
     // Re-run if the pre-built binary appears or is updated (e.g. after a manual
     // `cargo +nightly build --target bpfel-unknown-none` invocation).
-    println!(
-        "cargo:rerun-if-changed=ebpf/target/bpfel-unknown-none/release/katana-gateway-ebpf"
-    );
+    println!("cargo:rerun-if-changed=ebpf/target/bpfel-unknown-none/release/katana-gateway-ebpf");
 
     let manifest_dir = std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR not set");
     let prebuilt = Path::new(&manifest_dir)
@@ -27,8 +25,15 @@ fn main() {
         .join("release")
         .join("katana-gateway-ebpf");
 
-    // 1. If a non-empty pre-built binary exists, use it.
-    if prebuilt.exists() && prebuilt.metadata().map(|m| m.len()).unwrap_or(0) > 0 {
+    let src_dir = Path::new(&manifest_dir).join("ebpf").join("src");
+
+    // 1. If a non-empty pre-built binary exists and is newer than the eBPF
+    // source, use it. Otherwise rebuild so verifier-sensitive changes, like
+    // checksum loop removal, are reflected in the embedded object.
+    if prebuilt.exists()
+        && prebuilt.metadata().map(|m| m.len()).unwrap_or(0) > 0
+        && !source_newer_than_prebuilt(&src_dir, &prebuilt)
+    {
         std::fs::copy(&prebuilt, &ebpf_out).expect("copy ebpf binary");
         return;
     }
@@ -89,4 +94,37 @@ fn home_dir() -> std::path::PathBuf {
     std::env::var("HOME")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|_| std::path::PathBuf::from("/root"))
+}
+
+fn source_newer_than_prebuilt(src_dir: &Path, prebuilt: &Path) -> bool {
+    let Ok(prebuilt_mtime) = prebuilt.metadata().and_then(|m| m.modified()) else {
+        return true;
+    };
+
+    let mut stack = vec![PathBuf::from(src_dir)];
+    while let Some(path) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&path) else {
+            continue;
+        };
+
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if meta.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            if meta
+                .modified()
+                .map(|mtime| mtime > prebuilt_mtime)
+                .unwrap_or(false)
+            {
+                return true;
+            }
+        }
+    }
+
+    false
 }

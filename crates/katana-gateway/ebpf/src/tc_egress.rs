@@ -304,11 +304,15 @@ fn ipv4_checksum(total_len_be: u16, src: u32, dst: u32) -> u16 {
     sum += ((src >> 16) & 0xffff) + (src & 0xffff);
     sum += ((dst >> 16) & 0xffff) + (dst & 0xffff);
 
-    // The verifier is strict about data-dependent loops in TC programs. This
-    // checksum covers a fixed-size IPv4 header, so two folds are sufficient
-    // for the maximum possible sum and compile without a loop back edge.
-    sum = (sum & 0xffff) + (sum >> 16);
-    sum = (sum & 0xffff) + (sum >> 16);
+    // Keep this fully unrolled: older kernels can reject even tiny checksum
+    // fold loops in TC programs after path exploration explodes.
+    sum = fold_checksum_once(sum);
+    sum = fold_checksum_once(sum);
 
     (!(sum as u16)).to_be()
+}
+
+#[inline(always)]
+fn fold_checksum_once(sum: u32) -> u32 {
+    (sum & 0xffff) + (sum >> 16)
 }
