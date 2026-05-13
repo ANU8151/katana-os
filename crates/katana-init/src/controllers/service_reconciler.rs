@@ -183,16 +183,21 @@ impl ServiceReconciler {
         let (services, deferred): (Vec<_>, Vec<_>) = SERVICE_TABLE
             .iter()
             .copied()
-            .map(ManagedService::new)
+            .map(|mut entry| {
+                if maintenance_mode && entry.name == "katana-api" {
+                    entry.depends_on = &[];
+                    entry.network_deps = &[];
+                    entry.health_check = Some(HealthCheckKind::Tcp {
+                        addr: "[::1]:50000",
+                    });
+                }
+                ManagedService::new(entry)
+            })
             .partition(|s| {
                 !maintenance_mode
                     || matches!(
                         s.entry.name,
-                        "katana-network"
-                            | "containerd"
-                            | "katana-trustd"
-                            | "katana-gateway"
-                            | "katana-api"
+                        "katana-network" | "katana-trustd" | "katana-api"
                     )
             });
 

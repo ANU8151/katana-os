@@ -15,6 +15,67 @@ use katana_proto::storage::storage_service_client::StorageServiceClient;
 use katana_proto::tenant::tenant_service_client::TenantServiceClient;
 use katana_proto::workload::workload_service_client::WorkloadServiceClient;
 
+const CONNECT_RETRY_DELAYS: &[std::time::Duration] = &[
+    std::time::Duration::from_millis(250),
+    std::time::Duration::from_millis(500),
+    std::time::Duration::from_secs(1),
+    std::time::Duration::from_secs(2),
+    std::time::Duration::from_secs(4),
+    std::time::Duration::from_secs(5),
+    std::time::Duration::from_secs(5),
+    std::time::Duration::from_secs(5),
+];
+
+fn should_retry_connect_error(error: &tonic::transport::Error) -> bool {
+    let msg = error.to_string().to_ascii_lowercase();
+    msg.contains("connection refused")
+        || msg.contains("connection reset")
+        || msg.contains("connection closed")
+        || msg.contains("error trying to connect")
+        || msg.contains("tcp connect error")
+        || msg.contains("transport error")
+        || msg.contains("timed out")
+}
+
+pub(crate) async fn retry_connect<F, Fut>(
+    endpoint: &str,
+    reason_prefix: &str,
+    mut connect: F,
+) -> Result<Channel>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = std::result::Result<Channel, tonic::transport::Error>>,
+{
+    let mut last_error = None;
+    for (attempt, delay) in CONNECT_RETRY_DELAYS.iter().enumerate() {
+        match connect().await {
+            Ok(channel) => return Ok(channel),
+            Err(e) if should_retry_connect_error(&e) => {
+                last_error = Some(e.to_string());
+                tokio::time::sleep(*delay).await;
+            }
+            Err(e) => {
+                return Err(KatanaError::ConnectionFailed {
+                    endpoint: endpoint.to_string(),
+                    reason: format!("{reason_prefix}: {e}"),
+                });
+            }
+        }
+
+        if attempt + 1 == CONNECT_RETRY_DELAYS.len() {
+            break;
+        }
+    }
+
+    connect().await.map_err(|e| KatanaError::ConnectionFailed {
+        endpoint: endpoint.to_string(),
+        reason: format!(
+            "{reason_prefix}: {}",
+            last_error.unwrap_or_else(|| e.to_string())
+        ),
+    })
+}
+
 /// Build a gRPC channel with mTLS from a node context.
 pub async fn build_channel(ctx: &NodeContext) -> Result<Channel> {
     let cert_pem = ctx.read_crt()?;
@@ -29,7 +90,7 @@ pub async fn build_channel(ctx: &NodeContext) -> Result<Channel> {
         .ca_certificate(ca);
 
     let endpoint = ctx.primary_endpoint().to_string();
-    let channel = Channel::from_shared(endpoint.clone())
+    let endpoint_builder = Channel::from_shared(endpoint.clone())
         .map_err(|e| KatanaError::ConnectionFailed {
             endpoint: endpoint.clone(),
             reason: format!("invalid endpoint: {e}"),
@@ -39,13 +100,12 @@ pub async fn build_channel(ctx: &NodeContext) -> Result<Channel> {
             endpoint: endpoint.clone(),
             reason: format!("TLS config: {e}"),
         })?
-        .connect_timeout(std::time::Duration::from_secs(10))
-        .connect()
-        .await
-        .map_err(|e| KatanaError::ConnectionFailed {
-            endpoint: endpoint.clone(),
-            reason: format!("{e}"),
-        })?;
+        .connect_timeout(std::time::Duration::from_secs(10));
+    let channel = retry_connect(&endpoint, "connect", || {
+        let endpoint_builder = endpoint_builder.clone();
+        async move { endpoint_builder.connect().await }
+    })
+    .await?;
 
     Ok(channel)
 }
@@ -84,24 +144,35 @@ impl KatanaClient {
     #[cfg(unix)]
     pub async fn from_unix_socket(path: &str) -> Result<Self> {
         let path = path.to_string();
-        let channel = tonic::transport::Endpoint::try_from("http://[::]:50051")
+        let endpoint = "unix:///run/katana/internal.sock";
+        let endpoint_builder = tonic::transport::Endpoint::try_from("http://[::]:50051")
             .expect("valid dummy URI")
-            .connect_with_connector(tower::service_fn(move |_: tonic::transport::Uri| {
-                let p = path.clone();
-                async move {
-                    let stream = tokio::net::UnixStream::connect(p)
-                        .await
-                        .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?;
-                    Ok::<_, Box<dyn std::error::Error + Send + Sync>>(hyper_util::rt::TokioIo::new(
-                        stream,
-                    ))
-                }
-            }))
-            .await
-            .map_err(|e| KatanaError::ConnectionFailed {
-                endpoint: "unix:///run/katana/internal.sock".into(),
-                reason: e.to_string(),
-            })?;
+            .connect_timeout(std::time::Duration::from_secs(10));
+        let connector_path = path.clone();
+        let channel = retry_connect(endpoint, "connect", || {
+            let path = connector_path.clone();
+            let endpoint_builder = endpoint_builder.clone();
+            async move {
+                endpoint_builder
+                    .connect_with_connector(tower::service_fn(move |_: tonic::transport::Uri| {
+                        let p = path.clone();
+                        async move {
+                            let stream = tokio::net::UnixStream::connect(p).await.map_err(|e| {
+                                Box::new(e) as Box<dyn std::error::Error + Send + Sync>
+                            })?;
+                            Ok::<_, Box<dyn std::error::Error + Send + Sync>>(
+                                hyper_util::rt::TokioIo::new(stream),
+                            )
+                        }
+                    }))
+                    .await
+            }
+        })
+        .await
+        .map_err(|e| KatanaError::ConnectionFailed {
+            endpoint: endpoint.into(),
+            reason: e.to_string(),
+        })?;
 
         Ok(Self {
             machine: MachineServiceClient::new(channel.clone()),
@@ -138,13 +209,11 @@ impl KatanaClient {
                 })?;
         }
 
-        let channel = ep
-            .connect()
-            .await
-            .map_err(|e| KatanaError::ConnectionFailed {
-                endpoint: endpoint.to_string(),
-                reason: format!("{e}"),
-            })?;
+        let channel = retry_connect(endpoint, "connect", || {
+            let ep = ep.clone();
+            async move { ep.connect().await }
+        })
+        .await?;
 
         Ok(Self {
             machine: MachineServiceClient::new(channel.clone()),

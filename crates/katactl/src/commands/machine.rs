@@ -8,6 +8,35 @@ use crate::error::{KatanaError, Result};
 use crate::multi_node::MultiNodeClient;
 use crate::output::{self, OutputFormat, Printable};
 
+const GRPC_RETRY_DELAYS: &[std::time::Duration] = &[
+    std::time::Duration::from_millis(250),
+    std::time::Duration::from_millis(500),
+    std::time::Duration::from_secs(1),
+    std::time::Duration::from_secs(2),
+    std::time::Duration::from_secs(4),
+    std::time::Duration::from_secs(5),
+    std::time::Duration::from_secs(5),
+    std::time::Duration::from_secs(5),
+];
+
+fn is_transient_grpc_status(status: &tonic::Status) -> bool {
+    if !matches!(
+        status.code(),
+        tonic::Code::Unknown | tonic::Code::Unavailable | tonic::Code::DeadlineExceeded
+    ) {
+        return false;
+    }
+
+    let message = status.message().to_ascii_lowercase();
+    message.contains("transport error")
+        || message.contains("connection refused")
+        || message.contains("connection reset")
+        || message.contains("connection closed")
+        || message.contains("error trying to connect")
+        || message.contains("tcp connect error")
+        || message.contains("timed out")
+}
+
 #[derive(Subcommand)]
 pub enum MachineCmd {
     /// Show node version information
@@ -800,15 +829,61 @@ impl Printable for VersionInfo {
     }
 }
 
+async fn retry_get_version(
+    client: &mut KatanaClient,
+) -> Result<katana_proto::machine::VersionResponse> {
+    let mut last_status = None;
+    for delay in GRPC_RETRY_DELAYS {
+        match client
+            .machine
+            .get_version(katana_proto::machine::VersionRequest {})
+            .await
+        {
+            Ok(resp) => return Ok(resp.into_inner()),
+            Err(status) if is_transient_grpc_status(&status) => {
+                last_status = Some(status);
+                tokio::time::sleep(*delay).await;
+            }
+            Err(status) => return Err(KatanaError::from(status)),
+        }
+    }
+
+    client
+        .machine
+        .get_version(katana_proto::machine::VersionRequest {})
+        .await
+        .map(|resp| resp.into_inner())
+        .map_err(|status| KatanaError::from(last_status.unwrap_or(status)))
+}
+
+async fn retry_machine_apply_config(
+    client: &mut KatanaClient,
+    request: katana_proto::machine::ApplyConfigRequest,
+) -> Result<katana_proto::machine::ApplyConfigResponse> {
+    let mut last_status = None;
+    for delay in GRPC_RETRY_DELAYS {
+        match client.machine.apply_config(request.clone()).await {
+            Ok(resp) => return Ok(resp.into_inner()),
+            Err(status) if is_transient_grpc_status(&status) => {
+                last_status = Some(status);
+                tokio::time::sleep(*delay).await;
+            }
+            Err(status) => return Err(KatanaError::from(status)),
+        }
+    }
+
+    client
+        .machine
+        .apply_config(request)
+        .await
+        .map(|resp| resp.into_inner())
+        .map_err(|status| KatanaError::from(last_status.unwrap_or(status)))
+}
+
 pub async fn handle(cmd: MachineCmd, client: &mut KatanaClient, fmt: OutputFormat) -> Result<()> {
     match cmd {
         MachineCmd::Version => {
-            let resp = client
-                .machine
-                .get_version(katana_proto::machine::VersionRequest {})
-                .await
-                .map_err(KatanaError::from)?
-                .into_inner();
+            let resp = retry_get_version(client).await?;
             output::print(
                 &VersionInfo {
                     version: resp.version,
@@ -844,17 +919,16 @@ pub async fn handle(cmd: MachineCmd, client: &mut KatanaClient, fmt: OutputForma
                 }
             };
 
-            let resp = client
-                .machine
-                .apply_config(katana_proto::machine::ApplyConfigRequest {
+            let resp = retry_machine_apply_config(
+                client,
+                katana_proto::machine::ApplyConfigRequest {
                     config_yaml: yaml,
                     mode: apply_mode,
                     warnings_as_errors,
                     expected_generation: 0,
-                })
-                .await
-                .map_err(KatanaError::from)?
-                .into_inner();
+                },
+            )
+            .await?;
 
             if resp.accepted {
                 println!("{}", resp.message);
@@ -1694,18 +1768,22 @@ async fn maintenance_channel(node: &str) -> Result<tonic::transport::Channel> {
     } else {
         format!("http://{node}:50000")
     };
-    tonic::transport::Channel::from_shared(endpoint.clone())
+    let endpoint_builder = tonic::transport::Channel::from_shared(endpoint.clone())
         .map_err(|e| KatanaError::ConnectionFailed {
             endpoint: endpoint.clone(),
             reason: e.to_string(),
         })?
-        .connect_timeout(std::time::Duration::from_secs(10))
-        .connect()
-        .await
-        .map_err(|e| KatanaError::ConnectionFailed {
-            endpoint: endpoint.clone(),
-            reason: format!("cannot reach maintenance API (port 50000): {e}"),
-        })
+        .connect_timeout(std::time::Duration::from_secs(10));
+
+    crate::client::retry_connect(
+        &endpoint,
+        "cannot reach maintenance API (port 50000)",
+        || {
+            let endpoint_builder = endpoint_builder.clone();
+            async move { endpoint_builder.connect().await }
+        },
+    )
+    .await
 }
 
 /// Send machineconfig YAML to the node's maintenance gRPC API (port 50000).
@@ -1716,17 +1794,37 @@ async fn apply_config_insecure(node: &str, yaml: &str) -> Result<()> {
     use katana_proto::maintenance::maintenance_service_client::MaintenanceServiceClient;
     use katana_proto::maintenance::ApplyConfigRequest;
 
+    let request = ApplyConfigRequest {
+        data: yaml.as_bytes().to_vec(),
+    };
+    let mut last_status = None;
+    for delay in GRPC_RETRY_DELAYS {
+        let channel = maintenance_channel(node).await?;
+        let mut client = MaintenanceServiceClient::new(channel);
+        match client.apply_config(request.clone()).await {
+            Ok(_) => return Ok(()),
+            Err(status) if is_transient_grpc_status(&status) => {
+                last_status = Some(status);
+                tokio::time::sleep(*delay).await;
+            }
+            Err(status) => {
+                return Err(KatanaError::ConnectionFailed {
+                    endpoint: node.to_string(),
+                    reason: status.message().to_string(),
+                });
+            }
+        }
+    }
+
     let channel = maintenance_channel(node).await?;
     let mut client = MaintenanceServiceClient::new(channel);
-    client
-        .apply_config(ApplyConfigRequest {
-            data: yaml.as_bytes().to_vec(),
-        })
-        .await
-        .map_err(|s| KatanaError::ConnectionFailed {
+    client.apply_config(request).await.map_err(|status| {
+        let status = last_status.unwrap_or(status);
+        KatanaError::ConnectionFailed {
             endpoint: node.to_string(),
-            reason: s.message().to_string(),
-        })?;
+            reason: status.message().to_string(),
+        }
+    })?;
     Ok(())
 }
 
