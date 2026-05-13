@@ -182,6 +182,27 @@ copy_shared_lib_deps() {
         done
 }
 
+copy_runtime_lib_deps() {
+    bin_path="$1"
+    [ -s "${bin_path}" ] || return 0
+    file "${bin_path}" | grep -q "ELF" || return 0
+    file "${bin_path}" | grep -q "statically linked" && return 0
+
+    ldd "${bin_path}" 2>/dev/null \
+        | (grep -oE '/[^ ]+\.so[^ ]*' || true) \
+        | while read -r lib; do
+            [ -f "${lib}" ] || continue
+            dest="${ROOTFS}${lib}"
+            mkdir -p "$(dirname "${dest}")"
+            [ -f "${dest}" ] || cp "${lib}" "${dest}"
+
+            compat_dest="${ROOTFS}/lib/x86_64-linux-gnu/$(basename "${lib}")"
+            mkdir -p "$(dirname "${compat_dest}")"
+            [ -f "${compat_dest}" ] || cp "${lib}" "${compat_dest}"
+            echo "  dep: $(basename "${lib}")"
+        done
+}
+
 bundle_external_binary() {
     name="$1"
     dest="${ROOTFS}/usr/local/bin/${name}"
@@ -209,6 +230,34 @@ bundle_kata_binary() {
         fi
     fi
     bundle_external_binary "${name}"
+}
+
+bundle_host_tool() {
+    name="$1"
+    shift
+
+    src=""
+    for candidate in "$@"; do
+        if [ -f "${candidate}" ]; then
+            src="${candidate}"
+            break
+        fi
+    done
+    if [ -z "${src}" ] && command -v "${name}" >/dev/null 2>&1; then
+        src="$(command -v "${name}")"
+    fi
+
+    if [ -z "${src}" ] || [ ! -f "${src}" ]; then
+        echo "WARN: ${name} not found — storage feature may be unavailable" >&2
+        return 0
+    fi
+
+    dest="${ROOTFS}/usr/local/bin/${name}"
+    cp "${src}" "${dest}"
+    chmod 0755 "${dest}"
+    copy_runtime_lib_deps "${dest}"
+    ln -sf "../local/bin/${name}" "${ROOTFS}/usr/sbin/${name}"
+    echo "  bundled: ${name} (${src})"
 }
 
 strip_kata_kernel_debug() {
@@ -240,6 +289,41 @@ for ext_bin in containerd virtiofsd; do
         chmod 0755 "${ROOTFS}/usr/local/bin/${ext_bin}"
     fi
 done
+
+# Production storage tools. katana-storage spawns these by basename, so place
+# them in /usr/local/bin where Katana services already run from, and expose
+# /usr/sbin symlinks for helper scripts.
+mkdir -p "${ROOTFS}/usr/sbin" "${ROOTFS}/usr/bin"
+bundle_host_tool cryptsetup \
+    "${BUILD_DIR}/external/cryptsetup" \
+    /usr/sbin/cryptsetup \
+    /sbin/cryptsetup \
+    /usr/bin/cryptsetup
+bundle_host_tool dmsetup \
+    "${BUILD_DIR}/external/dmsetup" \
+    /usr/sbin/dmsetup \
+    /sbin/dmsetup \
+    /usr/bin/dmsetup
+bundle_host_tool mkfs.ext4 \
+    "${BUILD_DIR}/external/mkfs.ext4" \
+    /usr/sbin/mkfs.ext4 \
+    /sbin/mkfs.ext4 \
+    /usr/bin/mkfs.ext4
+bundle_host_tool mke2fs \
+    "${BUILD_DIR}/external/mke2fs" \
+    /usr/sbin/mke2fs \
+    /sbin/mke2fs \
+    /usr/bin/mke2fs
+bundle_host_tool blockdev \
+    "${BUILD_DIR}/external/blockdev" \
+    /usr/sbin/blockdev \
+    /sbin/blockdev \
+    /usr/bin/blockdev
+bundle_host_tool losetup \
+    "${BUILD_DIR}/external/losetup" \
+    /usr/sbin/losetup \
+    /sbin/losetup \
+    /usr/bin/losetup
 
 # Kata runtime binaries — extract from kata-static.tar.zst when available,
 # otherwise fall back to pre-extracted files in build/external.
