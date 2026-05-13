@@ -188,8 +188,7 @@ impl ServiceReconciler {
                 !maintenance_mode
                     || matches!(
                         s.entry.name,
-                        "katana-dashboard"
-                            | "katana-network"
+                        "katana-network"
                             | "containerd"
                             | "katana-trustd"
                             | "katana-gateway"

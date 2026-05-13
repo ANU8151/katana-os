@@ -106,6 +106,18 @@ fn spawn_katana_network() -> anyhow::Result<tokio::process::Child> {
     Ok(child)
 }
 
+fn spawn_katana_dashboard() -> anyhow::Result<()> {
+    let child = std::process::Command::new("/usr/local/bin/katana-dashboard")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::inherit())
+        .stderr(std::process::Stdio::inherit())
+        .spawn()?;
+    let pid = child.id();
+    kmsg(&format!("katana-dashboard spawned pid={pid}"));
+    info!(pid, "katana-dashboard spawned as early-boot dashboard");
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     // ── -1. Initrd detection (Talos-style single binary) ───────────────────
@@ -259,6 +271,13 @@ async fn main() -> anyhow::Result<()> {
             }
             Err(e) => warn!(error = %e, "failed to create /dev/log syslog socket"),
         }
+    }
+
+    // ── 5a. Start early-boot dashboard ─────────────────────────────────────
+    // The dashboard must be visible while network and PKI are still pending,
+    // so keep it outside ServiceReconciler dependency management.
+    if let Err(e) = spawn_katana_dashboard() {
+        warn!(error = %e, "failed to spawn early-boot dashboard");
     }
 
     // ── 5a. Apply staged machine config ────────────────────────────────────
