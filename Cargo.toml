@@ -21,7 +21,7 @@ members = [
     "crates/katana-platform",
     "crates/katana-bootloader",
     "crates/katana-trustd",
-    "crates/katactl",
+    "crates/katanactl",
 ]
 
 [workspace.dependencies]

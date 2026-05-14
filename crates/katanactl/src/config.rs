@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{KatanaError, Result};
 
-/// katactl CLI configuration — talosconfig-compatible layout.
+/// katanactl CLI configuration — talosconfig-compatible layout.
 ///
 /// File: `~/.katana/config.yaml`  (override with `IKATA_CONFIG` env var).
 ///
@@ -98,7 +98,7 @@ fn read_pem_field(value: &str, label: &str) -> Result<String> {
         return Err(KatanaError::ConnectionFailed {
             endpoint: String::new(),
             reason: format!(
-                "{label} is empty — run 'katactl machine gen-config' to pre-generate certs"
+                "{label} is empty — run 'katanactl machine gen-config' to pre-generate certs"
             ),
         });
     }
@@ -282,7 +282,7 @@ impl KatanaConfig {
     pub fn load_from(path: &Path) -> Result<Self> {
         if !path.exists() {
             return Err(KatanaError::NoConfig(format!(
-                "Config file not found at {}. Run 'katactl ctx add' or 'katactl machine gen-config' to create one.",
+                "Config file not found at {}. Run 'katanactl ctx add' or 'katanactl machine gen-config' to create one.",
                 path.display()
             )));
         }

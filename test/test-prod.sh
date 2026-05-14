@@ -19,21 +19,21 @@
 # Environment:
 #   KATANA_NODE         — external TCP endpoint for mTLS tests (default: https://[::1]:50051)
 #   KATANA_INTERNAL_SOCK — path to internal Unix socket (default: /run/katana/internal.sock)
-#   KATACTL_BIN           — path to katactl binary (default: auto-detect)
+#   KATANACTL_BIN           — path to katanactl binary (default: auto-detect)
 
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 
-# Auto-detect katactl binary.
-if [ -n "${KATACTL_BIN:-}" ]; then
-    IKATA="${KATACTL_BIN}"
-elif [ -f "$ROOT/target/x86_64-unknown-linux-musl/release/katactl" ]; then
-    IKATA="$ROOT/target/x86_64-unknown-linux-musl/release/katactl"
-elif [ -f "$ROOT/target/debug/katactl" ]; then
-    IKATA="$ROOT/target/debug/katactl"
+# Auto-detect katanactl binary.
+if [ -n "${KATANACTL_BIN:-}" ]; then
+    IKATA="${KATANACTL_BIN}"
+elif [ -f "$ROOT/target/x86_64-unknown-linux-musl/release/katanactl" ]; then
+    IKATA="$ROOT/target/x86_64-unknown-linux-musl/release/katanactl"
+elif [ -f "$ROOT/target/debug/katanactl" ]; then
+    IKATA="$ROOT/target/debug/katanactl"
 else
-    echo "ERROR: katactl binary not found. Run: cargo build --workspace" >&2
+    echo "ERROR: katanactl binary not found. Run: cargo build --workspace" >&2
     exit 1
 fi
 
@@ -65,10 +65,10 @@ echo "  Socket : $INTERNAL_SOCK"
 section "PREREQUISITES"
 
 if [ ! -f "$IKATA" ]; then
-    fail "katactl binary exists" "$IKATA not found"
+    fail "katanactl binary exists" "$IKATA not found"
     exit 1
 fi
-pass "katactl binary found"
+pass "katanactl binary found"
 
 HAVE_SOCKET=0
 if [ -S "${INTERNAL_SOCK}" ]; then
@@ -266,9 +266,9 @@ section "MTLS API ACCESS"
 # mTLS tests require:
 #   1. Issued client cert (from above)
 #   2. External node running in production mode (mTLS enabled)
-#   3. katactl ctx add / --cert --key --ca flags (or grpcurl)
+#   3. katanactl ctx add / --cert --key --ca flags (or grpcurl)
 #
-# katactl currently requires --node for plain gRPC; mTLS context requires ctx add.
+# katanactl currently requires --node for plain gRPC; mTLS context requires ctx add.
 # We test via grpcurl if available, otherwise skip.
 
 HAVE_GRPCURL=0

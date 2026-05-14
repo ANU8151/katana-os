@@ -79,4 +79,7 @@ pub enum Command {
     /// Inspect internal system structure (controller dependency graph, etc.)
     #[command(subcommand)]
     Inspect(inspect::InspectCmd),
+
+    /// Open the interactive Katana terminal UI
+    Tui,
 }

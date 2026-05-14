@@ -6,6 +6,7 @@ mod config;
 mod error;
 mod multi_node;
 mod output;
+mod tui;
 
 use clap::Parser;
 use std::path::PathBuf;
@@ -14,9 +15,9 @@ use commands::Command;
 use config::KatanaConfig;
 use output::OutputFormat;
 
-/// katactl — CLI for the Katana OS control plane.
+/// katanactl — CLI for the Katana OS control plane.
 #[derive(Parser)]
-#[command(name = "katactl", version, about = "Katana CLI")]
+#[command(name = "katanactl", version, about = "Katana CLI")]
 struct Cli {
     /// Output format
     #[arg(long, short, default_value = "table", global = true)]
@@ -26,7 +27,7 @@ struct Cli {
     #[arg(long, global = true)]
     context: Option<String>,
 
-    /// Path to katactl config file
+    /// Path to katanactl config file
     #[arg(long, global = true)]
     config: Option<PathBuf>,
 
@@ -165,12 +166,15 @@ async fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
     }
 
     // For all other commands, build a gRPC client.
-    let mut ikc = if cli.internal {
+    let (mut ikc, endpoint_label) = if cli.internal {
         #[cfg(unix)]
         {
             let sock = std::env::var("KATANA_INTERNAL_SOCK")
                 .unwrap_or_else(|_| "/run/katana/internal.sock".to_string());
-            client::KatanaClient::from_unix_socket(&sock).await?
+            (
+                client::KatanaClient::from_unix_socket(&sock).await?,
+                format!("unix://{sock}"),
+            )
         }
         #[cfg(not(unix))]
         {
@@ -191,7 +195,8 @@ async fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
                 cli.key.as_deref(),
             )?,
         )
-        .await?
+        .await
+        .map(|client| (client, endpoint.to_string()))?
     } else if let Some(ref endpoint) = cli.node {
         client::KatanaClient::from_endpoint(
             endpoint,
@@ -202,7 +207,8 @@ async fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
                 cli.key.as_deref(),
             )?,
         )
-        .await?
+        .await
+        .map(|client| (client, endpoint.clone()))?
     } else {
         // Load config and resolve context.
         let config = KatanaConfig::load()?;
@@ -211,7 +217,9 @@ async fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
         } else {
             config.active_context()?
         };
-        client::KatanaClient::new(ctx).await?
+        client::KatanaClient::new(ctx)
+            .await
+            .map(|client| (client, ctx.primary_endpoint().to_string()))?
     };
 
     match cli.command {
@@ -228,6 +236,7 @@ async fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
         Command::Get(args) => commands::get::handle(args, &mut ikc, fmt).await?,
         Command::Watch(args) => commands::get::handle_watch(args, &mut ikc).await?,
         Command::Inspect(cmd) => commands::inspect::handle(cmd, &mut ikc, fmt).await?,
+        Command::Tui => tui::run(&mut ikc, endpoint_label).await?,
         // Already handled above.
         Command::Ctx(_) | Command::Completion(_) | Command::Config(_) => unreachable!(),
     }

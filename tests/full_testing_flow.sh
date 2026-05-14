@@ -20,7 +20,7 @@
 #   --mem MiB    Guest RAM in MiB (default: 2048)
 #
 # Requirements:
-#   KVM + QEMU (qemu-system-x86_64, qemu-img), nc, katactl (musl release)
+#   KVM + QEMU (qemu-system-x86_64, qemu-img), nc, katanactl (musl release)
 #
 # Exit codes:
 #   0  All mandatory tests passed
@@ -49,7 +49,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 WORKSPACE="${SCRIPT_DIR}/.."
 ISO="${WORKSPACE}/build/dist/katana.iso"
 STATE_DISK="/tmp/katana-test-state.img"
-KATACTL="${WORKSPACE}/target/x86_64-unknown-linux-musl/release/katactl"
+KATANACTL="${WORKSPACE}/target/x86_64-unknown-linux-musl/release/katanactl"
 TENANT_YAML="/tmp/katana-test-tenant.yaml"
 GEN_DIR="/tmp/katana-gen-config"
 KATACONFIG="${GEN_DIR}/kataconfig"
@@ -268,16 +268,16 @@ assert_contains_i() {
     fi
 }
 
-# ── katactl wrappers ──────────────────────────────────────────────────────────
+# ── katanactl wrappers ──────────────────────────────────────────────────────────
 
 k() {
-    echo -e "${DIM}  katactl --config ${KATACONFIG} $*${RST}" >&2
-    "${KATACTL}" --config "${KATACONFIG}" "$@"
+    echo -e "${DIM}  katanactl --config ${KATACONFIG} $*${RST}" >&2
+    "${KATANACTL}" --config "${KATACONFIG}" "$@"
 }
 
-katactl_maintenance() {
-    echo -e "${DIM}  katactl $*${RST}" >&2
-    "${KATACTL}" "$@"
+katanactl_maintenance() {
+    echo -e "${DIM}  katanactl $*${RST}" >&2
+    "${KATANACTL}" "$@"
 }
 
 qemu_pid_running() {
@@ -372,9 +372,9 @@ for bin in qemu-system-x86_64 qemu-img nc; do
     fi
 done
 
-if [[ ! -f "${KATACTL}" ]]; then
-    echo -e "${RED}ERROR:${RST} katactl not found at ${KATACTL}"
-    echo "  Build: cargo build --release --target x86_64-unknown-linux-musl -p katactl"
+if [[ ! -f "${KATANACTL}" ]]; then
+    echo -e "${RED}ERROR:${RST} katanactl not found at ${KATANACTL}"
+    echo "  Build: cargo build --release --target x86_64-unknown-linux-musl -p katanactl"
     exit 2
 fi
 
@@ -426,7 +426,7 @@ echo -e "${BOLD}Generating cluster config and PKI offline…${RST}"
 rm -rf "${GEN_DIR}"
 mkdir -p "${GEN_DIR}"
 
-"${KATACTL}" machine gen-config \
+"${KATANACTL}" machine gen-config \
     katana-test \
     "https://${NODE_HOST}:50051" \
     --install-disk /dev/vda \
@@ -594,10 +594,10 @@ echo -e "  ${GRN}Maintenance API ready${RST} (after ${elapsed}s)"
 
 echo
 echo -e "${BOLD}Applying config (Talos-style: config → auto-reboot)…${RST}"
-if ! katactl_maintenance machine apply-config \
+if ! katanactl_maintenance machine apply-config \
     --node "${NODE_IP}" \
     --file "${MACHINECONFIG}"; then
-    echo -e "${RED}ERROR:${RST} katactl machine apply-config failed"
+    echo -e "${RED}ERROR:${RST} katanactl machine apply-config failed"
     diag_snapshot "apply-config-failed"
     tail -80 "${SERIAL_LOG}" 2>/dev/null || true
     exit 2
@@ -675,8 +675,8 @@ while true; do
     fi
 
     API_CHECK_LOG="${LOG_DIR}/api-check-${elapsed}s.log"
-    echo -e "${DIM}  [${elapsed}s] polling (${api_attempt}/${API_MAX_ATTEMPTS}): katactl --config ${KATACONFIG} machine version${RST}"
-    if "${KATACTL}" --config "${KATACONFIG}" machine version >"${API_CHECK_LOG}" 2>&1; then
+    echo -e "${DIM}  [${elapsed}s] polling (${api_attempt}/${API_MAX_ATTEMPTS}): katanactl --config ${KATACONFIG} machine version${RST}"
+    if "${KATANACTL}" --config "${KATACONFIG}" machine version >"${API_CHECK_LOG}" 2>&1; then
         echo -e "  ${GRN}mTLS API ready${RST} (after ${elapsed}s)"
         break
     fi

@@ -6,10 +6,10 @@
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-KATACTL="$ROOT/target/debug/katactl"
+KATANACTL="$ROOT/target/debug/katanactl"
 DATA="$ROOT/test/data"
 NODE="${KATANA_NODE:-http://[::1]:50051}"
-N="$KATACTL --node $NODE"
+N="$KATANACTL --node $NODE"
 
 # Colour helpers
 GREEN='\033[0;32m'; RED='\033[0;31m'; YELLOW='\033[0;33m'; BLUE='\033[0;34m'; NC='\033[0m'
@@ -710,7 +710,7 @@ rm -f /tmp/katana-test-config.yaml
 
 section "MULTI-NODE"
 
-out=$($KATACTL --nodes "$NODE,$NODE" machine version 2>&1)
+out=$($KATANACTL --nodes "$NODE,$NODE" machine version 2>&1)
 if echo "$out" | grep -qE "NODE|Version|0\.1\.0"; then
     pass "multi-node --nodes fan-out (2x loopback)"
     echo "$out" | sed 's/^/    /'
@@ -718,7 +718,7 @@ else
     fail "multi-node fan-out" "$out"
 fi
 
-out=$($KATACTL --nodes "$NODE,$NODE" machine version --output json 2>&1)
+out=$($KATANACTL --nodes "$NODE,$NODE" machine version --output json 2>&1)
 if echo "$out" | grep -q '"version"'; then
     pass "multi-node --output json (version field present)"
 else

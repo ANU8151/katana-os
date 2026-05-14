@@ -607,7 +607,7 @@ fn main() {
     // 9. Zero-touch provisioning: no interactive installer prompt.
     //     Boot directly into Live/Maintenance mode; katana-init enters maintenance
     //     on first boot (no STATE disk / no config).  The operator drives
-    //     installation exclusively via `katactl machine apply-config` on port 50000.
+    //     installation exclusively via `katanactl machine apply-config` on port 50000.
     log("INFO [katana-loader]: Booting in Live/Maintenance mode. Awaiting cluster configuration via API.");
     let env_key = CString::new("KATANA_INSTALL_DISK").unwrap();
     let env_val = CString::new("skip").unwrap();

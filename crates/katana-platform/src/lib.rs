@@ -69,7 +69,7 @@ pub trait Platform: Send + Sync {
     /// Return platform-appropriate network controllers for the controller runtime.
     ///
     /// Controllers read configuration live from `store` (watching the `MachineConfig`
-    /// resource key), so they react to `katactl machine config --mode no-reboot`
+    /// resource key), so they react to `katanactl machine config --mode no-reboot`
     /// without requiring a reboot.
     #[cfg(feature = "controllers")]
     fn network_controllers(

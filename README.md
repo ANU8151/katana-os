@@ -19,7 +19,7 @@ The workspace is divided into specialized crates:
 
 | Crate | Role |
 |-------|------|
-| `katactl` | CLI client for managing the OS |
+| `katanactl` | CLI client for managing the OS |
 | `katana-api` | Core gRPC server (9 services) |
 | `katana-init` | PID 1: mounts, PKI bootstrap, service supervision, graceful shutdown |
 | `katana-dashboard` | Standalone TUI daemon — spawned by katana-init, renders on VGA console |
@@ -84,8 +84,8 @@ cargo test -p katana-storage
 KATANA_DATA_DIR=/tmp/katana ./target/debug/katana-api &
 
 # Test CLI
-./target/debug/katactl --node http://[::1]:50051 machine version
-./target/debug/katactl --node http://[::1]:50051 tenant list
+./target/debug/katanactl --node http://[::1]:50051 machine version
+./target/debug/katanactl --node http://[::1]:50051 tenant list
 ```
 
 ### QEMU Dev-ISO Testing (quick iteration, no mTLS)
@@ -105,7 +105,7 @@ qemu-system-x86_64 -m 2G -smp 2 -enable-kvm -cpu host \
   -nographic -no-reboot
 
 # Test API (after ~30s boot, DEV MODE is the default GRUB entry)
-./target/x86_64-unknown-linux-musl/release/katactl --node http://localhost:15054 machine version
+./target/x86_64-unknown-linux-musl/release/katanactl --node http://localhost:15054 machine version
 ```
 
 ### Production Testing (libvirt KVM, Talos-style mTLS)
@@ -121,7 +121,7 @@ qemu-system-x86_64 -m 2G -smp 2 -enable-kvm -cpu host \
 ## Architecture
 
 ```
-katactl CLI ──gRPC/mTLS──► katana-api ──► manager crates ──► Linux kernel
+katanactl CLI ──gRPC/mTLS──► katana-api ──► manager crates ──► Linux kernel
                               │
                     ┌─────────┼─────────────┐
                     ▼         ▼             ▼
@@ -141,21 +141,21 @@ katactl CLI ──gRPC/mTLS──► katana-api ──► manager crates ──�
 **Boot sequence:**
 1. GRUB → kernel + initrd → `/init` (busybox)
 2. `katana-init` (PID 1): mounts proc/sys/dev/cgroup, STATE disk (LUKS2), PKI bootstrap
-3. PKI bootstrap: if `machine.security.ca` is present in `/etc/katana/config.yaml` (operator-supplied via `katactl gen-config`), uses that CA; otherwise self-generates an Ed25519 CA. Leaf cert identities are encoded in SAN DNS/IP entries and regenerated on every boot to reflect current DHCP IP.
+3. PKI bootstrap: if `machine.security.ca` is present in `/etc/katana/config.yaml` (operator-supplied via `katanactl gen-config`), uses that CA; otherwise self-generates an Ed25519 CA. Leaf cert identities are encoded in SAN DNS/IP entries and regenerated on every boot to reflect current DHCP IP.
 4. `katana-trustd` started (CA key in memory, issues certs over Unix socket)
 5. `katana-api`, `katana-gateway`, `containerd`, `ntpd` started and supervised
 6. `katana-dashboard` spawned with stdout redirected to `/dev/tty0` (VGA console)
 
 **Talos-style operator flow:**
 ```
-katactl machine gen-config --cluster-name prod --endpoint https://<IP>:50051
+katanactl machine gen-config --cluster-name prod --endpoint https://<IP>:50051
 # → machineconfig.yaml (CA embedded) + kataconfig (client cert pre-populated)
 # → operator client identity is carried as DNS:katana-operator in the cert SAN
 
-katactl machine apply-config --node <IP> --file machineconfig.yaml
+katanactl machine apply-config --node <IP> --file machineconfig.yaml
 # → node saves config, auto-reboots, comes up with mTLS
 
-katactl --config kataconfig machine version   # direct mTLS, no bootstrap step
+katanactl --config kataconfig machine version   # direct mTLS, no bootstrap step
 ```
 
 **Security model:** mTLS is mandatory — `build_tls_config()` hard-fails if certs are absent. Client identity authorization parses DNS/URI SAN entries from the peer certificate and does not rely on Subject CN. Dev mode (`katana.dev=1` on kernel cmdline) is the only bypass and emits a `WARN` log per request. PKI bootstrap failure halts boot. STATE disk encryption key sourced from kernel cmdline → EFI NVRAM → generated via `/dev/urandom` (no fallback).

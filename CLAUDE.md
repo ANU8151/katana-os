@@ -36,7 +36,7 @@ cargo fmt --check && cargo clippy --workspace -- -D warnings && cargo test --wor
 make -C build all
 ```
 
-**Binaries produced:** `katana-loader` (stage-1 initrd: verity verify + rootfs mount + switch_root), `katana-init` (PID 1), `katana-api` (gRPC server), `katana-gateway` (eBPF), `katana-dashboard` (TUI), `katana-trustd` (PKI daemon), `katactl` (CLI)
+**Binaries produced:** `katana-loader` (stage-1 initrd: verity verify + rootfs mount + switch_root), `katana-init` (PID 1), `katana-api` (gRPC server), `katana-gateway` (eBPF), `katana-dashboard` (TUI), `katana-trustd` (PKI daemon), `katanactl` (CLI)
 
 **Proto compilation:** `crates/katana-proto/build.rs` compiles all 9 `.proto` files from `proto/` via `tonic_build`. Adding a new proto requires updating both `build.rs` (add to `protos` array) and `crates/katana-proto/src/lib.rs` (add `tonic::include_proto!` module).
 
@@ -47,7 +47,7 @@ Katana is a Talos Linux-inspired immutable OS. Everything is API-driven — no S
 ### Data Flow
 
 ```
-katactl CLI ──gRPC/mTLS──► katana-api ──► manager crates ──► Linux kernel
+katanactl CLI ──gRPC/mTLS──► katana-api ──► manager crates ──► Linux kernel
                               │
                     ┌─────────┼─────────────┐
                     ▼         ▼             ▼
@@ -64,7 +64,7 @@ katana-proto  ◄── katana-api ──► katana-tenant
                          │          katana-gateway
                          │          katana-secrets
                          │
-katana-proto  ◄── katactl (CLI client)
+katana-proto  ◄── katanactl (CLI client)
 
 katana-loader (stage-1 initrd binary, standalone — no workspace dependencies)
 katana-init (standalone PID 1, no gRPC dependency)
@@ -86,7 +86,7 @@ katana-init (standalone PID 1, no gRPC dependency)
 
 - **katana-loader** — Stage-1 initrd binary (`/init` inside the cpio.gz). Runs before `switch_root`; its responsibilities are: (1) verify the rootfs squashfs against the dm-verity root hash passed on the kernel cmdline, (2) mount the verified squashfs read-only, (3) present the disk-selection installer UI if no STATE partition is found (sets `KATANA_INSTALL_DISK` env var), (4) `execv` into `katana-init` as PID 1 via `switch_root`. Compiled as a static musl binary; no workspace crate dependencies. Source: `crates/katana-loader/`.
 
-- **katana-init** — PID 1 process. Declarative controller architecture (see § Talos-Style Controller Architecture below). Manages system mounts, LUKS2 STATE disk encryption, PKI bootstrap, and graceful shutdown. Spawns `katana-dashboard` as a child process with stdout redirected to `/dev/tty0`. On `katana.dev=1` cmdline: skips PKI bootstrap, services run without mTLS. PKI bootstrap (`pki.rs`): on first boot checks `/etc/katana/config.yaml` for `machine.security.ca` — if present (operator-supplied via `katactl gen-config`), uses that CA; leaf certs always regenerated from the CA on every boot to reflect the current DHCP IP in the SAN.
+- **katana-init** — PID 1 process. Declarative controller architecture (see § Talos-Style Controller Architecture below). Manages system mounts, LUKS2 STATE disk encryption, PKI bootstrap, and graceful shutdown. Spawns `katana-dashboard` as a child process with stdout redirected to `/dev/tty0`. On `katana.dev=1` cmdline: skips PKI bootstrap, services run without mTLS. PKI bootstrap (`pki.rs`): on first boot checks `/etc/katana/config.yaml` for `machine.security.ca` — if present (operator-supplied via `katanactl gen-config`), uses that CA; leaf certs always regenerated from the CA on every boot to reflect the current DHCP IP in the SAN.
 
 - **katana-dashboard** — Standalone Ratatui TUI binary. Spawned by `katana-init` with inherited `/dev/tty0` stdout. Exits cleanly if stdout is not a TTY (headless mode). Writes `/run/katana/shutdown-requested` when `q` is pressed; `katana-init` polls this file to trigger graceful shutdown.
 
@@ -110,7 +110,7 @@ katana-init (standalone PID 1, no gRPC dependency)
 
 - **katana-trustd** — PKI daemon. CA private key lives only in memory (never written to disk after load). Issues leaf certs over a Unix socket (`/run/katana/trustd.sock`). Started by `katana-init` before `katana-api`. In maintenance mode both trustd and api start (gateway/containerd skipped). Exposes `GetCaCert` RPC via `MaintenanceService` plain gRPC on port 50000.
 
-- **katactl** — CLI with 12 subcommand groups. `KatanaClient` aggregates all 9 gRPC service stubs. `--node http://[::1]:50051` bypasses mTLS for dev testing. Output supports table/json/yaml via the `Printable` trait. **Talos-style bootstrap flow:** `katactl machine gen-config --cluster-name <n> --endpoint <url>` generates an Ed25519 CA + operator client cert offline and writes `machineconfig.yaml` (CA embedded under `machine.security.ca`) and `kataconfig` (client cert pre-populated) — no separate bootstrap/issue-cert steps needed. Then `katactl machine apply-config --node <IP> -f machineconfig.yaml` pushes config via maintenance port 50000, triggering an automatic node reboot; after reboot `katactl --config kataconfig` connects directly with mTLS.
+- **katanactl** — CLI with 12 subcommand groups. `KatanaClient` aggregates all 9 gRPC service stubs. `--node http://[::1]:50051` bypasses mTLS for dev testing. Output supports table/json/yaml via the `Printable` trait. **Talos-style bootstrap flow:** `katanactl machine gen-config --cluster-name <n> --endpoint <url>` generates an Ed25519 CA + operator client cert offline and writes `machineconfig.yaml` (CA embedded under `machine.security.ca`) and `kataconfig` (client cert pre-populated) — no separate bootstrap/issue-cert steps needed. Then `katanactl machine apply-config --node <IP> -f machineconfig.yaml` pushes config via maintenance port 50000, triggering an automatic node reboot; after reboot `katanactl --config kataconfig` connects directly with mTLS.
 
 ### Talos-Style Controller Architecture (MANDATORY)
 
@@ -254,8 +254,8 @@ qemu-system-x86_64 -m 2G -smp 2 -enable-kvm -cpu host \
   -nographic -no-reboot
 
 # Test API (after ~30s boot)
-./target/x86_64-unknown-linux-musl/release/katactl --node http://localhost:15054 machine version
-./target/x86_64-unknown-linux-musl/release/katactl --node http://localhost:15054 secret list --tenant alpha
+./target/x86_64-unknown-linux-musl/release/katanactl --node http://localhost:15054 machine version
+./target/x86_64-unknown-linux-musl/release/katanactl --node http://localhost:15054 secret list --tenant alpha
 ```
 
 ### Production Testing (libvirt KVM — Talos-style, mTLS)
@@ -271,9 +271,9 @@ Full integration test mirroring the real operator flow. Requires libvirt + KVM.
 ```
 
 **Flow:**
-1. `katactl machine gen-config` — generates Ed25519 CA + client cert offline; writes `machineconfig.yaml` (CA embedded) and `kataconfig` (client cert pre-populated)
+1. `katanactl machine gen-config` — generates Ed25519 CA + client cert offline; writes `machineconfig.yaml` (CA embedded) and `kataconfig` (client cert pre-populated)
 2. VM boots production ISO (no `katana.dev=1`) → enters maintenance mode → port 50000 ready
-3. `katactl machine apply-config --node <IP> -f machineconfig.yaml` — pushes config, node auto-reboots
+3. `katanactl machine apply-config --node <IP> -f machineconfig.yaml` — pushes config, node auto-reboots
 4. After reboot: PKI bootstrap uses operator CA; mTLS API comes up on port 50051
 5. All tests run using `kataconfig` credentials — no separate bootstrap/issue-cert steps
 

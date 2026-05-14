@@ -1,7 +1,7 @@
 //! DiagnosticsController — collects system diagnostics on demand.
 //!
 //! Publishes dmesg, mounts, and df output as a `Diagnostics` resource.
-//! Useful for remote debugging via `katactl machine dmesg/mounts/df`.
+//! Useful for remote debugging via `katanactl machine dmesg/mounts/df`.
 
 use async_trait::async_trait;
 use std::sync::Arc;

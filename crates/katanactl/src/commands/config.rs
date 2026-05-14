@@ -10,13 +10,13 @@ pub enum ConfigCmd {
     ///
     /// Produces two files ready for the Talos-style bootstrap flow:
     ///   1. machineconfig.yaml — node config with embedded operator CA cert + key
-    ///   2. katanaconfig        — katactl client config with pre-built admin client cert
+    ///   2. katanaconfig        — katanactl client config with pre-built admin client cert
     ///
     /// Apply to a node in maintenance mode:
-    ///   katactl machine apply-config --node <IP> -f <output-dir>/machineconfig.yaml
+    ///   katanactl machine apply-config --node <IP> -f <output-dir>/machineconfig.yaml
     ///
     /// Connect via mTLS after reboot:
-    ///   katactl --config <output-dir>/katanaconfig machine version
+    ///   katanactl --config <output-dir>/katanaconfig machine version
     Generate {
         /// Cluster name (e.g. "production", "test-cluster").
         /// Used as the context name in katanaconfig and machine.cluster.name.
@@ -27,7 +27,7 @@ pub enum ConfigCmd {
         endpoint: String,
 
         /// Target block device for bare-metal installation (e.g. /dev/sda, /dev/nvme0n1).
-        /// Use `katactl get disks --node <IP> --insecure` to discover available disks.
+        /// Use `katanactl get disks --node <IP> --insecure` to discover available disks.
         /// Omit to produce a config-only apply (node reboots to pick up config, no wipe).
         #[arg(long)]
         install_disk: Option<String>,
@@ -206,7 +206,7 @@ fn handle_generate(
         "  {}  — node config (contains CA key — keep secret!)",
         mc_path.display()
     );
-    println!("  {}         — katactl client config", kc_path.display());
+    println!("  {}         — katanactl client config", kc_path.display());
     println!();
     if let Some(disk) = install_disk {
         println!("  install.disk: {disk}");
@@ -216,11 +216,11 @@ fn handle_generate(
     println!();
     println!("Next steps:");
     println!(
-        "  1. katactl machine apply-config --node <IP> -f {}",
+        "  1. katanactl machine apply-config --node <IP> -f {}",
         mc_path.display()
     );
     println!(
-        "  2. katactl --config {} machine version",
+        "  2. katanactl --config {} machine version",
         kc_path.display()
     );
 

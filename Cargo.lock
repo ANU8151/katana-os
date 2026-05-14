@@ -1686,34 +1686,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "katactl"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "chrono",
- "clap",
- "clap_complete",
- "comfy-table",
- "hex",
- "hyper-util",
- "katana-common",
- "katana-proto",
- "rcgen",
- "rpassword",
- "rustls",
- "serde",
- "serde_json",
- "serde_yaml",
- "thiserror 2.0.18",
- "time",
- "tokio",
- "tonic 0.12.3",
- "tower 0.4.13",
- "tracing",
- "tracing-subscriber",
-]
-
-[[package]]
 name = "katana-api"
 version = "0.1.0"
 dependencies = [
@@ -2068,6 +2040,36 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "zeroize",
+]
+
+[[package]]
+name = "katanactl"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "clap",
+ "clap_complete",
+ "comfy-table",
+ "crossterm 0.28.1",
+ "hex",
+ "hyper-util",
+ "katana-common",
+ "katana-proto",
+ "ratatui",
+ "rcgen",
+ "rpassword",
+ "rustls",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "thiserror 2.0.18",
+ "time",
+ "tokio",
+ "tonic 0.12.3",
+ "tower 0.4.13",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

@@ -46,7 +46,7 @@ pub enum PkiError {
 /// Bootstrap node PKI.
 ///
 /// - CA (`ca.crt` / `ca.key`): generated once on first boot; never overwritten.
-///   This is the stable trust anchor that clients pin via `katactl ctx add`.
+///   This is the stable trust anchor that clients pin via `katanactl ctx add`.
 ///
 /// - Leaf certs (`server.crt`, `gateway.crt`): regenerated on **every** boot.
 ///   This guarantees the SAN always contains the current DHCP-assigned IP, so
@@ -118,7 +118,7 @@ pub fn bootstrap() -> Result<bool, PkiError> {
              ║  CA fingerprint (SHA-256):                                   ║\n\
              ║  {fingerprint:<60}  ║\n\
              ║                                                              ║\n\
-             ║  Verify this matches:  katactl machine bootstrap --node <IP> ║\n\
+             ║  Verify this matches:  katanactl machine bootstrap --node <IP> ║\n\
              ║  Then issue a client cert and exit maintenance mode.         ║\n\
              ╚══════════════════════════════════════════════════════════════╝\n"
         );
@@ -180,7 +180,7 @@ pub fn bootstrap() -> Result<bool, PkiError> {
 
 /// Enumerate non-loopback interface addresses assigned after DHCP.
 ///
-/// These are added to the server cert SAN so that remote `katactl` clients
+/// These are added to the server cert SAN so that remote `katanactl` clients
 /// connecting by IP (e.g. `https://192.168.1.10:50051`) pass TLS verification.
 fn collect_node_ips() -> Vec<IpAddr> {
     use nix::sys::socket::SockaddrLike;
@@ -413,7 +413,7 @@ fn sha256_impl(msg: &[u8]) -> [u8; 32] {
 /// Read the operator-supplied CA from `/etc/katana/config.yaml` (if present).
 ///
 /// Returns `Some((cert_pem, key_pem))` when `machine.security.ca` is set in
-/// the machine config — i.e. the operator ran `katactl gen-config` and pushed
+/// the machine config — i.e. the operator ran `katanactl gen-config` and pushed
 /// the resulting `machineconfig.yaml` before first boot.
 ///
 /// Returns `None` when the config file is absent, unparseable, or contains no

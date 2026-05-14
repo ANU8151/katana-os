@@ -1,5 +1,5 @@
 # Katana OS — Top-level build orchestration
-# Usage: make all | make kernel | make rootfs | make image | make katactl | make clean | make sign
+# Usage: make all | make kernel | make rootfs | make image | make katanactl | make clean | make sign
 
 SHELL := /bin/sh
 
@@ -35,7 +35,7 @@ IMAGE           = $(OUTPUT_DIR)/katana.img
 # Binaries produced by the Rust workspace.
 KATANA_BINS = katana-init katana-pki katana-network katana-api katana-gateway katana-trustd \
                 katana-scheduler katana-runtime katana-storage \
-                katana-tenant katana-dashboard katactl
+                katana-tenant katana-dashboard katanactl
 
 CARGO_RELEASE = $(WORKSPACE_ROOT)/target/$(RUST_TARGET)/release
 
@@ -49,9 +49,9 @@ KATA_STATIC_URL    ?= https://github.com/kata-containers/kata-containers/release
 
 # ── Phony targets ────────────────────────────────────────────────────────────
 
-.PHONY: all kernel kernel-image kernel-clean rootfs image iso uki disk verity-info katactl katactl-dist katactl-windows clean sign check qemu-uefi fetch-external
+.PHONY: all kernel kernel-image kernel-clean rootfs image iso uki disk verity-info katanactl katanactl-dist katanactl-windows clean sign check qemu-uefi fetch-external
 
-all: kernel rootfs image iso katactl-dist
+all: kernel rootfs image iso katanactl-dist
 	@echo "==> Katana build complete. Image: $(IMAGE)"
 
 ISO = $(OUTPUT_DIR)/katana.iso
@@ -75,15 +75,15 @@ FORCE:
 rust-binaries:
 	cd $(WORKSPACE_ROOT) && $(CARGO) build --release --target $(RUST_TARGET) --workspace
 
-katactl: rust-binaries
+katanactl: rust-binaries
 	@mkdir -p $(OUTPUT_DIR)
-	cp $(CARGO_RELEASE)/katactl $(OUTPUT_DIR)/katactl
-	llvm-strip --strip-all $(OUTPUT_DIR)/katactl 2>/dev/null || strip $(OUTPUT_DIR)/katactl
-	@echo "==> CLI binary: $(OUTPUT_DIR)/katactl"
+	cp $(CARGO_RELEASE)/katanactl $(OUTPUT_DIR)/katanactl
+	llvm-strip --strip-all $(OUTPUT_DIR)/katanactl 2>/dev/null || strip $(OUTPUT_DIR)/katanactl
+	@echo "==> CLI binary: $(OUTPUT_DIR)/katanactl"
 
-# ── katactl cross-platform distribution builds ───────────────────────────────
+# ── katanactl cross-platform distribution builds ───────────────────────────────
 #
-# Builds katactl for Linux (musl amd64 + arm64) and Windows (amd64).
+# Builds katanactl for Linux (musl amd64 + arm64) and Windows (amd64).
 # macOS binaries are built in CI via native GitHub Actions runners (macos-13/14).
 #
 # Requirements:
@@ -91,60 +91,60 @@ katactl: rust-binaries
 #   # zig: download from https://ziglang.org/download/ and add to PATH
 #   rustup target add aarch64-unknown-linux-musl x86_64-pc-windows-gnu
 #
-# Usage: make katactl-dist
-# Output: dist/katactl-linux-amd64  dist/katactl-linux-arm64
-#         dist/katactl-windows-amd64.exe
+# Usage: make katanactl-dist
+# Output: dist/katanactl-linux-amd64  dist/katanactl-linux-arm64
+#         dist/katanactl-windows-amd64.exe
 
 ZIG ?= zig
 
-# ── katactl Windows binary (plain mingw-w64 cross-compilation) ───────────────
+# ── katanactl Windows binary (plain mingw-w64 cross-compilation) ───────────────
 #
-# Simpler alternative to katactl-dist for producing just the Windows binary.
+# Simpler alternative to katanactl-dist for producing just the Windows binary.
 # Requires: apt install gcc-mingw-w64-x86-64
-# Usage: make katactl-windows
-# Output: dist/katactl.exe
+# Usage: make katanactl-windows
+# Output: dist/katanactl.exe
 
-katactl-windows:
+katanactl-windows:
 	@echo "==> Adding Rust target x86_64-pc-windows-gnu..."
 	rustup target add x86_64-pc-windows-gnu
-	@echo "==> Cross-compiling katactl for Windows..."
-	cd $(WORKSPACE_ROOT) && AWS_LC_SYS_NO_JITTER_ENTROPY=1 $(CARGO) build -p katactl --release \
+	@echo "==> Cross-compiling katanactl for Windows..."
+	cd $(WORKSPACE_ROOT) && AWS_LC_SYS_NO_JITTER_ENTROPY=1 $(CARGO) build -p katanactl --release \
 		--target x86_64-pc-windows-gnu
 	@mkdir -p $(OUTPUT_DIR)
-	cp $(WORKSPACE_ROOT)/target/x86_64-pc-windows-gnu/release/katactl.exe \
-		$(OUTPUT_DIR)/katactl.exe
-	@echo "==> katactl.exe ready: $(OUTPUT_DIR)/katactl.exe  ($$(du -sh $(OUTPUT_DIR)/katactl.exe | cut -f1))"
+	cp $(WORKSPACE_ROOT)/target/x86_64-pc-windows-gnu/release/katanactl.exe \
+		$(OUTPUT_DIR)/katanactl.exe
+	@echo "==> katanactl.exe ready: $(OUTPUT_DIR)/katanactl.exe  ($$(du -sh $(OUTPUT_DIR)/katanactl.exe | cut -f1))"
 
-katactl-dist:
+katanactl-dist:
 	@mkdir -p $(OUTPUT_DIR)
-	@echo "==> Building katactl distribution binaries..."
+	@echo "==> Building katanactl distribution binaries..."
 
 	@# Linux amd64 — static musl (no zigbuild needed)
-	cd $(WORKSPACE_ROOT) && $(CARGO) build -p katactl --release \
+	cd $(WORKSPACE_ROOT) && $(CARGO) build -p katanactl --release \
 		--target x86_64-unknown-linux-musl
-	strip $(WORKSPACE_ROOT)/target/x86_64-unknown-linux-musl/release/katactl \
+	strip $(WORKSPACE_ROOT)/target/x86_64-unknown-linux-musl/release/katanactl \
 		2>/dev/null || true
-	cp $(WORKSPACE_ROOT)/target/x86_64-unknown-linux-musl/release/katactl \
-		$(OUTPUT_DIR)/katactl-linux-amd64
-	@echo "  linux-amd64  OK  $$(du -sh $(OUTPUT_DIR)/katactl-linux-amd64 | cut -f1)"
+	cp $(WORKSPACE_ROOT)/target/x86_64-unknown-linux-musl/release/katanactl \
+		$(OUTPUT_DIR)/katanactl-linux-amd64
+	@echo "  linux-amd64  OK  $$(du -sh $(OUTPUT_DIR)/katanactl-linux-amd64 | cut -f1)"
 
 	@# Linux arm64 — static musl via zigbuild
-	cd $(WORKSPACE_ROOT) && $(CARGO) zigbuild -p katactl --release \
+	cd $(WORKSPACE_ROOT) && $(CARGO) zigbuild -p katanactl --release \
 		--target aarch64-unknown-linux-musl
-	cp $(WORKSPACE_ROOT)/target/aarch64-unknown-linux-musl/release/katactl \
-		$(OUTPUT_DIR)/katactl-linux-arm64
-	@echo "  linux-arm64  OK  $$(du -sh $(OUTPUT_DIR)/katactl-linux-arm64 | cut -f1)"
+	cp $(WORKSPACE_ROOT)/target/aarch64-unknown-linux-musl/release/katanactl \
+		$(OUTPUT_DIR)/katanactl-linux-arm64
+	@echo "  linux-arm64  OK  $$(du -sh $(OUTPUT_DIR)/katanactl-linux-arm64 | cut -f1)"
 
 	@# Windows amd64 — PE32+ via zigbuild
-	cd $(WORKSPACE_ROOT) && AWS_LC_SYS_NO_JITTER_ENTROPY=1 $(CARGO) zigbuild -p katactl --release \
+	cd $(WORKSPACE_ROOT) && AWS_LC_SYS_NO_JITTER_ENTROPY=1 $(CARGO) zigbuild -p katanactl --release \
 		--target x86_64-pc-windows-gnu
-	cp $(WORKSPACE_ROOT)/target/x86_64-pc-windows-gnu/release/katactl.exe \
-		$(OUTPUT_DIR)/katactl-windows-amd64.exe
-	@echo "  windows-amd64 OK  $$(du -sh $(OUTPUT_DIR)/katactl-windows-amd64.exe | cut -f1)"
+	cp $(WORKSPACE_ROOT)/target/x86_64-pc-windows-gnu/release/katanactl.exe \
+		$(OUTPUT_DIR)/katanactl-windows-amd64.exe
+	@echo "  windows-amd64 OK  $$(du -sh $(OUTPUT_DIR)/katanactl-windows-amd64.exe | cut -f1)"
 
 	@echo ""
-	@echo "==> katactl distribution binaries:"
-	@ls -lh $(OUTPUT_DIR)/katactl-*
+	@echo "==> katanactl distribution binaries:"
+	@ls -lh $(OUTPUT_DIR)/katanactl-*
 	@echo ""
 	@echo "  macOS binaries: push a v* tag → GitHub Actions builds darwin-amd64/arm64"
 

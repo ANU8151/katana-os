@@ -234,7 +234,7 @@ for bin in katana-init katana-pki katana-network katana-api katana-gateway katan
     cp "${CARGO_RELEASE}/${bin}" "${ROOTFS_DIR}/usr/local/bin/${bin}"
 done
 # Optional extras.
-for bin in katactl; do
+for bin in katanactl; do
     if [ -f "${CARGO_RELEASE}/${bin}" ]; then
         cp "${CARGO_RELEASE}/${bin}" "${ROOTFS_DIR}/usr/local/bin/${bin}"
     fi
@@ -897,7 +897,7 @@ _SBOM_PKGS="${_SBOM_PKGS}$(spdx_pkg katana-api "${VERSION}" Apache-2.0 "${ROOTFS
 _SBOM_PKGS="${_SBOM_PKGS}$(spdx_pkg katana-gateway "${VERSION}" Apache-2.0 "${ROOTFS_DIR}/usr/local/bin/katana-gateway"),"
 _SBOM_PKGS="${_SBOM_PKGS}$(spdx_pkg katana-trustd "${VERSION}" Apache-2.0 "${ROOTFS_DIR}/usr/local/bin/katana-trustd"),"
 _SBOM_PKGS="${_SBOM_PKGS}$(spdx_pkg katana-dashboard "${VERSION}" Apache-2.0 "${ROOTFS_DIR}/usr/local/bin/katana-dashboard"),"
-_SBOM_PKGS="${_SBOM_PKGS}$(spdx_pkg katactl "${VERSION}" Apache-2.0 "${ROOTFS_DIR}/usr/local/bin/katactl"),"
+_SBOM_PKGS="${_SBOM_PKGS}$(spdx_pkg katanactl "${VERSION}" Apache-2.0 "${ROOTFS_DIR}/usr/local/bin/katanactl"),"
 _SBOM_PKGS="${_SBOM_PKGS}$(spdx_pkg containerd "${CONTAINERD_VERSION}" Apache-2.0 "${ROOTFS_DIR}/usr/local/bin/containerd"),"
 _SBOM_PKGS="${_SBOM_PKGS}$(spdx_pkg virtiofsd "${VIRTIOFSD_VERSION}" "Apache-2.0 OR BSD-3-Clause" "${ROOTFS_DIR}/usr/local/bin/virtiofsd"),"
 _SBOM_PKGS="${_SBOM_PKGS}$(spdx_pkg kata-runtime-rs "${KATA_VERSION}" Apache-2.0 "${ROOTFS_DIR}/usr/local/bin/containerd-shim-kata-v2"),"
@@ -1415,7 +1415,7 @@ if [ -n "${SDBOOT_EFI}" ]; then
         > "${IK_LOADER_CONF}"
     mcopy -i "${ESP_IMG}" "${IK_LOADER_CONF}" ::/loader/loader.conf
 
-    # Production entry — slot is tracked internally by katactl upgrade, not shown to user.
+    # Production entry — slot is tracked internally by katanactl upgrade, not shown to user.
     printf 'title   Katana OS\nlinux   /katana/vmlinuz\ninitrd  /katana/initrd\noptions %s\n' \
         "${BASE_OPTS}" > "${IK_ENTRY_CONF}"
     mcopy -i "${ESP_IMG}" "${IK_ENTRY_CONF}" ::/loader/entries/katana.conf

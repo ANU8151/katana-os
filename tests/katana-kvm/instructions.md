@@ -60,7 +60,7 @@ Wait ~30 s for the node to finish PKI bootstrap before proceeding.
 ## Step 6: Bootstrap trust — fetch CA cert
 
 ```sh
-katactl machine bootstrap --node $NODE_IP --out /tmp/katana-ca.crt
+katanactl machine bootstrap --node $NODE_IP --out /tmp/katana-ca.crt
 ```
 
 Verify the SHA-256 fingerprint printed above matches the one shown in the node
@@ -69,7 +69,7 @@ dashboard (visible on tty0 or via `virsh console katana-node-1`).
 ## Step 7: Issue a client certificate
 
 ```sh
-katactl machine issue-cert \
+katanactl machine issue-cert \
   --node $NODE_IP \
   --client-id ops \
   --role os:admin \
@@ -84,7 +84,7 @@ This connects to the maintenance endpoint (port 50000, no mTLS) and writes:
 ## Step 8: Verify mTLS access
 
 ```sh
-katactl \
+katanactl \
   --node https://$NODE_IP:50051 \
   --ca  ~/.katana/ops/ca.crt \
   --cert ~/.katana/ops/client.crt \
@@ -95,14 +95,14 @@ katactl \
 ## Step 9 (optional): Persist in kataconfig
 
 ```sh
-katactl ctx add ops \
+katanactl ctx add ops \
   https://$NODE_IP:50051 \
   --ca   ~/.katana/ops/ca.crt \
   --cert ~/.katana/ops/client.crt \
   --key  ~/.katana/ops/client.key
 
-katactl ctx use ops
-katactl machine version   # no flags needed
+katanactl ctx use ops
+katanactl machine version   # no flags needed
 ```
 
 ---

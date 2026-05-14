@@ -1,5 +1,5 @@
 [package]
-name = "katactl"
+name = "katanactl"
 version = "0.1.0"
 edition = "2021"
 
@@ -26,3 +26,5 @@ rustls = { workspace = true }
 rcgen = { workspace = true }
 time = { workspace = true }
 katana-common = { workspace = true }
+ratatui = { workspace = true }
+crossterm = { workspace = true }

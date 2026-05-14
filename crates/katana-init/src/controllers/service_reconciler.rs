@@ -170,7 +170,7 @@ impl ServiceReconciler {
     /// `maintenance_mode` — when true, only the minimal control-plane services
     /// start immediately; remaining services are deferred until
     /// `/run/katana/maintenance` is removed (operator exits maintenance mode via
-    /// `katactl machine maintenance --exit`).
+    /// `katanactl machine maintenance --exit`).
     pub fn new(
         reaper_rx: reaper::Receiver,
         registry: Arc<Registry>,

@@ -63,7 +63,7 @@ impl Printable for ResourceList {
 }
 
 pub async fn handle(args: GetArgs, client: &mut KatanaClient, fmt: OutputFormat) -> Result<()> {
-    // Special-case: `katactl get disks` uses MachineService.GetDisks
+    // Special-case: `katanactl get disks` uses MachineService.GetDisks
     // (works with --insecure for pre-bootstrap disk discovery).
     if args.resource_type.eq_ignore_ascii_case("disks")
         || args.resource_type.eq_ignore_ascii_case("disk")

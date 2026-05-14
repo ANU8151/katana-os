@@ -5,7 +5,7 @@
 /// merges the responses before returning them to the caller.
 ///
 /// This makes server-side fan-out transparent to any gRPC client — not just
-/// katactl (which has its own client-side `--nodes` fan-out via `multi_node.rs`).
+/// katanactl (which has its own client-side `--nodes` fan-out via `multi_node.rs`).
 ///
 /// # Header format
 ///
