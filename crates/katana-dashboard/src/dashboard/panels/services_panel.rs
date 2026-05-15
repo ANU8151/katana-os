@@ -13,7 +13,7 @@ use crate::service_status::{ServiceStatus, StateKind};
 const CONTROLLERS: &[(&str, &str)] = &[
     ("NetworkLinkController", "AF_NETLINK RTMGRP_LINK watcher"),
     ("DhcpController", "Reacts to link UP/DOWN → dhcp_acquire()"),
-    ("ConnectivityController", "TCP probe to DHCP DNS/gateway every 30 s"),
+    ("ConnectivityController", "UDP probe to DHCP DNS/gateway every 30 s"),
     ("ServiceReconciler", "Dependency-driven service lifecycle"),
     ("PowerController", "evdev KEY_POWER watcher → ACPI power-off (OS thread)"),
 ];

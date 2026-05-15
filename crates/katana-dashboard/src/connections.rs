@@ -117,6 +117,11 @@ fn parse_proc_net(path: &str, proto: &'static str, is_v6: bool, out: &mut Vec<Co
         }
         let state = tcp_state_from_hex(f[3]);
 
+        // Skip kernel cleanup states — they clutter the operator view.
+        if state == ConnState::TimeWait {
+            continue;
+        }
+
         // Skip fully-closed sockets — they clutter the view.
         if matches!(state, ConnState::Unknown) && f[3] == "07" {
             continue;

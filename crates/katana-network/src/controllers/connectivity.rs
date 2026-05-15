@@ -1,3 +1,4 @@
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -8,6 +9,17 @@ use crate::registry::{AddressStatus, ConnectivityStatus, Registry};
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const CHECK_INTERVAL: Duration = Duration::from_secs(30);
 const FAIL_THRESHOLD: u32 = 3; // consecutive failures before Degraded
+const DNS_ROOT_NS_QUERY: &[u8] = &[
+    0x4b, 0x54, // transaction id
+    0x01, 0x00, // standard query, recursion desired
+    0x00, 0x01, // one question
+    0x00, 0x00, // no answers
+    0x00, 0x00, // no authority records
+    0x00, 0x00, // no additional records
+    0x00, // root label
+    0x00, 0x02, // QTYPE=NS
+    0x00, 0x01, // QCLASS=IN
+];
 
 /// ConnectivityController — watches `registry.address` and probes local reachability.
 ///
@@ -98,28 +110,30 @@ pub async fn run(registry: Arc<Registry>) {
 /// Probe reachability using DHCP-provided targets only — no hardcoded external addresses.
 ///
 /// Strategy (in order):
-///   1. TCP connect to each DHCP DNS server on port 53 — DNS servers MUST have
-///      port 53 open by definition, making this a reliable local-network probe.
-///   2. TCP connect to the default gateway on ports 53, 80, 443 — covers routers
-///      that double as DNS forwarders or have a web management interface.
+///   1. UDP-connect to each DHCP DNS server on port 53. UDP avoids opening a TCP
+///      socket for the periodic health check, so the kernel does not accumulate
+///      TIME_WAIT entries after every probe.
+///   2. UDP-connect to the default gateway on port 53 — covers routers that
+///      double as DNS forwarders.
 ///
 /// Returns `(reachable, description)` where `description` names the target that
 /// succeeded (or lists all targets tried on failure).
 async fn probe_connectivity(dns_servers: &[String], gateway: &Option<String>) -> (bool, String) {
     // 1. Probe each DHCP DNS server on port 53.
     for server in dns_servers {
-        let target = format!("{server}:53");
-        if tcp_probe(&target).await {
-            return (true, target);
+        let Some(target) = parse_probe_target(server, 53) else {
+            continue;
+        };
+        if udp_probe(target).await {
+            return (true, target.to_string());
         }
     }
 
-    // 2. Probe the gateway on ports 53, 80, 443.
+    // 2. Probe the gateway on port 53.
     if let Some(gw) = gateway {
-        for port in [53u16, 80, 443] {
-            let target = format!("{gw}:{port}");
-            if tcp_probe(&target).await {
-                return (true, target);
+        if let Some(target) = parse_probe_target(gw, 53) {
+            if udp_probe(target).await {
+                return (true, target.to_string());
             }
         }
     }
@@ -127,13 +141,9 @@ async fn probe_connectivity(dns_servers: &[String], gateway: &Option<String>) ->
     // Build a description of what we tried for the failure log.
     let tried: Vec<String> = dns_servers
         .iter()
-        .map(|s| format!("{s}:53"))
-        .chain(gateway.iter().flat_map(|gw| {
-            [53u16, 80, 443]
-                .iter()
-                .map(|p| format!("{gw}:{p}"))
-                .collect::<Vec<_>>()
-        }))
+        .filter_map(|s| parse_probe_target(s, 53))
+        .chain(gateway.iter().filter_map(|gw| parse_probe_target(gw, 53)))
+        .map(|target| target.to_string())
         .collect();
 
     let desc = if tried.is_empty() {
@@ -145,8 +155,28 @@ async fn probe_connectivity(dns_servers: &[String], gateway: &Option<String>) ->
     (false, desc)
 }
 
-async fn tcp_probe(target: &str) -> bool {
-    tokio::time::timeout(PROBE_TIMEOUT, tokio::net::TcpStream::connect(target))
-        .await
-        .is_ok_and(|r| r.is_ok())
+fn parse_probe_target(host: &str, port: u16) -> Option<SocketAddr> {
+    host.parse::<IpAddr>()
+        .ok()
+        .map(|addr| SocketAddr::new(addr, port))
+}
+
+async fn udp_probe(target: SocketAddr) -> bool {
+    tokio::time::timeout(PROBE_TIMEOUT, async move {
+        let bind_addr = if target.is_ipv4() {
+            SocketAddr::from(([0, 0, 0, 0], 0))
+        } else {
+            SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 0], 0))
+        };
+
+        let socket = tokio::net::UdpSocket::bind(bind_addr).await?;
+        socket.connect(target).await?;
+        socket.send(DNS_ROOT_NS_QUERY).await?;
+
+        let mut buf = [0u8; 512];
+        socket.recv(&mut buf).await?;
+        Ok::<(), std::io::Error>(())
+    })
+    .await
+    .is_ok_and(|r| r.is_ok())
 }
