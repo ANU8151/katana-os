@@ -115,25 +115,15 @@ pub const SERVICE_TABLE: &[ServiceEntry] = &[
         health_check: None,
         health_timeout: Duration::from_secs(5),
     },
-    // ntpd: NTP time sync via busybox.  Starts first for accurate timestamps.
-    // OnFailure: if the busybox ntpd applet is absent (exits 127) we don't retry.
+    // ntpd: NTP time sync via the rootfs-provided katana-ntpd wrapper. The
+    // wrapper selects busybox ntpd, chronyd, or full ntpd based on what was
+    // bundled at image build time.
     // AddressAssigned: ntpd is useless without an IP — wait for DHCP before starting
     // so it doesn't spin-fail trying to reach 0.pool.ntp.org with no route.
     ServiceEntry {
         name: "ntpd",
-        bin_path: "/bin/ntpd",
-        args: &[
-            "-n",
-            "-N",
-            "-p",
-            "0.pool.ntp.org",
-            "-p",
-            "1.pool.ntp.org",
-            "-p",
-            "2.pool.ntp.org",
-            "-p",
-            "3.pool.ntp.org",
-        ],
+        bin_path: "/usr/local/bin/katana-ntpd",
+        args: &[],
         restart_policy: RestartPolicy::OnFailure,
         depends_on: &[],
         network_deps: &[NetworkDep::AddressAssigned],

@@ -304,6 +304,17 @@ bundle_host_tool() {
     done
 }
 
+host_tool_available() {
+    name="$1"
+    shift
+
+    command -v "${name}" >/dev/null 2>&1 && return 0
+    for candidate in "$@"; do
+        [ -f "${candidate}" ] && return 0
+    done
+    return 1
+}
+
 strip_kata_kernel_debug() {
     kernel_path="$1"
     [ -s "${kernel_path}" ] || return 0
@@ -481,6 +492,81 @@ if [ -n "${BUSYBOX_BIN}" ]; then
 else
     echo "WARN: busybox-static not found — shell and network tools missing from rootfs" >&2
 fi
+
+# Time synchronization daemon. Prefer the busybox ntpd applet when available;
+# otherwise bundle a real host daemon and its runtime library closure.
+NTP_BACKEND=""
+if [ -x "${ROOTFS}/bin/ntpd" ]; then
+    NTP_BACKEND="busybox-ntpd"
+elif host_tool_available chronyd /usr/sbin/chronyd /usr/bin/chronyd /sbin/chronyd; then
+    bundle_host_tool chronyd /usr/sbin/chronyd /usr/bin/chronyd /sbin/chronyd
+    NTP_BACKEND="chronyd"
+elif host_tool_available ntpd /usr/sbin/ntpd /usr/bin/ntpd /sbin/ntpd; then
+    bundle_host_tool ntpd /usr/sbin/ntpd /usr/bin/ntpd /sbin/ntpd
+    NTP_BACKEND="ntpd"
+else
+    echo "ERROR: no NTP daemon available for rootfs." >&2
+    echo "       Install busybox-static with ntpd, chrony, or ntp on the build host." >&2
+    exit 1
+fi
+
+mkdir -p "${ROOTFS}/etc/chrony"
+cat > "${ROOTFS}/etc/chrony/chrony.conf" << 'CHRONYEOF'
+pool 0.pool.ntp.org iburst
+pool 1.pool.ntp.org iburst
+pool 2.pool.ntp.org iburst
+pool 3.pool.ntp.org iburst
+driftfile /var/lib/chrony/drift
+makestep 1.0 3
+rtcsync
+CHRONYEOF
+
+cat > "${ROOTFS}/etc/ntp.conf" << 'NTPEOF'
+pool 0.pool.ntp.org iburst
+pool 1.pool.ntp.org iburst
+pool 2.pool.ntp.org iburst
+pool 3.pool.ntp.org iburst
+driftfile /var/lib/ntp/ntp.drift
+NTPEOF
+
+cat > "${ROOTFS}/etc/ntpd.conf" << 'OPENNTPDEOF'
+servers 0.pool.ntp.org
+servers 1.pool.ntp.org
+servers 2.pool.ntp.org
+servers 3.pool.ntp.org
+OPENNTPDEOF
+
+cat > "${ROOTFS}/usr/local/bin/katana-ntpd" << 'KATANANTPEOF'
+#!/bin/sh
+set -eu
+
+if [ -x /bin/ntpd ]; then
+    exec /bin/ntpd -n -N \
+        -p 0.pool.ntp.org \
+        -p 1.pool.ntp.org \
+        -p 2.pool.ntp.org \
+        -p 3.pool.ntp.org
+fi
+
+if [ -x /usr/local/bin/chronyd ]; then
+    mkdir -p /var/lib/chrony
+    exec /usr/local/bin/chronyd -d -f /etc/chrony/chrony.conf
+fi
+
+if [ -x /usr/local/bin/ntpd ]; then
+    help="$(/usr/local/bin/ntpd -h 2>&1 || /usr/local/bin/ntpd --help 2>&1 || true)"
+    if printf '%s\n' "${help}" | grep -Eqi 'openntpd|\[-dnSsv\]'; then
+        exec /usr/local/bin/ntpd -d -s -f /etc/ntpd.conf
+    fi
+    mkdir -p /var/lib/ntp
+    exec /usr/local/bin/ntpd -n -g -c /etc/ntp.conf
+fi
+
+echo "katana-ntpd: no NTP daemon found" >&2
+exit 127
+KATANANTPEOF
+chmod 0755 "${ROOTFS}/usr/local/bin/katana-ntpd"
+echo "  bundled: katana-ntpd wrapper (${NTP_BACKEND})"
 
 # udhcpc default script — configures IP+route+DNS after DHCP lease.
 mkdir -p "${ROOTFS}/etc/udhcpc"
