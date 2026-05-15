@@ -85,6 +85,87 @@ fn kmsg(msg: &str) {
     }
 }
 
+fn resolve_modalias(alias: &str) -> String {
+    let output = std::process::Command::new("modprobe")
+        .args(["--resolve-alias", alias])
+        .output();
+
+    match output {
+        Ok(output) if output.status.success() => {
+            let modules = String::from_utf8_lossy(&output.stdout)
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(",");
+            if modules.is_empty() {
+                "<none>".to_string()
+            } else {
+                modules
+            }
+        }
+        _ => "<unresolved>".to_string(),
+    }
+}
+
+fn modprobe_pci_modalias(alias: &str, pci_device: &str, pci_path: &std::path::Path) {
+    let modules = resolve_modalias(alias);
+    let pci_path = pci_path.display();
+
+    kmsg(&format!(
+        "step 5c: about to modprobe pci_device={pci_device} modules={modules} alias={alias}"
+    ));
+    info!(
+        pci_device = %pci_device,
+        pci_path = %pci_path,
+        modalias = %alias,
+        modules = %modules,
+        "about to load PCI module(s) via modalias"
+    );
+
+    match std::process::Command::new("modprobe").arg(alias).output() {
+        Ok(output) if output.status.success() => {
+            kmsg(&format!(
+                "step 5c: modprobe complete pci_device={pci_device} modules={modules} alias={alias}"
+            ));
+            info!(
+                pci_device = %pci_device,
+                pci_path = %pci_path,
+                modalias = %alias,
+                modules = %modules,
+                "PCI module(s) loaded via modalias"
+            );
+        }
+        Ok(output) => {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            kmsg(&format!(
+                "step 5c: modprobe failed pci_device={pci_device} modules={modules} status={}",
+                output.status
+            ));
+            warn!(
+                pci_device = %pci_device,
+                pci_path = %pci_path,
+                modalias = %alias,
+                modules = %modules,
+                status = %output.status,
+                stderr = %stderr.trim(),
+                "PCI modalias modprobe failed"
+            );
+        }
+        Err(e) => {
+            kmsg(&format!(
+                "step 5c: modprobe exec failed pci_device={pci_device} modules={modules} error={e}"
+            ));
+            warn!(
+                pci_device = %pci_device,
+                pci_path = %pci_path,
+                modalias = %alias,
+                modules = %modules,
+                error = %e,
+                "failed to execute modprobe for PCI modalias"
+            );
+        }
+    }
+}
+
 fn node_configured_from_state() -> bool {
     let marker = std::path::Path::new("/var/lib/katana/node-configured");
     if marker.exists() {
@@ -334,11 +415,13 @@ async fn main() -> anyhow::Result<()> {
     info!("katana-init: mounts OK — scanning PCI devices for driver modules");
     if let Ok(pci_devs) = std::fs::read_dir("/sys/bus/pci/devices") {
         for dev_entry in pci_devs.flatten() {
-            let modalias_path = dev_entry.path().join("modalias");
+            let pci_path = dev_entry.path();
+            let pci_device = dev_entry.file_name().to_string_lossy().to_string();
+            let modalias_path = pci_path.join("modalias");
             if let Ok(alias) = std::fs::read_to_string(&modalias_path) {
                 let alias = alias.trim();
                 if !alias.is_empty() {
-                    let _ = std::process::Command::new("modprobe").arg(alias).output();
+                    modprobe_pci_modalias(alias, &pci_device, &pci_path);
                 }
             }
         }
