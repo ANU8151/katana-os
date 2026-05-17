@@ -17,6 +17,7 @@ use crate::models::{BuildImageResponse, Schematic};
 
 const FACTORY_ASSET_DIR: &str = "build/_factory/assets";
 const DEFAULT_BASE_IMAGE_REPOSITORY: &str = "ghcr.io/katana-os/base";
+const GRUB_MOD_DIR: &str = "/usr/lib/grub/i386-pc";
 
 #[derive(Debug)]
 pub struct BuildError {
@@ -265,6 +266,7 @@ async fn assemble_iso(
     let kernel_args = kernel_cmdline(schematic);
     write_bootloader_configs(&iso_root, &kernel_args).await?;
     copy_optional_efi_assets(asset_dir, &iso_root).await?;
+    let bios_boot = prepare_bios_boot(asset_dir, &iso_root, work_dir).await?;
 
     let mut cmd = Command::new("xorriso");
     cmd.arg("-as")
@@ -274,9 +276,21 @@ async fn assemble_iso(
         .arg("-r")
         .arg("-J")
         .arg("-V")
-        .arg("KATANA")
-        .arg("-c")
-        .arg("boot/boot.cat");
+        .arg("KATANA");
+
+    if bios_boot {
+        cmd.arg("-b")
+            .arg("boot/grub/bios-eltorito.img")
+            .arg("-no-emul-boot")
+            .arg("-boot-load-size")
+            .arg("4")
+            .arg("-boot-info-table");
+
+        let hybrid_mbr = Path::new(GRUB_MOD_DIR).join("boot_hybrid.img");
+        if hybrid_mbr.is_file() {
+            cmd.arg("--embedded-boot").arg(hybrid_mbr);
+        }
+    }
 
     let esp_img = iso_root.join("boot/esp.img");
     if esp_img.exists() {
@@ -287,7 +301,11 @@ async fn assemble_iso(
             .arg("--efi-boot-image");
     }
 
-    cmd.arg("-o").arg(&output_path).arg(&iso_root);
+    cmd.arg("-c")
+        .arg("boot/boot.cat")
+        .arg("-o")
+        .arg(&output_path)
+        .arg(&iso_root);
 
     let output = cmd
         .output()
@@ -303,6 +321,86 @@ async fn assemble_iso(
     }
 
     Ok(output_path)
+}
+
+async fn prepare_bios_boot(
+    asset_dir: &Path,
+    iso_root: &Path,
+    work_dir: &Path,
+) -> Result<bool, BuildError> {
+    let grub_dir = iso_root.join("boot/grub");
+    let bios_img_dst = grub_dir.join("bios-eltorito.img");
+
+    if let Some(cached_bios_img) = find_optional_asset(asset_dir, &["bios-eltorito.img"]).await? {
+        tokio::fs::copy(&cached_bios_img, &bios_img_dst)
+            .await
+            .map_err(|e| BuildError::new(format!("copy cached BIOS El Torito image: {e}")))?;
+        info!(
+            source = %cached_bios_img.display(),
+            "using cached GRUB BIOS El Torito image"
+        );
+        return Ok(true);
+    }
+
+    let grub_mod_dir = Path::new(GRUB_MOD_DIR);
+    if !grub_mod_dir.is_dir() {
+        warn!(
+            grub_mod_dir = GRUB_MOD_DIR,
+            "GRUB i386-pc module directory not found; generated ISO will not BIOS boot"
+        );
+        return Ok(false);
+    }
+
+    let bios_img = work_dir.join("bios-eltorito.img");
+    let output = Command::new("grub-mkimage")
+        .arg("-O")
+        .arg("i386-pc-eltorito")
+        .arg("-d")
+        .arg(grub_mod_dir)
+        .arg("-o")
+        .arg(&bios_img)
+        .arg("-p")
+        .arg("/boot/grub")
+        .args([
+            "biosdisk",
+            "iso9660",
+            "linux",
+            "echo",
+            "search",
+            "normal",
+            "search_label",
+        ])
+        .output()
+        .await;
+
+    match output {
+        Ok(output) if output.status.success() => {
+            copy_dir_recursive(grub_mod_dir, &grub_dir.join("i386-pc")).await?;
+            tokio::fs::copy(&bios_img, &bios_img_dst)
+                .await
+                .map_err(|e| {
+                    BuildError::new(format!("copy generated BIOS El Torito image: {e}"))
+                })?;
+            info!(
+                image = %bios_img.display(),
+                "generated GRUB BIOS El Torito image"
+            );
+            Ok(true)
+        }
+        Ok(output) => {
+            warn!(
+                status = %output.status,
+                stderr = %String::from_utf8_lossy(&output.stderr),
+                "grub-mkimage failed; generated ISO will not BIOS boot"
+            );
+            Ok(false)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            warn!("grub-mkimage not found; generated ISO will not BIOS boot");
+            Ok(false)
+        }
+        Err(e) => Err(BuildError::new(format!("execute grub-mkimage: {e}"))),
+    }
 }
 
 async fn assemble_initrd(
@@ -612,6 +710,66 @@ async fn reset_dir(path: &Path) -> Result<(), BuildError> {
         }
     }
     ensure_dir(path).await
+}
+
+async fn copy_dir_recursive(source: &Path, destination: &Path) -> Result<(), BuildError> {
+    let source = source.to_path_buf();
+    let destination = destination.to_path_buf();
+
+    tokio::task::spawn_blocking(move || {
+        if destination.exists() {
+            std::fs::remove_dir_all(&destination).map_err(|e| {
+                BuildError::new(format!(
+                    "remove stale directory {}: {e}",
+                    destination.display()
+                ))
+            })?;
+        }
+        std::fs::create_dir_all(&destination).map_err(|e| {
+            BuildError::new(format!("create directory {}: {e}", destination.display()))
+        })?;
+
+        let mut stack = vec![(source.clone(), destination.clone())];
+        while let Some((src_dir, dst_dir)) = stack.pop() {
+            for entry in std::fs::read_dir(&src_dir).map_err(|e| {
+                BuildError::new(format!("read directory {}: {e}", src_dir.display()))
+            })? {
+                let entry = entry.map_err(|e| {
+                    BuildError::new(format!(
+                        "read directory entry in {}: {e}",
+                        src_dir.display()
+                    ))
+                })?;
+                let src_path = entry.path();
+                let dst_path = dst_dir.join(entry.file_name());
+                let file_type = entry.file_type().map_err(|e| {
+                    BuildError::new(format!(
+                        "inspect directory entry {}: {e}",
+                        src_path.display()
+                    ))
+                })?;
+
+                if file_type.is_dir() {
+                    std::fs::create_dir_all(&dst_path).map_err(|e| {
+                        BuildError::new(format!("create directory {}: {e}", dst_path.display()))
+                    })?;
+                    stack.push((src_path, dst_path));
+                } else if file_type.is_file() {
+                    std::fs::copy(&src_path, &dst_path).map_err(|e| {
+                        BuildError::new(format!(
+                            "copy {} -> {}: {e}",
+                            src_path.display(),
+                            dst_path.display()
+                        ))
+                    })?;
+                }
+            }
+        }
+
+        Ok(())
+    })
+    .await
+    .map_err(|e| BuildError::new(format!("join recursive directory copy task: {e}")))?
 }
 
 fn workspace_root() -> PathBuf {
