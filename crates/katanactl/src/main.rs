@@ -19,9 +19,9 @@ use output::OutputFormat;
 #[derive(Parser)]
 #[command(name = "katanactl", version, about = "Katana CLI")]
 struct Cli {
-    /// Output format
+    /// Output format for listing commands
     #[arg(long, short, default_value = "table", global = true)]
-    output: OutputFormat,
+    format: OutputFormat,
 
     /// Override active context
     #[arg(long, global = true)]
@@ -82,7 +82,7 @@ async fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
     if let Some(ref path) = cli.config {
         std::env::set_var("IKATA_CONFIG", path);
     }
-    let fmt = cli.output;
+    let fmt = cli.format;
 
     // Context, completion, gen-config, bootstrap, and apply-config don't need a gRPC connection.
     match cli.command {
