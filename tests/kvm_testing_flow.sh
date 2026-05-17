@@ -509,7 +509,7 @@ start_qemu_install_phase() {
         -enable-kvm \
         -m "${GUEST_MEM}" \
         -smp 2 \
-        -cpu host \
+        -cpu host,+vmx \
         -drive "if=pflash,format=raw,readonly=on,file=${OVMF_CODE}" \
         -drive "if=pflash,format=raw,file=${OVMF_VARS_COPY}" \
         -drive "if=none,id=state0,file=${STATE_DISK},format=raw" \
@@ -533,7 +533,7 @@ start_qemu_boot_phase() {
         -enable-kvm \
         -m "${GUEST_MEM}" \
         -smp 2 \
-        -cpu host \
+        -cpu host,+vmx \
         -drive "if=pflash,format=raw,readonly=on,file=${OVMF_CODE}" \
         -drive "if=pflash,format=raw,file=${OVMF_VARS_COPY}" \
         -drive "if=none,id=state0,file=${STATE_DISK},format=raw" \
