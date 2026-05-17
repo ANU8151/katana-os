@@ -10,15 +10,15 @@ pub enum TemplateCmd {
     Stack {
         /// Write the template to a file instead of stdout
         #[arg(short, long)]
-        output: Option<PathBuf>,
+        file: Option<PathBuf>,
     },
 }
 
 pub fn handle(cmd: TemplateCmd) -> Result<()> {
     match cmd {
-        TemplateCmd::Stack { output } => {
+        TemplateCmd::Stack { file } => {
             let body = stack_template();
-            if let Some(path) = output {
+            if let Some(path) = file {
                 std::fs::write(path, body)?;
             } else {
                 print!("{body}");
