@@ -11,7 +11,7 @@ use ratatui::{
     layout::{Constraint, Direction, Layout},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, List, ListItem, ListState, Paragraph},
+    widgets::{Block, Borders, Cell, List, ListItem, ListState, Paragraph, Row, Table},
     Frame, Terminal,
 };
 
@@ -25,11 +25,28 @@ struct TenantRow {
     health: String,
 }
 
+struct FlightRecorderRow {
+    time: String,
+    pid: u32,
+    protocol: String,
+    destination: String,
+    event: String,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum View {
+    Tenants,
+    FlightRecorder,
+}
+
 struct App {
     endpoint: String,
     machine_status: String,
     tenants: Vec<TenantRow>,
+    flight_events: Vec<FlightRecorderRow>,
+    flight_error: Option<String>,
     selected: usize,
+    view: View,
 }
 
 struct TerminalSession;
@@ -51,7 +68,7 @@ impl Drop for TerminalSession {
 
 pub async fn run(client: &mut KatanaClient, endpoint: String) -> Result<()> {
     let mut app = load_app(client, endpoint).await?;
-    run_terminal(&mut app)
+    run_terminal(client, &mut app).await
 }
 
 async fn load_app(client: &mut KatanaClient, endpoint: String) -> Result<App> {
@@ -93,6 +110,8 @@ async fn load_app(client: &mut KatanaClient, endpoint: String) -> Result<App> {
         })
         .collect();
 
+    let (flight_events, flight_error) = load_flight_recorder(client).await;
+
     Ok(App {
         endpoint,
         machine_status: format!(
@@ -100,11 +119,14 @@ async fn load_app(client: &mut KatanaClient, endpoint: String) -> Result<App> {
             version.version, version.kernel_version, boot.slot, boot.confirmed, boot.attempt_count
         ),
         tenants,
+        flight_events,
+        flight_error,
         selected: 0,
+        view: View::Tenants,
     })
 }
 
-fn run_terminal(app: &mut App) -> Result<()> {
+async fn run_terminal(client: &mut KatanaClient, app: &mut App) -> Result<()> {
     let _session = TerminalSession::enter()?;
     let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
 
@@ -115,6 +137,13 @@ fn run_terminal(app: &mut App) -> Result<()> {
             if let Event::Key(key) = event::read()? {
                 match key.code {
                     KeyCode::Char('q') | KeyCode::Esc => break,
+                    KeyCode::Char('t') => app.view = View::Tenants,
+                    KeyCode::Char('f') => {
+                        let (events, error) = load_flight_recorder(client).await;
+                        app.flight_events = events;
+                        app.flight_error = error;
+                        app.view = View::FlightRecorder;
+                    }
                     KeyCode::Char('j') | KeyCode::Down => app.select_next(),
                     KeyCode::Char('k') | KeyCode::Up => app.select_previous(),
                     _ => {}
@@ -124,6 +153,34 @@ fn run_terminal(app: &mut App) -> Result<()> {
     }
 
     Ok(())
+}
+
+async fn load_flight_recorder(
+    client: &mut KatanaClient,
+) -> (Vec<FlightRecorderRow>, Option<String>) {
+    let response = match client
+        .network
+        .get_flight_recorder_snapshot(katana_proto::network::GetFlightRecorderSnapshotRequest {})
+        .await
+    {
+        Ok(response) => response.into_inner(),
+        Err(error) => return (Vec::new(), Some(error.to_string())),
+    };
+
+    let events = response
+        .events
+        .into_iter()
+        .rev()
+        .map(|event| FlightRecorderRow {
+            time: format_timestamp(event.timestamp_ns),
+            pid: event.pid,
+            protocol: protocol_label(event.protocol).to_string(),
+            destination: format!("{}:{}", event.destination_ip, event.destination_port),
+            event: event_type_label(event.event_type).to_string(),
+        })
+        .collect();
+
+    (events, None)
 }
 
 fn render(frame: &mut Frame<'_>, app: &mut App) {
@@ -149,6 +206,18 @@ fn render(frame: &mut Frame<'_>, app: &mut App) {
     .block(Block::default().title("Katana").borders(Borders::ALL));
     frame.render_widget(header, areas[0]);
 
+    match app.view {
+        View::Tenants => render_tenants(frame, areas[1], app),
+        View::FlightRecorder => render_flight_recorder(frame, areas[1], app),
+    }
+
+    let footer = Paragraph::new("q/Esc quit | t tenants | f flight recorder/refresh | j/k move")
+        .style(Style::default().fg(Color::DarkGray))
+        .block(Block::default().borders(Borders::ALL));
+    frame.render_widget(footer, areas[2]);
+}
+
+fn render_tenants(frame: &mut Frame<'_>, area: ratatui::layout::Rect, app: &mut App) {
     let items: Vec<ListItem> = if app.tenants.is_empty() {
         vec![ListItem::new("No tenants found")]
     } else {
@@ -180,12 +249,85 @@ fn render(frame: &mut Frame<'_>, app: &mut App) {
                 .borders(Borders::ALL),
         )
         .highlight_style(Style::default().bg(Color::Blue).fg(Color::White));
-    frame.render_stateful_widget(tenants, areas[1], &mut state);
+    frame.render_stateful_widget(tenants, area, &mut state);
+}
 
-    let footer = Paragraph::new("q/Esc quit | j/k move")
-        .style(Style::default().fg(Color::DarkGray))
-        .block(Block::default().borders(Borders::ALL));
-    frame.render_widget(footer, areas[2]);
+fn render_flight_recorder(frame: &mut Frame<'_>, area: ratatui::layout::Rect, app: &App) {
+    if let Some(error) = &app.flight_error {
+        let message = Paragraph::new(error.as_str())
+            .style(Style::default().fg(Color::Yellow))
+            .block(
+                Block::default()
+                    .title("Flight Recorder")
+                    .borders(Borders::ALL),
+            );
+        frame.render_widget(message, area);
+        return;
+    }
+
+    let rows = if app.flight_events.is_empty() {
+        vec![Row::new(vec![Cell::from("No flight recorder events")])]
+    } else {
+        app.flight_events
+            .iter()
+            .map(|event| {
+                Row::new(vec![
+                    Cell::from(event.time.clone()),
+                    Cell::from(event.pid.to_string()),
+                    Cell::from(event.protocol.clone()),
+                    Cell::from(event.destination.clone()),
+                    Cell::from(event.event.clone()),
+                ])
+            })
+            .collect()
+    };
+
+    let table = Table::new(
+        rows,
+        [
+            Constraint::Length(14),
+            Constraint::Length(8),
+            Constraint::Length(7),
+            Constraint::Length(24),
+            Constraint::Min(12),
+        ],
+    )
+    .header(
+        Row::new(["Time", "PID", "Proto", "Destination", "Event"]).style(
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        ),
+    )
+    .block(
+        Block::default()
+            .title("Flight Recorder")
+            .borders(Borders::ALL),
+    );
+    frame.render_widget(table, area);
+}
+
+fn format_timestamp(timestamp_ns: u64) -> String {
+    let secs = timestamp_ns / 1_000_000_000;
+    let millis = timestamp_ns % 1_000_000_000 / 1_000_000;
+    format!("{secs}.{millis:03}s")
+}
+
+fn protocol_label(protocol: i32) -> &'static str {
+    match katana_proto::network::FlightRecorderProtocol::try_from(protocol) {
+        Ok(katana_proto::network::FlightRecorderProtocol::Tcp) => "TCP",
+        Ok(katana_proto::network::FlightRecorderProtocol::Udp) => "UDP",
+        _ => "-",
+    }
+}
+
+fn event_type_label(event_type: i32) -> &'static str {
+    match katana_proto::network::FlightRecorderEventType::try_from(event_type) {
+        Ok(katana_proto::network::FlightRecorderEventType::Connect) => "connect",
+        Ok(katana_proto::network::FlightRecorderEventType::UdpSendto) => "udp_sendto",
+        Ok(katana_proto::network::FlightRecorderEventType::DnsQuery) => "dns_query",
+        _ => "unknown",
+    }
 }
 
 impl App {

@@ -1,5 +1,8 @@
 use std::net::IpAddr;
 
+use serde::Deserialize;
+use tokio::io::AsyncReadExt;
+use tokio::net::UnixStream;
 use tonic::{Request, Response, Status};
 use tracing::{info, warn};
 
@@ -7,6 +10,8 @@ use katana_proto::network::network_service_server::NetworkService;
 use katana_proto::network::*;
 
 pub struct NetworkServiceImpl;
+
+const FLIGHT_RECORDER_SOCKET: &str = "/run/katana/network-flight-recorder.sock";
 
 #[tonic::async_trait]
 impl NetworkService for NetworkServiceImpl {
@@ -36,6 +41,17 @@ impl NetworkService for NetworkServiceImpl {
             "DNS configuration updated"
         );
         Ok(Response::new(SetDnsResponse {}))
+    }
+
+    async fn get_flight_recorder_snapshot(
+        &self,
+        _req: Request<GetFlightRecorderSnapshotRequest>,
+    ) -> Result<Response<GetFlightRecorderSnapshotResponse>, Status> {
+        let events = read_flight_recorder_snapshot().await.map_err(|e| {
+            warn!(error = %e, "failed to read network flight recorder snapshot");
+            Status::unavailable(format!("flight recorder unavailable: {e}"))
+        })?;
+        Ok(Response::new(GetFlightRecorderSnapshotResponse { events }))
     }
 
     async fn get_wireguard_status(
@@ -99,6 +115,60 @@ impl NetworkService for NetworkServiceImpl {
             "WireGuard peer removed"
         );
         Ok(Response::new(RemoveWireguardPeerResponse {}))
+    }
+}
+
+// ── Flight Recorder ─────────────────────────────────────────────────────────
+
+#[derive(Debug, Deserialize)]
+struct FlightRecorderSocketEvent {
+    timestamp_ns: u64,
+    pid: u32,
+    tgid: u32,
+    event_type: String,
+    protocol: String,
+    dst_addr: String,
+    dst_port: u32,
+    payload_len: u32,
+}
+
+async fn read_flight_recorder_snapshot() -> std::io::Result<Vec<FlightRecorderEvent>> {
+    let mut stream = UnixStream::connect(FLIGHT_RECORDER_SOCKET).await?;
+    let mut payload = Vec::new();
+    stream.read_to_end(&mut payload).await?;
+
+    let raw_events: Vec<FlightRecorderSocketEvent> = serde_json::from_slice(&payload)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+
+    Ok(raw_events
+        .into_iter()
+        .map(|event| FlightRecorderEvent {
+            timestamp_ns: event.timestamp_ns,
+            pid: event.pid,
+            tgid: event.tgid,
+            protocol: flight_recorder_protocol(&event.protocol) as i32,
+            destination_ip: event.dst_addr,
+            destination_port: event.dst_port,
+            event_type: flight_recorder_event_type(&event.event_type) as i32,
+            payload_len: event.payload_len,
+        })
+        .collect())
+}
+
+fn flight_recorder_event_type(value: &str) -> FlightRecorderEventType {
+    match value {
+        "connect" => FlightRecorderEventType::Connect,
+        "udp_send_to" | "udp_sendto" => FlightRecorderEventType::UdpSendto,
+        "dns_query" => FlightRecorderEventType::DnsQuery,
+        _ => FlightRecorderEventType::Unspecified,
+    }
+}
+
+fn flight_recorder_protocol(value: &str) -> FlightRecorderProtocol {
+    match value {
+        "TCP" | "tcp" => FlightRecorderProtocol::Tcp,
+        "UDP" | "udp" => FlightRecorderProtocol::Udp,
+        _ => FlightRecorderProtocol::Unspecified,
     }
 }
 

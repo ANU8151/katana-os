@@ -5,6 +5,7 @@ package katana.network.v1;
 service NetworkService {
     rpc ListInterfaces (ListInterfacesRequest) returns (ListInterfacesResponse);
     rpc SetDns (SetDnsRequest) returns (SetDnsResponse);
+    rpc GetFlightRecorderSnapshot (GetFlightRecorderSnapshotRequest) returns (GetFlightRecorderSnapshotResponse);
     rpc GetWireguardStatus (WireguardStatusRequest) returns (WireguardStatusResponse);
     rpc AddWireguardPeer (AddWireguardPeerRequest) returns (AddWireguardPeerResponse);
     rpc RemoveWireguardPeer (RemoveWireguardPeerRequest) returns (RemoveWireguardPeerResponse);
@@ -42,6 +43,38 @@ message SetDnsRequest {
 }
 
 message SetDnsResponse {}
+
+// ── Flight Recorder ─────────────────────────────────────────────────────────
+
+message GetFlightRecorderSnapshotRequest {}
+
+message GetFlightRecorderSnapshotResponse {
+    repeated FlightRecorderEvent events = 1;
+}
+
+enum FlightRecorderEventType {
+    FLIGHT_RECORDER_EVENT_TYPE_UNSPECIFIED = 0;
+    FLIGHT_RECORDER_EVENT_TYPE_CONNECT = 1;
+    FLIGHT_RECORDER_EVENT_TYPE_UDP_SENDTO = 2;
+    FLIGHT_RECORDER_EVENT_TYPE_DNS_QUERY = 3;
+}
+
+enum FlightRecorderProtocol {
+    FLIGHT_RECORDER_PROTOCOL_UNSPECIFIED = 0;
+    FLIGHT_RECORDER_PROTOCOL_TCP = 1;
+    FLIGHT_RECORDER_PROTOCOL_UDP = 2;
+}
+
+message FlightRecorderEvent {
+    uint64 timestamp_ns = 1;
+    uint32 pid = 2;
+    uint32 tgid = 3;
+    FlightRecorderProtocol protocol = 4;
+    string destination_ip = 5;
+    uint32 destination_port = 6;
+    FlightRecorderEventType event_type = 7;
+    uint32 payload_len = 8;
+}
 
 // ── Wireguard ────────────────────────────────────────────────────────────────
 
