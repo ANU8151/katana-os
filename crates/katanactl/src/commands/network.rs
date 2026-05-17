@@ -10,6 +10,9 @@ pub enum NetworkCmd {
     /// List network interfaces
     List,
 
+    /// Show eBPF flight recorder connection events
+    FlightRecorder,
+
     /// Set DNS nameservers
     SetDns {
         /// DNS server IP addresses
@@ -69,6 +72,51 @@ impl Printable for InterfaceList {
                 comfy_table::Cell::new(iface.mtu),
                 output::state_cell(&iface.state),
                 output::ip_cell(&iface.addresses),
+            ]);
+        }
+        println!("{table}");
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct FlightRecorderEntry {
+    pub timestamp_ns: u64,
+    pub pid: u32,
+    pub tgid: u32,
+    pub protocol: String,
+    pub destination: String,
+    pub event_type: String,
+    pub payload_len: u32,
+}
+
+#[derive(Debug, Serialize)]
+pub struct FlightRecorderSnapshot(pub Vec<FlightRecorderEntry>);
+
+impl Printable for FlightRecorderSnapshot {
+    fn print_table(&self) {
+        if self.0.is_empty() {
+            println!("No flight recorder events.");
+            return;
+        }
+
+        let mut table = output::styled_table(&[
+            "TIMESTAMP_NS",
+            "PID",
+            "TGID",
+            "PROTO",
+            "DESTINATION",
+            "EVENT",
+            "BYTES",
+        ]);
+        for event in &self.0 {
+            table.add_row(vec![
+                comfy_table::Cell::new(event.timestamp_ns),
+                comfy_table::Cell::new(event.pid),
+                comfy_table::Cell::new(event.tgid),
+                comfy_table::Cell::new(&event.protocol),
+                output::ip_cell(&event.destination),
+                comfy_table::Cell::new(&event.event_type),
+                comfy_table::Cell::new(event.payload_len),
             ]);
         }
         println!("{table}");
@@ -149,6 +197,33 @@ pub async fn handle(cmd: NetworkCmd, client: &mut KatanaClient, fmt: OutputForma
                 .collect();
 
             output::print(&InterfaceList(entries), fmt);
+        }
+
+        NetworkCmd::FlightRecorder => {
+            let resp = client
+                .network
+                .get_flight_recorder_snapshot(
+                    katana_proto::network::GetFlightRecorderSnapshotRequest {},
+                )
+                .await
+                .map_err(KatanaError::from)?
+                .into_inner();
+
+            let entries = resp
+                .events
+                .into_iter()
+                .map(|event| FlightRecorderEntry {
+                    timestamp_ns: event.timestamp_ns,
+                    pid: event.pid,
+                    tgid: event.tgid,
+                    protocol: flight_recorder_protocol(event.protocol).to_string(),
+                    destination: format!("{}:{}", event.destination_ip, event.destination_port),
+                    event_type: flight_recorder_event_type(event.event_type).to_string(),
+                    payload_len: event.payload_len,
+                })
+                .collect();
+
+            output::print(&FlightRecorderSnapshot(entries), fmt);
         }
 
         NetworkCmd::SetDns { servers } => {
@@ -233,6 +308,23 @@ pub async fn handle(cmd: NetworkCmd, client: &mut KatanaClient, fmt: OutputForma
     }
 
     Ok(())
+}
+
+fn flight_recorder_protocol(protocol: i32) -> &'static str {
+    match katana_proto::network::FlightRecorderProtocol::try_from(protocol) {
+        Ok(katana_proto::network::FlightRecorderProtocol::Tcp) => "TCP",
+        Ok(katana_proto::network::FlightRecorderProtocol::Udp) => "UDP",
+        _ => "UNKNOWN",
+    }
+}
+
+fn flight_recorder_event_type(event_type: i32) -> &'static str {
+    match katana_proto::network::FlightRecorderEventType::try_from(event_type) {
+        Ok(katana_proto::network::FlightRecorderEventType::Connect) => "connect",
+        Ok(katana_proto::network::FlightRecorderEventType::UdpSendto) => "udp_sendto",
+        Ok(katana_proto::network::FlightRecorderEventType::DnsQuery) => "dns_query",
+        _ => "unknown",
+    }
 }
 
 fn format_bytes(bytes: u64) -> String {

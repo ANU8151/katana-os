@@ -774,6 +774,12 @@ NET_OUT=$(k network list 2>/dev/null || true)
 assert_contains "loopback interface present" "${NET_OUT}" "lo"
 
 # ─────────────────────────────────────────────────────────────────────────────
+section "NETWORK TRACING / FLIGHT RECORDER"
+
+run_test "network flight-recorder snapshot" \
+    k network flight-recorder
+
+# ─────────────────────────────────────────────────────────────────────────────
 section "TENANT — full lifecycle"
 
 cat > "${TENANT_YAML}" << 'TEOF'
