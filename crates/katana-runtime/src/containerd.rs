@@ -43,6 +43,24 @@ fn sideload_path(image_ref: &str) -> PathBuf {
     let stem = name_part.split(':').next().unwrap_or(name_part);
     PathBuf::from(IMAGES_SIDELOAD_DIR).join(format!("{stem}.tar"))
 }
+
+/// Containerd's OCI archive importer expects `--base-name` without the tag.
+///
+/// For an archive ref named `latest`, `--base-name docker.io/library/busybox`
+/// creates `docker.io/library/busybox:latest`.
+fn import_base_name(image_ref: &str) -> &str {
+    let without_digest = image_ref.split('@').next().unwrap_or(image_ref);
+    let last_slash = without_digest.rfind('/');
+    let last_colon = without_digest.rfind(':');
+
+    if let Some(colon) = last_colon {
+        if last_slash.map_or(true, |slash| colon > slash) {
+            return &without_digest[..colon];
+        }
+    }
+
+    without_digest
+}
 const OCI_SPEC_TYPE_URL: &str = "types.containerd.io/opencontainers/runtime-spec/1/Spec";
 const NS_HEADER: &str = "containerd-namespace";
 
@@ -146,24 +164,30 @@ impl ContainerdClient {
             }
         }
 
-        info!(image = image_ref, "image not found locally, pulling via ctr");
+        info!(
+            image = image_ref,
+            "image not found locally, pulling via ctr"
+        );
         self.pull_image(image_ref).await
     }
 
     /// Import an OCI archive tarball into containerd via `ctr images import`.
     ///
-    /// `--base-name` pins the image to the exact ref used in the workload spec,
-    /// preventing name mismatches between what OCI index annotations report and
-    /// what containerd's image store indexes on subsequent `GetImage` calls.
+    /// `--base-name` pins OCI archives whose descriptor name is just a tag
+    /// (for example `latest`) to the repository used by the workload spec.
     async fn import_image(&self, image_ref: &str, tarball: &std::path::Path) -> Result<()> {
+        let base_name = import_base_name(image_ref);
         let out = tokio::process::Command::new("/usr/local/bin/ctr")
             .args([
                 "-n",
                 &self.namespace,
                 "images",
                 "import",
+                "--all-platforms",
+                "--snapshotter",
+                SNAPSHOTTER,
                 "--base-name",
-                image_ref,
+                base_name,
                 tarball.to_str().unwrap_or_default(),
             ])
             .output()
@@ -687,4 +711,29 @@ pub fn build_oci_spec(vm: &MicroVm, cfg: &DragonballConfig) -> Result<serde_json
             "io.katacontainers.config.hypervisor.block_device_driver": "virtio-blk"
         }
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn import_base_name_strips_tag_without_confusing_registry_port() {
+        assert_eq!(
+            import_base_name("docker.io/library/busybox:latest"),
+            "docker.io/library/busybox"
+        );
+        assert_eq!(
+            import_base_name("registry.local:5000/tools/busybox:latest"),
+            "registry.local:5000/tools/busybox"
+        );
+        assert_eq!(
+            import_base_name("registry.local:5000/tools/busybox"),
+            "registry.local:5000/tools/busybox"
+        );
+        assert_eq!(
+            import_base_name("docker.io/library/busybox@sha256:abc123"),
+            "docker.io/library/busybox"
+        );
+    }
 }

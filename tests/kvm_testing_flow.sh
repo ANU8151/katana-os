@@ -270,26 +270,51 @@ assert_contains_i() {
 
 wait_for_workload_state() {
     local tenant="$1" workload="$2" state="$3" timeout="${4:-120}"
-    local start now elapsed out attempt=0 max_attempts=15
+    local max_timeout=60
+    if (( timeout > max_timeout )); then
+        timeout="${max_timeout}"
+    fi
+
+    local start now elapsed out attempt=0 remaining poll_timeout sleep_for
     start=$(date +%s)
     while true; do
+        now=$(date +%s)
+        elapsed=$(( now - start ))
+        remaining=$(( timeout - elapsed ))
+        if (( remaining <= 0 )); then
+            echo "  (waited ${elapsed}s / ${attempt} attempts; ${workload} did not reach ${state})" >&2
+            printf '%s' "${out:-}"
+            return 1
+        fi
+
         attempt=$(( attempt + 1 ))
         # Guard each poll with a 10-second hard timeout so a hung gRPC call
-        # cannot block the loop beyond the outer time/attempt ceiling.
-        out=$(timeout 10 "${KATANACTL}" --config "${KATACONFIG}" \
+        # cannot block the loop beyond the strict outer timeout ceiling.
+        poll_timeout=10
+        if (( remaining < poll_timeout )); then
+            poll_timeout="${remaining}"
+        fi
+        out=$(timeout "${poll_timeout}" "${KATANACTL}" --config "${KATACONFIG}" \
               workload list --tenant "${tenant}" 2>/dev/null || true)
         if echo "${out}" | grep -qF "${workload}" && echo "${out}" | grep -qF "${state}"; then
             printf '%s' "${out}"
             return 0
         fi
+
         now=$(date +%s)
         elapsed=$(( now - start ))
-        if (( elapsed >= timeout || attempt >= max_attempts )); then
+        if (( elapsed >= timeout )); then
             echo "  (waited ${elapsed}s / ${attempt} attempts; ${workload} did not reach ${state})" >&2
             printf '%s' "${out}"
             return 1
         fi
-        sleep 2
+
+        remaining=$(( timeout - elapsed ))
+        sleep_for=2
+        if (( remaining < sleep_for )); then
+            sleep_for="${remaining}"
+        fi
+        sleep "${sleep_for}"
     done
 }
 
@@ -982,7 +1007,7 @@ assert_contains "compose creates Kata workload" "${COMPOSE_UP_OUT}" "Workload st
 STACK_WORKLOADS=""
 TOTAL=$((TOTAL + 1))
 printf "  %-55s" "stack workload reaches Running"
-if STACK_WORKLOADS=$(wait_for_workload_state stack-alpha stack-busybox Running 180); then
+if STACK_WORKLOADS=$(wait_for_workload_state stack-alpha stack-busybox Running 60); then
     echo -e "${GRN}PASS${RST}"
     PASSED=$((PASSED + 1))
 else
