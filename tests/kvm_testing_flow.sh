@@ -34,6 +34,7 @@ set -euo pipefail
 
 KEEP_VM=0
 GUEST_MEM=3072
+QEMU_CPU="host,kvm=on"
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -42,6 +43,12 @@ while [[ $# -gt 0 ]]; do
         *) echo "Unknown option: $1" >&2; exit 2 ;;
     esac
 done
+
+if grep -qw vmx /proc/cpuinfo 2>/dev/null; then
+    QEMU_CPU="${QEMU_CPU},+vmx"
+elif grep -qw svm /proc/cpuinfo 2>/dev/null; then
+    QEMU_CPU="${QEMU_CPU},+svm"
+fi
 
 # ── Paths ─────────────────────────────────────────────────────────────────────
 
@@ -76,6 +83,7 @@ echo "  serial.log       — QEMU ttyS0 boot output"
 echo "  qemu.log         — QEMU process output"
 echo "  diagnostics.log  — QEMU process and nc checks"
 echo "  test-run.log     — full script stdout"
+echo "  qemu cpu         — ${QEMU_CPU}"
 
 # Tee all stdout+stderr to main log
 exec > >(tee -a "${MAIN_LOG}") 2>&1
@@ -282,6 +290,7 @@ wait_for_workload_state() {
         elapsed=$(( now - start ))
         remaining=$(( timeout - elapsed ))
         if (( remaining <= 0 )); then
+            diag_snapshot "workload-${workload}-state-timeout"
             echo "  (waited ${elapsed}s / ${attempt} attempts; ${workload} did not reach ${state})" >&2
             printf '%s' "${out:-}"
             return 1
@@ -294,7 +303,7 @@ wait_for_workload_state() {
         if (( remaining < poll_timeout )); then
             poll_timeout="${remaining}"
         fi
-        out=$(timeout "${poll_timeout}" "${KATANACTL}" --config "${KATACONFIG}" \
+        out=$(timeout -k 2s "${poll_timeout}" "${KATANACTL}" --config "${KATACONFIG}" \
               workload list --tenant "${tenant}" 2>/dev/null || true)
         if echo "${out}" | grep -qF "${workload}" && echo "${out}" | grep -qF "${state}"; then
             printf '%s' "${out}"
@@ -304,6 +313,7 @@ wait_for_workload_state() {
         now=$(date +%s)
         elapsed=$(( now - start ))
         if (( elapsed >= timeout )); then
+            diag_snapshot "workload-${workload}-state-timeout"
             echo "  (waited ${elapsed}s / ${attempt} attempts; ${workload} did not reach ${state})" >&2
             printf '%s' "${out}"
             return 1
@@ -507,7 +517,7 @@ start_qemu_install_phase() {
         -enable-kvm \
         -m "${GUEST_MEM}" \
         -smp 2 \
-        -cpu host,+vmx,+svm \
+        -cpu "${QEMU_CPU}" \
         -drive "if=pflash,format=raw,readonly=on,file=${OVMF_CODE}" \
         -drive "if=pflash,format=raw,file=${OVMF_VARS_COPY}" \
         -drive "if=none,id=state0,file=${STATE_DISK},format=raw" \
@@ -531,7 +541,7 @@ start_qemu_boot_phase() {
         -enable-kvm \
         -m "${GUEST_MEM}" \
         -smp 2 \
-        -cpu host,+vmx,+svm \
+        -cpu "${QEMU_CPU}" \
         -drive "if=pflash,format=raw,readonly=on,file=${OVMF_CODE}" \
         -drive "if=pflash,format=raw,file=${OVMF_VARS_COPY}" \
         -drive "if=none,id=state0,file=${STATE_DISK},format=raw" \

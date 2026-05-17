@@ -1,9 +1,12 @@
 use std::collections::HashMap;
+use std::fs::OpenOptions;
+use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
+use nix::libc;
 use tokio::sync::{broadcast, Mutex, RwLock};
 use tracing::{error, info, warn};
 use uuid::Uuid;
@@ -12,6 +15,15 @@ use crate::config::DragonballConfig;
 use crate::error::{KatanaRuntimeError, Result};
 use crate::vm::{BlockDevice, MicroVm, VmState, WorkloadTier};
 use katana_proto::workload::CreateWorkloadRequest;
+
+const MIN_TASK_LAUNCH_TIMEOUT_MS: u64 = 30_000;
+const KVM_API_VERSION: i32 = 12;
+#[cfg(target_env = "musl")]
+type IoctlRequest = libc::c_int;
+#[cfg(not(target_env = "musl"))]
+type IoctlRequest = libc::c_ulong;
+const KVM_GET_API_VERSION: IoctlRequest = 0xAE00 as IoctlRequest;
+const KVM_CREATE_VM: IoctlRequest = 0xAE01 as IoctlRequest;
 
 // ── Events ─────────────────────────────────────────────────────────────────
 
@@ -48,6 +60,63 @@ pub struct WorkloadSummary {
     pub vsock_cid: u32,
     pub started_at: Option<Instant>,
     pub volume_ids: Vec<String>,
+}
+
+fn verify_kvm_usable(vm_id: &str) -> Result<()> {
+    let kvm = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/kvm")
+        .map_err(|e| KatanaRuntimeError::VmStart {
+            vm_id: vm_id.to_string(),
+            reason: format!("cannot open /dev/kvm: {e}; nested KVM is not available"),
+        })?;
+
+    // SAFETY: KVM_GET_API_VERSION is a read-only ioctl on a valid /dev/kvm fd.
+    let api_version = unsafe { libc::ioctl(kvm.as_raw_fd(), KVM_GET_API_VERSION) };
+    if api_version < 0 {
+        let err = std::io::Error::last_os_error();
+        return Err(KatanaRuntimeError::VmStart {
+            vm_id: vm_id.to_string(),
+            reason: format!(
+                "KVM_GET_API_VERSION failed: {err}; nested KVM is not available to Katana workloads"
+            ),
+        });
+    }
+
+    if api_version != KVM_API_VERSION {
+        return Err(KatanaRuntimeError::VmStart {
+            vm_id: vm_id.to_string(),
+            reason: format!("unexpected KVM API version {api_version}, expected {KVM_API_VERSION}"),
+        });
+    }
+
+    // SAFETY: KVM_CREATE_VM is the kernel-supported capability probe used by
+    // KVM userspace. A successful returned fd is closed immediately below.
+    let vm_fd = unsafe { libc::ioctl(kvm.as_raw_fd(), KVM_CREATE_VM, 0) };
+    if vm_fd < 0 {
+        let err = std::io::Error::last_os_error();
+        return Err(KatanaRuntimeError::VmStart {
+            vm_id: vm_id.to_string(),
+            reason: format!(
+                "KVM_CREATE_VM failed: {err}; enable nested virtualization on the host and pass VMX/SVM through QEMU"
+            ),
+        });
+    }
+
+    // SAFETY: vm_fd was returned by KVM_CREATE_VM and is owned by this function.
+    unsafe {
+        libc::close(vm_fd);
+    }
+
+    Ok(())
+}
+
+async fn cleanup_failed_containerd_launch(ctd: &crate::containerd::ContainerdClient, vm_id: &str) {
+    let cleanup_timeout = Duration::from_secs(5);
+    let _ = tokio::time::timeout(cleanup_timeout, ctd.delete_task(vm_id)).await;
+    let _ = tokio::time::timeout(cleanup_timeout, ctd.delete_container(vm_id)).await;
+    let _ = tokio::time::timeout(cleanup_timeout, ctd.remove_snapshot(vm_id)).await;
 }
 
 // ── RuntimeManager ─────────────────────────────────────────────────────────
@@ -293,24 +362,51 @@ impl RuntimeManager {
         }
 
         // 4. Create + start task.
-        let pid = match async {
+        let task_launch_timeout =
+            Duration::from_millis(self.config.boot_timeout_ms.max(MIN_TASK_LAUNCH_TIMEOUT_MS));
+        let pid = match tokio::time::timeout(task_launch_timeout, async {
+            verify_kvm_usable(&vm_id)?;
             let pid = ctd.create_task(&vm_id, mounts).await?;
             ctd.start_task(&vm_id).await?;
             Ok::<u32, KatanaRuntimeError>(pid)
-        }
+        })
         .await
         {
-            Ok(pid) => pid,
-            Err(e) => {
-                let _ = ctd.delete_task(&vm_id).await;
-                let _ = ctd.delete_container(&vm_id).await;
-                let _ = ctd.remove_snapshot(&vm_id).await;
-                let mut vms = self.vms.write().await;
-                vms.remove(&vm_id);
+            Ok(Ok(pid)) => pid,
+            Ok(Err(e)) => {
+                cleanup_failed_containerd_launch(&ctd, &vm_id).await;
+                let reason = e.to_string();
+                {
+                    let locked = vm.lock().await;
+                    let mut state = locked.state.write().await;
+                    *state = VmState::Failed(reason.clone());
+                }
                 let _ = self.event_tx.send(VmEvent::Failed {
                     vm_id: vm_id.clone(),
                     tenant: req.tenant.clone(),
-                    reason: e.to_string(),
+                    reason,
+                });
+                return Err(e);
+            }
+            Err(_) => {
+                let e = KatanaRuntimeError::VmStart {
+                    vm_id: vm_id.clone(),
+                    reason: format!(
+                        "containerd task launch timed out after {}ms; Kata shim likely blocked booting the nested microVM",
+                        task_launch_timeout.as_millis()
+                    ),
+                };
+                cleanup_failed_containerd_launch(&ctd, &vm_id).await;
+                let reason = e.to_string();
+                {
+                    let locked = vm.lock().await;
+                    let mut state = locked.state.write().await;
+                    *state = VmState::Failed(reason.clone());
+                }
+                let _ = self.event_tx.send(VmEvent::Failed {
+                    vm_id: vm_id.clone(),
+                    tenant: req.tenant.clone(),
+                    reason,
                 });
                 return Err(e);
             }

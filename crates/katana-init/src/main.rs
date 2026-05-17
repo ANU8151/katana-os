@@ -492,11 +492,15 @@ async fn main() -> anyhow::Result<()> {
     {
         let platform = katana_platform::detect();
         info!(platform = platform.name(), "platform detected");
-        if let Ok(info) = platform.platform_info().await {
-            if info.kvm_available {
+        if let Ok(mut info) = platform.platform_info().await {
+            let kvm_probe = katana_platform::probe_kvm();
+            info.kvm_available = kvm_probe.available;
+
+            if kvm_probe.available {
                 info!("KVM hardware acceleration is ACTIVE");
             } else {
                 warn!(
+                    reason = %kvm_probe.reason.as_deref().unwrap_or("unknown"),
                     "KVM hardware acceleration UNAVAILABLE - microVMs will use slow software emulation"
                 );
             }
