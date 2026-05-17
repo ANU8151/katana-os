@@ -423,6 +423,15 @@ else
     touch "${ROOTFS}/usr/lib/katana/kernel/initrd.img"
 fi
 
+# Offline OCI image sideload — pre-bundled images served to containerd before
+# any network pull is attempted, enabling air-gapped KVM integration tests.
+# /usr/lib/ not /var/lib/ — STATE ext4 mount at boot would shadow /var/lib/.
+if [ -f "${BUILD_DIR}/external/images/busybox.tar" ]; then
+    mkdir -p "${ROOTFS}/usr/lib/katana/images"
+    cp "${BUILD_DIR}/external/images/busybox.tar" "${ROOTFS}/usr/lib/katana/images/busybox.tar"
+    echo "  bundled: busybox.tar (offline image sideload, $(du -sh "${BUILD_DIR}/external/images/busybox.tar" | awk '{print $1}'))"
+fi
+
 # Runtime directories (empty, populated at runtime)
 mkdir -p "${ROOTFS}/var/lib/katana/tenants"
 mkdir -p "${ROOTFS}/var/lib/katana/pki"

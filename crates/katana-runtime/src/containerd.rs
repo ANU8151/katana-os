@@ -4,6 +4,7 @@
 //! to run OCI containers with the `io.containerd.kata.v2` runtime.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use containerd_client::services::v1::snapshots::{
@@ -31,6 +32,17 @@ pub const CONTAINERD_SOCK: &str = "/run/containerd/containerd.sock";
 pub const CONTAINERD_ADDR: &str = "unix:///run/containerd/containerd.sock";
 pub const NAMESPACE: &str = "katana";
 pub const SNAPSHOTTER: &str = "overlayfs";
+
+/// Directory of pre-bundled OCI tarballs for offline/air-gapped environments.
+const IMAGES_SIDELOAD_DIR: &str = "/usr/lib/katana/images";
+
+/// Map an image ref to its candidate sideload tarball path.
+/// `docker.io/library/busybox:latest` → `/usr/lib/katana/images/busybox.tar`
+fn sideload_path(image_ref: &str) -> PathBuf {
+    let name_part = image_ref.rsplit('/').next().unwrap_or(image_ref);
+    let stem = name_part.split(':').next().unwrap_or(name_part);
+    PathBuf::from(IMAGES_SIDELOAD_DIR).join(format!("{stem}.tar"))
+}
 const OCI_SPEC_TYPE_URL: &str = "types.containerd.io/opencontainers/runtime-spec/1/Spec";
 const NS_HEADER: &str = "containerd-namespace";
 
@@ -94,7 +106,12 @@ impl ContainerdClient {
         req
     }
 
-    /// Check if image exists; if not, attempt to pull via subprocess.
+    /// Ensure an image is available in containerd.
+    ///
+    /// Resolution order:
+    /// 1. Already present in containerd → return immediately.
+    /// 2. Offline sideload tarball at `/usr/lib/katana/images/<name>.tar` → import via `ctr`.
+    /// 3. Network pull via `ctr images pull` (requires WAN access).
     pub async fn ensure_image(&self, image_ref: &str) -> Result<()> {
         let mut client = ImagesClient::new(self.channel.clone());
         let req = self.with_ns(GetImageRequest {
@@ -109,9 +126,54 @@ impl ContainerdClient {
             Err(s) => return Err(KatanaRuntimeError::ContainerdApi(s.to_string())),
         }
 
-        // Image not found — try pulling via subprocess.
-        info!(image = image_ref, "image not found, pulling via ctr");
+        // Try offline sideload before touching the network.
+        let tarball = sideload_path(image_ref);
+        if tarball.exists() {
+            info!(
+                image = image_ref,
+                path = %tarball.display(),
+                "importing image from local sideload tarball"
+            );
+            match self.import_image(image_ref, &tarball).await {
+                Ok(()) => return Ok(()),
+                Err(e) => {
+                    info!(
+                        image = image_ref,
+                        error = %e,
+                        "sideload import failed; falling back to network pull"
+                    );
+                }
+            }
+        }
+
+        info!(image = image_ref, "image not found locally, pulling via ctr");
         self.pull_image(image_ref).await
+    }
+
+    /// Import a Docker/OCI archive tarball into containerd via `ctr images import`.
+    async fn import_image(&self, image_ref: &str, tarball: &std::path::Path) -> Result<()> {
+        let out = tokio::process::Command::new("/usr/local/bin/ctr")
+            .args([
+                "-n",
+                &self.namespace,
+                "images",
+                "import",
+                tarball.to_str().unwrap_or_default(),
+            ])
+            .output()
+            .await
+            .map_err(|e| KatanaRuntimeError::ContainerdApi(format!("ctr import: {e}")))?;
+
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            return Err(KatanaRuntimeError::ContainerdApi(format!(
+                "image import failed for {image_ref}: exit {:?}\nstdout: {stdout}\nstderr: {stderr}",
+                out.status.code()
+            )));
+        }
+        info!(image = image_ref, "image imported from sideload tarball");
+        Ok(())
     }
 
     /// Pull an image by invoking ctr as a subprocess.
