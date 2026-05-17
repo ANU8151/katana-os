@@ -103,6 +103,6 @@ pub async fn share_nfs_into_vm(
 }
 
 /// Build the host-side mount point for an NFS share.
-pub fn nfs_host_mount_point(tenant: &str, name: &str) -> PathBuf {
-    PathBuf::from(format!("/run/katana/nas/{tenant}/{name}"))
+pub fn nfs_host_mount_point(nas_id: &str) -> PathBuf {
+    PathBuf::from("/var/lib/katana/nas").join(nas_id)
 }

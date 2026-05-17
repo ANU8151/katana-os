@@ -51,6 +51,10 @@ pub enum VolumeCmd {
         /// Bind LUKS key to STATE partition UUID (destroying STATE wipes all such volumes)
         #[arg(long)]
         lock_to_state: bool,
+
+        /// NAS attachment ID to place the sparse image on; omitted uses local storage
+        #[arg(long)]
+        nas: Option<String>,
     },
 
     /// List volumes
@@ -215,6 +219,9 @@ pub struct VolumeListEntry {
     pub size: String,
     pub used: String,
     pub encrypted: String,
+    pub backend: String,
+    pub backing: String,
+    pub device: String,
     pub attached_to: String,
 }
 
@@ -230,6 +237,9 @@ impl Printable for VolumeList {
             "SIZE",
             "USED",
             "ENCRYPTED",
+            "BACKEND",
+            "SPARSE IMAGE",
+            "DEVICE",
             "ATTACHED TO",
         ]);
         for v in &self.0 {
@@ -240,6 +250,9 @@ impl Printable for VolumeList {
                 comfy_table::Cell::new(&v.size),
                 comfy_table::Cell::new(&v.used),
                 output::state_cell(&v.encrypted),
+                comfy_table::Cell::new(&v.backend),
+                comfy_table::Cell::new(&v.backing),
+                comfy_table::Cell::new(&v.device),
                 comfy_table::Cell::new(&v.attached_to),
             ]);
         }
@@ -349,6 +362,7 @@ async fn handle_volume(cmd: VolumeCmd, client: &mut KatanaClient, fmt: OutputFor
             size,
             encrypted,
             lock_to_state,
+            nas,
         } => {
             let vol_type = if r#type == "file" { 1 } else { 0 };
 
@@ -361,6 +375,7 @@ async fn handle_volume(cmd: VolumeCmd, client: &mut KatanaClient, fmt: OutputFor
                     r#type: vol_type,
                     encrypted,
                     lock_to_state,
+                    nas_id: nas.unwrap_or_default(),
                 })
                 .await
                 .map_err(KatanaError::from)?
@@ -391,6 +406,13 @@ async fn handle_volume(cmd: VolumeCmd, client: &mut KatanaClient, fmt: OutputFor
                         size: format!("{} GiB", v.size_gib),
                         used: format!("{} GiB", v.used_gib),
                         encrypted: if v.encrypted { "true" } else { "false" }.to_string(),
+                        backend: if v.backend == "nas" {
+                            format!("NAS {}", empty_dash(&v.nas_id))
+                        } else {
+                            "Local".to_string()
+                        },
+                        backing: empty_dash(&v.backing_path),
+                        device: empty_dash(&v.device_path),
                         attached_to: if v.attached_to.is_empty() {
                             "-".to_string()
                         } else {
@@ -708,4 +730,12 @@ async fn handle_secret(cmd: SecretCmd, client: &mut KatanaClient, fmt: OutputFor
     }
 
     Ok(())
+}
+
+fn empty_dash(value: &str) -> String {
+    if value.is_empty() {
+        "-".to_string()
+    } else {
+        value.to_string()
+    }
 }

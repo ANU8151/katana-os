@@ -58,6 +58,11 @@ impl StorageService for StorageServiceImpl {
                 vol_type,
                 r.encrypted,
                 r.lock_to_state,
+                if r.nas_id.is_empty() {
+                    None
+                } else {
+                    Some(r.nas_id.as_str())
+                },
             )
             .await
             .map_err(storage_err)?;
@@ -201,6 +206,8 @@ impl StorageService for StorageServiceImpl {
             backing_path: vol.backing_path.display().to_string(),
             loop_device: loop_device.unwrap_or_default(),
             device_path,
+            backend: vol.backend.label().to_string(),
+            nas_id: vol.backend.nas_id().unwrap_or_default().to_string(),
         }))
     }
 
@@ -407,6 +414,8 @@ fn volume_info(v: VolumeRecord) -> VolumeInfo {
         backing_path: v.backing_path.display().to_string(),
         loop_device: loop_device.unwrap_or_default(),
         device_path,
+        backend: v.backend.label().to_string(),
+        nas_id: v.backend.nas_id().unwrap_or_default().to_string(),
     }
 }
 

@@ -28,10 +28,32 @@ struct TenantRow {
 
 struct TenantVolumeRow {
     name: String,
+    backend: String,
+    nas_endpoint: String,
     backing_path: String,
     loop_device: String,
     device_path: String,
     attached_to: String,
+}
+
+struct StorageVolumeRow {
+    tenant: String,
+    name: String,
+    backend: String,
+    backing_path: String,
+    loop_device: String,
+    device_path: String,
+    attached_to: String,
+}
+
+struct NasRow {
+    id: String,
+    tenant: String,
+    name: String,
+    nas_type: String,
+    endpoint: String,
+    state: String,
+    mount_point: String,
 }
 
 struct FlightRecorderRow {
@@ -45,6 +67,7 @@ struct FlightRecorderRow {
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum View {
     Tenants,
+    Storage,
     FlightRecorder,
 }
 
@@ -52,6 +75,8 @@ struct App {
     endpoint: String,
     machine_status: String,
     tenants: Vec<TenantRow>,
+    storage_volumes: Vec<StorageVolumeRow>,
+    nas_mounts: Vec<NasRow>,
     flight_events: Vec<FlightRecorderRow>,
     flight_error: Option<String>,
     selected: usize,
@@ -112,11 +137,22 @@ async fn load_app(client: &mut KatanaClient, endpoint: String) -> Result<App> {
         .map_err(KatanaError::from)?
         .into_inner();
 
+    let nas_resp = client
+        .storage
+        .list_nas(katana_proto::storage::ListNasRequest {
+            tenant_id: String::new(),
+        })
+        .await
+        .map_err(KatanaError::from)?
+        .into_inner();
+
+    let nas_mounts = nas_rows(nas_resp.mounts);
+
     let tenants = tenant_resp
         .tenants
         .into_iter()
         .map(|tenant| TenantRow {
-            volumes: volume_rows_for_tenant(&tenant.name, &volume_resp.volumes),
+            volumes: volume_rows_for_tenant(&tenant.name, &volume_resp.volumes, &nas_mounts),
             name: tenant.name,
             network: tenant.network_cidr,
             vm_count: tenant.vm_count,
@@ -139,6 +175,8 @@ async fn load_app(client: &mut KatanaClient, endpoint: String) -> Result<App> {
             version.version, version.kernel_version, boot.slot, boot.confirmed, boot.attempt_count
         ),
         tenants,
+        storage_volumes: storage_volume_rows(&volume_resp.volumes, &nas_mounts),
+        nas_mounts,
         flight_events,
         flight_error,
         selected: 0,
@@ -163,6 +201,7 @@ async fn run_terminal(client: &mut KatanaClient, app: &mut App) -> Result<()> {
                 match key.code {
                     KeyCode::Char('q') | KeyCode::Esc => break,
                     KeyCode::Char('t') => app.view = View::Tenants,
+                    KeyCode::Char('s') => app.view = View::Storage,
                     KeyCode::Char('f') => {
                         let (events, error) = load_flight_recorder(client).await;
                         app.flight_events = events;
@@ -219,29 +258,110 @@ async fn refresh_storage(client: &mut KatanaClient, app: &mut App) {
         app.last_storage_refresh = Instant::now();
         return;
     };
+    let Ok(nas_response) = client
+        .storage
+        .list_nas(katana_proto::storage::ListNasRequest {
+            tenant_id: String::new(),
+        })
+        .await
+    else {
+        app.last_storage_refresh = Instant::now();
+        return;
+    };
 
     let volumes = response.into_inner().volumes;
+    let nas_mounts = nas_rows(nas_response.into_inner().mounts);
     for tenant in &mut app.tenants {
-        tenant.volumes = volume_rows_for_tenant(&tenant.name, &volumes);
+        tenant.volumes = volume_rows_for_tenant(&tenant.name, &volumes, &nas_mounts);
     }
+    app.storage_volumes = storage_volume_rows(&volumes, &nas_mounts);
+    app.nas_mounts = nas_mounts;
     app.last_storage_refresh = Instant::now();
 }
 
 fn volume_rows_for_tenant(
     tenant_name: &str,
     volumes: &[katana_proto::storage::VolumeInfo],
+    nas_mounts: &[NasRow],
 ) -> Vec<TenantVolumeRow> {
     volumes
         .iter()
         .filter(|volume| volume.tenant_id == tenant_name && !volume.attached_to.is_empty())
         .map(|volume| TenantVolumeRow {
             name: volume.name.clone(),
+            backend: backend_label(volume),
+            nas_endpoint: nas_endpoint(&volume.nas_id, nas_mounts),
             backing_path: volume.backing_path.clone(),
             loop_device: empty_dash(&volume.loop_device),
             device_path: empty_dash(&volume.device_path),
             attached_to: volume.attached_to.join(", "),
         })
         .collect()
+}
+
+fn storage_volume_rows(
+    volumes: &[katana_proto::storage::VolumeInfo],
+    nas_mounts: &[NasRow],
+) -> Vec<StorageVolumeRow> {
+    volumes
+        .iter()
+        .map(|volume| StorageVolumeRow {
+            tenant: volume.tenant_id.clone(),
+            name: volume.name.clone(),
+            backend: backend_label(volume),
+            backing_path: volume.backing_path.clone(),
+            loop_device: empty_dash(&volume.loop_device),
+            device_path: empty_dash(&volume.device_path),
+            attached_to: if volume.attached_to.is_empty() {
+                "-".to_string()
+            } else {
+                volume.attached_to.join(", ")
+            },
+        })
+        .map(|mut row| {
+            if let Some(volume) = volumes
+                .iter()
+                .find(|volume| volume.tenant_id == row.tenant && volume.name == row.name)
+            {
+                let endpoint = nas_endpoint(&volume.nas_id, nas_mounts);
+                if endpoint != "-" {
+                    row.backend = format!("{} {}", row.backend, endpoint);
+                }
+            }
+            row
+        })
+        .collect()
+}
+
+fn nas_rows(mounts: Vec<katana_proto::storage::NasInfo>) -> Vec<NasRow> {
+    mounts
+        .into_iter()
+        .map(|nas| NasRow {
+            id: nas.nas_id,
+            tenant: nas.tenant_id,
+            name: nas.name,
+            nas_type: nas_type_label(nas.r#type).to_string(),
+            endpoint: format!("{}:{}", nas.server, nas.share),
+            state: nas.state,
+            mount_point: empty_dash(&nas.mount_point),
+        })
+        .collect()
+}
+
+fn backend_label(volume: &katana_proto::storage::VolumeInfo) -> String {
+    if volume.backend == "nas" {
+        "NAS".to_string()
+    } else {
+        "Local".to_string()
+    }
+}
+
+fn nas_endpoint(nas_id: &str, nas_mounts: &[NasRow]) -> String {
+    nas_mounts
+        .iter()
+        .find(|nas| nas.id == nas_id)
+        .map(|nas| nas.endpoint.clone())
+        .unwrap_or_else(|| "-".to_string())
 }
 
 fn render(frame: &mut Frame<'_>, app: &mut App) {
@@ -269,12 +389,14 @@ fn render(frame: &mut Frame<'_>, app: &mut App) {
 
     match app.view {
         View::Tenants => render_tenants(frame, areas[1], app),
+        View::Storage => render_storage(frame, areas[1], app),
         View::FlightRecorder => render_flight_recorder(frame, areas[1], app),
     }
 
-    let footer = Paragraph::new("q/Esc quit | t tenants | f flight recorder/refresh | j/k move")
-        .style(Style::default().fg(Color::DarkGray))
-        .block(Block::default().borders(Borders::ALL));
+    let footer =
+        Paragraph::new("q/Esc quit | t tenants | s storage | f flight recorder/refresh | j/k move")
+            .style(Style::default().fg(Color::DarkGray))
+            .block(Block::default().borders(Borders::ALL));
     frame.render_widget(footer, areas[2]);
 }
 
@@ -345,6 +467,8 @@ fn render_selected_tenant_storage(frame: &mut Frame<'_>, area: ratatui::layout::
             .map(|volume| {
                 Row::new(vec![
                     Cell::from(volume.name.clone()),
+                    Cell::from(volume.backend.clone()),
+                    Cell::from(volume.nas_endpoint.clone()),
                     Cell::from(volume.backing_path.clone()),
                     Cell::from(volume.loop_device.clone()),
                     Cell::from(volume.device_path.clone()),
@@ -358,6 +482,8 @@ fn render_selected_tenant_storage(frame: &mut Frame<'_>, area: ratatui::layout::
         rows,
         [
             Constraint::Length(16),
+            Constraint::Length(8),
+            Constraint::Length(22),
             Constraint::Min(28),
             Constraint::Length(12),
             Constraint::Length(24),
@@ -365,7 +491,16 @@ fn render_selected_tenant_storage(frame: &mut Frame<'_>, area: ratatui::layout::
         ],
     )
     .header(
-        Row::new(["Volume", "Sparse Image", "Loop", "Device", "Workloads"]).style(
+        Row::new([
+            "Volume",
+            "Backend",
+            "NAS Endpoint",
+            "Sparse Image",
+            "Loop",
+            "Device",
+            "Workloads",
+        ])
+        .style(
             Style::default()
                 .fg(Color::Cyan)
                 .add_modifier(Modifier::BOLD),
@@ -377,6 +512,110 @@ fn render_selected_tenant_storage(frame: &mut Frame<'_>, area: ratatui::layout::
             .borders(Borders::ALL),
     );
     frame.render_widget(table, area);
+}
+
+fn render_storage(frame: &mut Frame<'_>, area: ratatui::layout::Rect, app: &App) {
+    let storage_areas = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(8), Constraint::Min(6)])
+        .split(area);
+
+    let nas_rows = if app.nas_mounts.is_empty() {
+        vec![Row::new(vec![Cell::from("No NAS endpoints configured")])]
+    } else {
+        app.nas_mounts
+            .iter()
+            .map(|nas| {
+                Row::new(vec![
+                    Cell::from(nas.name.clone()),
+                    Cell::from(nas.tenant.clone()),
+                    Cell::from(nas.nas_type.clone()),
+                    Cell::from(nas.endpoint.clone()),
+                    Cell::from(nas.state.clone()),
+                    Cell::from(nas.mount_point.clone()),
+                ])
+            })
+            .collect()
+    };
+
+    let nas_table = Table::new(
+        nas_rows,
+        [
+            Constraint::Length(16),
+            Constraint::Length(16),
+            Constraint::Length(8),
+            Constraint::Length(26),
+            Constraint::Length(18),
+            Constraint::Min(24),
+        ],
+    )
+    .header(
+        Row::new(["NAS", "Tenant", "Type", "Endpoint", "State", "Mount"]).style(
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        ),
+    )
+    .block(
+        Block::default()
+            .title("NAS Endpoints")
+            .borders(Borders::ALL),
+    );
+    frame.render_widget(nas_table, storage_areas[0]);
+
+    let volume_rows = if app.storage_volumes.is_empty() {
+        vec![Row::new(vec![Cell::from("No sparse image volumes")])]
+    } else {
+        app.storage_volumes
+            .iter()
+            .map(|volume| {
+                Row::new(vec![
+                    Cell::from(volume.tenant.clone()),
+                    Cell::from(volume.name.clone()),
+                    Cell::from(volume.backend.clone()),
+                    Cell::from(volume.backing_path.clone()),
+                    Cell::from(volume.loop_device.clone()),
+                    Cell::from(volume.device_path.clone()),
+                    Cell::from(volume.attached_to.clone()),
+                ])
+            })
+            .collect()
+    };
+
+    let volume_table = Table::new(
+        volume_rows,
+        [
+            Constraint::Length(16),
+            Constraint::Length(16),
+            Constraint::Length(28),
+            Constraint::Min(30),
+            Constraint::Length(12),
+            Constraint::Length(24),
+            Constraint::Length(20),
+        ],
+    )
+    .header(
+        Row::new([
+            "Tenant",
+            "Volume",
+            "Backend",
+            "Sparse Image",
+            "Loop",
+            "Device",
+            "Attached To",
+        ])
+        .style(
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        ),
+    )
+    .block(
+        Block::default()
+            .title("Sparse Image Volumes")
+            .borders(Borders::ALL),
+    );
+    frame.render_widget(volume_table, storage_areas[1]);
 }
 
 fn render_flight_recorder(frame: &mut Frame<'_>, area: ratatui::layout::Rect, app: &App) {
@@ -454,6 +693,14 @@ fn event_type_label(event_type: i32) -> &'static str {
         Ok(katana_proto::network::FlightRecorderEventType::UdpSendto) => "udp_sendto",
         Ok(katana_proto::network::FlightRecorderEventType::DnsQuery) => "dns_query",
         _ => "unknown",
+    }
+}
+
+fn nas_type_label(nas_type: i32) -> &'static str {
+    match katana_proto::storage::NasType::try_from(nas_type) {
+        Ok(katana_proto::storage::NasType::Smb) => "SMB",
+        Ok(katana_proto::storage::NasType::Iscsi) => "iSCSI",
+        _ => "NFS",
     }
 }
 

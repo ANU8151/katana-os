@@ -18,7 +18,9 @@ use crate::snapshot as dm_snapshot;
 use crate::state_lock;
 use crate::tpm;
 use crate::virtiofsd::VirtiofsdHandle;
-use crate::volume::{SnapshotRecord, VolumeRecord, VolumeState, VolumeStore, VolumeType};
+use crate::volume::{
+    SnapshotRecord, VolumeBackend, VolumeRecord, VolumeState, VolumeStore, VolumeType,
+};
 
 #[derive(Debug, Clone)]
 pub struct VolumeBlockDevice {
@@ -110,6 +112,7 @@ impl StorageManager {
         volume_type: VolumeType,
         encrypted: bool,
         lock_to_state: bool,
+        nas_id: Option<&str>,
     ) -> Result<String> {
         validate_component("tenant_id", tenant_id)?;
         validate_volume_name(name)?;
@@ -140,8 +143,31 @@ impl StorageManager {
             }
         }
 
-        // 1. Create the sparse backing file.
-        let backing_path = self.create_raw_sparse_volume(tenant_id, &volume_id, size_gib)?;
+        let (backend, backing_path) = if let Some(nas_id) = nas_id.filter(|id| !id.is_empty()) {
+            let nas = self.nas_manager.get_nas_by_id(nas_id).await?;
+            if nas.tenant != tenant_id {
+                return Err(StorageError::InvalidVolumeRequest(format!(
+                    "NAS {nas_id} belongs to tenant {}, not {tenant_id}",
+                    nas.tenant
+                )));
+            }
+            let mount_point = nas.mount_point.ok_or_else(|| {
+                StorageError::InvalidVolumeRequest(format!(
+                    "NAS {nas_id} is not mounted and cannot store sparse images"
+                ))
+            })?;
+            (
+                VolumeBackend::Nas {
+                    nas_id: nas_id.to_string(),
+                },
+                self.create_sparse_volume_at(&mount_point, tenant_id, &volume_id, size_gib)?,
+            )
+        } else {
+            (
+                VolumeBackend::Local,
+                self.create_raw_sparse_volume(tenant_id, &volume_id, size_gib)?,
+            )
+        };
 
         // 2. Format sparse backing file as LUKS2 and expose a dm-crypt mapper.
         let loop_dev = crypt::setup_loop_device(&backing_path)?;
@@ -161,6 +187,7 @@ impl StorageManager {
         drop(guard);
 
         // 3. Create the volume record.
+        let backend_label = backend.label();
         let record = VolumeRecord {
             id: volume_id.clone(),
             tenant_id: tenant_id.to_string(),
@@ -168,6 +195,7 @@ impl StorageManager {
             volume_type,
             size_gib,
             encrypted,
+            backend,
             lock_to_state,
             state: VolumeState::Opened,
             dm_name: Some(dm_name.clone()),
@@ -194,6 +222,7 @@ impl StorageManager {
             size_gib,
             encrypted,
             lock_to_state,
+            backend = backend_label,
             "volume created"
         );
 
@@ -223,6 +252,26 @@ impl StorageManager {
             .tenant_data_dir
             .join(tenant_id)
             .join(format!("{volume_id}.img"));
+        crypt::create_backing_file(&backing_path, size_gib)?;
+        Ok(backing_path)
+    }
+
+    fn create_sparse_volume_at(
+        &self,
+        root: &std::path::Path,
+        tenant_id: &str,
+        volume_id: &str,
+        size_gib: u64,
+    ) -> Result<PathBuf> {
+        validate_component("tenant_id", tenant_id)?;
+        validate_component("volume_id", volume_id)?;
+        if size_gib == 0 {
+            return Err(StorageError::InvalidVolumeRequest(
+                "size_gib must be greater than zero".into(),
+            ));
+        }
+
+        let backing_path = root.join(tenant_id).join(format!("{volume_id}.img"));
         crypt::create_backing_file(&backing_path, size_gib)?;
         Ok(backing_path)
     }

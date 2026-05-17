@@ -105,7 +105,10 @@ impl NasManager {
         }
 
         let result = match &record.config {
-            NasConfig::Nfs(nfs_cfg) => self.attach_nfs(tenant, &record.name, nfs_cfg).await,
+            NasConfig::Nfs(nfs_cfg) => {
+                self.attach_nfs(tenant, &record.id, &record.name, nfs_cfg)
+                    .await
+            }
             NasConfig::Smb(smb_cfg) => self.attach_smb(tenant, &record.name, smb_cfg).await,
             NasConfig::Iscsi(iscsi_cfg) => self.attach_iscsi(tenant, &record.name, iscsi_cfg).await,
         };
@@ -116,7 +119,7 @@ impl NasManager {
                 match &attach_result {
                     NasAttachResult::SharedFs { socket_path: _ } => {
                         let mp = match &record.config {
-                            NasConfig::Nfs(_) => nfs::nfs_host_mount_point(tenant, &record.name),
+                            NasConfig::Nfs(_) => nfs::nfs_host_mount_point(&record.id),
                             NasConfig::Smb(_) => smb::smb_host_mount_point(tenant, &record.name),
                             _ => PathBuf::new(),
                         };
@@ -305,10 +308,11 @@ impl NasManager {
     async fn attach_nfs(
         &self,
         tenant: &str,
+        nas_id: &str,
         name: &str,
         nfs_cfg: &NfsConfig,
     ) -> Result<NasAttachResult> {
-        let mount_point = nfs::nfs_host_mount_point(tenant, name);
+        let mount_point = nfs::nfs_host_mount_point(nas_id);
 
         // 1. Mount NFS on the host.
         nfs::mount_nfs(nfs_cfg, tenant, &mount_point).await?;
