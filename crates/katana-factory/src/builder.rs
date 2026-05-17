@@ -1,5 +1,9 @@
-use std::path::{Path, PathBuf};
+use std::{
+    io::{self, Cursor},
+    path::{Path, PathBuf},
+};
 
+use cpio::{newc::ModeFileType, NewcBuilder};
 use tokio::process::Command;
 
 use crate::models::{BuildImageResponse, Schematic};
@@ -168,7 +172,7 @@ async fn assemble_initrd(
 
     if let Some(machine_config) = schematic.machine_config.as_deref() {
         let decoded = decode_base64(machine_config)?;
-        let layer = build_machine_config_cpio(&decoded);
+        let layer = build_machine_config_cpio(&decoded)?;
         let mut initrd = tokio::fs::OpenOptions::new()
             .append(true)
             .open(output_path)
@@ -305,46 +309,34 @@ fn kernel_cmdline(schematic: &Schematic) -> String {
     args.join(" ")
 }
 
-fn build_machine_config_cpio(config: &[u8]) -> Vec<u8> {
-    let mut archive = Vec::new();
-    append_newc_entry(&mut archive, "etc-katana", 0o040755, &[]);
-    append_newc_entry(&mut archive, "etc-katana/config.yaml", 0o100644, config);
-    append_newc_entry(&mut archive, "TRAILER!!!", 0, &[]);
-    pad_to_4(&mut archive);
-    archive
-}
+fn build_machine_config_cpio(config: &[u8]) -> Result<Vec<u8>, BuildError> {
+    let output = Vec::new();
 
-fn append_newc_entry(archive: &mut Vec<u8>, name: &str, mode: u32, data: &[u8]) {
-    let namesize = name.len() + 1;
-    let filesize = data.len();
-    let header = format!(
-        "070701{ino:08x}{mode:08x}{uid:08x}{gid:08x}{nlink:08x}{mtime:08x}{filesize:08x}{devmajor:08x}{devminor:08x}{rdevmajor:08x}{rdevminor:08x}{namesize:08x}{check:08x}",
-        ino = 1,
-        mode = mode,
-        uid = 0,
-        gid = 0,
-        nlink = 1,
-        mtime = 0,
-        filesize = filesize,
-        devmajor = 0,
-        devminor = 0,
-        rdevmajor = 0,
-        rdevminor = 0,
-        namesize = namesize,
-        check = 0,
-    );
-    archive.extend_from_slice(header.as_bytes());
-    archive.extend_from_slice(name.as_bytes());
-    archive.push(0);
-    pad_to_4(archive);
-    archive.extend_from_slice(data);
-    pad_to_4(archive);
-}
+    let directory = NewcBuilder::new("etc-katana")
+        .ino(1)
+        .uid(0)
+        .gid(0)
+        .mode(0o755)
+        .set_mode_file_type(ModeFileType::Directory);
+    let writer = directory.write(output, 0);
+    let output = writer
+        .finish()
+        .map_err(|e| BuildError::new(format!("finish cpio directory entry: {e}")))?;
 
-fn pad_to_4(bytes: &mut Vec<u8>) {
-    while bytes.len() % 4 != 0 {
-        bytes.push(0);
-    }
+    let mut input = Cursor::new(config);
+    let file = NewcBuilder::new("etc-katana/config.yaml")
+        .ino(2)
+        .uid(0)
+        .gid(0)
+        .mode(0o100644);
+    let mut writer = file.write(output, config.len() as u32);
+    io::copy(&mut input, &mut writer)
+        .map_err(|e| BuildError::new(format!("write machine config cpio entry: {e}")))?;
+    let output = writer
+        .finish()
+        .map_err(|e| BuildError::new(format!("finish machine config cpio entry: {e}")))?;
+
+    cpio::newc::trailer(output).map_err(|e| BuildError::new(format!("write cpio trailer: {e}")))
 }
 
 fn decode_base64(input: &str) -> Result<Vec<u8>, BuildError> {
