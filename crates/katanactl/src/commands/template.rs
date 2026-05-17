@@ -51,6 +51,12 @@ gateway_rules:
     proto: "6"
     port_range: "8080-8080"
     priority: 100
+# Attestation policies gate workload creation. Empty pcrs = permissive (no TPM check).
+# Omitting this block causes compose up to auto-inject a permissive policy per workload.
+attestation_policies:
+  - workload: app
+    pcrs: []
+    allowed_secrets: []
 workloads:
   - name: app
     image: docker.io/library/busybox:latest

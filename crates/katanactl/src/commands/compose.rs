@@ -36,7 +36,26 @@ pub struct Stack {
     #[serde(default)]
     pub gateway_rules: Vec<GatewayRuleSpec>,
     #[serde(default)]
+    pub attestation_policies: Vec<AttestationPolicySpec>,
+    #[serde(default)]
     pub workloads: Vec<WorkloadSpec>,
+}
+
+/// Per-workload attestation policy. Empty `pcrs` = permissive (no TPM measurement enforced).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AttestationPolicySpec {
+    pub workload: String,
+    #[serde(default)]
+    pub pcrs: Vec<PcrSpec>,
+    #[serde(default)]
+    pub allowed_secrets: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PcrSpec {
+    pub index: u32,
+    /// Expected PCR value as a lowercase hex string.
+    pub value: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -158,6 +177,7 @@ async fn reconcile_up(client: &mut KatanaClient, stack: &Stack) -> Result<()> {
     ensure_tenant(client, &stack.tenant).await?;
     let volume_ids = ensure_volumes(client, stack).await?;
     ensure_gateway_rules(client, stack).await?;
+    ensure_attestation_policies(client, stack).await?;
     ensure_workloads(client, stack, &volume_ids).await?;
     Ok(())
 }
@@ -338,6 +358,89 @@ async fn add_gateway_rule(
         .map_err(KatanaError::from)?
         .into_inner();
     Ok(resp.rule_id)
+}
+
+async fn ensure_attestation_policies(client: &mut KatanaClient, stack: &Stack) -> Result<()> {
+    let existing = client
+        .attestation
+        .list_policies(katana_proto::attestation::ListPoliciesRequest {
+            tenant: stack.tenant.name.clone(),
+        })
+        .await
+        .map_err(KatanaError::from)?
+        .into_inner()
+        .policies;
+
+    let has_policy: std::collections::HashSet<&str> =
+        existing.iter().map(|p| p.workload.as_str()).collect();
+
+    // Apply explicitly declared policies from the manifest.
+    let mut manifest_workloads: std::collections::HashSet<&str> =
+        std::collections::HashSet::new();
+    for policy_spec in &stack.attestation_policies {
+        manifest_workloads.insert(policy_spec.workload.as_str());
+        if has_policy.contains(policy_spec.workload.as_str()) {
+            println!(
+                "[=] Attestation policy {}/{} unchanged",
+                stack.tenant.name, policy_spec.workload
+            );
+        } else {
+            apply_attestation_policy(client, &stack.tenant.name, policy_spec).await?;
+            println!(
+                "[+] Attestation policy {}/{} registered",
+                stack.tenant.name, policy_spec.workload
+            );
+        }
+    }
+
+    // Auto-inject a permissive policy for workloads that have no policy at all
+    // (neither declared in the manifest nor already present on the server).
+    for workload_spec in &stack.workloads {
+        if !has_policy.contains(workload_spec.name.as_str())
+            && !manifest_workloads.contains(workload_spec.name.as_str())
+        {
+            let permissive = AttestationPolicySpec {
+                workload: workload_spec.name.clone(),
+                pcrs: vec![],
+                allowed_secrets: vec![],
+            };
+            apply_attestation_policy(client, &stack.tenant.name, &permissive).await?;
+            println!(
+                "[+] Attestation policy {}/{} auto-injected (permissive)",
+                stack.tenant.name, workload_spec.name
+            );
+        }
+    }
+
+    Ok(())
+}
+
+async fn apply_attestation_policy(
+    client: &mut KatanaClient,
+    tenant: &str,
+    spec: &AttestationPolicySpec,
+) -> Result<()> {
+    let required_pcrs = spec
+        .pcrs
+        .iter()
+        .map(|p| katana_proto::attestation::PcrPolicyProto {
+            pcr_index: p.index,
+            expected_value: hex::decode(&p.value).unwrap_or_default(),
+            description: format!("PCR[{}]", p.index),
+        })
+        .collect();
+
+    client
+        .attestation
+        .set_policy(katana_proto::attestation::SetPolicyRequest {
+            tenant: tenant.to_string(),
+            workload: spec.workload.clone(),
+            required_pcrs,
+            allowed_secrets: spec.allowed_secrets.clone(),
+        })
+        .await
+        .map_err(KatanaError::from)?;
+    Ok(())
 }
 
 async fn ensure_workloads(
