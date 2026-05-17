@@ -1555,7 +1555,7 @@ if [ "${ESP_BUILT}" = true ] && command -v xorriso >/dev/null 2>&1; then
 
     if [ "${BIOS_OK}" = true ]; then
         XORRISO_CMD="xorriso -as mkisofs"
-        XORRISO_CMD="${XORRISO_CMD} -iso-level 3 -r -J -V KATANA"
+        XORRISO_CMD="${XORRISO_CMD} -iso-level 4 -r -J -V KATANA"
         XORRISO_CMD="${XORRISO_CMD} -b boot/grub/bios-eltorito.img"
         XORRISO_CMD="${XORRISO_CMD} -no-emul-boot -boot-load-size 4 -boot-info-table"
         if [ -n "${HYBRID_MBR}" ]; then
@@ -1563,7 +1563,6 @@ if [ "${ESP_BUILT}" = true ] && command -v xorriso >/dev/null 2>&1; then
         fi
         XORRISO_CMD="${XORRISO_CMD} -eltorito-alt-boot"
         XORRISO_CMD="${XORRISO_CMD} --efi-boot boot/esp.img -efi-boot-part --efi-boot-image"
-        XORRISO_CMD="${XORRISO_CMD} -boot_image any efi_size=auto"
         XORRISO_CMD="${XORRISO_CMD} -c boot/boot.cat"
         XORRISO_CMD="${XORRISO_CMD} -o ${ISO_OUT}"
         # shellcheck disable=SC2086
@@ -1572,10 +1571,9 @@ if [ "${ESP_BUILT}" = true ] && command -v xorriso >/dev/null 2>&1; then
     else
         # EFI-only ISO via xorriso (no BIOS El Torito).
         xorriso -as mkisofs \
-            -iso-level 3 -r -J -V KATANA \
+            -iso-level 4 -r -J -V KATANA \
             -eltorito-alt-boot \
             --efi-boot boot/esp.img -efi-boot-part --efi-boot-image \
-            -boot_image any efi_size=auto \
             -c boot/boot.cat \
             -o "${ISO_OUT}" \
             "${ISO_ROOT}" 2>&1 | grep -Ev '^$' || true
