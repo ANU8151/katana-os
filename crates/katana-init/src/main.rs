@@ -493,12 +493,21 @@ async fn main() -> anyhow::Result<()> {
         let platform = katana_platform::detect();
         info!(platform = platform.name(), "platform detected");
         if let Ok(info) = platform.platform_info().await {
+            if info.kvm_available {
+                info!("KVM hardware acceleration is ACTIVE");
+            } else {
+                warn!(
+                    "KVM hardware acceleration UNAVAILABLE - microVMs will use slow software emulation"
+                );
+            }
+
             match serde_json::to_vec(&info) {
                 Ok(bytes) => {
                     let _ = std::fs::create_dir_all("/run/katana");
                     let _ = std::fs::write("/run/katana/platform-info.json", bytes);
                     info!(
                         platform = %info.platform,
+                        kvm_available = info.kvm_available,
                         "platform info written to /run/katana/platform-info.json"
                     );
                 }

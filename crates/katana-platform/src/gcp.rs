@@ -55,6 +55,7 @@ impl Platform for GcpPlatform {
             hostname: info
                 .hostname
                 .unwrap_or_else(|| hostname().unwrap_or_default()),
+            kvm_available: crate::kvm_available(),
             instance_id: info.instance_id,
             region,
             zone: zone_short,

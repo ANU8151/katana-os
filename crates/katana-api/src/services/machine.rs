@@ -803,15 +803,22 @@ impl MachineService for MachineServiceImpl {
         &self,
         _req: Request<PlatformInfoRequest>,
     ) -> Result<Response<PlatformInfoResponse>, Status> {
-        let platform = katana_platform::detect();
-        let info = platform
-            .platform_info()
-            .await
-            .map_err(|e| Status::internal(format!("platform info: {e}")))?;
+        let info = match std::fs::read_to_string("/run/katana/platform-info.json") {
+            Ok(json) => serde_json::from_str::<katana_platform::PlatformInfo>(&json)
+                .map_err(|e| Status::internal(format!("platform info cache: {e}")))?,
+            Err(_) => {
+                let platform = katana_platform::detect();
+                platform
+                    .platform_info()
+                    .await
+                    .map_err(|e| Status::internal(format!("platform info: {e}")))?
+            }
+        };
 
         Ok(Response::new(PlatformInfoResponse {
             platform: info.platform,
             hostname: info.hostname,
+            kvm_available: info.kvm_available,
             instance_id: info.instance_id.unwrap_or_default(),
             region: info.region.unwrap_or_default(),
             zone: info.zone.unwrap_or_default(),

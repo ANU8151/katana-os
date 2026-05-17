@@ -51,8 +51,12 @@ fn read_version() -> String {
     env!("CARGO_PKG_VERSION").to_string()
 }
 
-fn is_kvm_available() -> bool {
-    std::path::Path::new("/dev/kvm").exists()
+fn read_platform_info() -> (String, bool) {
+    std::fs::read_to_string("/run/katana/platform-info.json")
+        .ok()
+        .and_then(|c| serde_json::from_str::<crate::PlatformInfo>(&c).ok())
+        .map(|info| (info.platform, info.kvm_available))
+        .unwrap_or_else(|| ("unknown".into(), false))
 }
 
 #[async_trait]
@@ -80,11 +84,7 @@ impl Controller for MachineStatusController {
             .map(|n| n.hostname)
             .unwrap_or_default();
 
-        let platform = std::fs::read_to_string("/run/katana/platform-info.json")
-            .ok()
-            .and_then(|c| serde_json::from_str::<serde_json::Value>(&c).ok())
-            .and_then(|v| v.get("platform").and_then(|p| p.as_str()).map(String::from))
-            .unwrap_or_else(|| "unknown".into());
+        let (platform, kvm_available) = read_platform_info();
 
         let spec = MachineStatusSpec {
             boot_phase: read_boot_phase(),
@@ -92,7 +92,7 @@ impl Controller for MachineStatusController {
             version: read_version(),
             hostname,
             platform,
-            kvm_available: is_kvm_available(),
+            kvm_available,
             controllers_running: 0, // Filled by runtime when available.
             services_healthy: 0,
             services_total: 0,

@@ -43,6 +43,7 @@ impl Platform for HetznerPlatform {
             hostname: info
                 .hostname
                 .unwrap_or_else(|| hostname().unwrap_or_default()),
+            kvm_available: crate::kvm_available(),
             instance_id: info.instance_id,
             region: info.region,
             zone: info.zone,

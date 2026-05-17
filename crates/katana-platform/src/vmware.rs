@@ -27,6 +27,7 @@ impl Platform for VmwarePlatform {
             hostname: instance_id
                 .clone()
                 .unwrap_or_else(|| hostname().unwrap_or_default()),
+            kvm_available: crate::kvm_available(),
             instance_id: rpctool_get("guestinfo.instance-id"),
             region: None,
             zone: None,

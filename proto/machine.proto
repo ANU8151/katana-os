@@ -309,6 +309,8 @@ message PlatformInfoResponse {
     string userdata = 7;
     // Node labels derived from IMDS metadata.
     map<string, string> labels = 8;
+    // True when /dev/kvm can create a VM and hardware acceleration is usable.
+    bool kvm_available = 9;
 }
 
 // ── Factory Reset ─────────────────────────────────────────────────────────

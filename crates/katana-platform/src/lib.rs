@@ -31,7 +31,17 @@ pub use controllers::{
 pub use detect::detect;
 
 use serde::{Deserialize, Serialize};
+use std::fs::OpenOptions;
+use std::os::fd::AsRawFd;
 use thiserror::Error;
+
+const KVM_API_VERSION: i32 = 12;
+#[cfg(target_env = "musl")]
+type IoctlRequest = libc::c_int;
+#[cfg(not(target_env = "musl"))]
+type IoctlRequest = libc::c_ulong;
+const KVM_GET_API_VERSION: IoctlRequest = 0xAE00 as IoctlRequest;
+const KVM_CREATE_VM: IoctlRequest = 0xAE01 as IoctlRequest;
 
 #[derive(Debug, Error)]
 pub enum PlatformError {
@@ -48,6 +58,8 @@ pub enum PlatformError {
 pub struct PlatformInfo {
     pub platform: String,
     pub hostname: String,
+    #[serde(default)]
+    pub kvm_available: bool,
     pub instance_id: Option<String>,
     pub region: Option<String>,
     pub zone: Option<String>,
@@ -57,6 +69,62 @@ pub struct PlatformInfo {
     /// Node labels derived from IMDS metadata (e.g. instance-type, region).
     #[serde(default)]
     pub labels: std::collections::HashMap<String, String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct KvmProbe {
+    pub available: bool,
+    pub reason: Option<String>,
+}
+
+pub fn probe_kvm() -> KvmProbe {
+    let kvm = match OpenOptions::new().read(true).write(true).open("/dev/kvm") {
+        Ok(kvm) => kvm,
+        Err(e) => {
+            return KvmProbe {
+                available: false,
+                reason: Some(format!("cannot open /dev/kvm: {e}")),
+            };
+        }
+    };
+
+    // SAFETY: KVM_GET_API_VERSION is a read-only ioctl on a valid /dev/kvm fd.
+    let api_version = unsafe { libc::ioctl(kvm.as_raw_fd(), KVM_GET_API_VERSION) };
+    if api_version != KVM_API_VERSION {
+        return KvmProbe {
+            available: false,
+            reason: Some(format!(
+                "unexpected KVM API version {api_version}, expected {KVM_API_VERSION}"
+            )),
+        };
+    }
+
+    // SAFETY: KVM_CREATE_VM is the standard KVM capability probe. A returned fd
+    // is owned by this function and closed immediately.
+    let vm_fd = unsafe { libc::ioctl(kvm.as_raw_fd(), KVM_CREATE_VM, 0) };
+    if vm_fd < 0 {
+        return KvmProbe {
+            available: false,
+            reason: Some(format!(
+                "KVM_CREATE_VM failed: {}",
+                std::io::Error::last_os_error()
+            )),
+        };
+    }
+
+    // SAFETY: vm_fd was returned by KVM_CREATE_VM and is owned here.
+    unsafe {
+        libc::close(vm_fd);
+    }
+
+    KvmProbe {
+        available: true,
+        reason: None,
+    }
+}
+
+pub fn kvm_available() -> bool {
+    probe_kvm().available
 }
 
 /// Trait implemented by each platform variant.

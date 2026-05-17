@@ -39,6 +39,7 @@ impl Platform for DigitalOceanPlatform {
             hostname: info
                 .hostname
                 .unwrap_or_else(|| hostname().unwrap_or_default()),
+            kvm_available: crate::kvm_available(),
             instance_id: info.droplet_id,
             region: info.region,
             zone: None,

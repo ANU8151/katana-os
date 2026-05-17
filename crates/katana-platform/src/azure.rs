@@ -40,6 +40,7 @@ impl Platform for AzurePlatform {
             hostname: info
                 .hostname
                 .unwrap_or_else(|| hostname().unwrap_or_default()),
+            kvm_available: crate::kvm_available(),
             instance_id: info.vm_id,
             region: info.location,
             zone: info.zone,

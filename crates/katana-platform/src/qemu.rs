@@ -18,6 +18,7 @@ impl Platform for QemuPlatform {
         Ok(PlatformInfo {
             platform: "qemu".to_string(),
             hostname: hostname()?,
+            kvm_available: crate::kvm_available(),
             instance_id: None,
             region: None,
             zone: None,

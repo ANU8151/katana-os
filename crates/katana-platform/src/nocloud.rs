@@ -37,6 +37,7 @@ impl Platform for NoCloudPlatform {
         Ok(PlatformInfo {
             platform: "nocloud".to_string(),
             hostname: local_hostname.unwrap_or_else(|| hostname().unwrap_or_default()),
+            kvm_available: crate::kvm_available(),
             instance_id,
             region: None,
             zone: None,

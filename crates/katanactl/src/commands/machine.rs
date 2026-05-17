@@ -308,6 +308,7 @@ pub enum MachineCmd {
 pub struct PlatformInfoDisplay {
     pub platform: String,
     pub hostname: String,
+    pub kvm_available: bool,
     pub instance_id: String,
     pub region: String,
     pub zone: String,
@@ -321,6 +322,14 @@ impl Printable for PlatformInfoDisplay {
         let mut table = output::styled_table(&["FIELD", "VALUE"]);
         table.add_row(vec!["Platform", &self.platform]);
         table.add_row(vec!["Hostname", &self.hostname]);
+        table.add_row(vec![
+            "KVM Acceleration",
+            if self.kvm_available {
+                "available"
+            } else {
+                "unavailable"
+            },
+        ]);
         if !self.instance_id.is_empty() {
             table.add_row(vec!["Instance ID", &self.instance_id]);
         }
@@ -1355,6 +1364,7 @@ pub async fn handle(cmd: MachineCmd, client: &mut KatanaClient, fmt: OutputForma
                 &PlatformInfoDisplay {
                     platform: resp.platform,
                     hostname: resp.hostname,
+                    kvm_available: resp.kvm_available,
                     instance_id: resp.instance_id,
                     region: resp.region,
                     zone: resp.zone,
