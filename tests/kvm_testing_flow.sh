@@ -1009,7 +1009,7 @@ assert_contains "compose creates Kata workload" "${COMPOSE_UP_OUT}" "Workload st
 STACK_WORKLOADS=""
 TOTAL=$((TOTAL + 1))
 printf "  %-55s" "stack workload reaches Running"
-if STACK_WORKLOADS=$(wait_for_workload_state stack-alpha stack-busybox Running 60); then
+if STACK_WORKLOADS=$(wait_for_workload_state stack-alpha stack-busybox Running 180); then
     echo -e "${GRN}PASS${RST}"
     PASSED=$((PASSED + 1))
 else

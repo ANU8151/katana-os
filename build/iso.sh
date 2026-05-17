@@ -370,15 +370,6 @@ if [ -f "${BUILD_DIR}/external/kata-initrd.img" ]; then
     echo "  bundled: kata guest initrd ($(du -sh "${BUILD_DIR}/external/kata-initrd.img" | awk '{print $1}'))"
 fi
 
-# Offline OCI image sideload — pre-bundled images served to containerd before
-# any network pull is attempted, enabling air-gapped KVM integration tests.
-# /usr/lib/ not /var/lib/ — STATE ext4 mount at boot would shadow /var/lib/.
-if [ -f "${BUILD_DIR}/external/images/busybox.tar" ]; then
-    mkdir -p "${ROOTFS_DIR}/usr/lib/katana/images"
-    cp "${BUILD_DIR}/external/images/busybox.tar" "${ROOTFS_DIR}/usr/lib/katana/images/busybox.tar"
-    echo "  bundled: busybox.tar (offline image sideload, $(du -sh "${BUILD_DIR}/external/images/busybox.tar" | awk '{print $1}'))"
-fi
-
 # Kata runtime-rs configuration.
 cat > "${ROOTFS_DIR}/etc/kata-containers/runtime-rs/configuration.toml" << KATAEOF
 [hypervisor.dragonball]

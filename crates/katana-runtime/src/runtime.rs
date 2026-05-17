@@ -16,7 +16,7 @@ use crate::error::{KatanaRuntimeError, Result};
 use crate::vm::{BlockDevice, MicroVm, VmState, WorkloadTier};
 use katana_proto::workload::CreateWorkloadRequest;
 
-const MIN_TASK_LAUNCH_TIMEOUT_MS: u64 = 30_000;
+const MIN_TASK_LAUNCH_TIMEOUT_MS: u64 = 120_000;
 const KVM_API_VERSION: i32 = 12;
 #[cfg(target_env = "musl")]
 type IoctlRequest = libc::c_int;
