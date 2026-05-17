@@ -14,7 +14,6 @@ use katana_runtime::runtime::{RuntimeManager, WorkloadSummary};
 use katana_runtime::vm::BlockDevice;
 use katana_scheduler::ResourceScheduler;
 use katana_secrets::policy::PolicyStore;
-use katana_storage::volume::VolumeType;
 use katana_storage::StorageManager;
 use katana_tenant::TenantManager;
 
@@ -137,7 +136,7 @@ impl WorkloadService for WorkloadServiceImpl {
         // Resolve storage mounts → block devices.
         let mut block_devices: Vec<BlockDevice> = Vec::new();
         let mut attached_volume_ids: Vec<String> = Vec::new();
-        for mount in &r.storage_mounts {
+        for (index, mount) in r.storage_mounts.iter().enumerate() {
             let vol = self
                 .storage
                 .get_volume_stats(&mount.volume_id)
@@ -151,20 +150,18 @@ impl WorkloadService for WorkloadServiceImpl {
                 )));
             }
 
-            let host_path = vol
-                .dm_name
-                .as_deref()
-                .map(|n| PathBuf::from(format!("/dev/mapper/{n}")))
-                .unwrap_or_else(|| vol.backing_path.clone());
+            let block_device = self
+                .storage
+                .prepare_block_device(&vol.id)
+                .await
+                .map_err(storage_err)?;
 
-            let guest_path = if mount.mount_path.is_empty() {
-                match vol.volume_type {
-                    VolumeType::Block => PathBuf::from(format!("/dev/katana-{}", vol.id)),
-                    VolumeType::File => PathBuf::from(format!("/mnt/katana/{}", vol.name)),
-                }
-            } else {
-                PathBuf::from(&mount.mount_path)
-            };
+            let guest_path =
+                if !mount.mount_path.is_empty() && mount.mount_path.starts_with("/dev/") {
+                    PathBuf::from(&mount.mount_path)
+                } else {
+                    guest_disk_path(index)
+                };
 
             if let Err(e) = self
                 .storage
@@ -184,10 +181,10 @@ impl WorkloadService for WorkloadServiceImpl {
             attached_volume_ids.push(vol.id.clone());
 
             block_devices.push(BlockDevice {
-                path: host_path,
+                path: block_device.device_path,
                 guest_path,
                 read_only: mount.read_only,
-                serial: vol.id,
+                serial: block_device.volume_id,
             });
         }
 
@@ -401,4 +398,9 @@ impl WorkloadService for WorkloadServiceImpl {
 
         Ok(Response::new(Box::pin(s)))
     }
+}
+
+fn guest_disk_path(index: usize) -> PathBuf {
+    let suffix = (b'b' + index.min(24) as u8) as char;
+    PathBuf::from(format!("/dev/vd{suffix}"))
 }

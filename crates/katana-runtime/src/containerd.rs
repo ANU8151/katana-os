@@ -543,12 +543,16 @@ pub fn build_oci_spec(vm: &MicroVm, cfg: &DragonballConfig) -> Result<serde_json
         }));
 
         if !metadata.file_type().is_block_device() {
-            continue;
+            return Err(KatanaRuntimeError::BlockDeviceSetup(format!(
+                "volume {} must be exposed as a host block device before Kata attach: {}",
+                bd.serial,
+                bd.path.display()
+            )));
         }
 
-        // Real host block devices additionally need OCI linux.devices and
-        // cgroup device allow rules. Sparse .img files are regular files and
-        // are intentionally delivered as bind mounts.
+        // Host loop/dm devices are declared as OCI block devices. The kata shim
+        // consumes these entries and hot-plugs them into the guest as virtio
+        // disks at the requested /dev/vd* path.
         let stat = nix_stat(&bd.path).map_err(|e| {
             KatanaRuntimeError::BlockDeviceSetup(format!("stat {}: {e}", bd.path.display()))
         })?;
@@ -611,7 +615,8 @@ pub fn build_oci_spec(vm: &MicroVm, cfg: &DragonballConfig) -> Result<serde_json
             "io.katacontainers.config.hypervisor.initrd":
                 cfg.initrd_path.to_string_lossy().as_ref(),
             "io.katacontainers.config.hypervisor.default_vcpus":
-                vm.vcpus.to_string()
+                vm.vcpus.to_string(),
+            "io.katacontainers.config.hypervisor.block_device_driver": "virtio-blk"
         }
     }))
 }

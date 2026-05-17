@@ -20,6 +20,15 @@ use crate::tpm;
 use crate::virtiofsd::VirtiofsdHandle;
 use crate::volume::{SnapshotRecord, VolumeRecord, VolumeState, VolumeStore, VolumeType};
 
+#[derive(Debug, Clone)]
+pub struct VolumeBlockDevice {
+    pub volume_id: String,
+    pub name: String,
+    pub backing_path: PathBuf,
+    pub loop_device: Option<String>,
+    pub device_path: PathBuf,
+}
+
 /// The main storage engine orchestrator.
 pub struct StorageManager {
     config: StorageConfig,
@@ -261,6 +270,39 @@ impl StorageManager {
         store.save()?;
 
         Ok(mapper_path)
+    }
+
+    /// Open a sparse-image volume and return the host block device that should
+    /// be passed to Kata. Encrypted volumes expose their dm-crypt mapper; plain
+    /// image volumes expose the active loop device.
+    pub async fn prepare_block_device(&self, volume_id: &str) -> Result<VolumeBlockDevice> {
+        let canonical_id = {
+            let store = self.store.read().await;
+            store.resolve_volume_id(volume_id)?
+        };
+
+        let device_path = self.open_volume(&canonical_id).await?;
+
+        let store = self.store.read().await;
+        let vol = store.get_volume(&canonical_id)?;
+        let mut loop_device = crypt::find_loop_device(&vol.backing_path)?;
+        let device_path = if vol.encrypted {
+            device_path
+        } else if let Some(ref loop_device) = loop_device {
+            PathBuf::from(loop_device)
+        } else {
+            let loop_dev = crypt::setup_loop_device(&vol.backing_path)?;
+            loop_device = Some(loop_dev.clone());
+            PathBuf::from(loop_dev)
+        };
+
+        Ok(VolumeBlockDevice {
+            volume_id: vol.id.clone(),
+            name: vol.name.clone(),
+            backing_path: vol.backing_path.clone(),
+            loop_device,
+            device_path,
+        })
     }
 
     /// Close an encrypted volume mapper and detach its loop device.

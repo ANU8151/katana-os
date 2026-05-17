@@ -173,6 +173,23 @@ pub async fn handle(cmd: WorkloadCmd, client: &mut KatanaClient, fmt: OutputForm
                     balloon: r["balloon"].as_bool().unwrap_or(false),
                 });
 
+            let storage_mounts = doc["storage_mounts"]
+                .as_sequence()
+                .map(|mounts| {
+                    mounts
+                        .iter()
+                        .filter_map(|mount| {
+                            let volume_id = mount["volume_id"].as_str()?.to_string();
+                            Some(katana_proto::workload::StorageMount {
+                                volume_id,
+                                mount_path: mount["mount_path"].as_str().unwrap_or("").to_string(),
+                                read_only: mount["read_only"].as_bool().unwrap_or(false),
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+
             let resp = client
                 .workload
                 .create_workload(katana_proto::workload::CreateWorkloadRequest {
@@ -183,7 +200,7 @@ pub async fn handle(cmd: WorkloadCmd, client: &mut KatanaClient, fmt: OutputForm
                     env,
                     tier,
                     resources,
-                    storage_mounts: Vec::new(),
+                    storage_mounts,
                 })
                 .await
                 .map_err(KatanaError::from)?

@@ -89,6 +89,9 @@ message VolumeInfo {
     uint64 used_gib = 6;
     bool encrypted = 7;
     repeated string attached_to = 8;
+    string backing_path = 9;
+    string loop_device = 10;
+    string device_path = 11;
 }
 
 message ListVolumesResponse {
@@ -144,6 +147,9 @@ message VolumeStatsResponse {
     uint64 used_gib = 5;
     bool encrypted = 6;
     repeated string attached_to = 7;
+    string backing_path = 8;
+    string loop_device = 9;
+    string device_path = 10;
 }
 
 // ── NAS ──────────────────────────────────────────────────────────────────────

@@ -6,11 +6,12 @@ use uuid::Uuid;
 
 use katana_proto::storage::storage_service_server::StorageService;
 use katana_proto::storage::*;
+use katana_storage::crypt;
 use katana_storage::nas::record::{
     IscsiConfig, NasConfig, NasRecord, NasState, NasType, NfsConfig, SmbConfig,
 };
 use katana_storage::nas::NasAttachResult;
-use katana_storage::volume::VolumeType as InternalVolumeType;
+use katana_storage::volume::{VolumeRecord, VolumeType as InternalVolumeType};
 use katana_storage::StorageError;
 use katana_storage::{volume_used_gib, StorageManager};
 
@@ -114,25 +115,7 @@ impl StorageService for StorageServiceImpl {
 
         let volumes = self.manager.list_volumes(&r.tenant_id).await;
 
-        let volume_infos: Vec<VolumeInfo> = volumes
-            .into_iter()
-            .map(|v| {
-                let used = volume_used_gib(&v);
-                VolumeInfo {
-                    volume_id: v.id,
-                    tenant_id: v.tenant_id,
-                    name: v.name,
-                    r#type: match v.volume_type {
-                        InternalVolumeType::Block => 0,
-                        InternalVolumeType::File => 1,
-                    },
-                    size_gib: v.size_gib,
-                    used_gib: used,
-                    encrypted: v.encrypted,
-                    attached_to: v.attached_to,
-                }
-            })
-            .collect();
+        let volume_infos: Vec<VolumeInfo> = volumes.into_iter().map(volume_info).collect();
 
         Ok(Response::new(ListVolumesResponse {
             volumes: volume_infos,
@@ -201,6 +184,9 @@ impl StorageService for StorageServiceImpl {
 
         let used = volume_used_gib(&vol);
 
+        let loop_device = loop_device(&vol);
+        let device_path = volume_device_path(&vol, loop_device.as_deref());
+
         Ok(Response::new(VolumeStatsResponse {
             volume_id: vol.id,
             name: vol.name,
@@ -212,6 +198,9 @@ impl StorageService for StorageServiceImpl {
             used_gib: used,
             encrypted: vol.encrypted,
             attached_to: vol.attached_to,
+            backing_path: vol.backing_path.display().to_string(),
+            loop_device: loop_device.unwrap_or_default(),
+            device_path,
         }))
     }
 
@@ -395,6 +384,44 @@ impl StorageService for StorageServiceImpl {
             .map_err(|e| Status::internal(e.to_string()))?;
 
         Ok(Response::new(DeleteSecretResponse {}))
+    }
+}
+
+fn volume_info(v: VolumeRecord) -> VolumeInfo {
+    let used = volume_used_gib(&v);
+    let loop_device = loop_device(&v);
+    let device_path = volume_device_path(&v, loop_device.as_deref());
+
+    VolumeInfo {
+        volume_id: v.id,
+        tenant_id: v.tenant_id,
+        name: v.name,
+        r#type: match v.volume_type {
+            InternalVolumeType::Block => 0,
+            InternalVolumeType::File => 1,
+        },
+        size_gib: v.size_gib,
+        used_gib: used,
+        encrypted: v.encrypted,
+        attached_to: v.attached_to,
+        backing_path: v.backing_path.display().to_string(),
+        loop_device: loop_device.unwrap_or_default(),
+        device_path,
+    }
+}
+
+fn loop_device(v: &VolumeRecord) -> Option<String> {
+    crypt::find_loop_device(&v.backing_path).ok().flatten()
+}
+
+fn volume_device_path(v: &VolumeRecord, loop_device: Option<&str>) -> String {
+    if v.encrypted {
+        v.dm_name
+            .as_ref()
+            .map(|dm| format!("/dev/mapper/{dm}"))
+            .unwrap_or_default()
+    } else {
+        loop_device.unwrap_or_default().to_string()
     }
 }
 
