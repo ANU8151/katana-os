@@ -268,6 +268,26 @@ assert_contains_i() {
     fi
 }
 
+wait_for_workload_state() {
+    local tenant="$1" workload="$2" state="$3" timeout="${4:-120}"
+    local start now elapsed out
+    start=$(date +%s)
+    while true; do
+        out=$(k workload list --tenant "${tenant}" 2>/dev/null || true)
+        if echo "${out}" | grep -qF "${workload}" && echo "${out}" | grep -qF "${state}"; then
+            printf '%s' "${out}"
+            return 0
+        fi
+        now=$(date +%s)
+        elapsed=$(( now - start ))
+        if (( elapsed >= timeout )); then
+            printf '%s' "${out}"
+            return 1
+        fi
+        sleep 2
+    done
+}
+
 # ── katanactl wrappers ──────────────────────────────────────────────────────────
 
 k() {
@@ -331,8 +351,7 @@ cleanup() {
     chmod 755 "${LOG_DIR}" 2>/dev/null || true
 
     rm -f "${TENANT_YAML}" /tmp/katana-gw-rule.yaml /tmp/katana-workload.yaml \
-        /tmp/katana-compose.yaml /tmp/katana-compose-template.yaml \
-        /tmp/katana-test-compose.yaml
+        /tmp/katana-compose.yaml /tmp/katana-compose-template.yaml
 
     if [[ $KEEP_VM -eq 0 ]]; then
         echo
@@ -934,18 +953,45 @@ gateway_rules:
     proto: "6"
     port_range: "8080-8080"
     priority: 110
-workloads: []
+workloads:
+  - name: stack-busybox
+    image: docker.io/library/busybox:latest
+    command: ["sh", "-c", "sleep 300"]
+    tier: guaranteed
+    resources:
+      vcpus: 1
+      memory_mb_min: 256
+      memory_mb_max: 512
+    storage_mounts:
+      - volume: stack-data
+        mount_path: /dev/vdb
+        read_only: false
 COMPOSEEOF
 
 COMPOSE_UP_OUT=""
 run_k_capture "compose up creates stack" COMPOSE_UP_OUT \
     compose up -f /tmp/katana-compose.yaml
 assert_contains "compose up reports created resources" "${COMPOSE_UP_OUT}" "[+]"
+assert_contains "compose creates Kata workload" "${COMPOSE_UP_OUT}" "Workload stack-busybox created"
+
+STACK_WORKLOADS=""
+TOTAL=$((TOTAL + 1))
+printf "  %-55s" "stack workload reaches Running"
+if STACK_WORKLOADS=$(wait_for_workload_state stack-alpha stack-busybox Running 180); then
+    echo -e "${GRN}PASS${RST}"
+    PASSED=$((PASSED + 1))
+else
+    echo -e "${RED}FAIL${RST}"
+    echo -e "${DIM}    workload list: ${STACK_WORKLOADS}${RST}"
+    FAILED=$((FAILED + 1))
+    FAILED_NAMES+=("stack workload reaches Running")
+fi
 
 COMPOSE_UP_AGAIN_OUT=""
 run_k_capture "compose up is idempotent" COMPOSE_UP_AGAIN_OUT \
     compose up -f /tmp/katana-compose.yaml
 assert_contains "compose up reports unchanged resources" "${COMPOSE_UP_AGAIN_OUT}" "[=]"
+assert_contains "compose workload remains unchanged" "${COMPOSE_UP_AGAIN_OUT}" "Workload stack-busybox unchanged"
 
 run_test "compose down removes stack" \
     k compose down -f /tmp/katana-compose.yaml
@@ -978,53 +1024,13 @@ run_test "inspect dependencies" \
     k inspect dependencies
 
 # ─────────────────────────────────────────────────────────────────────────────
-section "WORKLOAD — nested Kata workload"
+section "WORKLOAD — list after compose cleanup"
 
 run_test "workload list" \
     k workload list
 
 run_test "workload list --tenant test-alpha" \
     k workload list --tenant test-alpha
-
-cat > /tmp/katana-test-compose.yaml << 'KVMCOMPOSEEOF'
-apiVersion: katana.io/v1
-kind: Stack
-tenant:
-  name: kvm-workload-alpha
-  network_cidr: 10.44.0.0/24
-  max_vcpus: 2
-  max_memory_mb: 2048
-  max_storage_gib: 8
-volumes:
-  - name: kvm-data
-    type: block
-    size_gib: 1
-    encrypted: true
-workloads:
-  - name: kvm-busybox
-    image: docker.io/library/busybox:latest
-    command: ["sh", "-c", "sleep 300"]
-    tier: guaranteed
-    resources:
-      vcpus: 1
-      memory_mb_min: 256
-      memory_mb_max: 512
-    storage_mounts:
-      - volume: kvm-data
-        mount_path: /dev/vdb
-        read_only: false
-KVMCOMPOSEEOF
-
-KVM_COMPOSE_OUT=""
-run_k_capture "compose up creates nested Kata workload" KVM_COMPOSE_OUT \
-    compose up -f /tmp/katana-test-compose.yaml
-assert_contains "compose workload reports created" "${KVM_COMPOSE_OUT}" "Workload kvm-busybox created"
-
-KVM_WORKLOADS=$(k workload list --tenant kvm-workload-alpha 2>/dev/null || true)
-assert_contains "nested workload appears in list" "${KVM_WORKLOADS}" "kvm-busybox"
-
-run_test "compose down removes nested workload stack" \
-    k compose down -f /tmp/katana-test-compose.yaml
 
 # ─────────────────────────────────────────────────────────────────────────────
 section "CLEANUP"
