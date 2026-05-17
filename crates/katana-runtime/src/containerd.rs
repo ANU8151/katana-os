@@ -33,7 +33,7 @@ pub const CONTAINERD_ADDR: &str = "unix:///run/containerd/containerd.sock";
 pub const NAMESPACE: &str = "katana";
 pub const SNAPSHOTTER: &str = "overlayfs";
 
-/// Directory of pre-bundled OCI tarballs for offline/air-gapped environments.
+/// Directory of pre-bundled docker-archive tarballs for offline/air-gapped environments.
 const IMAGES_SIDELOAD_DIR: &str = "/usr/lib/katana/images";
 
 /// Map an image ref to its candidate sideload tarball path.
@@ -44,23 +44,19 @@ fn sideload_path(image_ref: &str) -> PathBuf {
     PathBuf::from(IMAGES_SIDELOAD_DIR).join(format!("{stem}.tar"))
 }
 
-/// Containerd's OCI archive importer expects `--base-name` without the tag.
-///
-/// For an archive ref named `latest`, `--base-name docker.io/library/busybox`
-/// creates `docker.io/library/busybox:latest`.
-fn import_base_name(image_ref: &str) -> &str {
-    let without_digest = image_ref.split('@').next().unwrap_or(image_ref);
-    let last_slash = without_digest.rfind('/');
-    let last_colon = without_digest.rfind(':');
-
-    if let Some(colon) = last_colon {
-        if last_slash.map_or(true, |slash| colon > slash) {
-            return &without_digest[..colon];
-        }
-    }
-
-    without_digest
+fn import_image_args<'a>(namespace: &'a str, tarball: &'a str) -> [&'a str; 8] {
+    [
+        "-n",
+        namespace,
+        "images",
+        "import",
+        "--all-platforms",
+        "--snapshotter",
+        SNAPSHOTTER,
+        tarball,
+    ]
 }
+
 const OCI_SPEC_TYPE_URL: &str = "types.containerd.io/opencontainers/runtime-spec/1/Spec";
 const NS_HEADER: &str = "containerd-namespace";
 
@@ -171,25 +167,15 @@ impl ContainerdClient {
         self.pull_image(image_ref).await
     }
 
-    /// Import an OCI archive tarball into containerd via `ctr images import`.
+    /// Import a docker-archive tarball into containerd via `ctr images import`.
     ///
-    /// `--base-name` pins OCI archives whose descriptor name is just a tag
-    /// (for example `latest`) to the repository used by the workload spec.
+    /// Docker archives already contain their image tags, so the import must not
+    /// pass `--base-name`; doing so can make containerd look up mismatched
+    /// content digests during import.
     async fn import_image(&self, image_ref: &str, tarball: &std::path::Path) -> Result<()> {
-        let base_name = import_base_name(image_ref);
+        let tarball = tarball.to_str().unwrap_or_default();
         let out = tokio::process::Command::new("/usr/local/bin/ctr")
-            .args([
-                "-n",
-                &self.namespace,
-                "images",
-                "import",
-                "--all-platforms",
-                "--snapshotter",
-                SNAPSHOTTER,
-                "--base-name",
-                base_name,
-                tarball.to_str().unwrap_or_default(),
-            ])
+            .args(import_image_args(&self.namespace, tarball))
             .output()
             .await
             .map_err(|e| KatanaRuntimeError::ContainerdApi(format!("ctr import: {e}")))?;
@@ -718,22 +704,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn import_base_name_strips_tag_without_confusing_registry_port() {
-        assert_eq!(
-            import_base_name("docker.io/library/busybox:latest"),
-            "docker.io/library/busybox"
-        );
-        assert_eq!(
-            import_base_name("registry.local:5000/tools/busybox:latest"),
-            "registry.local:5000/tools/busybox"
-        );
-        assert_eq!(
-            import_base_name("registry.local:5000/tools/busybox"),
-            "registry.local:5000/tools/busybox"
-        );
-        assert_eq!(
-            import_base_name("docker.io/library/busybox@sha256:abc123"),
-            "docker.io/library/busybox"
-        );
+    fn docker_archive_import_uses_all_platforms_without_base_name() {
+        let args = import_image_args("katana", "/usr/lib/katana/images/busybox.tar");
+
+        assert!(args.contains(&"--all-platforms"));
+        assert!(!args.contains(&"--base-name"));
     }
 }

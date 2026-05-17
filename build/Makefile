@@ -362,15 +362,20 @@ fetch-external:
 			exit 1; \
 		fi; \
 	done
-	@# ── busybox OCI tarball (offline sideload for air-gapped KVM tests) ──────────
+	@# ── busybox docker-archive tarball (offline sideload for air-gapped KVM tests) ─
 	@mkdir -p "$(BUILD_DIR)/external/images"
+	@if [ -f "$(BUILD_DIR)/external/images/busybox.tar" ] \
+		&& ! tar -tf "$(BUILD_DIR)/external/images/busybox.tar" manifest.json >/dev/null 2>&1; then \
+		echo "  Removing busybox.tar: existing archive is not docker-archive format"; \
+		rm -f "$(BUILD_DIR)/external/images/busybox.tar"; \
+	fi
 	@if [ ! -f "$(BUILD_DIR)/external/images/busybox.tar" ]; then \
 		echo "  Fetching busybox:latest for offline image sideload..."; \
 		if command -v skopeo >/dev/null 2>&1; then \
 			skopeo copy --override-os linux --override-arch amd64 \
 				docker://docker.io/library/busybox:latest \
-				"oci-archive:$(BUILD_DIR)/external/images/busybox.tar" \
-			&& echo "  busybox.tar: ok (skopeo oci-archive)"; \
+				"docker-archive:$(BUILD_DIR)/external/images/busybox.tar:docker.io/library/busybox:latest" \
+			&& echo "  busybox.tar: ok (skopeo docker-archive)"; \
 		elif command -v docker >/dev/null 2>&1; then \
 			docker pull --platform linux/amd64 docker.io/library/busybox:latest \
 			&& docker save docker.io/library/busybox:latest \
@@ -378,7 +383,7 @@ fetch-external:
 			&& echo "  busybox.tar: ok (docker save)"; \
 		else \
 			echo "  WARN: neither skopeo nor docker available — busybox.tar not prefetched" >&2; \
-			echo "        Install skopeo (apt install skopeo) to enable offline image sideloading." >&2; \
+			echo "        Install skopeo (apt install skopeo) or docker to enable offline image sideloading." >&2; \
 		fi; \
 	else \
 		echo "  busybox.tar: already present ($(BUILD_DIR)/external/images/busybox.tar)"; \
