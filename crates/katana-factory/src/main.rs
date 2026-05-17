@@ -1,5 +1,6 @@
 mod builder;
 mod models;
+mod registry;
 
 use std::{collections::HashMap, net::SocketAddr, sync::Arc};
 

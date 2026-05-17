@@ -12,24 +12,11 @@ use oci_distribution::{
 use tokio::process::Command;
 use tracing::{info, warn};
 
-use crate::models::{BuildImageResponse, Schematic};
+use crate::models::{BuildError, BuildImageResponse, Schematic};
 
 const FACTORY_ASSET_DIR: &str = "build/_factory/assets";
 const DEFAULT_BASE_IMAGE_REPOSITORY: &str = "ghcr.io/katana-os/base";
 const GRUB_MOD_DIR: &str = "/usr/lib/grub/i386-pc";
-
-#[derive(Debug)]
-pub struct BuildError {
-    pub message: String,
-}
-
-impl BuildError {
-    fn new(message: impl Into<String>) -> Self {
-        Self {
-            message: message.into(),
-        }
-    }
-}
 
 pub async fn build_image(
     id: &str,
@@ -107,6 +94,19 @@ async fn resolve_asset_dir(
             "KATANA_FACTORY_LOCAL_MODE=1; using local factory assets"
         );
         return Ok(local_asset_dir.to_path_buf());
+    }
+
+    if let Some(oci_src) = schematic.oci_src.as_deref() {
+        let asset_dir = work_dir.join("oci-assets");
+        reset_dir(&asset_dir).await?;
+        crate::registry::pull_katana_oci_assets(oci_src, &asset_dir).await?;
+        validate_asset_dir(&asset_dir).await?;
+        info!(
+            oci_src = %oci_src,
+            asset_dir = %asset_dir.display(),
+            "Katana boot assets ready from OCI source"
+        );
+        return Ok(asset_dir);
     }
 
     match pull_oci_assets(schematic, work_dir).await {
