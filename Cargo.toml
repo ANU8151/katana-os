@@ -22,6 +22,7 @@ members = [
     "crates/katana-bootloader",
     "crates/katana-trustd",
     "crates/katana-factory",
+    "crates/katana-uploader",
     "crates/katanactl",
 ]
 
