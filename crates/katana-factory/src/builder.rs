@@ -4,11 +4,19 @@ use std::{
 };
 
 use cpio::{newc::ModeFileType, NewcBuilder};
+use flate2::read::GzDecoder;
+use oci_distribution::{
+    client::{Client, ImageLayer},
+    secrets::RegistryAuth,
+    Reference,
+};
 use tokio::process::Command;
+use tracing::{info, warn};
 
 use crate::models::{BuildImageResponse, Schematic};
 
 const FACTORY_ASSET_DIR: &str = "build/_factory/assets";
+const DEFAULT_BASE_IMAGE_REPOSITORY: &str = "ghcr.io/katana-os/base";
 
 #[derive(Debug)]
 pub struct BuildError {
@@ -46,11 +54,13 @@ pub async fn build_image(
         .await
         .map_err(|e| BuildError::new(format!("write schematic: {e}")))?;
 
+    let resolved_asset_dir = resolve_asset_dir(schematic, &asset_dir, &work_dir).await?;
+
     let artifact_path = match format {
-        "iso" => assemble_iso(id, schematic, &asset_dir, &work_dir, &artifact_dir).await?,
+        "iso" => assemble_iso(id, schematic, &resolved_asset_dir, &work_dir, &artifact_dir).await?,
         "kernel" => {
             copy_cached_asset(
-                &asset_dir,
+                &resolved_asset_dir,
                 &artifact_dir.join(format!("katana-custom-{id}-vmlinuz")),
                 &["vmlinuz", "kernel", "bzImage"],
             )
@@ -58,7 +68,7 @@ pub async fn build_image(
         }
         "initramfs" | "initrd" => {
             let initrd_path = work_dir.join("katana-custom.initrd");
-            assemble_initrd(schematic, &asset_dir, &initrd_path).await?;
+            assemble_initrd(schematic, &resolved_asset_dir, &initrd_path).await?;
             let output_path = artifact_dir.join(format!("katana-custom-{id}.initrd"));
             tokio::fs::copy(&initrd_path, &output_path)
                 .await
@@ -84,6 +94,141 @@ pub async fn build_image(
         artifact_path: artifact_path.display().to_string(),
         schematic_path: schematic_path.display().to_string(),
     })
+}
+
+async fn resolve_asset_dir(
+    schematic: &Schematic,
+    local_asset_dir: &Path,
+    work_dir: &Path,
+) -> Result<PathBuf, BuildError> {
+    if std::env::var("KATANA_FACTORY_LOCAL_MODE").as_deref() == Ok("1") {
+        info!(
+            asset_dir = %local_asset_dir.display(),
+            "KATANA_FACTORY_LOCAL_MODE=1; using local factory assets"
+        );
+        return Ok(local_asset_dir.to_path_buf());
+    }
+
+    match pull_oci_assets(schematic, work_dir).await {
+        Ok(asset_dir) => Ok(asset_dir),
+        Err(err) => {
+            warn!(
+                error = %err.message,
+                asset_dir = %local_asset_dir.display(),
+                "OCI base artifact pull failed; falling back to local factory assets"
+            );
+            Ok(local_asset_dir.to_path_buf())
+        }
+    }
+}
+
+async fn pull_oci_assets(schematic: &Schematic, work_dir: &Path) -> Result<PathBuf, BuildError> {
+    let base_version = schematic.base_version.trim();
+    let base_version = if base_version.is_empty() {
+        "latest"
+    } else {
+        base_version
+    };
+    let image_ref = std::env::var("KATANA_FACTORY_BASE_IMAGE")
+        .unwrap_or_else(|_| format!("{DEFAULT_BASE_IMAGE_REPOSITORY}:{base_version}"));
+    let reference: Reference = image_ref
+        .parse()
+        .map_err(|e| BuildError::new(format!("parse OCI image reference {image_ref}: {e}")))?;
+
+    let layer_dir = work_dir.join("oci-layers");
+    let asset_dir = work_dir.join("oci-assets");
+    reset_dir(&layer_dir).await?;
+    reset_dir(&asset_dir).await?;
+
+    info!(
+        image = %image_ref,
+        base_version = %base_version,
+        "pulling Katana base artifacts from OCI registry"
+    );
+
+    let client = Client::default();
+    let image = client
+        .pull(
+            &reference,
+            &RegistryAuth::Anonymous,
+            vec![
+                "application/vnd.oci.image.layer.v1.tar",
+                "application/vnd.oci.image.layer.v1.tar+gzip",
+                "application/vnd.docker.image.rootfs.diff.tar.gzip",
+            ],
+        )
+        .await
+        .map_err(|e| BuildError::new(format!("pull OCI image {image_ref}: {e}")))?;
+
+    if image.layers.is_empty() {
+        return Err(BuildError::new(format!(
+            "OCI image {image_ref} contained no layers"
+        )));
+    }
+
+    for (idx, layer) in image.layers.iter().enumerate() {
+        let suffix = if layer.media_type.ends_with("+gzip") || layer.media_type.ends_with(".gzip") {
+            "tar.gz"
+        } else {
+            "tar"
+        };
+        let layer_path = layer_dir.join(format!("layer-{idx}.{suffix}"));
+        tokio::fs::write(&layer_path, &layer.data)
+            .await
+            .map_err(|e| {
+                BuildError::new(format!("write OCI layer {}: {e}", layer_path.display()))
+            })?;
+        extract_oci_layer(layer, &asset_dir).await?;
+    }
+
+    validate_asset_dir(&asset_dir).await?;
+    info!(
+        image = %image_ref,
+        asset_dir = %asset_dir.display(),
+        "OCI base artifacts ready"
+    );
+    Ok(asset_dir)
+}
+
+async fn validate_asset_dir(asset_dir: &Path) -> Result<(), BuildError> {
+    find_asset(asset_dir, &["vmlinuz", "kernel", "bzImage"]).await?;
+    find_asset(asset_dir, &["rootfs.squashfs"]).await?;
+    find_asset(asset_dir, &["initrd", "katana.initrd", "base.initrd"]).await?;
+    Ok(())
+}
+
+async fn extract_oci_layer(layer: &ImageLayer, target_dir: &Path) -> Result<(), BuildError> {
+    let media_type = layer.media_type.clone();
+    let data = layer.data.clone();
+    let target_dir = target_dir.to_path_buf();
+
+    tokio::task::spawn_blocking(move || {
+        if media_type.ends_with("+gzip") || media_type.ends_with(".gzip") {
+            let decoder = GzDecoder::new(Cursor::new(data));
+            let mut archive = tar::Archive::new(decoder);
+            archive.unpack(&target_dir).map_err(|e| {
+                BuildError::new(format!(
+                    "extract gzip OCI layer into {}: {e}",
+                    target_dir.display()
+                ))
+            })?;
+        } else if media_type.ends_with(".tar") || media_type.ends_with("v1.tar") {
+            let mut archive = tar::Archive::new(Cursor::new(data));
+            archive.unpack(&target_dir).map_err(|e| {
+                BuildError::new(format!(
+                    "extract tar OCI layer into {}: {e}",
+                    target_dir.display()
+                ))
+            })?;
+        } else {
+            return Err(BuildError::new(format!(
+                "unsupported OCI layer media type {media_type}"
+            )));
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| BuildError::new(format!("join OCI layer extraction task: {e}")))?
 }
 
 async fn assemble_iso(
@@ -291,6 +436,60 @@ async fn find_optional_asset(
             }
         }
     }
+
+    let names = names
+        .iter()
+        .map(|name| name.to_string())
+        .collect::<Vec<_>>();
+    let asset_dir = asset_dir.to_path_buf();
+    tokio::task::spawn_blocking(move || find_asset_recursive(&asset_dir, &names))
+        .await
+        .map_err(|e| BuildError::new(format!("join recursive asset lookup task: {e}")))?
+}
+
+fn find_asset_recursive(asset_dir: &Path, names: &[String]) -> Result<Option<PathBuf>, BuildError> {
+    let mut stack = vec![asset_dir.to_path_buf()];
+
+    while let Some(dir) = stack.pop() {
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                return Err(BuildError::new(format!(
+                    "read factory asset directory {}: {e}",
+                    dir.display()
+                )));
+            }
+        };
+
+        for entry in entries {
+            let entry = entry.map_err(|e| {
+                BuildError::new(format!(
+                    "read factory asset entry in {}: {e}",
+                    dir.display()
+                ))
+            })?;
+            let path = entry.path();
+            let file_type = entry.file_type().map_err(|e| {
+                BuildError::new(format!("inspect factory asset {}: {e}", path.display()))
+            })?;
+
+            if file_type.is_dir() {
+                stack.push(path);
+                continue;
+            }
+
+            if file_type.is_file() {
+                let Some(file_name) = path.file_name().and_then(|name| name.to_str()) else {
+                    continue;
+                };
+                if names.iter().any(|name| name == file_name) {
+                    return Ok(Some(path));
+                }
+            }
+        }
+    }
+
     Ok(None)
 }
 
