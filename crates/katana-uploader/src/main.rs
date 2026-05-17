@@ -70,7 +70,10 @@ async fn main() -> Result<()> {
     let rootfs_layer = read_layer(&cli.rootfs, MEDIA_TYPE_ROOTFS, "rootfs").await?;
 
     let layers = [kernel_layer, initrd_layer, rootfs_layer];
-    let config = Config::oci_v1(vec![], None);
+    // OCI spec requires a non-empty config blob; push() uploads it as a separate blob
+    // and a zero-length vec triggers PushNoDataError in the chunked-upload path.
+    let config_json = br#"{"architecture":"amd64","os":"linux"}"#.to_vec();
+    let config = Config::oci_v1(config_json, None);
 
     info!(image = %cli.image, "pushing OCI image");
 
