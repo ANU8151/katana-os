@@ -1,10 +1,9 @@
 use std::{
-    io::{self, Cursor},
+    io::{Cursor, Read, Write},
     path::{Path, PathBuf},
 };
 
-use cpio::{newc::ModeFileType, NewcBuilder};
-use flate2::read::GzDecoder;
+use flate2::{read::GzDecoder, write::GzEncoder, Compression};
 use oci_distribution::{
     client::{Client, ImageLayer},
     secrets::RegistryAuth,
@@ -420,52 +419,243 @@ async fn assemble_initrd(
         return Ok(());
     };
 
-    let decoded = decode_base64(machine_config)?;
-    let layer = build_machine_config_cpio(&decoded)?;
-    let compression = detect_initrd_compression(&base_bytes);
+    let config_bytes = decode_base64(machine_config)?;
+    let output_path = output_path.to_path_buf();
 
-    match compression {
-        InitrdCompression::Gzip
-        | InitrdCompression::Zstd
-        | InitrdCompression::Xz
-        | InitrdCompression::Bzip2
-        | InitrdCompression::Lz4 => {
-            let mut assembled = Vec::with_capacity(layer.len() + base_bytes.len());
-            assembled.extend_from_slice(&layer);
-            assembled.extend_from_slice(&base_bytes);
-            tokio::fs::write(output_path, assembled)
-                .await
-                .map_err(|e| {
-                    BuildError::new(format!(
-                        "write prepended machine config initrd {}: {e}",
-                        output_path.display()
-                    ))
-                })?;
-            info!(
-                compression = compression.name(),
-                "prepended uncompressed machine config CPIO layer before compressed base initrd"
-            );
-        }
-        InitrdCompression::UncompressedCpio | InitrdCompression::Unknown => {
-            tokio::fs::write(output_path, &base_bytes)
-                .await
-                .map_err(|e| BuildError::new(format!("write base initrd: {e}")))?;
-            let mut initrd = tokio::fs::OpenOptions::new()
-                .append(true)
-                .open(output_path)
-                .await
-                .map_err(|e| BuildError::new(format!("open assembled initrd: {e}")))?;
-            tokio::io::AsyncWriteExt::write_all(&mut initrd, &layer)
-                .await
-                .map_err(|e| BuildError::new(format!("append machine config initrd layer: {e}")))?;
-            info!(
-                compression = compression.name(),
-                "appended machine config CPIO layer to uncompressed base initrd"
-            );
-        }
-    }
+    let merged = tokio::task::spawn_blocking(move || {
+        repack_initrd_with_config(&base_bytes, &config_bytes)
+    })
+    .await
+    .map_err(|e| BuildError::new(format!("join initrd repack task: {e}")))?;
+
+    let merged = merged?;
+    info!("wrote unified merged initrd ({} bytes)", merged.len());
+    tokio::fs::write(&output_path, &merged)
+        .await
+        .map_err(|e| BuildError::new(format!("write merged initrd {}: {e}", output_path.display())))?;
 
     Ok(())
+}
+
+fn repack_initrd_with_config(base_bytes: &[u8], config: &[u8]) -> Result<Vec<u8>, BuildError> {
+    let compression = detect_initrd_compression(base_bytes);
+    info!(
+        compression = compression.name(),
+        "repacking base initrd with embedded machine config (unpack-merge-repack)"
+    );
+
+    let raw_cpio: Vec<u8> = match compression {
+        InitrdCompression::Gzip => {
+            let mut decoder = GzDecoder::new(base_bytes);
+            let mut buf = Vec::new();
+            decoder
+                .read_to_end(&mut buf)
+                .map_err(|e| BuildError::new(format!("decompress gzip initrd: {e}")))?;
+            buf
+        }
+        InitrdCompression::UncompressedCpio | InitrdCompression::Unknown => base_bytes.to_vec(),
+        other => {
+            return Err(BuildError::new(format!(
+                "initrd compression '{}' is not supported for unpack-merge-repack; \
+                 only gzip and uncompressed CPIO are handled",
+                other.name()
+            )));
+        }
+    };
+
+    let entries = parse_newc_cpio(&raw_cpio)?;
+    let mut max_ino = entries.iter().map(|e| e.ino).max().unwrap_or(0);
+
+    let mut cpio_out: Vec<u8> = Vec::with_capacity(raw_cpio.len() + config.len() + 512);
+    let mut has_etc_katana_dir = false;
+
+    for entry in &entries {
+        if entry.name_str() == "etc-katana" {
+            has_etc_katana_dir = true;
+        }
+        if entry.name_str() == "etc-katana/config.yaml" {
+            continue;
+        }
+        emit_cpio_entry(&mut cpio_out, entry);
+    }
+
+    if !has_etc_katana_dir {
+        max_ino += 1;
+        emit_cpio_directory(&mut cpio_out, "etc-katana", max_ino);
+    }
+
+    max_ino += 1;
+    emit_cpio_file(&mut cpio_out, "etc-katana/config.yaml", config, max_ino);
+
+    let cpio_out = cpio::newc::trailer(cpio_out)
+        .map_err(|e| BuildError::new(format!("write cpio trailer: {e}")))?;
+
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+    encoder
+        .write_all(&cpio_out)
+        .map_err(|e| BuildError::new(format!("compress merged initrd: {e}")))?;
+    encoder
+        .finish()
+        .map_err(|e| BuildError::new(format!("finish gzip encoder for merged initrd: {e}")))
+}
+
+struct CpioEntry {
+    ino: u32,
+    mode: u32,
+    uid: u32,
+    gid: u32,
+    nlink: u32,
+    mtime: u32,
+    devmajor: u32,
+    devminor: u32,
+    rdevmajor: u32,
+    rdevminor: u32,
+    name: Vec<u8>,
+    data: Vec<u8>,
+}
+
+impl CpioEntry {
+    fn name_str(&self) -> &str {
+        std::str::from_utf8(&self.name).unwrap_or("")
+    }
+}
+
+fn parse_hex8(bytes: &[u8]) -> Result<u32, BuildError> {
+    let s = std::str::from_utf8(bytes)
+        .map_err(|_| BuildError::new("CPIO header field is not valid UTF-8"))?;
+    u32::from_str_radix(s, 16)
+        .map_err(|e| BuildError::new(format!("parse CPIO hex field '{s}': {e}")))
+}
+
+fn parse_newc_cpio(bytes: &[u8]) -> Result<Vec<CpioEntry>, BuildError> {
+    let mut pos = 0usize;
+    let mut entries = Vec::new();
+
+    loop {
+        if pos + 110 > bytes.len() {
+            return Err(BuildError::new(format!(
+                "truncated CPIO archive at offset {pos} (total {} bytes)",
+                bytes.len()
+            )));
+        }
+
+        let hdr = &bytes[pos..pos + 110];
+        if !hdr.starts_with(b"070701") && !hdr.starts_with(b"070702") {
+            return Err(BuildError::new(format!(
+                "invalid CPIO magic at offset {pos}"
+            )));
+        }
+
+        let ino       = parse_hex8(&hdr[6..14])?;
+        let mode      = parse_hex8(&hdr[14..22])?;
+        let uid       = parse_hex8(&hdr[22..30])?;
+        let gid       = parse_hex8(&hdr[30..38])?;
+        let nlink     = parse_hex8(&hdr[38..46])?;
+        let mtime     = parse_hex8(&hdr[46..54])?;
+        let filesize  = parse_hex8(&hdr[54..62])? as usize;
+        let devmajor  = parse_hex8(&hdr[62..70])?;
+        let devminor  = parse_hex8(&hdr[70..78])?;
+        let rdevmajor = parse_hex8(&hdr[78..86])?;
+        let rdevminor = parse_hex8(&hdr[86..94])?;
+        let namesize  = parse_hex8(&hdr[94..102])? as usize;
+        pos += 110;
+
+        if pos + namesize > bytes.len() {
+            return Err(BuildError::new(format!(
+                "truncated CPIO name at offset {pos} (need {namesize} bytes)"
+            )));
+        }
+
+        let name_raw = &bytes[pos..pos + namesize];
+        let name_len = name_raw.iter().position(|&b| b == 0).unwrap_or(namesize);
+        let name = name_raw[..name_len].to_vec();
+        pos += namesize;
+        pos += (4 - ((110 + namesize) % 4)) % 4;
+
+        if name == b"TRAILER!!!" {
+            break;
+        }
+
+        if pos + filesize > bytes.len() {
+            return Err(BuildError::new(format!(
+                "truncated CPIO data at offset {pos} (need {filesize} bytes)"
+            )));
+        }
+
+        let data = bytes[pos..pos + filesize].to_vec();
+        pos += filesize;
+        pos += (4 - (filesize % 4)) % 4;
+
+        entries.push(CpioEntry {
+            ino, mode, uid, gid, nlink, mtime,
+            devmajor, devminor, rdevmajor, rdevminor,
+            name, data,
+        });
+    }
+
+    Ok(entries)
+}
+
+fn emit_cpio_entry(out: &mut Vec<u8>, entry: &CpioEntry) {
+    let namesize = entry.name.len() + 1;
+    let filesize = entry.data.len();
+
+    let header = format!(
+        "070701{:08X}{:08X}{:08X}{:08X}{:08X}{:08X}{:08X}{:08X}{:08X}{:08X}{:08X}{:08X}{:08X}",
+        entry.ino, entry.mode, entry.uid, entry.gid, entry.nlink, entry.mtime,
+        filesize, entry.devmajor, entry.devminor, entry.rdevmajor, entry.rdevminor,
+        namesize, 0u32,
+    );
+    out.extend_from_slice(header.as_bytes());
+
+    out.extend_from_slice(&entry.name);
+    out.push(0u8);
+    let pad_after_name = (4 - ((110 + namesize) % 4)) % 4;
+    out.resize(out.len() + pad_after_name, 0u8);
+
+    out.extend_from_slice(&entry.data);
+    let data_pad = (4 - (filesize % 4)) % 4;
+    out.resize(out.len() + data_pad, 0u8);
+}
+
+fn emit_cpio_directory(out: &mut Vec<u8>, name: &str, ino: u32) {
+    emit_cpio_entry(
+        out,
+        &CpioEntry {
+            ino,
+            mode: 0o040_755,
+            uid: 0,
+            gid: 0,
+            nlink: 2,
+            mtime: 0,
+            devmajor: 0,
+            devminor: 0,
+            rdevmajor: 0,
+            rdevminor: 0,
+            name: name.as_bytes().to_vec(),
+            data: Vec::new(),
+        },
+    );
+}
+
+fn emit_cpio_file(out: &mut Vec<u8>, name: &str, data: &[u8], ino: u32) {
+    emit_cpio_entry(
+        out,
+        &CpioEntry {
+            ino,
+            mode: 0o100_644,
+            uid: 0,
+            gid: 0,
+            nlink: 1,
+            mtime: 0,
+            devmajor: 0,
+            devminor: 0,
+            rdevmajor: 0,
+            rdevminor: 0,
+            name: name.as_bytes().to_vec(),
+            data: data.to_vec(),
+        },
+    );
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -686,36 +876,6 @@ fn kernel_cmdline(schematic: &Schematic) -> String {
     ];
     args.extend(schematic.customization.kernel_args.iter().cloned());
     args.join(" ")
-}
-
-fn build_machine_config_cpio(config: &[u8]) -> Result<Vec<u8>, BuildError> {
-    let output = Vec::new();
-
-    let directory = NewcBuilder::new("etc-katana")
-        .ino(1)
-        .uid(0)
-        .gid(0)
-        .mode(0o755)
-        .set_mode_file_type(ModeFileType::Directory);
-    let writer = directory.write(output, 0);
-    let output = writer
-        .finish()
-        .map_err(|e| BuildError::new(format!("finish cpio directory entry: {e}")))?;
-
-    let mut input = Cursor::new(config);
-    let file = NewcBuilder::new("etc-katana/config.yaml")
-        .ino(2)
-        .uid(0)
-        .gid(0)
-        .mode(0o100644);
-    let mut writer = file.write(output, config.len() as u32);
-    io::copy(&mut input, &mut writer)
-        .map_err(|e| BuildError::new(format!("write machine config cpio entry: {e}")))?;
-    let output = writer
-        .finish()
-        .map_err(|e| BuildError::new(format!("finish machine config cpio entry: {e}")))?;
-
-    cpio::newc::trailer(output).map_err(|e| BuildError::new(format!("write cpio trailer: {e}")))
 }
 
 fn decode_base64(input: &str) -> Result<Vec<u8>, BuildError> {
