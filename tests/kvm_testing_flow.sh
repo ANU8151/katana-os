@@ -17,7 +17,7 @@
 #
 # Flags:
 #   --keep-vm    Don't destroy the VM after tests
-#   --mem MiB    Guest RAM in MiB (default: 2048)
+#   --mem MiB    Guest RAM in MiB (default: 3072)
 #
 # Requirements:
 #   KVM + QEMU (qemu-system-x86_64, qemu-img), nc, katanactl (musl release)
@@ -33,7 +33,7 @@ set -euo pipefail
 # ── CLI arguments ─────────────────────────────────────────────────────────────
 
 KEEP_VM=0
-GUEST_MEM=2048
+GUEST_MEM=3072
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -507,7 +507,7 @@ start_qemu_install_phase() {
         -enable-kvm \
         -m "${GUEST_MEM}" \
         -smp 2 \
-        -cpu host \
+        -cpu host,+vmx,+svm \
         -drive "if=pflash,format=raw,readonly=on,file=${OVMF_CODE}" \
         -drive "if=pflash,format=raw,file=${OVMF_VARS_COPY}" \
         -drive "if=none,id=state0,file=${STATE_DISK},format=raw" \
@@ -531,7 +531,7 @@ start_qemu_boot_phase() {
         -enable-kvm \
         -m "${GUEST_MEM}" \
         -smp 2 \
-        -cpu host \
+        -cpu host,+vmx,+svm \
         -drive "if=pflash,format=raw,readonly=on,file=${OVMF_CODE}" \
         -drive "if=pflash,format=raw,file=${OVMF_VARS_COPY}" \
         -drive "if=none,id=state0,file=${STATE_DISK},format=raw" \
