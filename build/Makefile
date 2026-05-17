@@ -369,8 +369,8 @@ fetch-external:
 		if command -v skopeo >/dev/null 2>&1; then \
 			skopeo copy --override-os linux --override-arch amd64 \
 				docker://docker.io/library/busybox:latest \
-				"docker-archive:$(BUILD_DIR)/external/images/busybox.tar:docker.io/library/busybox:latest" \
-			&& echo "  busybox.tar: ok (skopeo)"; \
+				"oci-archive:$(BUILD_DIR)/external/images/busybox.tar" \
+			&& echo "  busybox.tar: ok (skopeo oci-archive)"; \
 		elif command -v docker >/dev/null 2>&1; then \
 			docker pull --platform linux/amd64 docker.io/library/busybox:latest \
 			&& docker save docker.io/library/busybox:latest \

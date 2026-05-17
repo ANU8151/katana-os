@@ -270,17 +270,22 @@ assert_contains_i() {
 
 wait_for_workload_state() {
     local tenant="$1" workload="$2" state="$3" timeout="${4:-120}"
-    local start now elapsed out
+    local start now elapsed out attempt=0 max_attempts=15
     start=$(date +%s)
     while true; do
-        out=$(k workload list --tenant "${tenant}" 2>/dev/null || true)
+        attempt=$(( attempt + 1 ))
+        # Guard each poll with a 10-second hard timeout so a hung gRPC call
+        # cannot block the loop beyond the outer time/attempt ceiling.
+        out=$(timeout 10 "${KATANACTL}" --config "${KATACONFIG}" \
+              workload list --tenant "${tenant}" 2>/dev/null || true)
         if echo "${out}" | grep -qF "${workload}" && echo "${out}" | grep -qF "${state}"; then
             printf '%s' "${out}"
             return 0
         fi
         now=$(date +%s)
         elapsed=$(( now - start ))
-        if (( elapsed >= timeout )); then
+        if (( elapsed >= timeout || attempt >= max_attempts )); then
+            echo "  (waited ${elapsed}s / ${attempt} attempts; ${workload} did not reach ${state})" >&2
             printf '%s' "${out}"
             return 1
         fi
@@ -938,8 +943,8 @@ kind: Stack
 tenant:
   name: stack-alpha
   network_cidr: 10.43.0.0/24
-  max_vcpus: 2
-  max_memory_mb: 2048
+  max_vcpus: 4
+  max_memory_mb: 4096
   max_storage_gib: 8
 volumes:
   - name: stack-data
@@ -959,9 +964,9 @@ workloads:
     command: ["sh", "-c", "sleep 300"]
     tier: guaranteed
     resources:
-      vcpus: 1
-      memory_mb_min: 256
-      memory_mb_max: 512
+      vcpus: 2
+      memory_mb_min: 512
+      memory_mb_max: 1024
     storage_mounts:
       - volume: stack-data
         mount_path: /dev/vdb

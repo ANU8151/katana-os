@@ -150,7 +150,11 @@ impl ContainerdClient {
         self.pull_image(image_ref).await
     }
 
-    /// Import a Docker/OCI archive tarball into containerd via `ctr images import`.
+    /// Import an OCI archive tarball into containerd via `ctr images import`.
+    ///
+    /// `--base-name` pins the image to the exact ref used in the workload spec,
+    /// preventing name mismatches between what OCI index annotations report and
+    /// what containerd's image store indexes on subsequent `GetImage` calls.
     async fn import_image(&self, image_ref: &str, tarball: &std::path::Path) -> Result<()> {
         let out = tokio::process::Command::new("/usr/local/bin/ctr")
             .args([
@@ -158,6 +162,8 @@ impl ContainerdClient {
                 &self.namespace,
                 "images",
                 "import",
+                "--base-name",
+                image_ref,
                 tarball.to_str().unwrap_or_default(),
             ])
             .output()
