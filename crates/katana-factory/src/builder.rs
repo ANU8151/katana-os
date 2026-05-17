@@ -409,24 +409,106 @@ async fn assemble_initrd(
     output_path: &Path,
 ) -> Result<(), BuildError> {
     let base_initrd = find_asset(asset_dir, &["initrd", "katana.initrd", "base.initrd"]).await?;
-    tokio::fs::copy(&base_initrd, output_path)
+    let base_bytes = tokio::fs::read(&base_initrd)
         .await
-        .map_err(|e| BuildError::new(format!("copy base initrd: {e}")))?;
+        .map_err(|e| BuildError::new(format!("read base initrd {}: {e}", base_initrd.display())))?;
 
-    if let Some(machine_config) = schematic.machine_config.as_deref() {
-        let decoded = decode_base64(machine_config)?;
-        let layer = build_machine_config_cpio(&decoded)?;
-        let mut initrd = tokio::fs::OpenOptions::new()
-            .append(true)
-            .open(output_path)
+    let Some(machine_config) = schematic.machine_config.as_deref() else {
+        tokio::fs::write(output_path, &base_bytes)
             .await
-            .map_err(|e| BuildError::new(format!("open assembled initrd: {e}")))?;
-        tokio::io::AsyncWriteExt::write_all(&mut initrd, &layer)
-            .await
-            .map_err(|e| BuildError::new(format!("append machine config initrd layer: {e}")))?;
+            .map_err(|e| BuildError::new(format!("write base initrd: {e}")))?;
+        return Ok(());
+    };
+
+    let decoded = decode_base64(machine_config)?;
+    let layer = build_machine_config_cpio(&decoded)?;
+    let compression = detect_initrd_compression(&base_bytes);
+
+    match compression {
+        InitrdCompression::Gzip
+        | InitrdCompression::Zstd
+        | InitrdCompression::Xz
+        | InitrdCompression::Bzip2
+        | InitrdCompression::Lz4 => {
+            let mut assembled = Vec::with_capacity(layer.len() + base_bytes.len());
+            assembled.extend_from_slice(&layer);
+            assembled.extend_from_slice(&base_bytes);
+            tokio::fs::write(output_path, assembled)
+                .await
+                .map_err(|e| {
+                    BuildError::new(format!(
+                        "write prepended machine config initrd {}: {e}",
+                        output_path.display()
+                    ))
+                })?;
+            info!(
+                compression = compression.name(),
+                "prepended uncompressed machine config CPIO layer before compressed base initrd"
+            );
+        }
+        InitrdCompression::UncompressedCpio | InitrdCompression::Unknown => {
+            tokio::fs::write(output_path, &base_bytes)
+                .await
+                .map_err(|e| BuildError::new(format!("write base initrd: {e}")))?;
+            let mut initrd = tokio::fs::OpenOptions::new()
+                .append(true)
+                .open(output_path)
+                .await
+                .map_err(|e| BuildError::new(format!("open assembled initrd: {e}")))?;
+            tokio::io::AsyncWriteExt::write_all(&mut initrd, &layer)
+                .await
+                .map_err(|e| BuildError::new(format!("append machine config initrd layer: {e}")))?;
+            info!(
+                compression = compression.name(),
+                "appended machine config CPIO layer to uncompressed base initrd"
+            );
+        }
     }
 
     Ok(())
+}
+
+#[derive(Debug, Clone, Copy)]
+enum InitrdCompression {
+    Gzip,
+    Zstd,
+    Xz,
+    Bzip2,
+    Lz4,
+    UncompressedCpio,
+    Unknown,
+}
+
+impl InitrdCompression {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Gzip => "gzip",
+            Self::Zstd => "zstd",
+            Self::Xz => "xz",
+            Self::Bzip2 => "bzip2",
+            Self::Lz4 => "lz4",
+            Self::UncompressedCpio => "newc",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+fn detect_initrd_compression(bytes: &[u8]) -> InitrdCompression {
+    if bytes.starts_with(&[0x1f, 0x8b]) {
+        InitrdCompression::Gzip
+    } else if bytes.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) {
+        InitrdCompression::Zstd
+    } else if bytes.starts_with(&[0xfd, b'7', b'z', b'X', b'Z', 0x00]) {
+        InitrdCompression::Xz
+    } else if bytes.starts_with(b"BZh") {
+        InitrdCompression::Bzip2
+    } else if bytes.starts_with(&[0x04, 0x22, 0x4d, 0x18]) {
+        InitrdCompression::Lz4
+    } else if bytes.starts_with(b"070701") || bytes.starts_with(b"070702") {
+        InitrdCompression::UncompressedCpio
+    } else {
+        InitrdCompression::Unknown
+    }
 }
 
 async fn write_bootloader_configs(iso_root: &Path, kernel_args: &str) -> Result<(), BuildError> {
