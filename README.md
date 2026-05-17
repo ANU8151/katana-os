@@ -113,11 +113,11 @@ qemu-system-x86_64 -m 2G -smp 2 -enable-kvm -cpu host \
 Two-phase test: the ISO installs Katana OS to a virtual disk, then the VM boots from that disk through the full Talos-style bootstrap flow.
 
 ```bash
-# Full integration test — install phase + boot phase + mTLS bootstrap
-sudo ./tests/full_testing_flow.sh
+# CI-safe QEMU integration test — install phase + boot phase + mTLS bootstrap
+sudo ./tests/qemu_testing_flow.sh
 
-# Keep VM running after tests (for inspection)
-sudo ./tests/full_testing_flow.sh --keep-vm
+# Local KVM/nested workload integration test
+sudo ./tests/kvm_testing_flow.sh --keep-vm
 ```
 
 Requires: `qemu-system-x86_64`, `qemu-img`, OVMF firmware (`/usr/share/OVMF/OVMF_CODE.fd`), `nc`. Logs written to `/tmp/katana-test-logs/`.

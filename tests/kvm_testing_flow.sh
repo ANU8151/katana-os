@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # =============================================================================
-# Katana OS — Full ISO Integration Test (Talos-style KVM + mTLS)
+# Katana OS — KVM ISO Integration Test (Talos-style mTLS, nested workload capable)
 # =============================================================================
 #
 # Mirrors the Talos Linux operator flow exactly:
@@ -13,7 +13,7 @@
 #   5. Run all tests using pre-generated client certs from kataconfig
 #
 # Usage:
-#   sudo ./tests/full_testing_flow.sh [--keep-vm] [--mem MiB]
+#   sudo ./tests/kvm_testing_flow.sh [--keep-vm] [--mem MiB]
 #
 # Flags:
 #   --keep-vm    Don't destroy the VM after tests
@@ -330,7 +330,9 @@ cleanup() {
     chmod -R a+r "${LOG_DIR}" 2>/dev/null || true
     chmod 755 "${LOG_DIR}" 2>/dev/null || true
 
-    rm -f "${TENANT_YAML}" /tmp/katana-gw-rule.yaml /tmp/katana-workload.yaml
+    rm -f "${TENANT_YAML}" /tmp/katana-gw-rule.yaml /tmp/katana-workload.yaml \
+        /tmp/katana-compose.yaml /tmp/katana-compose-template.yaml \
+        /tmp/katana-test-compose.yaml
 
     if [[ $KEEP_VM -eq 0 ]]; then
         echo
@@ -976,7 +978,7 @@ run_test "inspect dependencies" \
     k inspect dependencies
 
 # ─────────────────────────────────────────────────────────────────────────────
-section "WORKLOAD — list (no VMs expected)"
+section "WORKLOAD — nested Kata workload"
 
 run_test "workload list" \
     k workload list
@@ -984,15 +986,45 @@ run_test "workload list" \
 run_test "workload list --tenant test-alpha" \
     k workload list --tenant test-alpha
 
-cat > /tmp/katana-workload.yaml << 'WEOF'
-name: busybox-test
-image: docker.io/library/busybox:latest
-vcpus: 1
-memory_mb: 256
-WEOF
+cat > /tmp/katana-test-compose.yaml << 'KVMCOMPOSEEOF'
+apiVersion: katana.io/v1
+kind: Stack
+tenant:
+  name: kvm-workload-alpha
+  network_cidr: 10.44.0.0/24
+  max_vcpus: 2
+  max_memory_mb: 2048
+  max_storage_gib: 8
+volumes:
+  - name: kvm-data
+    type: block
+    size_gib: 1
+    encrypted: true
+workloads:
+  - name: kvm-busybox
+    image: docker.io/library/busybox:latest
+    command: ["sh", "-c", "sleep 300"]
+    tier: guaranteed
+    resources:
+      vcpus: 1
+      memory_mb_min: 256
+      memory_mb_max: 512
+    storage_mounts:
+      - volume: kvm-data
+        mount_path: /dev/vdb
+        read_only: false
+KVMCOMPOSEEOF
 
-run_test "workload create (requires nested KVM)" --expect-fail \
-    k workload create --file /tmp/katana-workload.yaml --tenant test-alpha
+KVM_COMPOSE_OUT=""
+run_k_capture "compose up creates nested Kata workload" KVM_COMPOSE_OUT \
+    compose up -f /tmp/katana-test-compose.yaml
+assert_contains "compose workload reports created" "${KVM_COMPOSE_OUT}" "Workload kvm-busybox created"
+
+KVM_WORKLOADS=$(k workload list --tenant kvm-workload-alpha 2>/dev/null || true)
+assert_contains "nested workload appears in list" "${KVM_WORKLOADS}" "kvm-busybox"
+
+run_test "compose down removes nested workload stack" \
+    k compose down -f /tmp/katana-test-compose.yaml
 
 # ─────────────────────────────────────────────────────────────────────────────
 section "CLEANUP"
