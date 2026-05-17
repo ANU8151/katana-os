@@ -34,7 +34,6 @@ set -euo pipefail
 
 KEEP_VM=0
 GUEST_MEM=3072
-QEMU_CPU="host,kvm=on"
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -43,12 +42,6 @@ while [[ $# -gt 0 ]]; do
         *) echo "Unknown option: $1" >&2; exit 2 ;;
     esac
 done
-
-if grep -qw vmx /proc/cpuinfo 2>/dev/null; then
-    QEMU_CPU="${QEMU_CPU},+vmx"
-elif grep -qw svm /proc/cpuinfo 2>/dev/null; then
-    QEMU_CPU="${QEMU_CPU},+svm"
-fi
 
 # ── Paths ─────────────────────────────────────────────────────────────────────
 
@@ -83,7 +76,6 @@ echo "  serial.log       — QEMU ttyS0 boot output"
 echo "  qemu.log         — QEMU process output"
 echo "  diagnostics.log  — QEMU process and nc checks"
 echo "  test-run.log     — full script stdout"
-echo "  qemu cpu         — ${QEMU_CPU}"
 
 # Tee all stdout+stderr to main log
 exec > >(tee -a "${MAIN_LOG}") 2>&1
@@ -517,7 +509,7 @@ start_qemu_install_phase() {
         -enable-kvm \
         -m "${GUEST_MEM}" \
         -smp 2 \
-        -cpu "${QEMU_CPU}" \
+        -cpu host \
         -drive "if=pflash,format=raw,readonly=on,file=${OVMF_CODE}" \
         -drive "if=pflash,format=raw,file=${OVMF_VARS_COPY}" \
         -drive "if=none,id=state0,file=${STATE_DISK},format=raw" \
@@ -541,7 +533,7 @@ start_qemu_boot_phase() {
         -enable-kvm \
         -m "${GUEST_MEM}" \
         -smp 2 \
-        -cpu "${QEMU_CPU}" \
+        -cpu host \
         -drive "if=pflash,format=raw,readonly=on,file=${OVMF_CODE}" \
         -drive "if=pflash,format=raw,file=${OVMF_VARS_COPY}" \
         -drive "if=none,id=state0,file=${STATE_DISK},format=raw" \

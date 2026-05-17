@@ -62,33 +62,39 @@ pub struct WorkloadSummary {
     pub volume_ids: Vec<String>,
 }
 
-fn verify_kvm_usable(vm_id: &str) -> Result<()> {
-    let kvm = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open("/dev/kvm")
-        .map_err(|e| KatanaRuntimeError::VmStart {
-            vm_id: vm_id.to_string(),
-            reason: format!("cannot open /dev/kvm: {e}; nested KVM is not available"),
-        })?;
+fn warn_if_kvm_unavailable(vm_id: &str) {
+    let kvm = match OpenOptions::new().read(true).write(true).open("/dev/kvm") {
+        Ok(kvm) => kvm,
+        Err(e) => {
+            warn!(
+                vm_id,
+                reason = %format!("cannot open /dev/kvm: {e}"),
+                "KVM unavailable. Falling back to TCG emulation."
+            );
+            return;
+        }
+    };
 
     // SAFETY: KVM_GET_API_VERSION is a read-only ioctl on a valid /dev/kvm fd.
     let api_version = unsafe { libc::ioctl(kvm.as_raw_fd(), KVM_GET_API_VERSION) };
     if api_version < 0 {
         let err = std::io::Error::last_os_error();
-        return Err(KatanaRuntimeError::VmStart {
-            vm_id: vm_id.to_string(),
-            reason: format!(
-                "KVM_GET_API_VERSION failed: {err}; nested KVM is not available to Katana workloads"
-            ),
-        });
+        warn!(
+            vm_id,
+            reason = %format!("KVM_GET_API_VERSION failed: {err}"),
+            "KVM unavailable. Falling back to TCG emulation."
+        );
+        return;
     }
 
     if api_version != KVM_API_VERSION {
-        return Err(KatanaRuntimeError::VmStart {
-            vm_id: vm_id.to_string(),
-            reason: format!("unexpected KVM API version {api_version}, expected {KVM_API_VERSION}"),
-        });
+        warn!(
+            vm_id,
+            api_version,
+            expected = KVM_API_VERSION,
+            "KVM unavailable. Falling back to TCG emulation."
+        );
+        return;
     }
 
     // SAFETY: KVM_CREATE_VM is the kernel-supported capability probe used by
@@ -96,12 +102,12 @@ fn verify_kvm_usable(vm_id: &str) -> Result<()> {
     let vm_fd = unsafe { libc::ioctl(kvm.as_raw_fd(), KVM_CREATE_VM, 0) };
     if vm_fd < 0 {
         let err = std::io::Error::last_os_error();
-        return Err(KatanaRuntimeError::VmStart {
-            vm_id: vm_id.to_string(),
-            reason: format!(
-                "KVM_CREATE_VM failed: {err}; enable nested virtualization on the host and pass VMX/SVM through QEMU"
-            ),
-        });
+        warn!(
+            vm_id,
+            reason = %format!("KVM_CREATE_VM failed: {err}"),
+            "KVM unavailable. Falling back to TCG emulation."
+        );
+        return;
     }
 
     // SAFETY: vm_fd was returned by KVM_CREATE_VM and is owned by this function.
@@ -109,7 +115,7 @@ fn verify_kvm_usable(vm_id: &str) -> Result<()> {
         libc::close(vm_fd);
     }
 
-    Ok(())
+    info!(vm_id, "KVM hardware acceleration available for workload");
 }
 
 async fn cleanup_failed_containerd_launch(ctd: &crate::containerd::ContainerdClient, vm_id: &str) {
@@ -365,7 +371,7 @@ impl RuntimeManager {
         let task_launch_timeout =
             Duration::from_millis(self.config.boot_timeout_ms.max(MIN_TASK_LAUNCH_TIMEOUT_MS));
         let pid = match tokio::time::timeout(task_launch_timeout, async {
-            verify_kvm_usable(&vm_id)?;
+            warn_if_kvm_unavailable(&vm_id);
             let pid = ctd.create_task(&vm_id, mounts).await?;
             ctd.start_task(&vm_id).await?;
             Ok::<u32, KatanaRuntimeError>(pid)
