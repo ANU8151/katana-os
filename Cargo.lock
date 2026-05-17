@@ -1872,8 +1872,11 @@ name = "katana-network"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "aya",
  "katana-platform",
  "libc",
+ "serde",
+ "serde_json",
  "tokio",
  "tracing",
  "tracing-subscriber",

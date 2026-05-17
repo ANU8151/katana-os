@@ -1,12 +1,16 @@
 #![deny(unsafe_code)]
 
+mod connection_tracing;
 mod controllers;
+mod flight_recorder;
 mod registry;
+mod telemetry_socket;
 
 use std::sync::Arc;
 
+use flight_recorder::{configured_capacity, FlightRecorder};
 use registry::Registry;
-use tracing::info;
+use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
@@ -23,9 +27,19 @@ async fn main() -> anyhow::Result<()> {
     let registry = Registry::new();
     registry.clear_network_markers();
 
+    let recorder = FlightRecorder::new(configured_capacity());
+    let tracing = match connection_tracing::ConnectionTracing::start(recorder.clone()) {
+        Ok(tracing) => tracing,
+        Err(error) => {
+            warn!(%error, "katana-network eBPF connection tracing disabled");
+            None
+        }
+    };
+
     let link = tokio::spawn(controllers::network_link::run(Arc::clone(&registry)));
     let dhcp = tokio::spawn(controllers::dhcp::run(Arc::clone(&registry)));
     let connectivity = tokio::spawn(controllers::connectivity::run(Arc::clone(&registry)));
+    let telemetry = tokio::spawn(telemetry_socket::run(recorder));
 
     wait_for_shutdown().await;
     info!("katana-network: shutdown requested");
@@ -33,6 +47,8 @@ async fn main() -> anyhow::Result<()> {
     link.abort();
     dhcp.abort();
     connectivity.abort();
+    telemetry.abort();
+    drop(tracing);
 
     registry.clear_network_markers();
 
