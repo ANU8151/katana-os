@@ -17,3 +17,11 @@ pub struct Customization {
 pub struct CreateSchematicResponse {
     pub id: String,
 }
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BuildImageResponse {
+    pub id: String,
+    pub format: String,
+    pub artifact_path: String,
+    pub schematic_path: String,
+}

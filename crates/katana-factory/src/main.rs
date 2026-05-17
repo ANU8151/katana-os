@@ -1,3 +1,4 @@
+mod builder;
 mod models;
 
 use std::{collections::HashMap, net::SocketAddr, sync::Arc};
@@ -12,7 +13,7 @@ use axum::{
 use models::{CreateSchematicResponse, Schematic};
 use sha2::{Digest, Sha256};
 use tokio::sync::RwLock;
-use tracing::info;
+use tracing::{info, warn};
 
 type SchematicStore = Arc<RwLock<HashMap<String, Schematic>>>;
 
@@ -61,12 +62,26 @@ async fn create_schematic(
     Ok(Json(CreateSchematicResponse { id }))
 }
 
-async fn build_image(Path((id, format)): Path<(String, String)>) -> Result<Response, FactoryError> {
+async fn build_image(
+    State(state): State<AppState>,
+    Path((id, format)): Path<(String, String)>,
+) -> Result<Response, FactoryError> {
     if !is_sha256_hex(&id) {
         return Err(FactoryError::bad_request(format!(
             "schematic id must be a 64-character hex SHA-256 hash: {id}"
         )));
     }
+
+    let schematic = {
+        let schematics = state.schematics.read().await;
+        match schematics.get(&id) {
+            Some(schematic) => schematic.clone(),
+            None => {
+                warn!(schematic_id = %id, "schematic not found");
+                return Err(FactoryError::not_found(format!("schematic {id} not found")));
+            }
+        }
+    };
 
     info!(
         schematic_id = %id,
@@ -74,11 +89,11 @@ async fn build_image(Path((id, format)): Path<(String, String)>) -> Result<Respo
         "Building image format {format} for schematic {id}"
     );
 
-    Ok((
-        StatusCode::OK,
-        format!("Image build triggered for {id} in format {format}\n"),
-    )
-        .into_response())
+    let response = builder::build_image(&id, &format, &schematic)
+        .await
+        .map_err(|e| FactoryError::internal(e.message))?;
+
+    Ok((StatusCode::OK, Json(response)).into_response())
 }
 
 fn hex_sha256(bytes: &[u8]) -> String {
@@ -112,6 +127,13 @@ impl FactoryError {
     fn internal(message: String) -> Self {
         Self {
             status: StatusCode::INTERNAL_SERVER_ERROR,
+            message,
+        }
+    }
+
+    fn not_found(message: String) -> Self {
+        Self {
+            status: StatusCode::NOT_FOUND,
             message,
         }
     }
