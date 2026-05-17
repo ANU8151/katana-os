@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Schematic {
+    pub base_version: String,
     pub customization: Customization,
     pub machine_config: Option<String>,
 }

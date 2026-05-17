@@ -12,7 +12,7 @@ use axum::{
 use models::{CreateSchematicResponse, Schematic};
 use sha2::{Digest, Sha256};
 use tokio::sync::RwLock;
-use tracing::{info, warn};
+use tracing::info;
 
 type SchematicStore = Arc<RwLock<HashMap<String, Schematic>>>;
 
@@ -61,14 +61,11 @@ async fn create_schematic(
     Ok(Json(CreateSchematicResponse { id }))
 }
 
-async fn build_image(
-    State(state): State<AppState>,
-    Path((id, format)): Path<(String, String)>,
-) -> Result<Response, FactoryError> {
-    let schematics = state.schematics.read().await;
-    if !schematics.contains_key(&id) {
-        warn!(schematic_id = %id, "schematic not found");
-        return Err(FactoryError::not_found(format!("schematic {id} not found")));
+async fn build_image(Path((id, format)): Path<(String, String)>) -> Result<Response, FactoryError> {
+    if !is_sha256_hex(&id) {
+        return Err(FactoryError::bad_request(format!(
+            "schematic id must be a 64-character hex SHA-256 hash: {id}"
+        )));
     }
 
     info!(
@@ -79,7 +76,7 @@ async fn build_image(
 
     Ok((
         StatusCode::OK,
-        format!("mock image build complete: schematic={id} format={format}\n"),
+        format!("Image build triggered for {id} in format {format}\n"),
     )
         .into_response())
 }
@@ -94,6 +91,10 @@ fn hex_sha256(bytes: &[u8]) -> String {
     out
 }
 
+fn is_sha256_hex(id: &str) -> bool {
+    id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 #[derive(Debug)]
 struct FactoryError {
     status: StatusCode,
@@ -101,9 +102,9 @@ struct FactoryError {
 }
 
 impl FactoryError {
-    fn not_found(message: String) -> Self {
+    fn bad_request(message: String) -> Self {
         Self {
-            status: StatusCode::NOT_FOUND,
+            status: StatusCode::BAD_REQUEST,
             message,
         }
     }
