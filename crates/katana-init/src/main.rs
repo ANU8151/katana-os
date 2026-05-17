@@ -166,6 +166,37 @@ fn modprobe_pci_modalias(alias: &str, pci_device: &str, pci_path: &std::path::Pa
     }
 }
 
+fn modprobe_kvm_module(module: &str) {
+    kmsg(&format!("step 5c: about to modprobe {module}"));
+    info!(module, "about to load KVM CPU module");
+
+    match std::process::Command::new("modprobe").arg(module).output() {
+        Ok(output) if output.status.success() => {
+            kmsg(&format!("step 5c: modprobe complete module={module}"));
+            info!(module, "KVM CPU module loaded");
+        }
+        Ok(output) => {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            kmsg(&format!(
+                "step 5c: modprobe skipped module={module} status={}",
+                output.status
+            ));
+            warn!(
+                module,
+                status = %output.status,
+                stderr = %stderr.trim(),
+                "KVM CPU module load skipped"
+            );
+        }
+        Err(e) => {
+            kmsg(&format!(
+                "step 5c: modprobe exec failed module={module} error={e}"
+            ));
+            warn!(module, error = %e, "failed to execute modprobe for KVM CPU module");
+        }
+    }
+}
+
 fn node_configured_from_state() -> bool {
     let marker = std::path::Path::new("/var/lib/katana/node-configured");
     if marker.exists() {
@@ -427,8 +458,9 @@ async fn main() -> anyhow::Result<()> {
         }
         info!("PCI modalias scan complete — NIC/storage modules loaded");
     }
+    kmsg("step 5c: loading KVM CPU modules for nested virtualization");
     for kmod in &["kvm", "kvm_intel", "kvm_amd"] {
-        let _ = std::process::Command::new("modprobe").arg(kmod).output();
+        modprobe_kvm_module(kmod);
     }
 
     // ── 5d. Create the service registry ────────────────────────────────────
