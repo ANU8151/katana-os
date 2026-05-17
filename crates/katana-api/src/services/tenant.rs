@@ -79,6 +79,9 @@ impl TenantService for TenantServiceImpl {
                 ram_used_gib: 0.0,
                 storage_used_gib: 0.0,
                 health: store_health_to_proto(r.health),
+                max_vcpus: r.max_vcpus,
+                max_memory_mb: r.max_memory_mb,
+                max_storage_gib: r.max_storage_gib,
             })
             .collect();
 
@@ -109,6 +112,9 @@ impl TenantService for TenantServiceImpl {
             ram_used_gib: 0.0,
             storage_used_gib: 0.0,
             health: store_health_to_proto(record.health),
+            max_vcpus: record.max_vcpus,
+            max_memory_mb: record.max_memory_mb,
+            max_storage_gib: record.max_storage_gib,
         };
 
         Ok(Response::new(GetTenantStatusResponse {

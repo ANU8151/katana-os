@@ -906,6 +906,49 @@ GW_OUT=$(k gateway rules list 2>/dev/null || true)
 assert_contains "rule appears in list" "${GW_OUT}" "test-alpha"
 
 # ─────────────────────────────────────────────────────────────────────────────
+section "COMPOSE / STACK DEPLOYMENT"
+
+run_test "template stack writes katana-compose.yaml" \
+    k template stack -o /tmp/katana-compose-template.yaml
+
+cat > /tmp/katana-compose.yaml << 'COMPOSEEOF'
+apiVersion: katana.io/v1
+kind: Stack
+tenant:
+  name: stack-alpha
+  network_cidr: 10.43.0.0/24
+  max_vcpus: 2
+  max_memory_mb: 2048
+  max_storage_gib: 8
+volumes:
+  - name: stack-data
+    type: block
+    size_gib: 1
+    encrypted: true
+gateway_rules:
+  - name: stack-http
+    direction: ingress
+    action: allow
+    proto: "6"
+    port_range: "8080-8080"
+    priority: 110
+workloads: []
+COMPOSEEOF
+
+COMPOSE_UP_OUT=""
+run_k_capture "compose up creates stack" COMPOSE_UP_OUT \
+    compose up -f /tmp/katana-compose.yaml
+assert_contains "compose up reports created resources" "${COMPOSE_UP_OUT}" "[+]"
+
+COMPOSE_UP_AGAIN_OUT=""
+run_k_capture "compose up is idempotent" COMPOSE_UP_AGAIN_OUT \
+    compose up -f /tmp/katana-compose.yaml
+assert_contains "compose up reports unchanged resources" "${COMPOSE_UP_AGAIN_OUT}" "[=]"
+
+run_test "compose down removes stack" \
+    k compose down -f /tmp/katana-compose.yaml
+
+# ─────────────────────────────────────────────────────────────────────────────
 section "ATTESTATION — policy management"
 
 run_test "attestation policy list --tenant test-alpha" \

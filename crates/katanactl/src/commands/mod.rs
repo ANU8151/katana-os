@@ -1,5 +1,6 @@
 pub mod attestation;
 pub mod completion;
+pub mod compose;
 pub mod config;
 pub mod ctx;
 pub mod gateway;
@@ -11,6 +12,7 @@ pub mod network;
 pub mod resources;
 pub mod secret;
 pub mod storage;
+pub mod template;
 pub mod tenant;
 pub mod workload;
 
@@ -69,6 +71,14 @@ pub enum Command {
     /// Generate shell completions
     #[command(subcommand)]
     Completion(completion::CompletionCmd),
+
+    /// Generate declarative manifests
+    #[command(subcommand)]
+    Template(template::TemplateCmd),
+
+    /// Reconcile declarative Katana stacks
+    #[command(subcommand)]
+    Compose(compose::ComposeCmd),
 
     /// Get resources by type (Workload, Tenant, Volume)
     Get(get::GetArgs),

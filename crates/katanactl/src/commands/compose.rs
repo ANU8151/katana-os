@@ -1,0 +1,649 @@
+use std::collections::HashMap;
+
+use clap::Subcommand;
+use serde::{Deserialize, Serialize};
+
+use crate::client::KatanaClient;
+use crate::error::{KatanaError, Result};
+
+#[derive(Subcommand)]
+pub enum ComposeCmd {
+    /// Reconcile a katana-compose.yaml stack
+    Up {
+        /// Stack YAML file
+        #[arg(short, long)]
+        file: String,
+    },
+
+    /// Remove resources declared in a stack YAML file
+    Down {
+        /// Stack YAML file
+        #[arg(short, long)]
+        file: String,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Stack {
+    #[serde(default = "default_api_version")]
+    pub api_version: String,
+    #[serde(default = "default_kind")]
+    pub kind: String,
+    pub tenant: TenantSpec,
+    #[serde(default)]
+    pub volumes: Vec<VolumeSpec>,
+    #[serde(default)]
+    pub gateway_rules: Vec<GatewayRuleSpec>,
+    #[serde(default)]
+    pub workloads: Vec<WorkloadSpec>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TenantSpec {
+    pub name: String,
+    #[serde(default)]
+    pub network_cidr: String,
+    #[serde(default)]
+    pub max_vcpus: u32,
+    #[serde(default)]
+    pub max_memory_mb: u64,
+    #[serde(default)]
+    pub max_storage_gib: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct VolumeSpec {
+    pub name: String,
+    #[serde(default = "default_volume_type")]
+    pub r#type: String,
+    pub size_gib: u64,
+    #[serde(default = "default_true")]
+    pub encrypted: bool,
+    #[serde(default)]
+    pub lock_to_state: bool,
+    #[serde(default)]
+    pub nas_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GatewayRuleSpec {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub tenant: Option<String>,
+    #[serde(default = "default_direction")]
+    pub direction: String,
+    #[serde(default = "default_action")]
+    pub action: String,
+    #[serde(default)]
+    pub src_cidr: String,
+    #[serde(default)]
+    pub dst_cidr: String,
+    #[serde(default)]
+    pub proto: String,
+    #[serde(default)]
+    pub port_range: String,
+    #[serde(default = "default_priority")]
+    pub priority: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WorkloadSpec {
+    pub name: String,
+    #[serde(default)]
+    pub tenant: Option<String>,
+    pub image: String,
+    #[serde(default)]
+    pub command: Vec<String>,
+    #[serde(default)]
+    pub env: HashMap<String, String>,
+    #[serde(default = "default_tier")]
+    pub tier: String,
+    #[serde(default)]
+    pub resources: Option<KataResourcesSpec>,
+    #[serde(default)]
+    pub storage_mounts: Vec<StorageMountSpec>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct KataResourcesSpec {
+    #[serde(default = "default_vcpus")]
+    pub vcpus: u32,
+    #[serde(default = "default_memory")]
+    pub memory_mb_min: u64,
+    #[serde(default = "default_memory")]
+    pub memory_mb_max: u64,
+    #[serde(default)]
+    pub hugepages: bool,
+    #[serde(default)]
+    pub balloon: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StorageMountSpec {
+    #[serde(alias = "volume_id", alias = "name")]
+    pub volume: String,
+    #[serde(default)]
+    pub mount_path: String,
+    #[serde(default)]
+    pub read_only: bool,
+}
+
+pub async fn handle(cmd: ComposeCmd, client: &mut KatanaClient) -> Result<()> {
+    match cmd {
+        ComposeCmd::Up { file } => {
+            let stack = read_stack(&file)?;
+            reconcile_up(client, &stack).await
+        }
+        ComposeCmd::Down { file } => {
+            let stack = read_stack(&file)?;
+            reconcile_down(client, &stack).await
+        }
+    }
+}
+
+fn read_stack(file: &str) -> Result<Stack> {
+    let yaml = std::fs::read_to_string(file).map_err(|e| KatanaError::InvalidFile {
+        path: file.into(),
+        reason: e.to_string(),
+    })?;
+    serde_yaml::from_str(&yaml).map_err(|e| KatanaError::InvalidFile {
+        path: file.into(),
+        reason: format!("YAML parse: {e}"),
+    })
+}
+
+async fn reconcile_up(client: &mut KatanaClient, stack: &Stack) -> Result<()> {
+    ensure_tenant(client, &stack.tenant).await?;
+    let volume_ids = ensure_volumes(client, stack).await?;
+    ensure_gateway_rules(client, stack).await?;
+    ensure_workloads(client, stack, &volume_ids).await?;
+    Ok(())
+}
+
+async fn reconcile_down(client: &mut KatanaClient, stack: &Stack) -> Result<()> {
+    delete_workloads(client, stack).await?;
+    delete_gateway_rules(client, stack).await?;
+    delete_volumes(client, stack).await?;
+    delete_tenant(client, &stack.tenant.name).await?;
+    Ok(())
+}
+
+async fn ensure_tenant(client: &mut KatanaClient, spec: &TenantSpec) -> Result<()> {
+    match client
+        .tenant
+        .get_tenant_status(katana_proto::tenant::GetTenantStatusRequest {
+            tenant_id: spec.name.clone(),
+        })
+        .await
+    {
+        Ok(resp) => {
+            let status = resp.into_inner().status.unwrap_or_default();
+            if tenant_matches(&status, spec) {
+                println!("[=] Tenant {} unchanged", spec.name);
+            } else if status.network_cidr != spec.network_cidr && !spec.network_cidr.is_empty() {
+                return Err(KatanaError::Other(format!(
+                    "tenant '{}' exists with network_cidr '{}'; network changes require compose down/up",
+                    spec.name, status.network_cidr
+                )));
+            } else {
+                client
+                    .resource
+                    .set_tenant_quota(katana_proto::resource::SetTenantQuotaRequest {
+                        tenant_id: spec.name.clone(),
+                        max_vcpus: spec.max_vcpus,
+                        max_memory_mb: spec.max_memory_mb,
+                        max_storage_gib: spec.max_storage_gib,
+                    })
+                    .await
+                    .map_err(KatanaError::from)?;
+                println!("[~] Tenant {} updated", spec.name);
+            }
+        }
+        Err(status) if status.code() == tonic::Code::NotFound => {
+            client
+                .tenant
+                .create_tenant(katana_proto::tenant::CreateTenantRequest {
+                    name: spec.name.clone(),
+                    network_cidr: spec.network_cidr.clone(),
+                    max_vcpus: spec.max_vcpus,
+                    max_memory_mb: spec.max_memory_mb,
+                    max_storage_gib: spec.max_storage_gib,
+                })
+                .await
+                .map_err(KatanaError::from)?;
+            println!("[+] Tenant {} created", spec.name);
+        }
+        Err(status) => return Err(KatanaError::from(status)),
+    }
+    Ok(())
+}
+
+async fn ensure_volumes(
+    client: &mut KatanaClient,
+    stack: &Stack,
+) -> Result<HashMap<String, String>> {
+    let resp = client
+        .storage
+        .list_volumes(katana_proto::storage::ListVolumesRequest {
+            tenant_id: stack.tenant.name.clone(),
+        })
+        .await
+        .map_err(KatanaError::from)?
+        .into_inner();
+
+    let mut volume_ids = HashMap::new();
+    for spec in &stack.volumes {
+        let existing = resp.volumes.iter().find(|v| v.name == spec.name);
+        match existing {
+            Some(volume) if volume_matches(volume, spec) => {
+                volume_ids.insert(spec.name.clone(), volume.volume_id.clone());
+                println!("[=] Volume {} unchanged", spec.name);
+            }
+            Some(volume) => {
+                client
+                    .storage
+                    .delete_volume(katana_proto::storage::DeleteVolumeRequest {
+                        volume_id: volume.volume_id.clone(),
+                        force: true,
+                    })
+                    .await
+                    .map_err(KatanaError::from)?;
+                let id = create_volume(client, &stack.tenant.name, spec).await?;
+                volume_ids.insert(spec.name.clone(), id);
+                println!("[~] Volume {} updated", spec.name);
+            }
+            None => {
+                let id = create_volume(client, &stack.tenant.name, spec).await?;
+                volume_ids.insert(spec.name.clone(), id);
+                println!("[+] Volume {} created", spec.name);
+            }
+        }
+    }
+    Ok(volume_ids)
+}
+
+async fn create_volume(
+    client: &mut KatanaClient,
+    tenant: &str,
+    spec: &VolumeSpec,
+) -> Result<String> {
+    let resp = client
+        .storage
+        .create_volume(katana_proto::storage::CreateVolumeRequest {
+            tenant_id: tenant.to_string(),
+            name: spec.name.clone(),
+            size_gib: spec.size_gib,
+            r#type: volume_type(&spec.r#type),
+            encrypted: spec.encrypted,
+            lock_to_state: spec.lock_to_state,
+            nas_id: spec.nas_id.clone().unwrap_or_default(),
+        })
+        .await
+        .map_err(KatanaError::from)?
+        .into_inner();
+    Ok(resp.volume_id)
+}
+
+async fn ensure_gateway_rules(client: &mut KatanaClient, stack: &Stack) -> Result<()> {
+    let rules = client
+        .gateway
+        .list_rules(katana_proto::gateway::ListRulesRequest {
+            tenant: stack.tenant.name.clone(),
+        })
+        .await
+        .map_err(KatanaError::from)?
+        .into_inner()
+        .rules;
+
+    for spec in &stack.gateway_rules {
+        if rules
+            .iter()
+            .any(|rule| gateway_rule_matches(rule, spec, &stack.tenant.name))
+        {
+            println!("[=] Gateway rule {} unchanged", rule_label(spec));
+        } else {
+            add_gateway_rule(client, spec, &stack.tenant.name).await?;
+            println!("[+] Gateway rule {} created", rule_label(spec));
+        }
+    }
+    Ok(())
+}
+
+async fn add_gateway_rule(
+    client: &mut KatanaClient,
+    spec: &GatewayRuleSpec,
+    default_tenant: &str,
+) -> Result<String> {
+    let resp = client
+        .gateway
+        .add_rule(katana_proto::gateway::AddRuleRequest {
+            rule: Some(katana_proto::gateway::GatewayRule {
+                rule_id: String::new(),
+                tenant: spec
+                    .tenant
+                    .clone()
+                    .unwrap_or_else(|| default_tenant.to_string()),
+                direction: direction(&spec.direction),
+                action: action(&spec.action),
+                src_cidr: spec.src_cidr.clone(),
+                dst_cidr: spec.dst_cidr.clone(),
+                proto: spec.proto.clone(),
+                port_range: spec.port_range.clone(),
+                priority: spec.priority,
+            }),
+        })
+        .await
+        .map_err(KatanaError::from)?
+        .into_inner();
+    Ok(resp.rule_id)
+}
+
+async fn ensure_workloads(
+    client: &mut KatanaClient,
+    stack: &Stack,
+    volume_ids: &HashMap<String, String>,
+) -> Result<()> {
+    let existing = client
+        .workload
+        .list_workloads(katana_proto::workload::ListWorkloadsRequest {
+            tenant: stack.tenant.name.clone(),
+        })
+        .await
+        .map_err(KatanaError::from)?
+        .into_inner()
+        .workloads;
+
+    for spec in &stack.workloads {
+        if let Some(workload) = existing.iter().find(|w| w.name == spec.name) {
+            println!("[=] Workload {} unchanged", spec.name);
+            if workload.state == katana_proto::workload::WorkloadState::Failed as i32 {
+                println!("    workload is present but failed; delete it before reconciling");
+            }
+        } else {
+            create_workload(client, stack, spec, volume_ids).await?;
+            println!("[+] Workload {} created", spec.name);
+        }
+    }
+    Ok(())
+}
+
+async fn create_workload(
+    client: &mut KatanaClient,
+    stack: &Stack,
+    spec: &WorkloadSpec,
+    volume_ids: &HashMap<String, String>,
+) -> Result<String> {
+    let storage_mounts = spec
+        .storage_mounts
+        .iter()
+        .map(|mount| {
+            let volume_id = volume_ids
+                .get(&mount.volume)
+                .cloned()
+                .unwrap_or_else(|| mount.volume.clone());
+            katana_proto::workload::StorageMount {
+                volume_id,
+                mount_path: mount.mount_path.clone(),
+                read_only: mount.read_only,
+            }
+        })
+        .collect();
+
+    let resp = client
+        .workload
+        .create_workload(katana_proto::workload::CreateWorkloadRequest {
+            name: spec.name.clone(),
+            tenant: spec
+                .tenant
+                .clone()
+                .unwrap_or_else(|| stack.tenant.name.clone()),
+            image: spec.image.clone(),
+            command: spec.command.clone(),
+            env: spec.env.clone(),
+            tier: tier(&spec.tier),
+            resources: spec
+                .resources
+                .as_ref()
+                .map(|r| katana_proto::workload::KataResources {
+                    vcpus: r.vcpus,
+                    memory_mb_min: r.memory_mb_min,
+                    memory_mb_max: r.memory_mb_max,
+                    hugepages: r.hugepages,
+                    balloon: r.balloon,
+                }),
+            storage_mounts,
+        })
+        .await
+        .map_err(KatanaError::from)?
+        .into_inner();
+    Ok(resp.workload_id)
+}
+
+async fn delete_workloads(client: &mut KatanaClient, stack: &Stack) -> Result<()> {
+    let workloads = client
+        .workload
+        .list_workloads(katana_proto::workload::ListWorkloadsRequest {
+            tenant: stack.tenant.name.clone(),
+        })
+        .await
+        .map_err(KatanaError::from)?
+        .into_inner()
+        .workloads;
+
+    for spec in stack.workloads.iter().rev() {
+        if let Some(workload) = workloads.iter().find(|w| w.name == spec.name) {
+            client
+                .workload
+                .delete_workload(katana_proto::workload::DeleteWorkloadRequest {
+                    workload_id: workload.workload_id.clone(),
+                    force: true,
+                })
+                .await
+                .map_err(KatanaError::from)?;
+            println!("[-] Workload {} deleted", spec.name);
+        } else {
+            println!("[=] Workload {} absent", spec.name);
+        }
+    }
+    Ok(())
+}
+
+async fn delete_gateway_rules(client: &mut KatanaClient, stack: &Stack) -> Result<()> {
+    let rules = client
+        .gateway
+        .list_rules(katana_proto::gateway::ListRulesRequest {
+            tenant: stack.tenant.name.clone(),
+        })
+        .await
+        .map_err(KatanaError::from)?
+        .into_inner()
+        .rules;
+
+    for spec in stack.gateway_rules.iter().rev() {
+        if let Some(rule) = rules
+            .iter()
+            .find(|rule| gateway_rule_matches(rule, spec, &stack.tenant.name))
+        {
+            client
+                .gateway
+                .remove_rule(katana_proto::gateway::RemoveRuleRequest {
+                    rule_id: rule.rule_id.clone(),
+                })
+                .await
+                .map_err(KatanaError::from)?;
+            println!("[-] Gateway rule {} deleted", rule_label(spec));
+        } else {
+            println!("[=] Gateway rule {} absent", rule_label(spec));
+        }
+    }
+    Ok(())
+}
+
+async fn delete_volumes(client: &mut KatanaClient, stack: &Stack) -> Result<()> {
+    let volumes = client
+        .storage
+        .list_volumes(katana_proto::storage::ListVolumesRequest {
+            tenant_id: stack.tenant.name.clone(),
+        })
+        .await
+        .map_err(KatanaError::from)?
+        .into_inner()
+        .volumes;
+
+    for spec in stack.volumes.iter().rev() {
+        if let Some(volume) = volumes.iter().find(|v| v.name == spec.name) {
+            client
+                .storage
+                .delete_volume(katana_proto::storage::DeleteVolumeRequest {
+                    volume_id: volume.volume_id.clone(),
+                    force: true,
+                })
+                .await
+                .map_err(KatanaError::from)?;
+            println!("[-] Volume {} deleted", spec.name);
+        } else {
+            println!("[=] Volume {} absent", spec.name);
+        }
+    }
+    Ok(())
+}
+
+async fn delete_tenant(client: &mut KatanaClient, name: &str) -> Result<()> {
+    match client
+        .tenant
+        .delete_tenant(katana_proto::tenant::DeleteTenantRequest {
+            tenant_id: name.to_string(),
+            force: true,
+        })
+        .await
+    {
+        Ok(_) => println!("[-] Tenant {name} deleted"),
+        Err(status) if status.code() == tonic::Code::NotFound => {
+            println!("[=] Tenant {name} absent")
+        }
+        Err(status) => return Err(KatanaError::from(status)),
+    }
+    Ok(())
+}
+
+fn tenant_matches(status: &katana_proto::tenant::TenantStatus, spec: &TenantSpec) -> bool {
+    (spec.network_cidr.is_empty() || status.network_cidr == spec.network_cidr)
+        && status.max_vcpus == spec.max_vcpus
+        && status.max_memory_mb == spec.max_memory_mb
+        && status.max_storage_gib == spec.max_storage_gib
+}
+
+fn volume_matches(volume: &katana_proto::storage::VolumeInfo, spec: &VolumeSpec) -> bool {
+    volume.r#type == volume_type(&spec.r#type)
+        && volume.size_gib == spec.size_gib
+        && volume.encrypted
+        && volume.nas_id == spec.nas_id.clone().unwrap_or_default()
+}
+
+fn gateway_rule_matches(
+    rule: &katana_proto::gateway::GatewayRule,
+    spec: &GatewayRuleSpec,
+    default_tenant: &str,
+) -> bool {
+    rule.tenant
+        == spec
+            .tenant
+            .clone()
+            .unwrap_or_else(|| default_tenant.to_string())
+        && rule.direction == direction(&spec.direction)
+        && rule.action == action(&spec.action)
+        && rule.src_cidr == spec.src_cidr
+        && rule.dst_cidr == spec.dst_cidr
+        && rule.proto == spec.proto
+        && rule.port_range == spec.port_range
+        && rule.priority == spec.priority
+}
+
+fn rule_label(spec: &GatewayRuleSpec) -> String {
+    spec.name.clone().unwrap_or_else(|| {
+        format!(
+            "{}:{}:{}",
+            spec.direction,
+            spec.proto,
+            if spec.port_range.is_empty() {
+                "any"
+            } else {
+                &spec.port_range
+            }
+        )
+    })
+}
+
+fn volume_type(value: &str) -> i32 {
+    if value.eq_ignore_ascii_case("file") {
+        1
+    } else {
+        0
+    }
+}
+
+fn direction(value: &str) -> i32 {
+    if value.eq_ignore_ascii_case("egress") {
+        1
+    } else {
+        0
+    }
+}
+
+fn action(value: &str) -> i32 {
+    match value.to_ascii_lowercase().as_str() {
+        "drop" => 1,
+        "dnat" => 2,
+        _ => 0,
+    }
+}
+
+fn tier(value: &str) -> i32 {
+    match value.to_ascii_lowercase().as_str() {
+        "burstable" => 1,
+        "best_effort" | "besteffort" => 2,
+        _ => 0,
+    }
+}
+
+fn default_api_version() -> String {
+    "katana.io/v1".to_string()
+}
+
+fn default_kind() -> String {
+    "Stack".to_string()
+}
+
+fn default_volume_type() -> String {
+    "block".to_string()
+}
+
+fn default_direction() -> String {
+    "ingress".to_string()
+}
+
+fn default_action() -> String {
+    "allow".to_string()
+}
+
+fn default_tier() -> String {
+    "guaranteed".to_string()
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_priority() -> u32 {
+    100
+}
+
+fn default_vcpus() -> u32 {
+    1
+}
+
+fn default_memory() -> u64 {
+    256
+}
