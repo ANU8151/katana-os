@@ -19,16 +19,19 @@ truncate -s 2G "${IMAGE}"
 
 # ── Step B: Partition with sgdisk ────────────────────────────────────────────
 
-sgdisk --zap-all "${IMAGE}"
+# 2>/dev/null suppresses "kernel is still using the old partition table" — sgdisk always
+# tries BLKRRPART ioctl; on a raw image file (not a block device) it always fails.
+# set -e still catches non-zero exit from sgdisk itself.
+sgdisk --zap-all "${IMAGE}" 2>/dev/null
 
 # Partition 1: EFI System Partition, 256 MiB
-sgdisk --new=1:2048:+256M --typecode=1:EF00 --change-name=1:"EFI" "${IMAGE}"
+sgdisk --new=1:2048:+256M --typecode=1:EF00 --change-name=1:"EFI" "${IMAGE}" 2>/dev/null
 
 # Partition 2: Katana root (squashfs + dm-verity), 1 GiB
-sgdisk --new=2:0:+1G --typecode=2:8300 --change-name=2:"katana-root" "${IMAGE}"
+sgdisk --new=2:0:+1G --typecode=2:8300 --change-name=2:"katana-root" "${IMAGE}" 2>/dev/null
 
 # Partition 3: Katana data (/var/lib/katana), remaining space
-sgdisk --new=3:0:0 --typecode=3:8300 --change-name=3:"katana-data" "${IMAGE}"
+sgdisk --new=3:0:0 --typecode=3:8300 --change-name=3:"katana-data" "${IMAGE}" 2>/dev/null
 
 sgdisk --print "${IMAGE}"
 
@@ -48,8 +51,9 @@ trap LOOP_CLEANUP EXIT
 LOOP_DEV="$(losetup --find --show --partscan "${IMAGE}")"
 echo "==> Loop device: ${LOOP_DEV}"
 
-# Wait for partition devices to appear.
-partprobe "${LOOP_DEV}" 2>/dev/null || true
+# Force the kernel to re-read the partition table now that the loop device is attached.
+# partx -u is the most reliable method for loop devices; partprobe is a belt-and-suspenders fallback.
+partx -u "${LOOP_DEV}" 2>/dev/null || partprobe "${LOOP_DEV}" 2>/dev/null || true
 sleep 1
 
 PART1="${LOOP_DEV}p1"

@@ -475,15 +475,8 @@ else
     for tool in sh ip insmod modprobe blkid switch_root mount umount udhcpc; do
         ln -sf busybox "${ROOTFS_DIR}/bin/${tool}"
     done
-    # ntpd: only create symlink if the applet is compiled into this busybox binary.
-    # Busybox exits 127 when an applet is not found — that would cause ntpd to crash-loop.
-    if "${BUSYBOX}" ntpd --help 2>&1 | grep -qi "usage\|NTP\|ntp client"; then
-        ln -sf busybox "${ROOTFS_DIR}/bin/ntpd"
-        echo "  bundled: busybox (static) with symlinks (incl. ntpd)"
-    else
-        echo "  WARN: busybox ntpd applet not available — time sync service disabled" >&2
-        echo "  bundled: busybox (static) with symlinks (ntpd excluded)"
-    fi
+    # Time sync is handled by chronyd — no busybox ntpd symlink needed.
+    echo "  bundled: busybox (static) with symlinks"
 fi
 
 # TLS CA certificates.
@@ -1561,6 +1554,7 @@ if [ "${ESP_BUILT}" = true ] && command -v xorriso >/dev/null 2>&1; then
         fi
         XORRISO_CMD="${XORRISO_CMD} -eltorito-alt-boot"
         XORRISO_CMD="${XORRISO_CMD} --efi-boot boot/esp.img -efi-boot-part --efi-boot-image"
+        XORRISO_CMD="${XORRISO_CMD} -boot_image any efi_size=auto"
         XORRISO_CMD="${XORRISO_CMD} -c boot/boot.cat"
         XORRISO_CMD="${XORRISO_CMD} -o ${ISO_OUT}"
         # shellcheck disable=SC2086
@@ -1572,6 +1566,7 @@ if [ "${ESP_BUILT}" = true ] && command -v xorriso >/dev/null 2>&1; then
             -iso-level 3 -r -J -V KATANA \
             -eltorito-alt-boot \
             --efi-boot boot/esp.img -efi-boot-part --efi-boot-image \
+            -boot_image any efi_size=auto \
             -c boot/boot.cat \
             -o "${ISO_OUT}" \
             "${ISO_ROOT}" 2>&1 | grep -Ev '^$' || true
