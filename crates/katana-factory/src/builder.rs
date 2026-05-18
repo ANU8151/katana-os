@@ -4,10 +4,7 @@ use std::{
 };
 
 use flate2::read::GzDecoder;
-use oci_distribution::{
-    client::{Client, ImageLayer},
-    Reference,
-};
+use oci_distribution::client::ImageLayer;
 use tokio::process::Command;
 use tracing::{info, warn};
 
@@ -135,10 +132,6 @@ async fn pull_oci_assets(schematic: &Schematic, work_dir: &Path) -> Result<PathB
         Ok(image_ref) if !image_ref.trim().is_empty() => (image_ref, "KATANA_FACTORY_BASE_IMAGE"),
         _ => (DEFAULT_BASE_IMAGE.to_string(), "default"),
     };
-    let reference: Reference = image_ref
-        .parse()
-        .map_err(|e| BuildError::new(format!("parse OCI image reference {image_ref}: {e}")))?;
-
     let layer_dir = work_dir.join("oci-layers");
     let asset_dir = work_dir.join("oci-assets");
     reset_dir(&layer_dir).await?;
@@ -151,32 +144,26 @@ async fn pull_oci_assets(schematic: &Schematic, work_dir: &Path) -> Result<PathB
         "pulling Katana base artifacts from OCI registry"
     );
 
-    let client = Client::default();
-    let image = client
-        .pull(
-            &reference,
-            &crate::registry::registry_auth(),
-            vec![
-                crate::registry::MEDIA_TYPE_KERNEL,
-                crate::registry::MEDIA_TYPE_INITRD,
-                crate::registry::MEDIA_TYPE_ROOTFS,
-                "application/vnd.oci.image.layer.v1.tar",
-                "application/vnd.oci.image.layer.v1.tar+gzip",
-                "application/vnd.docker.image.rootfs.diff.tar.gzip",
-            ],
-        )
-        .await
-        .map_err(|e| BuildError::new(format!("pull OCI image {image_ref}: {e}")))?;
+    let layers = crate::registry::pull_oci_layers(
+        &image_ref,
+        &[
+            crate::registry::MEDIA_TYPE_KERNEL,
+            crate::registry::MEDIA_TYPE_INITRD,
+            crate::registry::MEDIA_TYPE_ROOTFS,
+            "application/vnd.oci.image.layer.v1.tar",
+            "application/vnd.oci.image.layer.v1.tar+gzip",
+            "application/vnd.docker.image.rootfs.diff.tar.gzip",
+        ],
+    )
+    .await
+    .map_err(|e| BuildError::new(format!("pull OCI image {image_ref}: {}", e.message)))?;
 
-    if image.layers.is_empty() {
-        return Err(BuildError::new(format!(
-            "OCI image {image_ref} contained no layers"
-        )));
-    }
-
-    for (idx, layer) in image.layers.iter().enumerate() {
+    for (idx, pulled) in layers.iter().enumerate() {
+        let layer = &pulled.layer;
         let suffix = if layer.media_type.ends_with("+gzip") || layer.media_type.ends_with(".gzip") {
             "tar.gz"
+        } else if layer.media_type.starts_with("application/vnd.katana.") {
+            "bin"
         } else {
             "tar"
         };
@@ -186,7 +173,16 @@ async fn pull_oci_assets(schematic: &Schematic, work_dir: &Path) -> Result<PathB
             .map_err(|e| {
                 BuildError::new(format!("write OCI layer {}: {e}", layer_path.display()))
             })?;
-        process_oci_layer(layer, &asset_dir).await?;
+        let output_path = process_oci_layer(layer, &asset_dir).await?;
+        info!(
+            media_type = %layer.media_type,
+            digest = %pulled.digest,
+            declared_mb = crate::registry::layer_mb(pulled.declared_size as usize),
+            size_mb = crate::registry::layer_mb(layer.data.len()),
+            raw_layer_file = %layer_path.display(),
+            output = %output_path.display(),
+            "successfully pulled layer into factory asset"
+        );
     }
 
     validate_asset_dir(&asset_dir).await?;
@@ -205,7 +201,7 @@ async fn validate_asset_dir(asset_dir: &Path) -> Result<(), BuildError> {
     Ok(())
 }
 
-async fn process_oci_layer(layer: &ImageLayer, target_dir: &Path) -> Result<(), BuildError> {
+async fn process_oci_layer(layer: &ImageLayer, target_dir: &Path) -> Result<PathBuf, BuildError> {
     match katana_layer_filename(&layer.media_type) {
         Some(filename) => {
             let dest = target_dir.join(filename);
@@ -222,9 +218,12 @@ async fn process_oci_layer(layer: &ImageLayer, target_dir: &Path) -> Result<(), 
                 path = %dest.display(),
                 "saved Katana binary OCI layer"
             );
-            Ok(())
+            Ok(dest)
         }
-        None => extract_oci_layer(layer, target_dir).await,
+        None => {
+            extract_oci_layer(layer, target_dir).await?;
+            Ok(target_dir.to_path_buf())
+        }
     }
 }
 
