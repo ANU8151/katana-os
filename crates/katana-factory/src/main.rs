@@ -6,13 +6,14 @@ use std::{collections::HashMap, net::SocketAddr, sync::Arc};
 
 use axum::{
     body::Body,
-    extract::{Path, State},
+    extract::{Form, Path, State},
     http::{header, StatusCode},
     response::{Html, IntoResponse, Response},
     routing::{get, post},
     Json, Router,
 };
-use models::{BuildImageResponse, CreateSchematicResponse, Schematic};
+use models::{BuildImageResponse, CreateSchematicResponse, Customization, Schematic};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::sync::RwLock;
 use tokio_util::io::ReaderStream;
@@ -42,6 +43,10 @@ async fn main() -> anyhow::Result<()> {
 
     let app = Router::new()
         .route("/", get(index))
+        .route("/ui/wizard/step1", get(wizard_step1))
+        .route("/ui/wizard/step2", post(wizard_step2))
+        .route("/ui/wizard/step3", post(wizard_step3))
+        .route("/ui/wizard/finalize", post(wizard_finalize))
         .route("/schematics", post(create_schematic))
         .route("/image/:id/:format", get(build_image))
         .with_state(state);
@@ -56,154 +61,199 @@ async fn main() -> anyhow::Result<()> {
 
 async fn index() -> Html<&'static str> {
     Html(
-        r#"<!doctype html>
+        r##"<!doctype html>
 <html lang="en">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Katana Factory</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script src="https://unpkg.com/htmx.org@1.9.11"></script>
   <style>
-    :root {
-      color-scheme: dark;
-      --bg: #080c0d;
-      --panel: #101819;
-      --panel-2: #142022;
-      --text: #d7fff0;
-      --muted: #78958b;
-      --line: #1f3834;
-      --accent: #00e676;
-      --accent-2: #38f8b8;
-      --danger: #ff5370;
-    }
-
-    * {
-      box-sizing: border-box;
-    }
-
+    :root { color-scheme: dark; }
     body {
-      margin: 0;
-      min-height: 100vh;
-      display: grid;
-      place-items: center;
       background:
-        linear-gradient(180deg, rgba(0, 230, 118, 0.08), transparent 34rem),
-        radial-gradient(circle at 50% 0%, rgba(56, 248, 184, 0.13), transparent 28rem),
-        var(--bg);
-      color: var(--text);
+        radial-gradient(circle at 50% -20%, rgba(16, 185, 129, 0.18), transparent 34rem),
+        linear-gradient(180deg, #07100f 0%, #050708 50%, #020303 100%);
       font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
     }
-
-    main {
-      width: min(92vw, 560px);
-      padding: 2rem;
-      border: 1px solid var(--line);
-      border-radius: 8px;
-      background: linear-gradient(180deg, rgba(20, 32, 34, 0.96), rgba(10, 16, 17, 0.96));
-      box-shadow: 0 24px 80px rgba(0, 0, 0, 0.48), 0 0 40px rgba(0, 230, 118, 0.08);
-    }
-
-    .mark {
-      color: var(--accent);
-      font-size: 0.78rem;
-      letter-spacing: 0.14em;
-      text-transform: uppercase;
-      margin-bottom: 0.85rem;
-    }
-
-    h1 {
-      margin: 0 0 0.75rem;
-      font-size: clamp(2rem, 7vw, 3.5rem);
-      line-height: 0.95;
-      font-weight: 800;
-    }
-
-    p {
-      margin: 0 0 1.75rem;
-      color: var(--muted);
-      line-height: 1.6;
-    }
-
-    form {
-      display: grid;
-      gap: 0.9rem;
-    }
-
-    label {
-      color: var(--accent-2);
-      font-size: 0.86rem;
-    }
-
-    input {
-      width: 100%;
-      min-height: 3.2rem;
-      border: 1px solid var(--line);
-      border-radius: 6px;
-      background: var(--panel);
-      color: var(--text);
-      padding: 0 1rem;
-      font: inherit;
-      outline: none;
-    }
-
-    input:focus {
-      border-color: var(--accent);
-      box-shadow: 0 0 0 3px rgba(0, 230, 118, 0.13);
-    }
-
-    button {
-      min-height: 3.2rem;
-      border: 0;
-      border-radius: 6px;
-      background: var(--accent);
-      color: #06100b;
-      font: inherit;
-      font-weight: 800;
-      cursor: pointer;
-    }
-
-    button:hover {
-      background: var(--accent-2);
-    }
-
-    .error {
-      min-height: 1.2rem;
-      color: var(--danger);
-      font-size: 0.84rem;
-    }
+    .htmx-swapping { opacity: 0; transform: translateY(6px); transition: all 150ms ease; }
+    .htmx-settling { opacity: 1; transform: translateY(0); transition: all 180ms ease; }
   </style>
 </head>
-<body>
-  <main>
-    <div class="mark">KatanaOS Image Factory</div>
-    <h1>Bake ISO</h1>
-    <p>Enter a registered schematic ID and download the generated Katana ISO directly from this node.</p>
-    <form id="download-form">
-      <label for="schematic-id">Image/Schematic ID</label>
-      <input id="schematic-id" name="schematic-id" type="text" placeholder="v1.0.0" autocomplete="off" required>
-      <button type="submit">Bake &amp; Download ISO</button>
-      <div id="error" class="error" aria-live="polite"></div>
-    </form>
+<body class="min-h-screen text-emerald-50">
+  <main class="mx-auto flex min-h-screen w-full max-w-4xl items-center px-5 py-10">
+    <section class="w-full rounded-lg border border-emerald-900/70 bg-zinc-950/85 p-6 shadow-2xl shadow-emerald-950/30 md:p-8">
+      <div class="mb-8 border-b border-emerald-900/70 pb-6">
+        <div class="mb-3 text-xs font-bold uppercase tracking-[0.24em] text-emerald-400">KatanaOS Image Factory</div>
+        <h1 class="text-4xl font-black tracking-tight text-emerald-50 md:text-6xl">Bake a Custom ISO</h1>
+        <p class="mt-4 max-w-2xl text-sm leading-6 text-zinc-400 md:text-base">
+          Build a schematic in a stateless wizard, then stream the generated ISO through the factory service.
+        </p>
+      </div>
+      <div id="wizard-container"
+           hx-get="/ui/wizard/step1"
+           hx-trigger="load"
+           hx-target="#wizard-container"
+           hx-swap="innerHTML transition:true"></div>
+    </section>
   </main>
-  <script>
-    const form = document.getElementById("download-form");
-    const input = document.getElementById("schematic-id");
-    const error = document.getElementById("error");
-
-    form.addEventListener("submit", (event) => {
-      event.preventDefault();
-      const id = input.value.trim();
-      if (!id) {
-        error.textContent = "Enter an image or schematic ID.";
-        input.focus();
-        return;
-      }
-      error.textContent = "";
-      window.location.href = `/image/${encodeURIComponent(id)}/iso`;
-    });
-  </script>
 </body>
-</html>"#,
+</html>"##,
     )
+}
+
+async fn wizard_step1() -> Html<&'static str> {
+    Html(
+        r##"<form hx-post="/ui/wizard/step2" hx-target="#wizard-container" hx-swap="innerHTML transition:true" class="space-y-6">
+  <div>
+    <div class="text-xs font-bold uppercase tracking-[0.2em] text-emerald-400">Step 1 / Hardware Target</div>
+    <h2 class="mt-2 text-2xl font-bold text-emerald-50">Where will this image run?</h2>
+  </div>
+  <div class="grid gap-3 md:grid-cols-2">
+    <label class="cursor-pointer rounded-md border border-emerald-900/70 bg-zinc-900/80 p-4 transition hover:border-emerald-400">
+      <input class="mr-2 accent-emerald-400" type="radio" name="target" value="bare-metal" checked>
+      <span class="font-bold text-emerald-100">Bare-metal</span>
+      <span class="mt-2 block text-sm text-zinc-400">Physical nodes, local disks, direct hardware boot.</span>
+    </label>
+    <label class="cursor-pointer rounded-md border border-emerald-900/70 bg-zinc-900/80 p-4 transition hover:border-emerald-400">
+      <input class="mr-2 accent-emerald-400" type="radio" name="target" value="cloud">
+      <span class="font-bold text-emerald-100">Cloud</span>
+      <span class="mt-2 block text-sm text-zinc-400">Virtualized targets and provider-managed hardware.</span>
+    </label>
+  </div>
+  <button type="submit" class="w-full rounded-md bg-emerald-400 px-4 py-3 font-black text-zinc-950 transition hover:bg-emerald-300 md:w-auto">Next</button>
+</form>"##,
+    )
+}
+
+#[derive(Debug, Deserialize)]
+struct Step1Form {
+    target: String,
+}
+
+async fn wizard_step2(Form(form): Form<Step1Form>) -> Html<String> {
+    let target = escape_attr(&form.target);
+    Html(format!(
+        r##"<form hx-post="/ui/wizard/step3" hx-target="#wizard-container" hx-swap="innerHTML transition:true" class="space-y-6">
+  <input type="hidden" name="target" value="{target}">
+  <div>
+    <div class="text-xs font-bold uppercase tracking-[0.2em] text-emerald-400">Step 2 / Version</div>
+    <h2 class="mt-2 text-2xl font-bold text-emerald-50">Select a Katana release.</h2>
+  </div>
+  <label class="block text-sm font-bold text-emerald-200" for="version">Version</label>
+  <select id="version" name="version" class="w-full rounded-md border border-emerald-900/70 bg-zinc-950 p-3 text-emerald-50 outline-none focus:border-emerald-400">
+    <option value="v1.0.0" selected>v1.0.0</option>
+    <option value="v1.1.0">v1.1.0</option>
+    <option value="nightly">nightly</option>
+  </select>
+  <button type="submit" class="w-full rounded-md bg-emerald-400 px-4 py-3 font-black text-zinc-950 transition hover:bg-emerald-300 md:w-auto">Next</button>
+</form>"##
+    ))
+}
+
+#[derive(Debug, Deserialize)]
+struct Step2Form {
+    target: String,
+    version: String,
+}
+
+async fn wizard_step3(Form(form): Form<Step2Form>) -> Html<String> {
+    let target = escape_attr(&form.target);
+    let version = escape_attr(&form.version);
+    Html(format!(
+        r##"<form hx-post="/ui/wizard/finalize" hx-target="#wizard-container" hx-swap="innerHTML transition:true" class="space-y-6">
+  <input type="hidden" name="target" value="{target}">
+  <input type="hidden" name="version" value="{version}">
+  <div>
+    <div class="text-xs font-bold uppercase tracking-[0.2em] text-emerald-400">Step 3 / Extensions</div>
+    <h2 class="mt-2 text-2xl font-bold text-emerald-50">Choose optional system extensions.</h2>
+  </div>
+  <div class="space-y-3">
+    <label class="flex cursor-pointer items-start gap-3 rounded-md border border-emerald-900/70 bg-zinc-900/80 p-4 transition hover:border-emerald-400">
+      <input class="mt-1 accent-emerald-400" type="checkbox" name="extensions" value="katana/kvm-host">
+      <span>
+        <span class="block font-bold text-emerald-100">katana/kvm-host</span>
+        <span class="text-sm text-zinc-400">Nested virtualization and host KVM helpers.</span>
+      </span>
+    </label>
+    <label class="flex cursor-pointer items-start gap-3 rounded-md border border-emerald-900/70 bg-zinc-900/80 p-4 transition hover:border-emerald-400">
+      <input class="mt-1 accent-emerald-400" type="checkbox" name="extensions" value="katana/network-tools">
+      <span>
+        <span class="block font-bold text-emerald-100">katana/network-tools</span>
+        <span class="text-sm text-zinc-400">Diagnostics for links, routes, DNS, and connectivity.</span>
+      </span>
+    </label>
+  </div>
+  <button type="submit" class="w-full rounded-md bg-emerald-400 px-4 py-3 font-black text-zinc-950 transition hover:bg-emerald-300 md:w-auto">Finalize</button>
+</form>"##
+    ))
+}
+
+#[derive(Debug, Deserialize)]
+struct FinalizeForm {
+    target: String,
+    version: String,
+    #[serde(default)]
+    extensions: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct SchematicChoices<'a> {
+    target: &'a str,
+    version: &'a str,
+    extensions: Vec<&'a str>,
+}
+
+async fn wizard_finalize(
+    State(state): State<AppState>,
+    Form(form): Form<FinalizeForm>,
+) -> Result<Html<String>, FactoryError> {
+    let target = form.target.trim().to_string();
+    let version = form.version.trim().to_string();
+    let mut extension_names = form.extensions.clone();
+    extension_names.sort_unstable();
+    let extensions = extension_names
+        .iter()
+        .map(String::as_str)
+        .collect::<Vec<_>>();
+
+    let choices = SchematicChoices {
+        target: &target,
+        version: &version,
+        extensions,
+    };
+    let json = serde_json::to_string(&choices)
+        .map_err(|e| FactoryError::internal(format!("serialize wizard choices: {e}")))?;
+    let schematic_id = hex_sha256(json.as_bytes());
+    drop(choices);
+
+    let schematic = Schematic {
+        base_version: version,
+        customization: Customization {
+            system_extensions: extension_names,
+            kernel_args: vec![format!("katana.target={target}")],
+        },
+        machine_config: None,
+        oci_src: None,
+    };
+    state
+        .schematics
+        .write()
+        .await
+        .insert(schematic_id.clone(), schematic);
+
+    Ok(Html(format!(
+        r#"<div class="space-y-6">
+  <div>
+    <div class="text-xs font-bold uppercase tracking-[0.2em] text-emerald-400">Schematic Ready</div>
+    <h2 class="mt-2 text-2xl font-bold text-emerald-50">Your deterministic ID is ready.</h2>
+    <p class="mt-3 text-sm leading-6 text-zinc-400">The ID is the SHA-256 hash of the normalized wizard configuration.</p>
+  </div>
+  <pre class="overflow-x-auto rounded-md border border-emerald-900/70 bg-black/60 p-4 text-sm text-emerald-300">{schematic_id}</pre>
+  <a href="/image/{schematic_id}/iso" class="inline-flex w-full items-center justify-center rounded-md bg-emerald-400 px-4 py-3 font-black text-zinc-950 transition hover:bg-emerald-300 md:w-auto">Download ISO</a>
+</div>"#
+    )))
 }
 
 async fn create_schematic(
@@ -293,6 +343,20 @@ fn hex_sha256(bytes: &[u8]) -> String {
 
 fn is_sha256_hex(id: &str) -> bool {
     id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn escape_attr(value: &str) -> String {
+    let mut escaped = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '&' => escaped.push_str("&amp;"),
+            '"' => escaped.push_str("&quot;"),
+            '<' => escaped.push_str("&lt;"),
+            '>' => escaped.push_str("&gt;"),
+            _ => escaped.push(ch),
+        }
+    }
+    escaped
 }
 
 #[derive(Debug)]
