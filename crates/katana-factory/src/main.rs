@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::sync::RwLock;
 use tokio_util::io::ReaderStream;
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 
 type SchematicStore = Arc<RwLock<HashMap<String, Schematic>>>;
 
@@ -251,7 +251,7 @@ async fn wizard_finalize(
     <p class="mt-3 text-sm leading-6 text-zinc-400">The ID is the SHA-256 hash of the normalized wizard configuration.</p>
   </div>
   <pre class="overflow-x-auto rounded-md border border-emerald-900/70 bg-black/60 p-4 text-sm text-emerald-300">{schematic_id}</pre>
-  <a href="/image/{schematic_id}/iso" class="inline-flex w-full items-center justify-center rounded-md bg-emerald-400 px-4 py-3 font-black text-zinc-950 transition hover:bg-emerald-300 md:w-auto">Download ISO</a>
+  <a href="/image/{schematic_id}/iso" download class="inline-flex w-full items-center justify-center rounded-md bg-emerald-400 px-4 py-3 font-black text-zinc-950 transition hover:bg-emerald-300 md:w-auto">Download ISO</a>
 </div>"#
     )))
 }
@@ -285,6 +285,11 @@ async fn build_image(
         match schematics.get(&id) {
             Some(schematic) => schematic.clone(),
             None => {
+                error!(
+                    schematic_id = %id,
+                    image_format = %format,
+                    "cannot build image: schematic id not found in memory"
+                );
                 warn!(schematic_id = %id, "schematic not found");
                 return Err(FactoryError::not_found(format!("schematic {id} not found")));
             }
@@ -297,9 +302,18 @@ async fn build_image(
         "Building image format {format} for schematic {id}"
     );
 
-    let response = builder::build_image(&id, &format, &schematic)
-        .await
-        .map_err(|e| FactoryError::internal(e.message))?;
+    let response = match builder::build_image(&id, &format, &schematic).await {
+        Ok(response) => response,
+        Err(e) => {
+            error!(
+                schematic_id = %id,
+                image_format = %format,
+                error = %e.message,
+                "image build failed"
+            );
+            return Err(FactoryError::internal(e.message));
+        }
+    };
 
     if response.format == "iso" {
         stream_iso(response).await
@@ -311,11 +325,24 @@ async fn build_image(
 async fn stream_iso(image: BuildImageResponse) -> Result<Response, FactoryError> {
     let file = tokio::fs::File::open(&image.artifact_path)
         .await
-        .map_err(|e| FactoryError::internal(format!("open generated ISO for streaming: {e}")))?;
-    let metadata = file
-        .metadata()
-        .await
-        .map_err(|e| FactoryError::internal(format!("stat generated ISO: {e}")))?;
+        .map_err(|e| {
+            error!(
+                schematic_id = %image.id,
+                artifact_path = %image.artifact_path,
+                error = %e,
+                "failed to open generated ISO for streaming"
+            );
+            FactoryError::internal(format!("open generated ISO for streaming: {e}"))
+        })?;
+    let metadata = file.metadata().await.map_err(|e| {
+        error!(
+            schematic_id = %image.id,
+            artifact_path = %image.artifact_path,
+            error = %e,
+            "failed to stat generated ISO before streaming"
+        );
+        FactoryError::internal(format!("stat generated ISO: {e}"))
+    })?;
     let stream = ReaderStream::new(file);
     let body = Body::from_stream(stream);
 
