@@ -6,7 +6,7 @@ use std::{collections::HashMap, net::SocketAddr, sync::Arc};
 
 use axum::{
     body::Body,
-    extract::{Form, Path, State},
+    extract::{Form, Path, RawForm, State},
     http::{header, StatusCode},
     response::{Html, IntoResponse, Response},
     routing::{get, post},
@@ -190,10 +190,10 @@ async fn wizard_step3(Form(form): Form<Step2Form>) -> Html<String> {
     ))
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 struct FinalizeForm {
-    target: String,
-    version: String,
+    target: Option<String>,
+    version: Option<String>,
     #[serde(default)]
     extensions: Vec<String>,
 }
@@ -207,11 +207,12 @@ struct SchematicChoices<'a> {
 
 async fn wizard_finalize(
     State(state): State<AppState>,
-    Form(form): Form<FinalizeForm>,
+    RawForm(raw_form): RawForm,
 ) -> Result<Html<String>, FactoryError> {
-    let target = form.target.trim().to_string();
-    let version = form.version.trim().to_string();
-    let mut extension_names = form.extensions.clone();
+    let form = parse_finalize_form(&raw_form)?;
+    let target = required_finalize_field(form.target, "target")?;
+    let version = required_finalize_field(form.version, "version")?;
+    let mut extension_names = form.extensions;
     extension_names.sort_unstable();
     let extensions = extension_names
         .iter()
@@ -254,6 +255,101 @@ async fn wizard_finalize(
   <a href="/image/{schematic_id}/iso" download class="inline-flex w-full items-center justify-center rounded-md bg-emerald-400 px-4 py-3 font-black text-zinc-950 transition hover:bg-emerald-300 md:w-auto">Download ISO</a>
 </div>"#
     )))
+}
+
+fn parse_finalize_form(raw_form: &[u8]) -> Result<FinalizeForm, FactoryError> {
+    let raw_form_text = String::from_utf8_lossy(raw_form);
+    info!(
+        form = %raw_form_text,
+        "received wizard finalize form payload"
+    );
+
+    let mut form = FinalizeForm::default();
+    for field in raw_form.split(|byte| *byte == b'&') {
+        if field.is_empty() {
+            continue;
+        }
+
+        let mut parts = field.splitn(2, |byte| *byte == b'=');
+        let key = parts.next().unwrap_or_default();
+        let value = parts.next().unwrap_or_default();
+        let key = decode_form_component(key)?;
+        let value = decode_form_component(value)?;
+
+        match key.as_str() {
+            "target" => form.target = Some(value),
+            "version" => form.version = Some(value),
+            "extensions" if !value.trim().is_empty() => form.extensions.push(value),
+            "extensions" => {}
+            _ => {}
+        }
+    }
+
+    Ok(form)
+}
+
+fn required_finalize_field(value: Option<String>, field: &str) -> Result<String, FactoryError> {
+    let value = value.unwrap_or_default().trim().to_string();
+    if value.is_empty() {
+        error!(field, "wizard finalize form missing required field");
+        return Err(FactoryError::bad_request(format!(
+            "wizard finalize form missing required field: {field}"
+        )));
+    }
+    Ok(value)
+}
+
+fn decode_form_component(input: &[u8]) -> Result<String, FactoryError> {
+    let mut bytes = Vec::with_capacity(input.len());
+    let mut idx = 0;
+    while idx < input.len() {
+        match input[idx] {
+            b'+' => {
+                bytes.push(b' ');
+                idx += 1;
+            }
+            b'%' if idx + 2 < input.len() => {
+                let high = decode_hex(input[idx + 1]);
+                let low = decode_hex(input[idx + 2]);
+                match (high, low) {
+                    (Some(high), Some(low)) => {
+                        bytes.push((high << 4) | low);
+                        idx += 3;
+                    }
+                    _ => {
+                        error!("wizard finalize form contains invalid percent encoding");
+                        return Err(FactoryError::bad_request(
+                            "wizard finalize form contains invalid percent encoding".to_string(),
+                        ));
+                    }
+                }
+            }
+            b'%' => {
+                error!("wizard finalize form contains truncated percent encoding");
+                return Err(FactoryError::bad_request(
+                    "wizard finalize form contains truncated percent encoding".to_string(),
+                ));
+            }
+            byte => {
+                bytes.push(byte);
+                idx += 1;
+            }
+        }
+    }
+
+    String::from_utf8(bytes).map_err(|e| {
+        error!(error = %e, "wizard finalize form contains invalid utf-8");
+        FactoryError::bad_request("wizard finalize form contains invalid utf-8".to_string())
+    })
+}
+
+fn decode_hex(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
 }
 
 async fn create_schematic(
