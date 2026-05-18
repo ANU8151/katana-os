@@ -14,7 +14,7 @@ use tracing::{info, warn};
 use crate::models::{BuildError, BuildImageResponse, Schematic};
 
 const FACTORY_ASSET_DIR: &str = "build/_factory/assets";
-const DEFAULT_BASE_IMAGE_REPOSITORY: &str = "ghcr.io/katana-os/base";
+const DEFAULT_BASE_IMAGE: &str = "ghcr.io/anu8151/katana:v0.1.0";
 const GRUB_MOD_DIR: &str = "/usr/lib/grub/i386-pc";
 
 pub async fn build_image(
@@ -131,8 +131,10 @@ async fn pull_oci_assets(schematic: &Schematic, work_dir: &Path) -> Result<PathB
     } else {
         base_version
     };
-    let image_ref = std::env::var("KATANA_FACTORY_BASE_IMAGE")
-        .unwrap_or_else(|_| format!("{DEFAULT_BASE_IMAGE_REPOSITORY}:{base_version}"));
+    let (image_ref, image_source) = match std::env::var("KATANA_FACTORY_BASE_IMAGE") {
+        Ok(image_ref) if !image_ref.trim().is_empty() => (image_ref, "KATANA_FACTORY_BASE_IMAGE"),
+        _ => (DEFAULT_BASE_IMAGE.to_string(), "default"),
+    };
     let reference: Reference = image_ref
         .parse()
         .map_err(|e| BuildError::new(format!("parse OCI image reference {image_ref}: {e}")))?;
@@ -144,6 +146,7 @@ async fn pull_oci_assets(schematic: &Schematic, work_dir: &Path) -> Result<PathB
 
     info!(
         image = %image_ref,
+        image_source = %image_source,
         base_version = %base_version,
         "pulling Katana base artifacts from OCI registry"
     );
