@@ -8,7 +8,7 @@ use axum::{
     body::Body,
     extract::{Path, State},
     http::{header, StatusCode},
-    response::{IntoResponse, Response},
+    response::{Html, IntoResponse, Response},
     routing::{get, post},
     Json, Router,
 };
@@ -41,6 +41,7 @@ async fn main() -> anyhow::Result<()> {
     };
 
     let app = Router::new()
+        .route("/", get(index))
         .route("/schematics", post(create_schematic))
         .route("/image/:id/:format", get(build_image))
         .with_state(state);
@@ -51,6 +52,158 @@ async fn main() -> anyhow::Result<()> {
 
     axum::serve(listener, app).await?;
     Ok(())
+}
+
+async fn index() -> Html<&'static str> {
+    Html(
+        r#"<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Katana Factory</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #080c0d;
+      --panel: #101819;
+      --panel-2: #142022;
+      --text: #d7fff0;
+      --muted: #78958b;
+      --line: #1f3834;
+      --accent: #00e676;
+      --accent-2: #38f8b8;
+      --danger: #ff5370;
+    }
+
+    * {
+      box-sizing: border-box;
+    }
+
+    body {
+      margin: 0;
+      min-height: 100vh;
+      display: grid;
+      place-items: center;
+      background:
+        linear-gradient(180deg, rgba(0, 230, 118, 0.08), transparent 34rem),
+        radial-gradient(circle at 50% 0%, rgba(56, 248, 184, 0.13), transparent 28rem),
+        var(--bg);
+      color: var(--text);
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+    }
+
+    main {
+      width: min(92vw, 560px);
+      padding: 2rem;
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      background: linear-gradient(180deg, rgba(20, 32, 34, 0.96), rgba(10, 16, 17, 0.96));
+      box-shadow: 0 24px 80px rgba(0, 0, 0, 0.48), 0 0 40px rgba(0, 230, 118, 0.08);
+    }
+
+    .mark {
+      color: var(--accent);
+      font-size: 0.78rem;
+      letter-spacing: 0.14em;
+      text-transform: uppercase;
+      margin-bottom: 0.85rem;
+    }
+
+    h1 {
+      margin: 0 0 0.75rem;
+      font-size: clamp(2rem, 7vw, 3.5rem);
+      line-height: 0.95;
+      font-weight: 800;
+    }
+
+    p {
+      margin: 0 0 1.75rem;
+      color: var(--muted);
+      line-height: 1.6;
+    }
+
+    form {
+      display: grid;
+      gap: 0.9rem;
+    }
+
+    label {
+      color: var(--accent-2);
+      font-size: 0.86rem;
+    }
+
+    input {
+      width: 100%;
+      min-height: 3.2rem;
+      border: 1px solid var(--line);
+      border-radius: 6px;
+      background: var(--panel);
+      color: var(--text);
+      padding: 0 1rem;
+      font: inherit;
+      outline: none;
+    }
+
+    input:focus {
+      border-color: var(--accent);
+      box-shadow: 0 0 0 3px rgba(0, 230, 118, 0.13);
+    }
+
+    button {
+      min-height: 3.2rem;
+      border: 0;
+      border-radius: 6px;
+      background: var(--accent);
+      color: #06100b;
+      font: inherit;
+      font-weight: 800;
+      cursor: pointer;
+    }
+
+    button:hover {
+      background: var(--accent-2);
+    }
+
+    .error {
+      min-height: 1.2rem;
+      color: var(--danger);
+      font-size: 0.84rem;
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <div class="mark">KatanaOS Image Factory</div>
+    <h1>Bake ISO</h1>
+    <p>Enter a registered schematic ID and download the generated Katana ISO directly from this node.</p>
+    <form id="download-form">
+      <label for="schematic-id">Image/Schematic ID</label>
+      <input id="schematic-id" name="schematic-id" type="text" placeholder="v1.0.0" autocomplete="off" required>
+      <button type="submit">Bake &amp; Download ISO</button>
+      <div id="error" class="error" aria-live="polite"></div>
+    </form>
+  </main>
+  <script>
+    const form = document.getElementById("download-form");
+    const input = document.getElementById("schematic-id");
+    const error = document.getElementById("error");
+
+    form.addEventListener("submit", (event) => {
+      event.preventDefault();
+      const id = input.value.trim();
+      if (!id) {
+        error.textContent = "Enter an image or schematic ID.";
+        input.focus();
+        return;
+      }
+      error.textContent = "";
+      window.location.href = `/image/${encodeURIComponent(id)}/iso`;
+    });
+  </script>
+</body>
+</html>"#,
+    )
 }
 
 async fn create_schematic(
