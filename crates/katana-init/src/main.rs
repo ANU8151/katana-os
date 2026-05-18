@@ -29,7 +29,9 @@ mod services;
 mod shutdown;
 mod watchdog;
 
+use std::process::Output;
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde::Deserialize;
 use tracing::{error, info, warn};
@@ -38,6 +40,8 @@ use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::EnvFilter;
 
 use registry::Registry;
+
+const MODPROBE_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Minimal staged-upgrade record (matches katana-api's StagedUpgrade struct).
 #[derive(Debug, Deserialize)]
@@ -85,10 +89,36 @@ fn kmsg(msg: &str) {
     }
 }
 
-fn resolve_modalias(alias: &str) -> String {
-    let output = std::process::Command::new("modprobe")
-        .args(["--resolve-alias", alias])
+#[derive(Debug)]
+enum ModprobeRunError {
+    Timeout,
+    Exec(std::io::Error),
+}
+
+impl std::fmt::Display for ModprobeRunError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Timeout => write!(f, "timed out after {}s", MODPROBE_TIMEOUT.as_secs()),
+            Self::Exec(e) => write!(f, "execution failed: {e}"),
+        }
+    }
+}
+
+async fn run_modprobe(args: &[&str]) -> Result<Output, ModprobeRunError> {
+    let output = tokio::process::Command::new("modprobe")
+        .args(args)
+        .kill_on_drop(true)
         .output();
+
+    match tokio::time::timeout(MODPROBE_TIMEOUT, output).await {
+        Ok(Ok(output)) => Ok(output),
+        Ok(Err(e)) => Err(ModprobeRunError::Exec(e)),
+        Err(_) => Err(ModprobeRunError::Timeout),
+    }
+}
+
+async fn resolve_modalias(alias: &str) -> String {
+    let output = run_modprobe(&["--resolve-alias", alias]).await;
 
     match output {
         Ok(output) if output.status.success() => {
@@ -106,9 +136,9 @@ fn resolve_modalias(alias: &str) -> String {
     }
 }
 
-fn modprobe_pci_modalias(alias: &str, pci_device: &str, pci_path: &std::path::Path) {
-    let modules = resolve_modalias(alias);
-    let pci_path = pci_path.display();
+async fn modprobe_pci_modalias(alias: &str, pci_device: &str, pci_path: &std::path::Path) {
+    let modules = resolve_modalias(alias).await;
+    let pci_path = pci_path.display().to_string();
 
     kmsg(&format!(
         "step 5c: about to modprobe pci_device={pci_device} modules={modules} alias={alias}"
@@ -121,7 +151,7 @@ fn modprobe_pci_modalias(alias: &str, pci_device: &str, pci_path: &std::path::Pa
         "about to load PCI module(s) via modalias"
     );
 
-    match std::process::Command::new("modprobe").arg(alias).output() {
+    match run_modprobe(&[alias]).await {
         Ok(output) if output.status.success() => {
             kmsg(&format!(
                 "step 5c: modprobe complete pci_device={pci_device} modules={modules} alias={alias}"
@@ -152,7 +182,7 @@ fn modprobe_pci_modalias(alias: &str, pci_device: &str, pci_path: &std::path::Pa
         }
         Err(e) => {
             kmsg(&format!(
-                "step 5c: modprobe exec failed pci_device={pci_device} modules={modules} error={e}"
+                "step 5c: modprobe failed pci_device={pci_device} modules={modules} error={e}"
             ));
             warn!(
                 pci_device = %pci_device,
@@ -160,17 +190,17 @@ fn modprobe_pci_modalias(alias: &str, pci_device: &str, pci_path: &std::path::Pa
                 modalias = %alias,
                 modules = %modules,
                 error = %e,
-                "failed to execute modprobe for PCI modalias"
+                "failed to execute modprobe for PCI modalias; continuing boot"
             );
         }
     }
 }
 
-fn modprobe_kvm_module(module: &str) {
+async fn modprobe_kvm_module(module: &str) {
     kmsg(&format!("step 5c: about to modprobe {module}"));
     info!(module, "about to load KVM CPU module");
 
-    match std::process::Command::new("modprobe").arg(module).output() {
+    match run_modprobe(&[module]).await {
         Ok(output) if output.status.success() => {
             kmsg(&format!("step 5c: modprobe complete module={module}"));
             info!(module, "KVM CPU module loaded");
@@ -190,9 +220,13 @@ fn modprobe_kvm_module(module: &str) {
         }
         Err(e) => {
             kmsg(&format!(
-                "step 5c: modprobe exec failed module={module} error={e}"
+                "step 5c: modprobe failed module={module} error={e}"
             ));
-            warn!(module, error = %e, "failed to execute modprobe for KVM CPU module");
+            warn!(
+                module,
+                error = %e,
+                "failed to execute modprobe for KVM CPU module; continuing boot"
+            );
         }
     }
 }
@@ -452,7 +486,7 @@ async fn main() -> anyhow::Result<()> {
             if let Ok(alias) = std::fs::read_to_string(&modalias_path) {
                 let alias = alias.trim();
                 if !alias.is_empty() {
-                    modprobe_pci_modalias(alias, &pci_device, &pci_path);
+                    modprobe_pci_modalias(alias, &pci_device, &pci_path).await;
                 }
             }
         }
@@ -460,7 +494,7 @@ async fn main() -> anyhow::Result<()> {
     }
     kmsg("step 5c: loading KVM CPU modules for nested virtualization");
     for kmod in &["kvm", "kvm_intel", "kvm_amd"] {
-        modprobe_kvm_module(kmod);
+        modprobe_kvm_module(kmod).await;
     }
 
     // ── 5d. Create the service registry ────────────────────────────────────
