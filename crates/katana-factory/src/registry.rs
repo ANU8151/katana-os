@@ -4,11 +4,7 @@ use std::{
 };
 
 use flate2::read::GzDecoder;
-use oci_distribution::{
-    client::Client,
-    secrets::RegistryAuth,
-    Reference,
-};
+use oci_distribution::{client::Client, secrets::RegistryAuth, Reference};
 use tracing::info;
 
 use crate::models::BuildError;
@@ -21,6 +17,21 @@ pub const MEDIA_TYPE_INITRD: &str = "application/vnd.katana.initrd.v1+bin";
 
 /// Layer media type for a raw squashfs root filesystem image.
 pub const MEDIA_TYPE_ROOTFS: &str = "application/vnd.katana.rootfs.v1+squashfs";
+
+pub(crate) fn registry_auth() -> RegistryAuth {
+    let token = env_var("KATANA_FACTORY_REGISTRY_TOKEN").or_else(|| env_var("GITHUB_TOKEN"));
+    let Some(token) = token else {
+        return RegistryAuth::Anonymous;
+    };
+
+    let username =
+        env_var("KATANA_FACTORY_REGISTRY_USER").unwrap_or_else(|| "x-access-token".to_string());
+    info!(
+        username = %username,
+        "using authenticated OCI registry access from environment"
+    );
+    RegistryAuth::Basic(username, token)
+}
 
 /// Pull Katana boot assets from an OCI image reference.
 ///
@@ -37,10 +48,11 @@ pub async fn pull_katana_oci_assets(oci_src: &str, asset_dir: &Path) -> Result<(
     info!(image = %oci_src, "pulling Katana boot assets from OCI registry");
 
     let client = Client::default();
+    let auth = registry_auth();
     let image = client
         .pull(
             &reference,
-            &RegistryAuth::Anonymous,
+            &auth,
             vec![
                 MEDIA_TYPE_KERNEL,
                 MEDIA_TYPE_INITRD,
@@ -80,7 +92,10 @@ pub async fn pull_katana_oci_assets(oci_src: &str, asset_dir: &Path) -> Result<(
                 tokio::fs::write(&dest, &layer.data)
                     .await
                     .map_err(|e| BuildError::new(format!("write rootfs.squashfs: {e}")))?;
-                info!(bytes = layer.data.len(), "saved rootfs layer as rootfs.squashfs");
+                info!(
+                    bytes = layer.data.len(),
+                    "saved rootfs layer as rootfs.squashfs"
+                );
             }
             other => {
                 extract_tar_layer(other, &layer.data, asset_dir).await?;
@@ -89,6 +104,13 @@ pub async fn pull_katana_oci_assets(oci_src: &str, asset_dir: &Path) -> Result<(
     }
 
     Ok(())
+}
+
+fn env_var(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
 }
 
 async fn extract_tar_layer(

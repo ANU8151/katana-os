@@ -5,15 +5,17 @@ mod registry;
 use std::{collections::HashMap, net::SocketAddr, sync::Arc};
 
 use axum::{
+    body::Body,
     extract::{Path, State},
-    http::StatusCode,
+    http::{header, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post},
     Json, Router,
 };
-use models::{CreateSchematicResponse, Schematic};
+use models::{BuildImageResponse, CreateSchematicResponse, Schematic};
 use sha2::{Digest, Sha256};
 use tokio::sync::RwLock;
+use tokio_util::io::ReaderStream;
 use tracing::{info, warn};
 
 type SchematicStore = Arc<RwLock<HashMap<String, Schematic>>>;
@@ -94,7 +96,34 @@ async fn build_image(
         .await
         .map_err(|e| FactoryError::internal(e.message))?;
 
-    Ok((StatusCode::OK, Json(response)).into_response())
+    if response.format == "iso" {
+        stream_iso(response).await
+    } else {
+        Ok((StatusCode::OK, Json(response)).into_response())
+    }
+}
+
+async fn stream_iso(image: BuildImageResponse) -> Result<Response, FactoryError> {
+    let file = tokio::fs::File::open(&image.artifact_path)
+        .await
+        .map_err(|e| FactoryError::internal(format!("open generated ISO for streaming: {e}")))?;
+    let metadata = file
+        .metadata()
+        .await
+        .map_err(|e| FactoryError::internal(format!("stat generated ISO: {e}")))?;
+    let stream = ReaderStream::new(file);
+    let body = Body::from_stream(stream);
+
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/x-iso9660-image")
+        .header(
+            header::CONTENT_DISPOSITION,
+            "attachment; filename=\"katana-custom.iso\"",
+        )
+        .header(header::CONTENT_LENGTH, metadata.len().to_string())
+        .body(body)
+        .map_err(|e| FactoryError::internal(format!("build ISO stream response: {e}")))
 }
 
 fn hex_sha256(bytes: &[u8]) -> String {

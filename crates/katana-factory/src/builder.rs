@@ -6,7 +6,6 @@ use std::{
 use flate2::read::GzDecoder;
 use oci_distribution::{
     client::{Client, ImageLayer},
-    secrets::RegistryAuth,
     Reference,
 };
 use tokio::process::Command;
@@ -28,11 +27,14 @@ pub async fn build_image(
     let schematic_dir = factory_dir.join("schematics");
     let artifact_dir = workspace.join("build/dist");
     let asset_dir = workspace.join(FACTORY_ASSET_DIR);
-    let work_dir = std::env::temp_dir().join(format!("katana-factory-{id}"));
+    let _work_dir_guard = tempfile::Builder::new()
+        .prefix(&format!("katana-factory-{id}-"))
+        .tempdir()
+        .map_err(|e| BuildError::new(format!("create temporary build directory: {e}")))?;
+    let work_dir = _work_dir_guard.path().to_path_buf();
 
     ensure_dir(&schematic_dir).await?;
     ensure_dir(&artifact_dir).await?;
-    reset_dir(&work_dir).await?;
 
     let schematic_path = schematic_dir.join(format!("{id}.json"));
     let schematic_json = serde_json::to_vec_pretty(schematic)
@@ -150,7 +152,7 @@ async fn pull_oci_assets(schematic: &Schematic, work_dir: &Path) -> Result<PathB
     let image = client
         .pull(
             &reference,
-            &RegistryAuth::Anonymous,
+            &crate::registry::registry_auth(),
             vec![
                 "application/vnd.oci.image.layer.v1.tar",
                 "application/vnd.oci.image.layer.v1.tar+gzip",
@@ -413,7 +415,12 @@ async fn assemble_initrd(
     let Some(machine_config) = schematic.machine_config.as_deref() else {
         tokio::fs::copy(&base_initrd, output_path)
             .await
-            .map_err(|e| BuildError::new(format!("copy base initrd to {}: {e}", output_path.display())))?;
+            .map_err(|e| {
+                BuildError::new(format!(
+                    "copy base initrd to {}: {e}",
+                    output_path.display()
+                ))
+            })?;
         return Ok(());
     };
 
@@ -444,9 +451,8 @@ fn repack_initrd_with_config(
             ))
         })?;
     }
-    std::fs::create_dir_all(&unpack_dir).map_err(|e| {
-        BuildError::new(format!("create unpack dir {}: {e}", unpack_dir.display()))
-    })?;
+    std::fs::create_dir_all(&unpack_dir)
+        .map_err(|e| BuildError::new(format!("create unpack dir {}: {e}", unpack_dir.display())))?;
 
     info!(
         base = %base_initrd.display(),
@@ -494,9 +500,7 @@ fn repack_initrd_with_config(
         )));
     }
 
-    let size = std::fs::metadata(output_path)
-        .map(|m| m.len())
-        .unwrap_or(0);
+    let size = std::fs::metadata(output_path).map(|m| m.len()).unwrap_or(0);
     info!(bytes = size, "unified merged initrd written");
 
     Ok(())
