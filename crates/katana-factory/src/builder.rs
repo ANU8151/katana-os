@@ -157,6 +157,9 @@ async fn pull_oci_assets(schematic: &Schematic, work_dir: &Path) -> Result<PathB
             &reference,
             &crate::registry::registry_auth(),
             vec![
+                crate::registry::MEDIA_TYPE_KERNEL,
+                crate::registry::MEDIA_TYPE_INITRD,
+                crate::registry::MEDIA_TYPE_ROOTFS,
                 "application/vnd.oci.image.layer.v1.tar",
                 "application/vnd.oci.image.layer.v1.tar+gzip",
                 "application/vnd.docker.image.rootfs.diff.tar.gzip",
@@ -183,7 +186,7 @@ async fn pull_oci_assets(schematic: &Schematic, work_dir: &Path) -> Result<PathB
             .map_err(|e| {
                 BuildError::new(format!("write OCI layer {}: {e}", layer_path.display()))
             })?;
-        extract_oci_layer(layer, &asset_dir).await?;
+        process_oci_layer(layer, &asset_dir).await?;
     }
 
     validate_asset_dir(&asset_dir).await?;
@@ -200,6 +203,39 @@ async fn validate_asset_dir(asset_dir: &Path) -> Result<(), BuildError> {
     find_asset(asset_dir, &["rootfs.squashfs"]).await?;
     find_asset(asset_dir, &["initrd", "katana.initrd", "base.initrd"]).await?;
     Ok(())
+}
+
+async fn process_oci_layer(layer: &ImageLayer, target_dir: &Path) -> Result<(), BuildError> {
+    match katana_layer_filename(&layer.media_type) {
+        Some(filename) => {
+            let dest = target_dir.join(filename);
+            tokio::fs::write(&dest, &layer.data).await.map_err(|e| {
+                BuildError::new(format!(
+                    "write Katana OCI layer {} to {}: {e}",
+                    layer.media_type,
+                    dest.display()
+                ))
+            })?;
+            info!(
+                media_type = %layer.media_type,
+                bytes = layer.data.len(),
+                path = %dest.display(),
+                "saved Katana binary OCI layer"
+            );
+            Ok(())
+        }
+        None => extract_oci_layer(layer, target_dir).await,
+    }
+}
+
+fn katana_layer_filename(media_type: &str) -> Option<&'static str> {
+    match media_type {
+        crate::registry::MEDIA_TYPE_KERNEL => Some("vmlinuz"),
+        crate::registry::MEDIA_TYPE_INITRD => Some("initrd"),
+        crate::registry::MEDIA_TYPE_ROOTFS => Some("rootfs.squashfs"),
+        other if other.starts_with("application/vnd.katana.") => Some("katana-artifact.bin"),
+        _ => None,
+    }
 }
 
 async fn extract_oci_layer(layer: &ImageLayer, target_dir: &Path) -> Result<(), BuildError> {

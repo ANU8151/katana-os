@@ -97,6 +97,18 @@ pub async fn pull_katana_oci_assets(oci_src: &str, asset_dir: &Path) -> Result<(
                     "saved rootfs layer as rootfs.squashfs"
                 );
             }
+            other if other.starts_with("application/vnd.katana.") => {
+                let dest = asset_dir.join("katana-artifact.bin");
+                tokio::fs::write(&dest, &layer.data).await.map_err(|e| {
+                    BuildError::new(format!("write generic Katana artifact layer: {e}"))
+                })?;
+                info!(
+                    media_type = %other,
+                    bytes = layer.data.len(),
+                    path = %dest.display(),
+                    "saved generic Katana binary layer"
+                );
+            }
             other => {
                 extract_tar_layer(other, &layer.data, asset_dir).await?;
             }
