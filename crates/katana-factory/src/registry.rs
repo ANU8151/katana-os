@@ -1,14 +1,12 @@
-use std::{
-    io::Cursor,
-    path::{Path, PathBuf},
-};
+use std::path::{Path, PathBuf};
 
 use flate2::read::GzDecoder;
 use oci_distribution::{
-    client::{Client, ImageLayer},
+    client::{Client, ClientConfig},
     secrets::RegistryAuth,
     Reference,
 };
+use tokio::io::AsyncWriteExt;
 use tracing::info;
 
 use crate::models::BuildError;
@@ -23,9 +21,11 @@ pub const MEDIA_TYPE_INITRD: &str = "application/vnd.katana.initrd.v1+bin";
 pub const MEDIA_TYPE_ROOTFS: &str = "application/vnd.katana.rootfs.v1+squashfs";
 
 pub(crate) struct PulledLayer {
-    pub layer: ImageLayer,
+    pub media_type: String,
     pub digest: String,
     pub declared_size: i64,
+    pub path: PathBuf,
+    pub downloaded_size: u64,
 }
 
 pub(crate) fn registry_auth() -> RegistryAuth {
@@ -46,12 +46,26 @@ pub(crate) fn registry_auth() -> RegistryAuth {
 pub(crate) async fn pull_oci_layers(
     oci_src: &str,
     accepted_media_types: &[&str],
+    layer_dir: &Path,
 ) -> Result<Vec<PulledLayer>, BuildError> {
+    tokio::fs::create_dir_all(layer_dir).await.map_err(|e| {
+        BuildError::new(format!(
+            "create OCI layer directory {}: {e}",
+            layer_dir.display()
+        ))
+    })?;
+
     let reference: Reference = oci_src
         .parse()
         .map_err(|e| BuildError::new(format!("parse OCI image reference '{oci_src}': {e}")))?;
 
-    let client = Client::default();
+    // oci-distribution does not expose reqwest timeout knobs directly. Its
+    // default reqwest client has no global request timeout, so the important
+    // constraint here is to stream large blobs to disk instead of buffering.
+    let client = Client::new(ClientConfig {
+        max_concurrent_download: 1,
+        ..ClientConfig::default()
+    });
     let auth = registry_auth();
     let (manifest, manifest_digest) = client
         .pull_image_manifest(&reference, &auth)
@@ -89,13 +103,17 @@ pub(crate) async fn pull_oci_layers(
             layer_index = idx,
             media_type = %descriptor.media_type,
             digest = %descriptor.digest,
-            declared_mb = layer_mb(descriptor.size as usize),
+            declared_mb = layer_mb(descriptor.size.max(0) as u64),
             "starting OCI layer download"
         );
 
-        let mut data = Vec::new();
+        let layer_path = layer_dir.join(format!("layer-{idx}.blob"));
+        let file = tokio::fs::File::create(&layer_path).await.map_err(|e| {
+            BuildError::new(format!("create OCI layer {}: {e}", layer_path.display()))
+        })?;
+        let mut writer = tokio::io::BufWriter::new(file);
         client
-            .pull_blob(&reference, descriptor, &mut data)
+            .pull_blob(&reference, descriptor, &mut writer)
             .await
             .map_err(|e| {
                 BuildError::new(format!(
@@ -103,25 +121,31 @@ pub(crate) async fn pull_oci_layers(
                     descriptor.digest
                 ))
             })?;
+        writer.flush().await.map_err(|e| {
+            BuildError::new(format!("flush OCI layer {}: {e}", layer_path.display()))
+        })?;
+        let downloaded_size = tokio::fs::metadata(&layer_path)
+            .await
+            .map_err(|e| BuildError::new(format!("stat OCI layer {}: {e}", layer_path.display())))?
+            .len();
 
         info!(
             image = %oci_src,
             layer_index = idx,
             media_type = %descriptor.media_type,
             digest = %descriptor.digest,
-            downloaded_mb = layer_mb(data.len()),
-            bytes = data.len(),
+            downloaded_mb = layer_mb(downloaded_size),
+            bytes = downloaded_size,
+            file = %layer_path.display(),
             "finished OCI layer download"
         );
 
         layers.push(PulledLayer {
-            layer: ImageLayer::new(
-                data,
-                descriptor.media_type.clone(),
-                descriptor.annotations.clone(),
-            ),
+            media_type: descriptor.media_type.clone(),
             digest: descriptor.digest.clone(),
             declared_size: descriptor.size,
+            path: layer_path,
+            downloaded_size,
         });
     }
 
@@ -148,70 +172,70 @@ pub async fn pull_katana_oci_assets(oci_src: &str, asset_dir: &Path) -> Result<(
             "application/vnd.oci.image.layer.v1.tar+gzip",
             "application/vnd.docker.image.rootfs.diff.tar.gzip",
         ],
+        &asset_dir.join(".oci-layers"),
     )
     .await?;
 
     for pulled in &layers {
-        let layer = &pulled.layer;
-        match layer.media_type.as_str() {
+        match pulled.media_type.as_str() {
             MEDIA_TYPE_KERNEL => {
                 let dest = asset_dir.join("vmlinuz");
-                tokio::fs::write(&dest, &layer.data)
+                tokio::fs::copy(&pulled.path, &dest)
                     .await
                     .map_err(|e| BuildError::new(format!("write vmlinuz: {e}")))?;
                 info!(
-                    media_type = %layer.media_type,
+                    media_type = %pulled.media_type,
                     digest = %pulled.digest,
-                    size_mb = layer_mb(layer.data.len()),
+                    size_mb = layer_mb(pulled.downloaded_size),
                     file = %dest.display(),
                     "successfully pulled layer into asset file"
                 );
             }
             MEDIA_TYPE_INITRD => {
                 let dest = asset_dir.join("initrd");
-                tokio::fs::write(&dest, &layer.data)
+                tokio::fs::copy(&pulled.path, &dest)
                     .await
                     .map_err(|e| BuildError::new(format!("write initrd: {e}")))?;
                 info!(
-                    media_type = %layer.media_type,
+                    media_type = %pulled.media_type,
                     digest = %pulled.digest,
-                    size_mb = layer_mb(layer.data.len()),
+                    size_mb = layer_mb(pulled.downloaded_size),
                     file = %dest.display(),
                     "successfully pulled layer into asset file"
                 );
             }
             MEDIA_TYPE_ROOTFS => {
                 let dest = asset_dir.join("rootfs.squashfs");
-                tokio::fs::write(&dest, &layer.data)
+                tokio::fs::copy(&pulled.path, &dest)
                     .await
                     .map_err(|e| BuildError::new(format!("write rootfs.squashfs: {e}")))?;
                 info!(
-                    media_type = %layer.media_type,
+                    media_type = %pulled.media_type,
                     digest = %pulled.digest,
-                    size_mb = layer_mb(layer.data.len()),
+                    size_mb = layer_mb(pulled.downloaded_size),
                     file = %dest.display(),
                     "successfully pulled layer into asset file"
                 );
             }
             other if other.starts_with("application/vnd.katana.") => {
                 let dest = asset_dir.join("katana-artifact.bin");
-                tokio::fs::write(&dest, &layer.data).await.map_err(|e| {
+                tokio::fs::copy(&pulled.path, &dest).await.map_err(|e| {
                     BuildError::new(format!("write generic Katana artifact layer: {e}"))
                 })?;
                 info!(
                     media_type = %other,
                     digest = %pulled.digest,
-                    size_mb = layer_mb(layer.data.len()),
+                    size_mb = layer_mb(pulled.downloaded_size),
                     file = %dest.display(),
                     "successfully pulled layer into asset file"
                 );
             }
             other => {
-                extract_tar_layer(other, &layer.data, asset_dir).await?;
+                extract_tar_layer(other, &pulled.path, asset_dir).await?;
                 info!(
                     media_type = %other,
                     digest = %pulled.digest,
-                    size_mb = layer_mb(layer.data.len()),
+                    size_mb = layer_mb(pulled.downloaded_size),
                     file = %asset_dir.display(),
                     "successfully pulled and extracted archive layer"
                 );
@@ -222,7 +246,8 @@ pub async fn pull_katana_oci_assets(oci_src: &str, asset_dir: &Path) -> Result<(
     Ok(())
 }
 
-pub(crate) fn layer_mb(bytes: usize) -> f64 {
+pub(crate) fn layer_mb(bytes: impl Into<u64>) -> f64 {
+    let bytes = bytes.into();
     bytes as f64 / 1024.0 / 1024.0
 }
 
@@ -235,16 +260,19 @@ fn env_var(name: &str) -> Option<String> {
 
 async fn extract_tar_layer(
     media_type: &str,
-    data: &[u8],
+    layer_path: &Path,
     target_dir: &Path,
 ) -> Result<(), BuildError> {
     let media_type = media_type.to_string();
-    let data = data.to_vec();
+    let layer_path = layer_path.to_path_buf();
     let target_dir: PathBuf = target_dir.to_path_buf();
 
     tokio::task::spawn_blocking(move || {
+        let file = std::fs::File::open(&layer_path).map_err(|e| {
+            BuildError::new(format!("open OCI layer {}: {e}", layer_path.display()))
+        })?;
         if media_type.ends_with("+gzip") || media_type.ends_with(".gzip") {
-            let decoder = GzDecoder::new(Cursor::new(data));
+            let decoder = GzDecoder::new(file);
             let mut archive = tar::Archive::new(decoder);
             archive.unpack(&target_dir).map_err(|e| {
                 BuildError::new(format!(
@@ -253,7 +281,7 @@ async fn extract_tar_layer(
                 ))
             })
         } else if media_type.ends_with(".tar") || media_type.ends_with("v1.tar") {
-            let mut archive = tar::Archive::new(Cursor::new(data));
+            let mut archive = tar::Archive::new(file);
             archive.unpack(&target_dir).map_err(|e| {
                 BuildError::new(format!(
                     "extract tar OCI layer into {}: {e}",

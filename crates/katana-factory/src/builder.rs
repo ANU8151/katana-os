@@ -1,10 +1,6 @@
-use std::{
-    io::Cursor,
-    path::{Path, PathBuf},
-};
+use std::path::{Path, PathBuf};
 
 use flate2::read::GzDecoder;
-use oci_distribution::client::ImageLayer;
 use tokio::process::Command;
 use tracing::{info, warn};
 
@@ -154,31 +150,32 @@ async fn pull_oci_assets(schematic: &Schematic, work_dir: &Path) -> Result<PathB
             "application/vnd.oci.image.layer.v1.tar+gzip",
             "application/vnd.docker.image.rootfs.diff.tar.gzip",
         ],
+        &layer_dir,
     )
     .await
     .map_err(|e| BuildError::new(format!("pull OCI image {image_ref}: {}", e.message)))?;
 
     for (idx, pulled) in layers.iter().enumerate() {
-        let layer = &pulled.layer;
-        let suffix = if layer.media_type.ends_with("+gzip") || layer.media_type.ends_with(".gzip") {
+        let suffix = if pulled.media_type.ends_with("+gzip") || pulled.media_type.ends_with(".gzip")
+        {
             "tar.gz"
-        } else if layer.media_type.starts_with("application/vnd.katana.") {
+        } else if pulled.media_type.starts_with("application/vnd.katana.") {
             "bin"
         } else {
             "tar"
         };
         let layer_path = layer_dir.join(format!("layer-{idx}.{suffix}"));
-        tokio::fs::write(&layer_path, &layer.data)
+        tokio::fs::copy(&pulled.path, &layer_path)
             .await
             .map_err(|e| {
                 BuildError::new(format!("write OCI layer {}: {e}", layer_path.display()))
             })?;
-        let output_path = process_oci_layer(layer, &asset_dir).await?;
+        let output_path = process_oci_layer(pulled, &asset_dir).await?;
         info!(
-            media_type = %layer.media_type,
+            media_type = %pulled.media_type,
             digest = %pulled.digest,
-            declared_mb = crate::registry::layer_mb(pulled.declared_size as usize),
-            size_mb = crate::registry::layer_mb(layer.data.len()),
+            declared_mb = crate::registry::layer_mb(pulled.declared_size.max(0) as u64),
+            size_mb = crate::registry::layer_mb(pulled.downloaded_size),
             raw_layer_file = %layer_path.display(),
             output = %output_path.display(),
             "successfully pulled layer into factory asset"
@@ -201,11 +198,14 @@ async fn validate_asset_dir(asset_dir: &Path) -> Result<(), BuildError> {
     Ok(())
 }
 
-async fn process_oci_layer(layer: &ImageLayer, target_dir: &Path) -> Result<PathBuf, BuildError> {
+async fn process_oci_layer(
+    layer: &crate::registry::PulledLayer,
+    target_dir: &Path,
+) -> Result<PathBuf, BuildError> {
     match katana_layer_filename(&layer.media_type) {
         Some(filename) => {
             let dest = target_dir.join(filename);
-            tokio::fs::write(&dest, &layer.data).await.map_err(|e| {
+            tokio::fs::copy(&layer.path, &dest).await.map_err(|e| {
                 BuildError::new(format!(
                     "write Katana OCI layer {} to {}: {e}",
                     layer.media_type,
@@ -214,7 +214,7 @@ async fn process_oci_layer(layer: &ImageLayer, target_dir: &Path) -> Result<Path
             })?;
             info!(
                 media_type = %layer.media_type,
-                bytes = layer.data.len(),
+                bytes = layer.downloaded_size,
                 path = %dest.display(),
                 "saved Katana binary OCI layer"
             );
@@ -237,14 +237,20 @@ fn katana_layer_filename(media_type: &str) -> Option<&'static str> {
     }
 }
 
-async fn extract_oci_layer(layer: &ImageLayer, target_dir: &Path) -> Result<(), BuildError> {
+async fn extract_oci_layer(
+    layer: &crate::registry::PulledLayer,
+    target_dir: &Path,
+) -> Result<(), BuildError> {
     let media_type = layer.media_type.clone();
-    let data = layer.data.clone();
+    let layer_path = layer.path.clone();
     let target_dir = target_dir.to_path_buf();
 
     tokio::task::spawn_blocking(move || {
+        let file = std::fs::File::open(&layer_path).map_err(|e| {
+            BuildError::new(format!("open OCI layer {}: {e}", layer_path.display()))
+        })?;
         if media_type.ends_with("+gzip") || media_type.ends_with(".gzip") {
-            let decoder = GzDecoder::new(Cursor::new(data));
+            let decoder = GzDecoder::new(file);
             let mut archive = tar::Archive::new(decoder);
             archive.unpack(&target_dir).map_err(|e| {
                 BuildError::new(format!(
@@ -253,7 +259,7 @@ async fn extract_oci_layer(layer: &ImageLayer, target_dir: &Path) -> Result<(), 
                 ))
             })?;
         } else if media_type.ends_with(".tar") || media_type.ends_with("v1.tar") {
-            let mut archive = tar::Archive::new(Cursor::new(data));
+            let mut archive = tar::Archive::new(file);
             archive.unpack(&target_dir).map_err(|e| {
                 BuildError::new(format!(
                     "extract tar OCI layer into {}: {e}",
