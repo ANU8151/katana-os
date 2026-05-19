@@ -80,6 +80,15 @@ echo "  test-run.log     — full script stdout"
 # Tee all stdout+stderr to main log
 exec > >(tee -a "${MAIN_LOG}") 2>&1
 
+if [ -r /sys/module/kvm_intel/parameters/nested ] \
+    && [ "$(cat /sys/module/kvm_intel/parameters/nested)" != "Y" ]; then
+    echo "WARNING: Nested virtualization disabled on host"
+elif [ -r /sys/module/kvm_amd/parameters/nested ] \
+    && [ "$(cat /sys/module/kvm_amd/parameters/nested)" != "1" ] \
+    && [ "$(cat /sys/module/kvm_amd/parameters/nested)" != "Y" ]; then
+    echo "WARNING: Nested virtualization disabled on host"
+fi
+
 NODE_IP=""
 NODE=""
 
@@ -503,18 +512,8 @@ echo -e "  ${GRN}${STATE_DISK}${RST} (blank — Katana installer will partition 
 
 # ── QEMU helpers ──────────────────────────────────────────────────────────────
 
-qemu_cpu_flags() {
-    if grep -qw vmx /proc/cpuinfo 2>/dev/null; then
-        echo "host,pmu=off,+vmx"
-    elif grep -qw svm /proc/cpuinfo 2>/dev/null; then
-        echo "host,pmu=off,+svm"
-    else
-        echo "host,pmu=off"
-    fi
-}
-
-QEMU_CPU="$(qemu_cpu_flags)"
-QEMU_MACHINE="type=q35,accel=kvm"
+QEMU_CPU="host,vmx=on,svm=on,kvm-pv-eoi=on,kvm-pv-ipi=on,kvm-pv-unhalt=on"
+QEMU_MACHINE="q35,accel=kvm,kernel-irqchip=on"
 echo -e "  ${DIM}QEMU machine: ${QEMU_MACHINE}; CPU: ${QEMU_CPU}${RST}"
 
 start_qemu_install_phase() {
@@ -524,6 +523,7 @@ start_qemu_install_phase() {
         -m "${GUEST_MEM}" \
         -smp 2 \
         -cpu "${QEMU_CPU}" \
+        -overcommit cpu-pm=on \
         -drive "if=pflash,format=raw,readonly=on,file=${OVMF_CODE}" \
         -drive "if=pflash,format=raw,file=${OVMF_VARS_COPY}" \
         -drive "if=none,id=state0,file=${STATE_DISK},format=raw" \
@@ -548,6 +548,7 @@ start_qemu_boot_phase() {
         -m "${GUEST_MEM}" \
         -smp 2 \
         -cpu "${QEMU_CPU}" \
+        -overcommit cpu-pm=on \
         -drive "if=pflash,format=raw,readonly=on,file=${OVMF_CODE}" \
         -drive "if=pflash,format=raw,file=${OVMF_VARS_COPY}" \
         -drive "if=none,id=state0,file=${STATE_DISK},format=raw" \
