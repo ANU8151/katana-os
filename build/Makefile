@@ -169,6 +169,12 @@ $(BUILD_DIR)/vmlinuz: $(KERNEL_DIR)/.config
 $(KERNEL_DIR)/.config: kernel.config | $(KERNEL_DIR)
 	cp kernel.config $(KERNEL_DIR)/.config
 	$(MAKE) -C $(KERNEL_DIR) ARCH=$(ARCH) olddefconfig
+	@for opt in CONFIG_KVM CONFIG_KVM_INTEL CONFIG_KVM_AMD CONFIG_VHOST CONFIG_VHOST_NET CONFIG_VHOST_VSOCK; do \
+		if ! grep -qx "$$opt=y" $(KERNEL_DIR)/.config; then \
+			echo "ERROR: $$opt must be built into the Katana kernel (=y), not disabled or modular"; \
+			exit 1; \
+		fi; \
+	done
 
 $(KERNEL_DIR): | $(BUILD_DIR)
 	@if [ ! -f "$(BUILD_DIR)/$(KERNEL_TARBALL)" ]; then \
