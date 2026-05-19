@@ -503,13 +503,27 @@ echo -e "  ${GRN}${STATE_DISK}${RST} (blank — Katana installer will partition 
 
 # ── QEMU helpers ──────────────────────────────────────────────────────────────
 
+qemu_cpu_flags() {
+    if grep -qw vmx /proc/cpuinfo 2>/dev/null; then
+        echo "host,pmu=off,+vmx"
+    elif grep -qw svm /proc/cpuinfo 2>/dev/null; then
+        echo "host,pmu=off,+svm"
+    else
+        echo "host,pmu=off"
+    fi
+}
+
+QEMU_CPU="$(qemu_cpu_flags)"
+QEMU_MACHINE="type=q35,accel=kvm"
+echo -e "  ${DIM}QEMU machine: ${QEMU_MACHINE}; CPU: ${QEMU_CPU}${RST}"
+
 start_qemu_install_phase() {
     qemu-system-x86_64 \
         -name "${VM_NAME}-install" \
-        -enable-kvm \
+        -machine "${QEMU_MACHINE}" \
         -m "${GUEST_MEM}" \
         -smp 2 \
-        -cpu host,+vmx \
+        -cpu "${QEMU_CPU}" \
         -drive "if=pflash,format=raw,readonly=on,file=${OVMF_CODE}" \
         -drive "if=pflash,format=raw,file=${OVMF_VARS_COPY}" \
         -drive "if=none,id=state0,file=${STATE_DISK},format=raw" \
@@ -530,10 +544,10 @@ start_qemu_install_phase() {
 start_qemu_boot_phase() {
     qemu-system-x86_64 \
         -name "${VM_NAME}" \
-        -enable-kvm \
+        -machine "${QEMU_MACHINE}" \
         -m "${GUEST_MEM}" \
         -smp 2 \
-        -cpu host,+vmx \
+        -cpu "${QEMU_CPU}" \
         -drive "if=pflash,format=raw,readonly=on,file=${OVMF_CODE}" \
         -drive "if=pflash,format=raw,file=${OVMF_VARS_COPY}" \
         -drive "if=none,id=state0,file=${STATE_DISK},format=raw" \
