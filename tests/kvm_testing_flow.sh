@@ -80,15 +80,6 @@ echo "  test-run.log     — full script stdout"
 # Tee all stdout+stderr to main log
 exec > >(tee -a "${MAIN_LOG}") 2>&1
 
-if [ -r /sys/module/kvm_intel/parameters/nested ] \
-    && [ "$(cat /sys/module/kvm_intel/parameters/nested)" != "Y" ]; then
-    echo "WARNING: Nested virtualization disabled on host"
-elif [ -r /sys/module/kvm_amd/parameters/nested ] \
-    && [ "$(cat /sys/module/kvm_amd/parameters/nested)" != "1" ] \
-    && [ "$(cat /sys/module/kvm_amd/parameters/nested)" != "Y" ]; then
-    echo "WARNING: Nested virtualization disabled on host"
-fi
-
 NODE_IP=""
 NODE=""
 
@@ -427,6 +418,37 @@ echo
 echo -e "${BOLD}${MAG}Katana OS — Full Integration Test (Talos-style)${RST}"
 echo
 
+host_cpu_vendor() {
+    awk -F: '/vendor_id/ { gsub(/^[ \t]+/, "", $2); print $2; exit }' /proc/cpuinfo 2>/dev/null || true
+}
+
+host_has_cpu_flag() {
+    grep -qw "$1" /proc/cpuinfo 2>/dev/null
+}
+
+nested_kvm_enabled() {
+    local value=""
+    case "$(host_cpu_vendor)" in
+        GenuineIntel)
+            [[ -r /sys/module/kvm_intel/parameters/nested ]] || return 1
+            value="$(cat /sys/module/kvm_intel/parameters/nested)"
+            [[ "${value}" == "Y" || "${value}" == "1" ]]
+            ;;
+        AuthenticAMD)
+            [[ -r /sys/module/kvm_amd/parameters/nested ]] || return 1
+            value="$(cat /sys/module/kvm_amd/parameters/nested)"
+            [[ "${value}" == "Y" || "${value}" == "1" ]]
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+}
+
+if ! nested_kvm_enabled; then
+    echo "WARNING: Nested virtualization disabled on host"
+fi
+
 for bin in qemu-system-x86_64 qemu-img nc; do
     if ! command -v "${bin}" &>/dev/null; then
         echo -e "${RED}ERROR:${RST} '${bin}' not found. Install QEMU/KVM tools."
@@ -512,7 +534,33 @@ echo -e "  ${GRN}${STATE_DISK}${RST} (blank — Katana installer will partition 
 
 # ── QEMU helpers ──────────────────────────────────────────────────────────────
 
-QEMU_CPU="host,vmx=on,svm=on,kvm-pv-eoi=on,kvm-pv-ipi=on,kvm-pv-unhalt=on"
+qemu_cpu_flags() {
+    local base="host,pmu=off,kvm-pv-eoi=on,kvm-pv-ipi=on,kvm-pv-unhalt=on"
+    case "$(host_cpu_vendor)" in
+        GenuineIntel)
+            # Expose Intel VMX only on Intel hosts. Adding AMD SVM here makes
+            # QEMU CPU realization host-dependent and can break nested KVM.
+            if host_has_cpu_flag vmx; then
+                echo "${base},vmx=on"
+            else
+                echo "${base}"
+            fi
+            ;;
+        AuthenticAMD)
+            # Expose AMD SVM only on AMD hosts for the same reason.
+            if host_has_cpu_flag svm; then
+                echo "${base},svm=on"
+            else
+                echo "${base}"
+            fi
+            ;;
+        *)
+            echo "${base}"
+            ;;
+    esac
+}
+
+QEMU_CPU="$(qemu_cpu_flags)"
 QEMU_MACHINE="q35,accel=kvm,kernel-irqchip=on"
 echo -e "  ${DIM}QEMU machine: ${QEMU_MACHINE}; CPU: ${QEMU_CPU}${RST}"
 

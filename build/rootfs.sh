@@ -104,6 +104,9 @@ block_device_driver = "virtio-blk-pci"
 enable_debug = false
 log_level = "info"
 disable_nesting_checks = true
+disable_nested_virtualization = true
+enable_virtio_fs = true
+enable_iommu = false
 disable_vhost_net = false
 guest_hook_path = ""
 shared_fs = "inline-virtio-fs"
@@ -136,6 +139,7 @@ name = "virt_container"
 disable_guest_seccomp = true
 sandbox_cgroup_only = true
 use_passfd_io = true
+init_timeout = 300
 experimental = []
 KATAEOF
 awk '
@@ -149,6 +153,16 @@ if grep -Eq '^\[hypervisor\.(qemu|cloud-hypervisor|firecracker)\]' "${ROOTFS}/et
     echo "ERROR: forbidden Kata hypervisor section in configuration.toml" >&2
     exit 1
 fi
+for required in \
+    'disable_nested_virtualization = true' \
+    'enable_virtio_fs = true' \
+    'enable_iommu = false' \
+    'init_timeout = 300'; do
+    if ! grep -Fqx "${required}" "${ROOTFS}/etc/kata-containers/runtime-rs/configuration.toml"; then
+        echo "ERROR: missing Kata runtime setting: ${required}" >&2
+        exit 1
+    fi
+done
 
 # Immutable-OS symlinks — both files live on tmpfs; symlinks live in the
 # read-only squashfs so the paths always resolve regardless of root fs state.
