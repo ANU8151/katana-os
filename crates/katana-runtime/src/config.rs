@@ -52,7 +52,7 @@ fn default_vsock_cid_base() -> u32 {
     100
 }
 fn default_boot_timeout_ms() -> u64 {
-    2000
+    600_000
 }
 fn default_agent_sock_timeout_ms() -> u64 {
     5000

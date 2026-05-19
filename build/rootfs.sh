@@ -60,7 +60,7 @@ kata_runtime_path: /usr/local/bin/kata-runtime
 default_vcpus: 1
 default_memory_mb: 256
 vsock_cid_base: 100
-boot_timeout_ms: 2000
+boot_timeout_ms: 600000
 agent_sock_timeout_ms: 5000
 RTEOF
 

@@ -615,7 +615,7 @@ shim_path: /usr/local/bin/containerd-shim-kata-v2
 default_vcpus: 1
 default_memory_mb: 512
 vsock_cid_base: 100
-boot_timeout_ms: 60000
+boot_timeout_ms: 600000
 agent_sock_timeout_ms: 60000
 RTEOF
 

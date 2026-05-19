@@ -132,12 +132,15 @@ async fn main() -> anyhow::Result<()> {
     );
 
     // ── Initialize runtime manager ──────────────────────────────────────
+    let runtime_config = katana_runtime::config::DragonballConfig::load("/etc/katana/runtime.yaml")
+        .unwrap_or_else(|e| {
+            tracing::warn!(error = %e, "runtime config load failed — using defaults");
+            katana_runtime::config::DragonballConfig::default()
+        });
     let runtime_manager = Arc::new(
-        katana_runtime::runtime::RuntimeManager::new(
-            katana_runtime::config::DragonballConfig::default(),
-        )
-        .await
-        .map_err(|e| anyhow::anyhow!("runtime manager: {e}"))?,
+        katana_runtime::runtime::RuntimeManager::new(runtime_config)
+            .await
+            .map_err(|e| anyhow::anyhow!("runtime manager: {e}"))?,
     );
     runtime_manager.register_arc();
 
