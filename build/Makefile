@@ -34,8 +34,7 @@ IMAGE           = $(OUTPUT_DIR)/katana.img
 
 # Binaries produced by the Rust workspace.
 KATANA_BINS = katana-init katana-pki katana-network katana-api katana-gateway katana-trustd \
-                katana-scheduler katana-runtime katana-storage \
-                katana-tenant katana-dashboard katanactl
+                katana-dashboard katanactl
 
 CARGO_RELEASE = $(WORKSPACE_ROOT)/target/$(RUST_TARGET)/release
 

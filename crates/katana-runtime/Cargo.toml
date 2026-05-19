@@ -3,10 +3,6 @@ name = "katana-runtime"
 version = "0.1.0"
 edition = "2021"
 
-[[bin]]
-name = "katana-runtime"
-path = "src/main.rs"
-
 [dependencies]
 katana-common = { workspace = true }
 katana-proto = { workspace = true }

@@ -3,10 +3,6 @@ name = "katana-scheduler"
 version = "0.1.0"
 edition = "2021"
 
-[[bin]]
-name = "katana-scheduler"
-path = "src/main.rs"
-
 [dependencies]
 katana-common = { workspace = true }
 tokio = { workspace = true }
