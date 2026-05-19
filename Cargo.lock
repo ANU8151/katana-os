@@ -2176,6 +2176,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "katana-uploader"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "oci-distribution",
+ "sha2",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "katanactl"
 version = "0.1.0"
 dependencies = [

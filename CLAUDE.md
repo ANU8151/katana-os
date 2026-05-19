@@ -36,7 +36,7 @@ cargo fmt --check && cargo clippy --workspace -- -D warnings && cargo test --wor
 make -C build all
 ```
 
-**Binaries produced:** `katana-loader` (stage-1 initrd), `katana-init` (PID 1), `katana-pki` (PKI oneshot), `katana-network` (network daemon), `katana-api` (gRPC server), `katana-gateway` (eBPF), `katana-trustd` (PKI daemon), `katana-dashboard` (TUI), `katanactl` (CLI)
+**Binaries produced:** `katana-loader` (stage-1 initrd), `katana-init` (PID 1), `katana-pki` (PKI oneshot), `katana-network` (network daemon), `katana-api` (gRPC server), `katana-gateway` (eBPF), `katana-trustd` (PKI daemon), `katana-dashboard` (TUI), `katana-factory` (image factory web server), `katana-uploader` (OCI uploader), `katanactl` (CLI)
 
 **Proto compilation:** `crates/katana-proto/build.rs` compiles all 12 `.proto` files from `proto/` via `tonic_build`. Adding a new proto requires updating both `build.rs` (add to `protos` array) and `crates/katana-proto/src/lib.rs` (add `tonic::include_proto!` module). Current protos: `attestation`, `events_sink`, `gateway`, `machine`, `maintenance`, `network`, `resource`, `secret`, `storage`, `tenant`, `trustd`, `workload`.
 
@@ -71,6 +71,8 @@ katana-proto  ◄── katanactl (CLI client)
 katana-loader   (stage-1 initrd binary, standalone — no workspace deps)
 katana-init     (PID 1, depends on katana-common, katana-bootloader, katana-platform)
 katana-network  (network daemon, standalone — owns DHCP/link/connectivity)
+katana-factory  (image factory web server — Axum + HTMX, OCI registry client)
+katana-uploader (OCI artifact uploader — pushes vmlinuz/initrd/rootfs to registry)
 ```
 
 ### Key Crates
@@ -97,7 +99,7 @@ katana-network  (network daemon, standalone — owns DHCP/link/connectivity)
 
 - **katana-loader** — Stage-1 initrd binary (`/init` inside the cpio.gz). Written in bare Rust (no std runtime). Responsibilities: (1) mount pseudo-filesystems (proc/sysfs/devtmpfs/devpts), (2) attach rootfs.squashfs + rootfs.squashfs.verity to loop devices, (3) create dm-verity device `/dev/mapper/katana-rootfs`, (4) create `/dev/kvm` node if missing, (5) bring loopback interface up, (6) `switch_root` into `katana-init`. All drivers are compiled into the monolithic kernel — no `.ko` loading. Source: `crates/katana-loader/`. No workspace crate dependencies.
 
-- **katana-init** — PID 1 process. Declarative controller architecture (see § below). Boot sequence: PCI modalias scan → modprobe NICs/storage → spawn `katana-network` → spawn `katana-dashboard` → wait for DHCP address assigned marker → run `katana-pki` oneshot → create `ServiceReconciler` → enter reconcile loop. Key modules: `mounts` (STATE disk detection + LUKS2 encryption + ephemeral dirs), `pki` (delegates to `/usr/local/bin/katana-pki` subprocess), `sequencer` (boot phase tracking via `/run/katana/boot-phase`), `runfs` (safe writes to `/run/katana/`), `reaper` (SIGCHLD + zombie reaping), `watchdog` (hardware watchdog), `audit` (audit log), `oom` (OOM score management), `dns_cache` (local DNS caching), `control` (Unix control socket), `initrd` (initrd cleanup). On `katana.dev=1`: skips PKI, services run without mTLS. On `katana.maintenance=1`: forces maintenance mode regardless of config state.
+- **katana-init** — PID 1 process. Declarative controller architecture (see § below). Boot sequence: PCI modalias scan → modprobe NICs/storage → spawn `katana-network` → spawn `katana-dashboard` → wait for DHCP address assigned marker → run `katana-pki` oneshot → create `ServiceReconciler` → enter reconcile loop. Key modules: `mounts` (STATE disk detection + LUKS2 encryption + ephemeral dirs), `pki` (delegates to `/usr/local/bin/katana-pki` subprocess), `sequencer` (boot phase tracking via `/run/katana/boot-phase`), `runfs` (safe writes to `/run/katana/`), `reaper` (SIGCHLD + zombie reaping), `watchdog` (hardware watchdog), `audit` (audit log), `oom` (OOM score management), `dns_cache` (local DNS caching), `control` (Unix control socket), `initrd` (initrd cleanup), `key_manager` (disk encryption key management). On `katana.dev=1`: skips PKI, services run without mTLS. On `katana.maintenance=1`: forces maintenance mode regardless of config state.
 
 - **katana-network** — **Standalone daemon** that owns ALL network stack management. Spawned early by katana-init as a supervised service. Runs three controllers internally (see § below). Communicates readiness to katana-init via **filesystem markers** in `/run/katana/network/`: `link-up`, `address-assigned`, `connectivity-connected`. On shutdown clears all markers. katana-init polls `address-assigned` with a 250ms sleep loop before calling `katana-pki` — this is the ONE permitted polling sleep (pre-subscriber). All other network deps use the markers.
 
@@ -124,7 +126,206 @@ katana-network  (network daemon, standalone — owns DHCP/link/connectivity)
 
 - **katana-trustd** — PKI daemon. CA private key lives only in memory (never written to disk after load). Issues leaf certs over a Unix socket (`/run/katana/trustd.sock`). Started by `katana-init` before `katana-api`. In maintenance mode both trustd and api start (gateway/containerd skipped).
 
-- **katanactl** — CLI. `KatanaClient` aggregates all gRPC service stubs. `--node http://[::1]:50051` bypasses mTLS for dev testing. `--insecure` skips TLS server cert verification. Output supports table/json/yaml via the `Printable` trait. Subcommand groups: `machine`, `tenant`, `workload`, `network`, `storage`, `gateway`, `resources`, `logs`, `attestation`, `secret`, `config`, `ctx`, `completion`, `get`, `watch`, `inspect`, `tui`. **Talos-style bootstrap flow:** `katanactl machine gen-config` generates Ed25519 CA + operator client cert offline and writes `machineconfig.yaml` (CA embedded under `machine.security.ca`) and `kataconfig` (client cert pre-populated). Then `katanactl machine apply-config --node <IP> -f machineconfig.yaml` pushes config via maintenance port 50000, triggering automatic node reboot; after reboot `katanactl --config kataconfig` connects directly with mTLS.
+- **katana-factory** — Image factory web server (Axum + HTMX). Serves a wizard UI for custom Katana ISO generation. **Build process**: Wizard collects hardware target / version / extensions → computes a schematic (SHA-256 of normalized config) → `GET /image/:id/:format` builds and streams the artifact. Supported formats: `iso`, `kernel`, `initramfs`. Boot assets (vmlinuz, initrd, rootfs.squashfs) are pulled from the OCI registry (default: `ghcr.io/anu8151/katana:v0.1.0`, configurable via `BASE_OCI_IMAGE` env) using the Katana custom media types. Falls back to local factory assets at `build/_factory/assets`. Source: `crates/katana-factory/`.
+
+- **katana-uploader** — Standalone OCI artifact uploader. Pushes vmlinuz, initrd, and rootfs.squashfs to an OCI registry using Katana custom media types (e.g., `application/vnd.katana.image.vmlinuz`, `application/vnd.katana.image.initrd`, `application/vnd.katana.image.rootfs`). Used in the CI/build pipeline to publish boot assets. Source: `crates/katana-uploader/`.
+
+- **katana-platform** — Platform controllers for hardware and cloud environment reconciliation. Contains ~48 controller files organized by domain: `address`, `block` (device/discovery/mount/system_disk/volume_config), `cluster` (config/endpoint/local_affiliate/member/node_identity), `files/etc`, `firewall`, `hostname`, `hardware` (cpu/memory/pci/smbios), `network` (bond/link/nftables/node_address/probe/route/routing_rule/time_server/vip/vlan), `perf` (cpu/memory), `runtime` (diagnostics/events_sink/extension_status/kernel_module/kernel_param/kmsg_log/machine_status/unique_token/watchdog_ctrl), `security` (secureboot/state), `sysctl`, `time/sync`. Detects: QEMU, Hetzner, DigitalOcean, VMware.
+
+- **katanactl** — CLI. `KatanaClient` aggregates all gRPC service stubs. `--node http://[::1]:50051` bypasses mTLS for dev testing. `--insecure` skips TLS server cert verification. Output supports table/json/yaml via the `Printable` trait. See **katanactl Command Reference** below for the full command tree. **Talos-style bootstrap flow:** `katanactl machine gen-config` generates Ed25519 CA + operator client cert offline and writes `machineconfig.yaml` (CA embedded under `machine.security.ca`) and `kataconfig` (client cert pre-populated). Then `katanactl machine apply-config --node <IP> -f machineconfig.yaml` pushes config via maintenance port 50000, triggering automatic node reboot; after reboot `katanactl --config kataconfig` connects directly with mTLS.
+
+---
+
+### katanactl Command Reference
+
+All commands support `--output table|json|yaml` (`-o`) unless noted as local (no gRPC).
+
+#### `machine` — Node management
+
+| Command | Description |
+|---|---|
+| `machine version` | Show node Katana version and build hash |
+| `machine phase` | Show current boot phase (`Initialize → Bootstrap → Boot → Running`) |
+| `machine platform` | Show detected platform (qemu, hetzner, digitalocean, vmware) |
+| `machine stats` | Show live CPU/RAM/disk utilisation |
+| `machine logs` | Stream node logs |
+| `machine dmesg [--tail N]` | Stream kernel ring buffer (analogous to `talosctl dmesg`) |
+| `machine mounts` | List active mounts |
+| `machine df [--path P]` | Disk usage per filesystem |
+| `machine net-stats` | Network interface statistics |
+| `machine service-list` | List supervised services and their state |
+| `machine service-start <svc>` | Start a supervised service |
+| `machine service-stop <svc>` | Stop a supervised service |
+| `machine service-restart <svc>` | Restart a supervised service |
+| `machine security` | Show security status (TPM, SecureBoot, mTLS) |
+| `machine diagnostics` | Run system diagnostics |
+| `machine boot-status` | Show A/B slot boot status |
+| `machine sbom` | Show software bill of materials |
+| `machine members` | Show cluster member list |
+| `machine audit-log [--since T] [--limit N]` | Stream audit log |
+| `machine events [--tail N]` | Stream system events |
+| `machine reboot [--mode hard\|graceful]` | Reboot the node |
+| `machine shutdown` | Shutdown the node |
+| `machine upgrade --image <ref>` | Upgrade Katana OS via A/B slot (streaming progress) |
+| `machine rotate-ca` | Rotate the CA (4-phase zero-downtime: AddNewCA → ReissueLeaf → SwapPrimary → RemoveOld) |
+| `machine reset [--wipe-data]` | Factory reset (wipe STATE disk) |
+| `machine maintenance [--enter\|--exit]` | Enter/exit maintenance mode |
+| `machine gen-config <cluster> <endpoint> [--install-disk D] [--out DIR]` | Generate `machineconfig.yaml` + `kataconfig` **offline** (no node needed) |
+| `machine apply-config --node <IP> --file <f>` | Push machineconfig.yaml via maintenance port 50000; node auto-reboots |
+| `machine config-apply --file <f>` | Apply MachineConfig via authenticated mTLS API (post-boot) |
+| `machine bootstrap --node <IP>` | Fetch CA cert from maintenance endpoint; print FNV fingerprint |
+| `machine issue-cert --node <IP> --client-id <id> --role <r>` | Issue leaf cert via maintenance endpoint |
+
+#### `tenant` — Tenant lifecycle
+
+| Command | Description |
+|---|---|
+| `tenant create --file <f>` | Create a tenant from YAML spec |
+| `tenant list` | List all tenants |
+| `tenant status <name>` | Show tenant status and resource usage |
+| `tenant delete <name> [--force]` | Delete a tenant |
+| `tenant rotate-key <name>` | Rotate the tenant's network encryption key |
+
+#### `workload` — MicroVM lifecycle
+
+| Command | Description |
+|---|---|
+| `workload create --tenant <t> --file <f>` | Create a Kata/Dragonball microVM workload |
+| `workload list [--tenant <t>]` | List workloads |
+| `workload delete --tenant <t> <name>` | Delete a workload |
+| `workload stats --tenant <t> <name>` | Show workload resource stats |
+| `workload exec --tenant <t> <name> -- <cmd…>` | Exec command in workload; streams stdout over vsock |
+
+#### `network` — Network management
+
+| Command | Description |
+|---|---|
+| `network list` | List network interfaces with CIDR addresses |
+| `network set-dns --servers <s1,s2>` | Set DNS resolvers (writes `/etc/resolv.conf` atomically) |
+| `network flight-recorder` | Snapshot the network flight recorder |
+| `network wireguard status` | Show WireGuard interface status |
+| `network wireguard add-peer` | Add a WireGuard peer |
+| `network wireguard remove-peer` | Remove a WireGuard peer |
+
+#### `storage` — Volume, snapshot, and NAS
+
+| Command | Description |
+|---|---|
+| `storage volume create --name N --tenant T --type block --size G [--encrypted]` | Create a LUKS2-encrypted block volume |
+| `storage volume list [--tenant T]` | List volumes |
+| `storage volume delete --tenant T <name>` | Delete a volume |
+| `storage volume attach --tenant T --workload W --volume V --path P` | Hot-plug volume into a running workload |
+| `storage snapshot create --tenant T --volume V --name N` | Create a snapshot |
+| `storage snapshot list [--tenant T] [--volume V]` | List snapshots |
+| `storage snapshot restore --tenant T --snapshot S --volume V` | Restore volume from snapshot |
+| `storage nas attach --tenant T --file <f>` | Attach NAS (NFS/SMB/iSCSI) |
+| `storage nas detach --tenant T <nas-id>` | Detach NAS |
+| `storage nas list [--tenant T]` | List NAS attachments |
+| `storage secret add` | Add NAS credentials |
+| `storage secret list` | List NAS credential entries |
+| `storage secret delete <id>` | Delete NAS credential |
+
+#### `gateway` — eBPF firewall
+
+| Command | Description |
+|---|---|
+| `gateway status` | Show gateway health and BPF map pin status |
+| `gateway rules list [--tenant T]` | List firewall rules |
+| `gateway rules add --file <f>` | Add a firewall rule from YAML |
+| `gateway rules remove <rule-id>` | Remove a firewall rule |
+| `gateway bpf maps` | Dump BPF map contents |
+
+#### `resources` — Resource usage and quotas
+
+| Command | Description |
+|---|---|
+| `resources node` | Show node CPU/RAM/disk utilisation |
+| `resources tenant <name>` | Show tenant resource consumption |
+| `resources workload --tenant T <name>` | Show workload resource consumption |
+| `resources quota set --tenant T --vcpus N --memory-mb M --storage-gib G` | Set tenant quota |
+
+#### `logs` — Log streaming
+
+| Command | Description |
+|---|---|
+| `logs node [--tail N] [--since T]` | Stream node logs |
+| `logs tenant <name> [--tail N]` | Stream tenant logs |
+
+#### `attestation` — TPM2 attestation
+
+| Command | Description |
+|---|---|
+| `attestation status --tenant T` | Show attestation status for a tenant |
+| `attestation revoke --tenant T <token-id>` | Revoke an attestation token |
+| `attestation policy set --tenant T --file <f>` | Set an attestation policy |
+| `attestation policy get --tenant T <policy-id>` | Get an attestation policy |
+| `attestation policy list --tenant T` | List attestation policies |
+| `attestation policy delete --tenant T <policy-id>` | Delete an attestation policy |
+
+#### `secret` — TPM2-sealed secrets
+
+| Command | Description |
+|---|---|
+| `secret create --tenant T --name N --file <f>` | Create a secret (TPM2-sealed at rest) |
+| `secret list --tenant T` | List secrets |
+| `secret delete --tenant T <name>` | Delete a secret |
+| `secret rotate --tenant T <name>` | Rotate a secret value |
+| `secret show --tenant T <name>` | Show secret value (requires valid attestation token) |
+
+#### `config` — Local config generation (no node)
+
+| Command | Description |
+|---|---|
+| `config generate [--file <f>]` | Generate a MachineConfig YAML skeleton locally |
+
+#### `ctx` — Context management (local, no gRPC)
+
+| Command | Description |
+|---|---|
+| `ctx add --name N --endpoint E --config C` | Add a named context |
+| `ctx use <name>` | Switch active context |
+| `ctx list` | List all contexts |
+| `ctx remove <name>` | Remove a context |
+
+#### `template` — Manifest generation
+
+| Command | Description |
+|---|---|
+| `template stack [-o <file>]` | Generate a Stack manifest template |
+
+#### `compose` — Declarative stack reconciliation
+
+| Command | Description |
+|---|---|
+| `compose up -f <stack.yaml>` | Reconcile a Stack (idempotent: `[+]` created, `[=]` unchanged) |
+| `compose down -f <stack.yaml>` | Destroy a Stack and all its resources |
+
+#### `get` / `watch` — ResourceStore (COSI-style)
+
+| Command | Description |
+|---|---|
+| `get <Kind>` | Get resources from the controller ResourceStore (Tenant, Workload, Volume, …) |
+| `watch <Kind>` | Watch live resource changes via streaming RPC |
+
+#### `inspect` — Internal structure
+
+| Command | Description |
+|---|---|
+| `inspect dependencies` | Show the service/controller dependency graph |
+
+#### `completion` — Shell completions
+
+| Command | Description |
+|---|---|
+| `completion bash\|zsh\|fish\|powershell` | Generate shell completion script |
+
+#### `tui` — Interactive terminal UI
+
+| Command | Description |
+|---|---|
+| `tui` | Open the full interactive Katana TUI (connects to the active context) |
+
+---
 
 ### Talos-Style Controller Architecture (MANDATORY)
 
@@ -287,14 +488,14 @@ qemu-system-x86_64 -m 2G -smp 2 -enable-kvm -cpu host \
 
 ### Production Testing (QEMU UEFI + OVMF — Talos-style, mTLS)
 
-Full integration test with two-phase boot (install → reboot → boot from disk). Uses QEMU + OVMF (UEFI), `virtio-net-pci` (works correctly with KVM, no slirp checksum issues).
+Full integration test with two-phase boot (install → reboot → boot from disk). Uses QEMU + OVMF (UEFI), `virtio-net-pci` (works correctly with KVM, no slirp checksum issues). Both scripts require `sudo`.
 
 ```bash
-# Run all tests (builds ISO, installs to disk, reboots, gen-config, apply-config, mTLS tests)
-sudo ./tests/full_testing_flow.sh
+# CI-safe QEMU integration test (no nested KVM workloads)
+sudo ./tests/qemu_testing_flow.sh
 
-# Options
-sudo ./tests/full_testing_flow.sh --keep-vm --mem 4096
+# Full KVM integration test — nested -cpu host,+vmx for Kata workloads
+sudo ./tests/kvm_testing_flow.sh [--keep-vm] [--mem MiB]
 ```
 
 **Flow:**
@@ -305,6 +506,6 @@ sudo ./tests/full_testing_flow.sh --keep-vm --mem 4096
 5. Phase 3 (running): PKI bootstrap uses operator CA; mTLS API comes up on port 50051
 6. All tests run using `kataconfig` credentials
 
-**QEMU setup:** OVMF UEFI firmware required (`/usr/share/OVMF/OVMF_CODE.fd`). State disk: `qemu-img create -f raw state.img 4G`. Ports forwarded: `50000` (maintenance) and `50051` (mTLS API). Logs: `/tmp/katana-test-logs/` (serial.log, qemu.log, diagnostics.log, test-run.log).
+**QEMU setup:** OVMF UEFI firmware required (`/usr/share/OVMF/OVMF_CODE.fd`). State disk: `qemu-img create -f raw state.img 4G`. Ports forwarded: `50000` (maintenance) and `50051` (mTLS API). Logs: `/tmp/katana-test-logs/` (serial.log, qemu.log, diagnostics.log, test-run.log). Both test scripts pass `-cpu host,+vmx` to QEMU to propagate hardware virtualization flags for nested Kata microVMs.
 
 **Runtime architecture:** `containerd → containerd-shim-kata-v2 (runtime-rs) → Dragonball VMM → Linux 6.12 guest`. Guest kernel and initrd are pre-built artifacts extracted from `build/_build/external/kata-static.tar.zst`. Kernel/initrd live at `/usr/lib/katana/kernel/` (not `/var/lib/` — STATE mount would hide them).
