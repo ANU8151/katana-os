@@ -142,6 +142,7 @@ async fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
             ref client_id,
             ref role,
             days,
+            ref bootstrap_token,
             ref out_dir,
         }) if !cli.internal => {
             let node = cli.node.as_deref().unwrap_or("localhost");
@@ -150,6 +151,7 @@ async fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
                 client_id,
                 role,
                 days,
+                bootstrap_token.as_deref(),
                 out_dir.as_deref(),
             )
             .await?;

@@ -50,23 +50,22 @@ fn main() {
         )
         .status();
 
-    if let Ok(status) = status {
-        if status.success()
-            && prebuilt.exists()
-            && prebuilt.metadata().map(|m| m.len()).unwrap_or(0) > 0
+    match status {
+        Ok(status)
+            if status.success()
+                && prebuilt.exists()
+                && prebuilt.metadata().map(|m| m.len()).unwrap_or(0) > 0 =>
         {
             std::fs::copy(&prebuilt, &ebpf_out).expect("copy ebpf binary after build");
             return;
         }
+        Ok(status) => {
+            panic!("eBPF connection tracing failed to compile successfully: cargo exited with {status}");
+        }
+        Err(e) => {
+            panic!("failed to execute eBPF build command: {e}");
+        }
     }
-
-    std::fs::write(&ebpf_out, b"").expect("write ebpf placeholder");
-    println!(
-        "cargo:warning=eBPF connection tracing not compiled - run: \
-         LD_LIBRARY_PATH=~/.rustup/toolchains/nightly-x86_64-unknown-linux-gnu/lib \
-         cargo +nightly build --manifest-path crates/katana-network/ebpf/Cargo.toml \
-         --target bpfel-unknown-none -Z build-std=core --release"
-    );
 }
 
 fn home_dir() -> PathBuf {

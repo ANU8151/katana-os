@@ -464,7 +464,9 @@ fn copy_to_file(src: &str, dst: &str, label: &str) -> anyhow::Result<u64> {
     let source_len = src_file.metadata().map(|m| m.len()).unwrap_or(0);
     if source_len == 0 {
         install_debug_log("FATAL: squashfs source payload image file not found!");
-        panic!("FATAL: squashfs source payload image file not found!");
+        return Err(anyhow::anyhow!(
+            "squashfs source payload image file is empty: {src}"
+        ));
     }
     install_debug_log(format!(
         "{dst}: installer: STEP 4 source opened label={label} src={src} bytes={source_len}"
@@ -520,7 +522,9 @@ fn copy_to_file(src: &str, dst: &str, label: &str) -> anyhow::Result<u64> {
     ));
     if total == 0 {
         install_debug_log("FATAL: squashfs source payload image file not found!");
-        panic!("FATAL: squashfs source payload image file not found!");
+        return Err(anyhow::anyhow!(
+            "squashfs source payload image produced zero bytes: {src}"
+        ));
     }
     writer.flush().map_err(|e| {
         install_debug_log(format!(
@@ -1278,7 +1282,7 @@ fn preflight_source_artifacts() -> anyhow::Result<()> {
         );
     }
 
-    let squashfs_src = squashfs_source_payload_path();
+    let squashfs_src = squashfs_source_payload_path()?;
     info!(
         path = squashfs_src,
         "installer pre-flight: rootfs squashfs payload present"
@@ -1287,7 +1291,7 @@ fn preflight_source_artifacts() -> anyhow::Result<()> {
     Ok(())
 }
 
-fn squashfs_source_payload_path() -> &'static str {
+fn squashfs_source_payload_path() -> anyhow::Result<&'static str> {
     for path in [SRC_ROOTFS_SQUASHFS, SRC_ROOTFS_SQUASHFS_FALLBACK] {
         match fs::metadata(path) {
             Ok(meta) if meta.len() > 0 => {
@@ -1295,7 +1299,7 @@ fn squashfs_source_payload_path() -> &'static str {
                     "{path}: installer: STEP 4 selected squashfs source payload bytes={}",
                     meta.len()
                 ));
-                return path;
+                return Ok(path);
             }
             Ok(_) => {
                 install_debug_log(format!(
@@ -1311,7 +1315,9 @@ fn squashfs_source_payload_path() -> &'static str {
     }
 
     install_debug_log("FATAL: squashfs source payload image file not found!");
-    panic!("FATAL: squashfs source payload image file not found!");
+    Err(anyhow::anyhow!(
+        "squashfs source payload image file not found at {SRC_ROOTFS_SQUASHFS} or {SRC_ROOTFS_SQUASHFS_FALLBACK}"
+    ))
 }
 
 /// Install the EFI bootloader, kernel, initrd, and loader entries to the ESP.
@@ -1502,7 +1508,7 @@ fn install_squashfs(boot_a_dev: &str) -> anyhow::Result<()> {
     install_debug_log(format!(
         "{boot_a_dev}: installer: STEP 4 install_squashfs starting"
     ));
-    let squashfs_src = squashfs_source_payload_path();
+    let squashfs_src = squashfs_source_payload_path()?;
     install_debug_log(format!(
         "{boot_a_dev}: installer: STEP 4 squashfs source resolved src={squashfs_src}"
     ));
@@ -1519,7 +1525,9 @@ fn install_squashfs(boot_a_dev: &str) -> anyhow::Result<()> {
     })?;
     if src_bytes == 0 {
         install_debug_log("FATAL: squashfs source payload image file not found!");
-        panic!("FATAL: squashfs source payload image file not found!");
+        return Err(anyhow::anyhow!(
+            "squashfs source payload image file is empty: {squashfs_src}"
+        ));
     }
     install_debug_log(format!(
         "{boot_a_dev}: installer: STEP 4 source size bytes={src_bytes}"

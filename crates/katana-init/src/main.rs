@@ -56,11 +56,13 @@ fn execute_staged_upgrade(record: &StagedUpgradeRecord) -> anyhow::Result<()> {
         .enable_all()
         .build()?;
     rt.block_on(async {
-        let bl = katana_bootloader::detect();
-        if let Err(e) = bl.set_next_slot(slot).await {
-            warn!(error = %e, "bootloader set_next_slot failed during staged upgrade");
-        }
-    });
+        let bl = katana_bootloader::detect().map_err(|e| {
+            anyhow::anyhow!("bootloader detection failed during staged upgrade: {e}")
+        })?;
+        bl.set_next_slot(slot).await.map_err(|e| {
+            anyhow::anyhow!("bootloader set_next_slot failed during staged upgrade: {e}")
+        })
+    })?;
     let slot_dir = std::path::Path::new("/boot/katana-b");
     std::fs::create_dir_all(slot_dir)?;
     std::fs::copy(&record.image, slot_dir.join("katana.squashfs"))?;
@@ -87,6 +89,25 @@ fn kmsg(msg: &str) {
     if let Ok(mut f) = std::fs::OpenOptions::new().write(true).open("/dev/ttyS0") {
         let _ = f.write_all(line.as_bytes());
     }
+}
+
+fn generate_bootstrap_token() -> anyhow::Result<String> {
+    const ALPHANUM: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+    let mut random = [0u8; 32];
+    std::io::Read::read_exact(&mut std::fs::File::open("/dev/urandom")?, &mut random)?;
+    let token: String = random
+        .iter()
+        .map(|b| ALPHANUM[(*b as usize) % ALPHANUM.len()] as char)
+        .collect();
+    Ok(token)
+}
+
+fn create_bootstrap_token() -> anyhow::Result<String> {
+    let token = generate_bootstrap_token()?;
+    runfs::write_secure("bootstrap-token", &token);
+    kmsg(&format!("Bootstrap Token: {token}"));
+    info!("bootstrap token generated for maintenance certificate issuance");
+    Ok(token)
 }
 
 #[derive(Debug)]
@@ -326,9 +347,13 @@ async fn main() -> anyhow::Result<()> {
             boot_failures,
             "boot failure limit reached — requesting slot swap"
         );
-        let bl = katana_bootloader::detect();
-        if let Err(e) = bl.set_next_slot(katana_bootloader::Slot::B).await {
-            warn!(error = %e, "bootloader: failed to set next slot");
+        match katana_bootloader::detect() {
+            Ok(bl) => {
+                if let Err(e) = bl.set_next_slot(katana_bootloader::Slot::B).await {
+                    warn!(error = %e, "bootloader: failed to set next slot");
+                }
+            }
+            Err(e) => warn!(error = %e, "bootloader: cannot request slot swap"),
         }
     }
 
@@ -596,6 +621,17 @@ async fn main() -> anyhow::Result<()> {
     let node_configured = node_configured_from_state();
     let effective_maintenance = !node_configured && (maintenance_mode || first_boot_pki);
     if effective_maintenance {
+        if let Err(e) = create_bootstrap_token() {
+            error!(error = %e, "failed to generate bootstrap token — halting in fatal state");
+            seq.transition(sequencer::Phase::Fatal);
+            runfs::write_secure(
+                "fatal-error",
+                format!("bootstrap token generation failed: {e}"),
+            );
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
+            }
+        }
         seq.transition(sequencer::Phase::Maintenance);
         if maintenance_mode {
             warn!("katana.maintenance=1 — entering maintenance mode");
@@ -603,6 +639,7 @@ async fn main() -> anyhow::Result<()> {
         runfs::write_secure("maintenance", "1");
     } else {
         let _ = std::fs::remove_file("/run/katana/maintenance");
+        let _ = std::fs::remove_file("/run/katana/bootstrap-token");
         seq.transition(sequencer::Phase::Boot);
     }
 
@@ -654,20 +691,26 @@ async fn main() -> anyhow::Result<()> {
 
     // ── A/B boot confirmation ──────────────────────────────────────────────
     {
-        let bl = katana_bootloader::detect();
-        let current_slot = bl
-            .get_active_slot()
-            .await
-            .unwrap_or(katana_bootloader::Slot::A);
-        if let Err(e) = katana_bootloader::confirm_boot(current_slot) {
-            warn!(error = %e, "boot confirmation write failed");
+        match katana_bootloader::detect() {
+            Ok(bl) => {
+                let current_slot = bl
+                    .get_active_slot()
+                    .await
+                    .unwrap_or(katana_bootloader::Slot::A);
+                if let Err(e) = katana_bootloader::confirm_boot(current_slot) {
+                    warn!(error = %e, "boot confirmation write failed");
+                }
+                if let Err(e) = bl.commit_slot(current_slot).await {
+                    warn!(error = %e, "bootloader: failed to mark slot good");
+                } else {
+                    info!(slot = %current_slot, "bootloader: slot confirmed and committed");
+                }
+                let _ = std::fs::write("/run/katana/boot-attempts", "0");
+            }
+            Err(e) => {
+                warn!(error = %e, "bootloader not detected — skipping boot confirmation");
+            }
         }
-        if let Err(e) = bl.commit_slot(current_slot).await {
-            warn!(error = %e, "bootloader: failed to mark slot good");
-        } else {
-            info!(slot = %current_slot, "bootloader: slot confirmed and committed");
-        }
-        let _ = std::fs::write("/run/katana/boot-attempts", "0");
     }
 
     // ── 9. Enter service reconciler ─────────────────────────────────────────
@@ -764,8 +807,7 @@ async fn main() -> anyhow::Result<()> {
                     error!(disk = %disk, error = %e,
                            "disk install FAILED — sleeping indefinitely (NOT rebooting)");
                     runfs::write_secure("install-error", e.to_string());
-                    // Write boot-phase so dashboard shows the failure.
-                    runfs::write_secure("boot-phase", "InstallFailed");
+                    seq.transition(sequencer::Phase::Fatal);
                     loop {
                         tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
                     }

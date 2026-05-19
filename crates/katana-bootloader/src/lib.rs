@@ -48,18 +48,17 @@ pub trait Bootloader: Send + Sync {
 /// Resolution order:
 ///   1. GRUB    — `/boot/grub/grubenv` exists
 ///   2. sd-boot — `/boot/efi/loader/loader.conf` exists
-///   3. Fallback to GRUB (stub)
-pub fn detect() -> Box<dyn Bootloader> {
+pub fn detect() -> Result<Box<dyn Bootloader>, BootloaderError> {
     if Path::new("/boot/grub/grubenv").exists() {
         tracing::info!(bootloader = "grub", "bootloader detected");
-        return Box::new(GrubBootloader::new("/boot/grub/grubenv"));
+        return Ok(Box::new(GrubBootloader::new("/boot/grub/grubenv")));
     }
     if Path::new("/boot/efi/loader/loader.conf").exists() {
         tracing::info!(bootloader = "sd-boot", "bootloader detected");
-        return Box::new(SdBootBootloader::new("/boot/efi"));
+        return Ok(Box::new(SdBootBootloader::new("/boot/efi")));
     }
-    tracing::warn!("no bootloader detected — using GRUB stub");
-    Box::new(GrubBootloader::new("/boot/grub/grubenv"))
+    tracing::error!("no supported bootloader detected");
+    Err(BootloaderError::NotFound)
 }
 
 // ── Boot confirmation ─────────────────────────────────────────────────────────

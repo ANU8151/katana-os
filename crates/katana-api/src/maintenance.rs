@@ -7,7 +7,8 @@
 //! Three RPCs:
 //! - `ApplyConfig`        — write machineconfig.yaml; only in maintenance mode.
 //! - `GetCACert`          — return the node CA cert PEM; always available.
-//! - `IssueCertificate`   — issue a signed client cert for mTLS; always available.
+//! - `IssueCertificate`   — issue a signed client cert only in maintenance mode
+//!                          with the one-time bootstrap token.
 
 use std::io::Write as _;
 use std::path::PathBuf;
@@ -36,6 +37,43 @@ impl MaintenanceServiceImpl {
 
     fn in_maintenance_mode() -> bool {
         std::path::Path::new("/run/katana/maintenance").exists()
+    }
+
+    fn in_maintenance_phase() -> bool {
+        Self::in_maintenance_mode()
+            && std::fs::read_to_string("/run/katana/boot-phase")
+                .map(|phase| phase.trim() == "Maintenance")
+                .unwrap_or(false)
+    }
+
+    fn validate_bootstrap_token(req: &Request<IssueCertificateRequest>) -> Result<(), Status> {
+        if !Self::in_maintenance_phase() {
+            return Err(Status::failed_precondition(
+                "certificate issuance is only available while the node is in Maintenance phase",
+            ));
+        }
+
+        let expected = std::fs::read_to_string("/run/katana/bootstrap-token")
+            .map_err(|_| Status::failed_precondition("bootstrap token is not available"))?;
+        let expected = expected.trim();
+        if expected.is_empty() {
+            return Err(Status::failed_precondition("bootstrap token is empty"));
+        }
+
+        let provided = req
+            .metadata()
+            .get("x-katana-bootstrap-token")
+            .or_else(|| req.metadata().get("bootstrap-token"))
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .ok_or_else(|| Status::unauthenticated("missing bootstrap token"))?;
+
+        if provided != expected {
+            return Err(Status::permission_denied("invalid bootstrap token"));
+        }
+
+        Ok(())
     }
 }
 
@@ -77,7 +115,11 @@ impl MaintenanceService for MaintenanceServiceImpl {
             .unwrap_or_else(|| "unknown".into());
         let data = req.into_inner().data;
 
-        info!(peer, bytes = data.len(), "maintenance: ApplyConfig received");
+        info!(
+            peer,
+            bytes = data.len(),
+            "maintenance: ApplyConfig received"
+        );
 
         let yaml = String::from_utf8(data.clone())
             .map_err(|_| Status::invalid_argument("config data is not valid UTF-8"))?;
@@ -86,8 +128,14 @@ impl MaintenanceService for MaintenanceServiceImpl {
         // Write directly to /dev/kmsg (bypasses tracing subscriber entirely).
         kmsg_write(&format!("APPLY_CONFIG RAW ({} bytes):\n{yaml}", yaml.len()));
         // eprintln goes to stderr → serial log even when kmsg layer is broken.
-        eprintln!("=== APPLY_CONFIG RAW ({} bytes) ===\n{yaml}\n=== END ===", yaml.len());
-        info!(peer, "maintenance: ApplyConfig RAW yaml logged to kmsg and stderr");
+        eprintln!(
+            "=== APPLY_CONFIG RAW ({} bytes) ===\n{yaml}\n=== END ===",
+            yaml.len()
+        );
+        info!(
+            peer,
+            "maintenance: ApplyConfig RAW yaml logged to kmsg and stderr"
+        );
 
         // Persist a copy so we can inspect it after the fact even without live logs.
         let _ = std::fs::write("/run/katana/apply-config-debug.yaml", yaml.as_bytes());
@@ -99,7 +147,12 @@ impl MaintenanceService for MaintenanceServiceImpl {
         })?;
 
         // ── Dump everything we parsed — use Debug so None is unambiguous ──────
-        let parsed_install_disk = cfg.machine.install.as_ref().map(|i| i.disk.as_str()).unwrap_or("(none)");
+        let parsed_install_disk = cfg
+            .machine
+            .install
+            .as_ref()
+            .map(|i| i.disk.as_str())
+            .unwrap_or("(none)");
         let install_block_in_yaml = yaml.contains("install:");
         kmsg_write(&format!(
             "APPLY_CONFIG PARSED: install.disk={parsed_install_disk:?} \
@@ -113,7 +166,10 @@ impl MaintenanceService for MaintenanceServiceImpl {
         if install_block_in_yaml && cfg.machine.install.is_none() {
             // serde dropped the install block — log loudly.
             kmsg_write("BUG: 'install:' present in raw YAML but serde parsed install=None — struct mismatch!");
-            warn!(peer, "maintenance: BUG — install block in YAML but parsed as None");
+            warn!(
+                peer,
+                "maintenance: BUG — install block in YAML but parsed as None"
+            );
         }
 
         info!(
@@ -140,7 +196,11 @@ impl MaintenanceService for MaintenanceServiceImpl {
                 warn!(peer, error = %e, "maintenance: ApplyConfig — FAILED to stage config to /run/katana/install-config");
                 Status::internal(format!("cannot stage config to /run/katana: {e}"))
             })?;
-        info!(peer, path = INSTALL_CONFIG, "maintenance: config staged to tmpfs");
+        info!(
+            peer,
+            path = INSTALL_CONFIG,
+            "maintenance: config staged to tmpfs"
+        );
 
         let tmp = self.config_path.with_extension("yaml.tmp");
         let wrote_canonical = async {
@@ -184,8 +244,12 @@ impl MaintenanceService for MaintenanceServiceImpl {
                 .map(|p| p.join("node-configured"));
             if let Some(ref flag) = flag_path {
                 match tokio::fs::write(flag, b"1").await {
-                    Ok(()) => info!(peer, path = %flag.display(), "maintenance: node-configured flag written"),
-                    Err(e) => warn!(peer, error = %e, path = %flag.display(), "maintenance: could not write node-configured flag (non-fatal for live ISO)"),
+                    Ok(()) => {
+                        info!(peer, path = %flag.display(), "maintenance: node-configured flag written")
+                    }
+                    Err(e) => {
+                        warn!(peer, error = %e, path = %flag.display(), "maintenance: could not write node-configured flag (non-fatal for live ISO)")
+                    }
                 }
             } else {
                 warn!(peer, ca_path = %self.ca_path.display(), "maintenance: could not compute node-configured flag path");
@@ -196,13 +260,17 @@ impl MaintenanceService for MaintenanceServiceImpl {
         // Parsed install.disk from the config struct.  If serde dropped the
         // install block despite it being present in the raw YAML, fall back to
         // /dev/vda so we can at least verify the installer path works end-to-end.
-        let parsed_disk = cfg.machine.install
+        let parsed_disk = cfg
+            .machine
+            .install
             .as_ref()
             .map(|i| i.disk.clone())
             .filter(|d| !d.is_empty());
 
         let install_disk: Option<String> = if let Some(ref d) = parsed_disk {
-            kmsg_write(&format!("APPLY_CONFIG: install.disk from parsed struct = {d:?}"));
+            kmsg_write(&format!(
+                "APPLY_CONFIG: install.disk from parsed struct = {d:?}"
+            ));
             Some(d.clone())
         } else if install_block_in_yaml {
             // Raw YAML had an install section but serde returned None — struct bug.
@@ -211,7 +279,11 @@ impl MaintenanceService for MaintenanceServiceImpl {
             kmsg_write(&format!(
                 "APPLY_CONFIG FALLBACK: serde dropped install block — forcing disk={fallback:?}"
             ));
-            warn!(peer, disk = fallback, "maintenance: serde dropped install block — using fallback disk for installer");
+            warn!(
+                peer,
+                disk = fallback,
+                "maintenance: serde dropped install block — using fallback disk for installer"
+            );
             Some(fallback)
         } else {
             kmsg_write("APPLY_CONFIG: no install block — config-only apply, will reboot");
@@ -219,21 +291,35 @@ impl MaintenanceService for MaintenanceServiceImpl {
         };
 
         if let Some(ref disk) = install_disk {
-            kmsg_write(&format!("APPLY_CONFIG: writing install-pending disk={disk:?}"));
-            info!(peer, disk = disk.as_str(), "maintenance: install.disk directive detected — triggering bare-metal installer");
+            kmsg_write(&format!(
+                "APPLY_CONFIG: writing install-pending disk={disk:?}"
+            ));
+            info!(
+                peer,
+                disk = disk.as_str(),
+                "maintenance: install.disk directive detected — triggering bare-metal installer"
+            );
             // Update boot-phase immediately so the dashboard shows "Installing"
             // before katana-init even polls install-pending (which can take up to 1s).
             let _ = std::fs::write("/run/katana/boot-phase", "Install");
             match std::fs::write("/run/katana/install-pending", disk.as_str()) {
                 Ok(()) => {
-                    kmsg_write(&format!("APPLY_CONFIG: install-pending written OK for disk={disk:?}"));
-                    info!(peer, disk = disk.as_str(), path = "/run/katana/install-pending",
-                          "maintenance: install-pending written — katana-init will start installer");
+                    kmsg_write(&format!(
+                        "APPLY_CONFIG: install-pending written OK for disk={disk:?}"
+                    ));
+                    info!(
+                        peer,
+                        disk = disk.as_str(),
+                        path = "/run/katana/install-pending",
+                        "maintenance: install-pending written — katana-init will start installer"
+                    );
                 }
                 Err(e) => {
                     // This is fatal: if we can't write the trigger file, the installer
                     // will never run and the node will hang in maintenance mode forever.
-                    kmsg_write(&format!("APPLY_CONFIG FATAL: could not write install-pending: {e}"));
+                    kmsg_write(&format!(
+                        "APPLY_CONFIG FATAL: could not write install-pending: {e}"
+                    ));
                     warn!(peer, disk = disk.as_str(), error = %e,
                           "maintenance: FAILED to write /run/katana/install-pending — installer will NOT run");
                     return Err(Status::internal(format!(
@@ -245,11 +331,29 @@ impl MaintenanceService for MaintenanceServiceImpl {
             // No install.disk — config-only apply; signal katana-init to reboot so
             // the new config (including any operator CA) takes effect.
             // Analogous to Talos's apply-config auto-reboot on first boot.
-            info!(peer, "maintenance: no install.disk in config — signalling reboot-after-apply");
+            info!(
+                peer,
+                "maintenance: no install.disk in config — signalling reboot-after-apply"
+            );
             let _ = std::fs::write("/run/katana/reboot-after-apply", "1");
         }
 
-        info!(peer, "maintenance: ApplyConfig complete — returning success");
+        info!(
+            peer,
+            "maintenance: ApplyConfig complete — returning success"
+        );
+        match std::fs::remove_file("/run/katana/bootstrap-token") {
+            Ok(()) => info!(peer, "maintenance: bootstrap token revoked"),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                info!(peer, "maintenance: bootstrap token already absent")
+            }
+            Err(e) => {
+                warn!(peer, error = %e, "maintenance: FAILED to revoke bootstrap token");
+                return Err(Status::internal(format!(
+                    "config applied but bootstrap token could not be revoked: {e}"
+                )));
+            }
+        }
         Ok(Response::new(ApplyConfigResponse { warnings: vec![] }))
     }
 
@@ -261,6 +365,7 @@ impl MaintenanceService for MaintenanceServiceImpl {
             .remote_addr()
             .map(|a| a.to_string())
             .unwrap_or_else(|| "unknown".into());
+        Self::validate_bootstrap_token(&req)?;
         let params = req.into_inner();
 
         let client_id = params.client_id.trim().to_string();
@@ -283,18 +388,26 @@ impl MaintenanceService for MaintenanceServiceImpl {
             params.validity_days
         };
 
-        let ca_cert_pem = tokio::fs::read_to_string(&self.ca_path).await.map_err(|e| {
-            Status::unavailable(format!("CA cert not ready: {e}"))
-        })?;
+        let ca_cert_pem = tokio::fs::read_to_string(&self.ca_path)
+            .await
+            .map_err(|e| Status::unavailable(format!("CA cert not ready: {e}")))?;
         let ca_key_pem = tokio::fs::read_to_string(&self.ca_key_path)
             .await
             .map_err(|e| Status::unavailable(format!("CA key not ready: {e}")))?;
 
-        let (client_cert_pem, client_key_pem) =
-            crate::certs::issue_client_cert(&ca_key_pem, &ca_cert_pem, &client_id, &role, validity_days)
-                .map_err(|e| Status::internal(format!("cert issuance failed: {e}")))?;
+        let (client_cert_pem, client_key_pem) = crate::certs::issue_client_cert(
+            &ca_key_pem,
+            &ca_cert_pem,
+            &client_id,
+            &role,
+            validity_days,
+        )
+        .map_err(|e| Status::internal(format!("cert issuance failed: {e}")))?;
 
-        info!(peer, client_id, role, validity_days, "maintenance: IssueCertificate");
+        info!(
+            peer,
+            client_id, role, validity_days, "maintenance: IssueCertificate"
+        );
 
         Ok(Response::new(IssueCertificateResponse {
             client_cert_pem: client_cert_pem.into_bytes(),

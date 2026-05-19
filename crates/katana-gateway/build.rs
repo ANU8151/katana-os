@@ -2,8 +2,8 @@
 ///
 /// If the pre-built eBPF binary already exists (from a prior
 /// `cargo +nightly build --target bpfel-unknown-none ...` run), copy it
-/// directly.  Otherwise try to build it, falling back to an empty
-/// placeholder so `include_bytes!()` still compiles.
+/// directly. Otherwise build it and fail hard if a valid artifact is not
+/// produced.
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -72,22 +72,22 @@ fn main() {
         )
         .status();
 
-    if let Ok(s) = status {
-        if s.success() && prebuilt.exists() && prebuilt.metadata().map(|m| m.len()).unwrap_or(0) > 0
+    match status {
+        Ok(s)
+            if s.success()
+                && prebuilt.exists()
+                && prebuilt.metadata().map(|m| m.len()).unwrap_or(0) > 0 =>
         {
             std::fs::copy(&prebuilt, &ebpf_out).expect("copy ebpf binary after build");
             return;
         }
+        Ok(s) => {
+            panic!("eBPF programs failed to compile successfully: cargo exited with {s}");
+        }
+        Err(e) => {
+            panic!("failed to execute eBPF build command: {e}");
+        }
     }
-
-    // 3. Fallback: empty placeholder.
-    std::fs::write(&ebpf_out, b"").expect("write ebpf placeholder");
-    println!(
-        "cargo:warning=eBPF programs not compiled — run: \
-         LD_LIBRARY_PATH=~/.rustup/toolchains/nightly-x86_64-unknown-linux-gnu/lib \
-         cargo +nightly build --manifest-path crates/katana-gateway/ebpf/Cargo.toml \
-         --target bpfel-unknown-none -Z build-std=core --release"
-    );
 }
 
 fn home_dir() -> std::path::PathBuf {

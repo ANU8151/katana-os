@@ -195,6 +195,10 @@ pub enum MachineCmd {
         #[arg(long, default_value = "365")]
         days: u32,
 
+        /// Bootstrap token printed on the node serial console during maintenance boot.
+        #[arg(long)]
+        bootstrap_token: Option<String>,
+
         /// Directory to write client.crt, client.key, ca.crt (default: ~/.katana/<client-id>/)
         #[arg(long)]
         out_dir: Option<String>,
@@ -713,6 +717,7 @@ pub async fn handle_issue_cert_maintenance(
     client_id: &str,
     role: &str,
     validity_days: u32,
+    bootstrap_token: Option<&str>,
     out_dir: Option<&str>,
 ) -> crate::error::Result<()> {
     use katana_proto::maintenance::maintenance_service_client::MaintenanceServiceClient;
@@ -720,12 +725,26 @@ pub async fn handle_issue_cert_maintenance(
 
     let channel = maintenance_channel(node).await?;
     let mut client = MaintenanceServiceClient::new(channel);
+    let token = bootstrap_token
+        .map(ToOwned::to_owned)
+        .or_else(|| std::env::var("KATANA_BOOTSTRAP_TOKEN").ok())
+        .ok_or_else(|| {
+            KatanaError::Other(
+                "bootstrap token required: pass --bootstrap-token or set KATANA_BOOTSTRAP_TOKEN"
+                    .to_string(),
+            )
+        })?;
+    let mut req = tonic::Request::new(IssueCertificateRequest {
+        client_id: client_id.to_string(),
+        role: role.to_string(),
+        validity_days,
+    });
+    let token_value = tonic::metadata::MetadataValue::try_from(token.as_str())
+        .map_err(|e| KatanaError::Other(format!("invalid bootstrap token metadata: {e}")))?;
+    req.metadata_mut()
+        .insert("x-katana-bootstrap-token", token_value);
     let resp = client
-        .issue_certificate(IssueCertificateRequest {
-            client_id: client_id.to_string(),
-            role: role.to_string(),
-            validity_days,
-        })
+        .issue_certificate(req)
         .await
         .map_err(|s| KatanaError::ConnectionFailed {
             endpoint: node.to_string(),
@@ -1201,6 +1220,7 @@ pub async fn handle(cmd: MachineCmd, client: &mut KatanaClient, fmt: OutputForma
             client_id,
             role,
             days,
+            bootstrap_token: _,
             out_dir,
         } => {
             let resp = client

@@ -128,14 +128,16 @@ pub async fn perform_upgrade(
     let _ = progress_tx.send((90, "Updating bootloader".into())).await;
 
     // Use the Bootloader trait — works for both GRUB and sd-boot.
-    let bootloader = katana_bootloader::detect();
+    let bootloader = katana_bootloader::detect()
+        .map_err(|e| anyhow::anyhow!("bootloader detection failed: {e}"))?;
     let bl_slot = match target_slot {
         Slot::A => katana_bootloader::Slot::A,
         Slot::B => katana_bootloader::Slot::B,
     };
-    if let Err(e) = bootloader.set_next_slot(bl_slot).await {
-        tracing::warn!(error = %e, "bootloader set_next_slot failed (continuing)");
-    }
+    bootloader
+        .set_next_slot(bl_slot)
+        .await
+        .map_err(|e| anyhow::anyhow!("bootloader set_next_slot failed: {e}"))?;
 
     let _ = progress_tx
         .send((100, "Upgrade complete — reboot to apply".into()))

@@ -17,9 +17,8 @@ service MaintenanceService {
     rpc GetCACert (GetCACertRequest) returns (GetCACertResponse);
 
     // IssueCertificate issues a signed client certificate for mTLS access.
-    // Analogous to Talos's pre-bootstrap cert issuance.  Available at any time
-    // on the plain-gRPC maintenance port — the operator verifies trust via the
-    // CA fingerprint printed by `katanactl machine bootstrap`.
+    // Only accepted while the node is in Maintenance phase and the caller
+    // provides the one-time bootstrap token printed on the serial console.
     rpc IssueCertificate (IssueCertificateRequest) returns (IssueCertificateResponse);
 }
 
