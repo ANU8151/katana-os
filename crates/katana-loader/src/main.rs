@@ -520,6 +520,94 @@ fn switch_root(newroot: &str, init: &str) -> ! {
     }
 }
 
+// ── /etc/kata-containers writable overlay ────────────────────────────────────
+
+/// Overlay /etc/kata-containers in the new root with a writable tmpfs copy
+/// so that katana-runtime can patch configuration.toml at runtime when it
+/// detects nested-hypervisor KVM constraints (EINVAL from KVM_GET_API_VERSION).
+///
+/// The squashfs rootfs is dm-verity protected and entirely read-only (EROFS).
+/// We resolve this before switch_root by:
+///   1. mounting a private tmpfs at a scratch path inside the initrd
+///   2. copying every file from the squashfs /etc/kata-containers into it
+///   3. bind-mounting the populated tmpfs over {newroot}/etc/kata-containers
+///
+/// After switch_root the kernel keeps the tmpfs alive via the bind-mount
+/// reference, so /etc/kata-containers is writable in the running system.
+fn overlay_kata_config(newroot: &str) {
+    let src_dir = format!("{newroot}/etc/kata-containers");
+    if !Path::new(&src_dir).exists() {
+        log("kata-cfg-overlay: /etc/kata-containers absent — skipping overlay");
+        return;
+    }
+
+    // 1. Mount a private tmpfs at a scratch path (inside the initrd's ramfs).
+    let scratch = "/tmp/kata-cfg-rw";
+    let _ = fs::create_dir_all(scratch);
+    let scratch_c = CString::new(scratch).unwrap();
+    let tmpfs_c = CString::new("tmpfs").unwrap();
+    let opts_c = CString::new("mode=0755").unwrap();
+    let rc = unsafe {
+        libc::mount(
+            tmpfs_c.as_ptr(),
+            scratch_c.as_ptr(),
+            tmpfs_c.as_ptr(),
+            libc::MS_NOSUID | libc::MS_NODEV,
+            opts_c.as_ptr() as *const libc::c_void,
+        )
+    };
+    if rc < 0 {
+        log(&format!(
+            "WARN: kata-cfg-overlay: tmpfs at {scratch} failed: {} \
+             — /etc/kata-containers stays read-only",
+            std::io::Error::last_os_error()
+        ));
+        return;
+    }
+    log(&format!("kata-cfg-overlay: tmpfs mounted at {scratch}"));
+
+    // 2. Copy every file from the squashfs source into the writable tmpfs.
+    let mut copied = 0usize;
+    if let Ok(entries) = fs::read_dir(&src_dir) {
+        for entry in entries.flatten() {
+            let dst = format!("{scratch}/{}", entry.file_name().to_string_lossy());
+            match fs::copy(entry.path(), &dst) {
+                Ok(_) => copied += 1,
+                Err(e) => log(&format!(
+                    "WARN: kata-cfg-overlay: copy {} -> {dst}: {e}",
+                    entry.path().display()
+                )),
+            }
+        }
+    }
+    log(&format!("kata-cfg-overlay: {copied} file(s) copied to writable tmpfs"));
+
+    // 3. Bind-mount the populated tmpfs over the squashfs directory in the
+    //    new root.  After switch_root this is visible as /etc/kata-containers.
+    let dst_c = CString::new(src_dir.as_str()).unwrap();
+    let rc = unsafe {
+        libc::mount(
+            scratch_c.as_ptr(),
+            dst_c.as_ptr(),
+            std::ptr::null(),
+            libc::MS_BIND,
+            std::ptr::null(),
+        )
+    };
+    if rc < 0 {
+        log(&format!(
+            "WARN: kata-cfg-overlay: bind-mount {scratch} -> {src_dir} failed: {} \
+             — /etc/kata-containers stays read-only",
+            std::io::Error::last_os_error()
+        ));
+    } else {
+        log(&format!(
+            "kata-cfg-overlay: {src_dir} is now writable (tmpfs overlay, \
+             katana-runtime may patch configuration.toml)"
+        ));
+    }
+}
+
 // ── Entry point ───────────────────────────────────────────────────────────────
 
 fn main() {
@@ -603,6 +691,10 @@ fn main() {
     // 8. /dev/kvm node + loopback.
     ensure_kvm_node();
     loopback_up();
+
+    // 8a. Overlay /etc/kata-containers with a writable tmpfs so that
+    //     katana-runtime can patch configuration.toml for nested KVM compat.
+    overlay_kata_config("/mnt/root");
 
     // 9. Zero-touch provisioning: no interactive installer prompt.
     //     Boot directly into Live/Maintenance mode; katana-init enters maintenance

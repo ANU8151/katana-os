@@ -83,13 +83,13 @@ fn set_toml_key(content: &str, key: &str, value: &str) -> String {
     }
 }
 
-fn patch_kata_config_for_nested() {
+fn patch_kata_config_for_nested() -> bool {
     const CONFIG_PATH: &str = "/etc/kata-containers/configuration.toml";
     let content = match std::fs::read_to_string(CONFIG_PATH) {
         Ok(c) => c,
         Err(e) => {
             warn!(error = %e, path = CONFIG_PATH, "nested KVM: cannot read Kata config for patching");
-            return;
+            return false;
         }
     };
     let patched = set_toml_key(
@@ -102,13 +102,17 @@ fn patch_kata_config_for_nested() {
         "false",
     );
     match std::fs::write(CONFIG_PATH, &patched) {
-        Ok(()) => info!(
-            path = CONFIG_PATH,
-            "Kata config patched for nested KVM compatibility \
-             (disable_nested_virtualization=true, enable_virtio_fs=true, enable_iommu=false)"
-        ),
+        Ok(()) => {
+            info!(
+                path = CONFIG_PATH,
+                "Kata config patched for nested KVM compatibility \
+                 (disable_nested_virtualization=true, enable_virtio_fs=true, enable_iommu=false)"
+            );
+            true
+        }
         Err(e) => {
-            warn!(error = %e, path = CONFIG_PATH, "failed to patch Kata config for nested KVM")
+            warn!(error = %e, path = CONFIG_PATH, "failed to patch Kata config for nested KVM");
+            false
         }
     }
 }
@@ -148,9 +152,13 @@ pub fn probe_kvm_mode() -> VirtMode {
                 "KVM_GET_API_VERSION returned EINVAL (errno 22) — parent hypervisor enforces \
                  strict nested virt constraints; patching Kata config for NestedCompatibility mode"
             );
-            patch_kata_config_for_nested();
-            write_virt_state(VirtMode::NestedCompatibility);
-            return VirtMode::NestedCompatibility;
+            if patch_kata_config_for_nested() {
+                write_virt_state(VirtMode::NestedCompatibility);
+                return VirtMode::NestedCompatibility;
+            }
+            warn!("Kata config patch failed — falling back to native runc isolation");
+            write_virt_state(VirtMode::RuncFallback);
+            return VirtMode::RuncFallback;
         }
         warn!(
             reason = %format!("KVM_GET_API_VERSION failed: {err}"),
@@ -181,9 +189,13 @@ pub fn probe_kvm_mode() -> VirtMode {
                 "KVM_CREATE_VM returned EINVAL (errno 22) — nested hypervisor disallows VM \
                  creation; patching Kata config for NestedCompatibility mode"
             );
-            patch_kata_config_for_nested();
-            write_virt_state(VirtMode::NestedCompatibility);
-            return VirtMode::NestedCompatibility;
+            if patch_kata_config_for_nested() {
+                write_virt_state(VirtMode::NestedCompatibility);
+                return VirtMode::NestedCompatibility;
+            }
+            warn!("Kata config patch failed — falling back to native runc isolation");
+            write_virt_state(VirtMode::RuncFallback);
+            return VirtMode::RuncFallback;
         }
         warn!(
             reason = %format!("KVM_CREATE_VM failed: {err}"),
