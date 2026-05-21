@@ -534,6 +534,68 @@ fn switch_root(newroot: &str, init: &str) -> ! {
 ///
 /// After switch_root the kernel keeps the tmpfs alive via the bind-mount
 /// reference, so /etc/kata-containers is writable in the running system.
+/// Recursively copy `src` directory tree into `dst`, creating subdirectories
+/// as needed.  Returns the total number of regular files copied.
+fn copy_dir_recursive(src: &Path, dst: &Path) -> usize {
+    let mut count = 0usize;
+    let entries = match fs::read_dir(src) {
+        Ok(e) => e,
+        Err(e) => {
+            log(&format!(
+                "WARN: kata-cfg-overlay: read_dir {}: {e}",
+                src.display()
+            ));
+            return 0;
+        }
+    };
+    for entry in entries.flatten() {
+        let src_path = entry.path();
+        let dst_path = dst.join(entry.file_name());
+        match entry.file_type() {
+            Ok(ft) if ft.is_dir() => {
+                if let Err(e) = fs::create_dir_all(&dst_path) {
+                    log(&format!(
+                        "WARN: kata-cfg-overlay: mkdir {}: {e}",
+                        dst_path.display()
+                    ));
+                    continue;
+                }
+                count += copy_dir_recursive(&src_path, &dst_path);
+            }
+            Ok(ft) if ft.is_file() => match fs::copy(&src_path, &dst_path) {
+                Ok(_) => count += 1,
+                Err(e) => log(&format!(
+                    "WARN: kata-cfg-overlay: copy {} -> {}: {e}",
+                    src_path.display(),
+                    dst_path.display()
+                )),
+            },
+            Ok(ft) if ft.is_symlink() => {
+                if let Ok(target) = fs::read_link(&src_path) {
+                    if let Err(e) = std::os::unix::fs::symlink(&target, &dst_path) {
+                        log(&format!(
+                            "WARN: kata-cfg-overlay: symlink {} -> {}: {e}",
+                            dst_path.display(),
+                            target.display()
+                        ));
+                    } else {
+                        count += 1;
+                    }
+                }
+            }
+            Ok(_) => log(&format!(
+                "WARN: kata-cfg-overlay: skipping special file {}",
+                src_path.display()
+            )),
+            Err(e) => log(&format!(
+                "WARN: kata-cfg-overlay: file_type {}: {e}",
+                src_path.display()
+            )),
+        }
+    }
+    count
+}
+
 fn overlay_kata_config(newroot: &str) {
     let src_dir = format!("{newroot}/etc/kata-containers");
     if !Path::new(&src_dir).exists() {
@@ -566,21 +628,12 @@ fn overlay_kata_config(newroot: &str) {
     }
     log(&format!("kata-cfg-overlay: tmpfs mounted at {scratch}"));
 
-    // 2. Copy every file from the squashfs source into the writable tmpfs.
-    let mut copied = 0usize;
-    if let Ok(entries) = fs::read_dir(&src_dir) {
-        for entry in entries.flatten() {
-            let dst = format!("{scratch}/{}", entry.file_name().to_string_lossy());
-            match fs::copy(entry.path(), &dst) {
-                Ok(_) => copied += 1,
-                Err(e) => log(&format!(
-                    "WARN: kata-cfg-overlay: copy {} -> {dst}: {e}",
-                    entry.path().display()
-                )),
-            }
-        }
-    }
-    log(&format!("kata-cfg-overlay: {copied} file(s) copied to writable tmpfs"));
+    // 2. Deep-copy the full directory tree from the squashfs source into the
+    //    writable tmpfs, preserving subdirectories (e.g. runtime-rs/).
+    let copied = copy_dir_recursive(Path::new(&src_dir), Path::new(scratch));
+    log(&format!(
+        "kata-cfg-overlay: {copied} entries copied to writable tmpfs (recursive)"
+    ));
 
     // 3. Bind-mount the populated tmpfs over the squashfs directory in the
     //    new root.  After switch_root this is visible as /etc/kata-containers.
