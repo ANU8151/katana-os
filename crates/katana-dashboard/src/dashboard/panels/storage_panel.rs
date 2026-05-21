@@ -80,9 +80,22 @@ fn read_block_devices() -> Vec<BlockDevice> {
 fn read_mounts() -> Vec<MountEntry> {
     let content = std::fs::read_to_string("/proc/mounts").unwrap_or_default();
     let mut entries: Vec<MountEntry> = Vec::new();
-    let skip_fs = ["proc", "sysfs", "devtmpfs", "devpts", "cgroup2", "cgroup",
-                   "pstore", "securityfs", "bpf", "debugfs", "tracefs", "hugetlbfs",
-                   "mqueue", "fusectl"];
+    let skip_fs = [
+        "proc",
+        "sysfs",
+        "devtmpfs",
+        "devpts",
+        "cgroup2",
+        "cgroup",
+        "pstore",
+        "securityfs",
+        "bpf",
+        "debugfs",
+        "tracefs",
+        "hugetlbfs",
+        "mqueue",
+        "fusectl",
+    ];
 
     for line in content.lines() {
         let f: Vec<&str> = line.split_whitespace().collect();
@@ -120,7 +133,9 @@ fn read_mounts() -> Vec<MountEntry> {
 // ── rendering ─────────────────────────────────────────────────────────────────
 
 pub fn render(frame: &mut Frame, area: Rect, data: &StorageData) {
-    let dev_height = (data.block_devices.len() as u16 + 3).min(area.height / 3).max(5);
+    let dev_height = (data.block_devices.len() as u16 + 3)
+        .min(area.height / 3)
+        .max(5);
     let chunks =
         Layout::vertical([Constraint::Length(dev_height), Constraint::Fill(1)]).split(area);
 
@@ -179,14 +194,12 @@ fn render_block_devices(frame: &mut Frame, area: Rect, devs: &[BlockDevice]) {
         Constraint::Min(16),
     ];
 
-    let table = Table::new(rows, widths)
-        .header(header)
-        .block(
-            Block::default()
-                .title(" BLOCK DEVICES ")
-                .borders(Borders::ALL)
-                .border_style(Style::default().fg(Color::DarkGray)),
-        );
+    let table = Table::new(rows, widths).header(header).block(
+        Block::default()
+            .title(" BLOCK DEVICES ")
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(Color::DarkGray)),
+    );
     frame.render_widget(table, area);
 }
 
@@ -200,7 +213,8 @@ fn render_mounts(frame: &mut Frame, area: Rect, mounts: &[MountEntry]) {
     let rows: Vec<Row<'_>> = mounts
         .iter()
         .map(|m| {
-            let dev_color = if m.device.starts_with("/dev/mapper") || m.device.starts_with("/dev/") {
+            let dev_color = if m.device.starts_with("/dev/mapper") || m.device.starts_with("/dev/")
+            {
                 Color::Cyan
             } else {
                 Color::DarkGray
@@ -227,14 +241,12 @@ fn render_mounts(frame: &mut Frame, area: Rect, mounts: &[MountEntry]) {
         Constraint::Length(4),
     ];
 
-    let table = Table::new(rows, widths)
-        .header(header)
-        .block(
-            Block::default()
-                .title(" MOUNTS ")
-                .borders(Borders::ALL)
-                .border_style(Style::default().fg(Color::DarkGray)),
-        );
+    let table = Table::new(rows, widths).header(header).block(
+        Block::default()
+            .title(" MOUNTS ")
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(Color::DarkGray)),
+    );
     frame.render_widget(table, area);
 }
 
@@ -245,4 +257,3 @@ fn shorten(s: &str, max: usize) -> String {
         format!("…{}", &s[s.len().saturating_sub(max - 1)..])
     }
 }
-

@@ -131,11 +131,8 @@ fn read_dns() -> Vec<String> {
 pub fn render(frame: &mut Frame, area: Rect, data: &NetworkData) {
     // Split area: interfaces on top (fixed height), routes + DNS below
     let iface_height = (data.interfaces.len() as u16 + 3).min(area.height / 2);
-    let chunks = Layout::vertical([
-        Constraint::Length(iface_height),
-        Constraint::Fill(1),
-    ])
-    .split(area);
+    let chunks =
+        Layout::vertical([Constraint::Length(iface_height), Constraint::Fill(1)]).split(area);
 
     render_interfaces(frame, chunks[0], &data.interfaces);
 
@@ -165,8 +162,7 @@ fn render_interfaces(frame: &mut Frame, area: Rect, ifaces: &[IfaceRow]) {
             Row::new(vec![
                 Cell::from(i.name.clone()).style(Style::default().fg(Color::Cyan)),
                 Cell::from(i.mac.clone()).style(Style::default().fg(Color::DarkGray)),
-                Cell::from(i.operstate.to_uppercase())
-                    .style(Style::default().fg(state_color)),
+                Cell::from(i.operstate.to_uppercase()).style(Style::default().fg(state_color)),
                 Cell::from(i.mtu.clone()),
             ])
         })
@@ -179,14 +175,12 @@ fn render_interfaces(frame: &mut Frame, area: Rect, ifaces: &[IfaceRow]) {
         Constraint::Length(6),
     ];
 
-    let table = Table::new(rows, widths)
-        .header(header)
-        .block(
-            Block::default()
-                .title(" INTERFACES ")
-                .borders(Borders::ALL)
-                .border_style(Style::default().fg(Color::DarkGray)),
-        );
+    let table = Table::new(rows, widths).header(header).block(
+        Block::default()
+            .title(" INTERFACES ")
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(Color::DarkGray)),
+    );
     frame.render_widget(table, area);
 }
 
@@ -216,20 +210,21 @@ fn render_routes(frame: &mut Frame, area: Rect, routes: &[RouteRow]) {
         Constraint::Length(7),
     ];
 
-    let table = Table::new(rows, widths)
-        .header(header)
-        .block(
-            Block::default()
-                .title(" ROUTING TABLE ")
-                .borders(Borders::ALL)
-                .border_style(Style::default().fg(Color::DarkGray)),
-        );
+    let table = Table::new(rows, widths).header(header).block(
+        Block::default()
+            .title(" ROUTING TABLE ")
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(Color::DarkGray)),
+    );
     frame.render_widget(table, area);
 }
 
 fn render_dns(frame: &mut Frame, area: Rect, dns: &[String]) {
     let lines: Vec<Line<'static>> = if dns.is_empty() {
-        vec![Line::from(Span::styled("(none)", Style::default().fg(Color::DarkGray)))]
+        vec![Line::from(Span::styled(
+            "(none)",
+            Style::default().fg(Color::DarkGray),
+        ))]
     } else {
         dns.iter()
             .map(|s| Line::from(Span::styled(s.clone(), Style::default().fg(Color::Cyan))))

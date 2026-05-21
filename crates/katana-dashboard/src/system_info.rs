@@ -4,6 +4,30 @@ use std::sync::Arc;
 
 use tokio::sync::RwLock;
 
+/// Virtualization sub-state read from /run/katana/virt-state (written by katana-runtime).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VirtState {
+    /// Direct hardware KVM — bare-metal or full KVM passthrough.
+    HardwareAccelerated,
+    /// KVM present but nested-virt EINVAL detected; Kata patched to compat mode.
+    NestedCompatibility,
+    /// KVM unavailable; workloads use native runc isolation.
+    RuncFallback,
+    /// State file not yet written (runtime not started yet).
+    Unknown,
+}
+
+impl std::fmt::Display for VirtState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::HardwareAccelerated => write!(f, "Active (Hardware Accelerated)"),
+            Self::NestedCompatibility => write!(f, "Active (Nested Compatibility Mode)"),
+            Self::RuncFallback => write!(f, "Unavailable (Fallback: Native runc)"),
+            Self::Unknown => write!(f, "Probing..."),
+        }
+    }
+}
+
 /// Machine lifecycle stage read from /run/katana/boot-phase.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MachineStage {
@@ -49,6 +73,7 @@ pub struct SystemInfoData {
     pub process_count: usize,
     pub containerd_healthy: bool,
     pub kata_runtime_healthy: bool,
+    pub virt_state: VirtState,
 }
 
 impl Default for SystemInfoData {
@@ -72,6 +97,7 @@ impl Default for SystemInfoData {
             process_count: 0,
             containerd_healthy: false,
             kata_runtime_healthy: false,
+            virt_state: VirtState::Unknown,
         }
     }
 }
@@ -126,6 +152,7 @@ impl SystemInfo {
             let process_count = count_processes().await;
             let containerd_healthy = check_containerd().await;
             let kata_runtime_healthy = check_executable("/usr/local/bin/kata-runtime").await;
+            let virt_state = read_virt_state().await;
             let stage = read_stage();
 
             let data = SystemInfoData {
@@ -146,6 +173,7 @@ impl SystemInfo {
                 process_count,
                 containerd_healthy,
                 kata_runtime_healthy,
+                virt_state,
                 stage,
             };
 
@@ -156,6 +184,18 @@ impl SystemInfo {
 }
 
 // ── /proc readers ─────────────────────────────────────────────────────────────
+
+async fn read_virt_state() -> VirtState {
+    match tokio::fs::read_to_string("/run/katana/virt-state").await {
+        Ok(s) => match s.trim() {
+            "hardware-accelerated" => VirtState::HardwareAccelerated,
+            "nested-compatibility" => VirtState::NestedCompatibility,
+            "runc-fallback" => VirtState::RuncFallback,
+            _ => VirtState::Unknown,
+        },
+        Err(_) => VirtState::Unknown,
+    }
+}
 
 async fn read_file(path: &str) -> String {
     tokio::fs::read_to_string(path).await.unwrap_or_default()

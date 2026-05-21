@@ -14,10 +14,10 @@ use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;
 use tokio::sync::mpsc;
 
-use app::{ActiveTab, App};
 use crate::connections::ConnWatch;
 use crate::service_status::read_all;
 use crate::system_info::SystemInfo;
+use app::{ActiveTab, App};
 use layout::DashboardLayout;
 use panels::log_panel::LogEntry;
 use panels::network_panel::NetworkData;
@@ -99,19 +99,10 @@ pub async fn run(
                     }
                 }
                 ActiveTab::Services => {
-                    panels::services_panel::render(
-                        frame,
-                        layout.tab_content,
-                        services,
-                        scroll,
-                    );
+                    panels::services_panel::render(frame, layout.tab_content, services, scroll);
                 }
                 ActiveTab::Connections => {
-                    panels::connections_panel::render(
-                        frame,
-                        layout.tab_content,
-                        &conn_snapshot,
-                    );
+                    panels::connections_panel::render(frame, layout.tab_content, &conn_snapshot);
                 }
             }
 

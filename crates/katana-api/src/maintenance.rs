@@ -8,7 +8,7 @@
 //! - `ApplyConfig`        — write machineconfig.yaml; only in maintenance mode.
 //! - `GetCACert`          — return the node CA cert PEM; always available.
 //! - `IssueCertificate`   — issue a signed client cert only in maintenance mode
-//!                          with the one-time bootstrap token.
+//!   with the one-time bootstrap token.
 
 use std::io::Write as _;
 use std::path::PathBuf;
@@ -46,6 +46,7 @@ impl MaintenanceServiceImpl {
                 .unwrap_or(false)
     }
 
+    #[allow(clippy::result_large_err)]
     fn validate_bootstrap_token(req: &Request<IssueCertificateRequest>) -> Result<(), Status> {
         if !Self::in_maintenance_phase() {
             return Err(Status::failed_precondition(
@@ -63,11 +64,15 @@ impl MaintenanceServiceImpl {
         let provided = req
             .metadata()
             .get("x-katana-bootstrap-token")
-            .or_else(|| req.metadata().get("bootstrap-token"))
             .and_then(|v| v.to_str().ok())
             .map(str::trim)
             .filter(|v| !v.is_empty())
-            .ok_or_else(|| Status::unauthenticated("missing bootstrap token"))?;
+            .ok_or_else(|| {
+                Status::unauthenticated(
+                    "missing x-katana-bootstrap-token header — \
+                     certificate issuance requires the bootstrap token printed to the console at boot",
+                )
+            })?;
 
         if provided != expected {
             return Err(Status::permission_denied("invalid bootstrap token"));

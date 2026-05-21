@@ -79,7 +79,6 @@ fn main() {
                 && prebuilt.metadata().map(|m| m.len()).unwrap_or(0) > 0 =>
         {
             std::fs::copy(&prebuilt, &ebpf_out).expect("copy ebpf binary after build");
-            return;
         }
         Ok(s) => {
             panic!("eBPF programs failed to compile successfully: cargo exited with {s}");

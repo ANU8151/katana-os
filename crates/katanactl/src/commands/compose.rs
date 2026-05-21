@@ -375,8 +375,7 @@ async fn ensure_attestation_policies(client: &mut KatanaClient, stack: &Stack) -
         existing.iter().map(|p| p.workload.as_str()).collect();
 
     // Apply explicitly declared policies from the manifest.
-    let mut manifest_workloads: std::collections::HashSet<&str> =
-        std::collections::HashSet::new();
+    let mut manifest_workloads: std::collections::HashSet<&str> = std::collections::HashSet::new();
     for policy_spec in &stack.attestation_policies {
         manifest_workloads.insert(policy_spec.workload.as_str());
         if has_policy.contains(policy_spec.workload.as_str()) {

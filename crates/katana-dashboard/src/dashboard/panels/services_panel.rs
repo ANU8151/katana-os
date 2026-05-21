@@ -13,9 +13,15 @@ use crate::service_status::{ServiceStatus, StateKind};
 const CONTROLLERS: &[(&str, &str)] = &[
     ("NetworkLinkController", "AF_NETLINK RTMGRP_LINK watcher"),
     ("DhcpController", "Reacts to link UP/DOWN → dhcp_acquire()"),
-    ("ConnectivityController", "UDP probe to DHCP DNS/gateway every 30 s"),
+    (
+        "ConnectivityController",
+        "UDP probe to DHCP DNS/gateway every 30 s",
+    ),
     ("ServiceReconciler", "Dependency-driven service lifecycle"),
-    ("PowerController", "evdev KEY_POWER watcher → ACPI power-off (OS thread)"),
+    (
+        "PowerController",
+        "evdev KEY_POWER watcher → ACPI power-off (OS thread)",
+    ),
 ];
 
 pub fn render(frame: &mut Frame, area: Rect, services: &[ServiceStatus], scroll: usize) {
@@ -79,14 +85,12 @@ fn render_processes(frame: &mut Frame, area: Rect, services: &[ServiceStatus], s
         " MANAGED SERVICES ".to_string()
     };
 
-    let table = Table::new(rows, widths)
-        .header(header)
-        .block(
-            Block::default()
-                .title(title)
-                .borders(Borders::ALL)
-                .border_style(Style::default().fg(Color::DarkGray)),
-        );
+    let table = Table::new(rows, widths).header(header).block(
+        Block::default()
+            .title(title)
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(Color::DarkGray)),
+    );
     frame.render_widget(table, area);
 }
 

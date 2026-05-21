@@ -20,7 +20,7 @@ use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 
 use crate::service_status::{ServiceStatus, StateKind};
-use crate::system_info::{MachineStage, SystemInfoData};
+use crate::system_info::{MachineStage, SystemInfoData, VirtState};
 
 // ── Key spans — fixed-width per column ───────────────────────────────────────
 //
@@ -131,8 +131,7 @@ pub fn render_left(
     };
 
     // READY = all managed services running AND at least one exists (not early boot).
-    let all_ready =
-        !services.is_empty() && services.iter().all(|s| s.kind() == StateKind::Running);
+    let all_ready = !services.is_empty() && services.iter().all(|s| s.kind() == StateKind::Running);
 
     let stage_span = match info.stage {
         MachineStage::Running => val_green("Running"),
@@ -143,13 +142,20 @@ pub fn render_left(
         MachineStage::Rebooting => val_red("Rebooting"),
     };
 
+    let virt_span = match info.virt_state {
+        VirtState::HardwareAccelerated => val_green("HW Accel"),
+        VirtState::NestedCompatibility => val_yellow("Nested Compat"),
+        VirtState::RuncFallback => val_red("runc Fallback"),
+        VirtState::Unknown => val_dim("Probing..."),
+    };
+
     let lines = vec![
-        Line::from(vec![key1("UUID"),       val_yellow(&uuid_display)]),
-        Line::from(vec![key1("CLUSTER"),    val_dim("standalone")]),
-        Line::from(vec![key1("STAGE"),      stage_span]),
-        Line::from(vec![key1("READY"),      bool_check(all_ready)]),
+        Line::from(vec![key1("UUID"), val_yellow(&uuid_display)]),
+        Line::from(vec![key1("CLUSTER"), val_dim("standalone")]),
+        Line::from(vec![key1("STAGE"), stage_span]),
+        Line::from(vec![key1("READY"), bool_check(all_ready)]),
         Line::from(vec![key1("SECUREBOOT"), bool_check(info.secure_boot)]),
-        Line::from(""),
+        Line::from(vec![key1("VIRT"), virt_span]),
     ];
 
     frame.render_widget(Paragraph::new(lines), area);
@@ -165,12 +171,24 @@ pub fn render_middle(
 ) {
     // katana-dashboard is always healthy — if this code executes, the process is alive.
     let lines = vec![
-        Line::from(vec![key2("TYPE"),             val_dim("controlplane")]),
-        Line::from(vec![key2("KATANA-TRUSTD"),    svc_health(services, "katana-trustd")]),
-        Line::from(vec![key2("KATANA-API"),       svc_health(services, "katana-api")]),
-        Line::from(vec![key2("KATANA-DASHBOARD"), val_green("\u{221a} Healthy")]),
-        Line::from(vec![key2("CONTAINERD"),       binary_health(info.containerd_healthy)]),
-        Line::from(vec![key2("KATA-RUNTIME"),     binary_health(info.kata_runtime_healthy)]),
+        Line::from(vec![key2("TYPE"), val_dim("controlplane")]),
+        Line::from(vec![
+            key2("KATANA-TRUSTD"),
+            svc_health(services, "katana-trustd"),
+        ]),
+        Line::from(vec![key2("KATANA-API"), svc_health(services, "katana-api")]),
+        Line::from(vec![
+            key2("KATANA-DASHBOARD"),
+            val_green("\u{221a} Healthy"),
+        ]),
+        Line::from(vec![
+            key2("CONTAINERD"),
+            binary_health(info.containerd_healthy),
+        ]),
+        Line::from(vec![
+            key2("KATA-RUNTIME"),
+            binary_health(info.kata_runtime_healthy),
+        ]),
     ];
 
     frame.render_widget(Paragraph::new(lines), area);
@@ -199,12 +217,12 @@ pub fn render_right(frame: &mut Frame, area: Rect, info: &SystemInfoData) {
     };
 
     let lines = vec![
-        Line::from(vec![key3("HOST"),         val_cyan(&info.hostname)]),
-        Line::from(vec![key3("IP"),           val_cyan(&info.ip_address)]),
-        Line::from(vec![key3("GW"),           val_cyan(&info.gateway)]),
+        Line::from(vec![key3("HOST"), val_cyan(&info.hostname)]),
+        Line::from(vec![key3("IP"), val_cyan(&info.ip_address)]),
+        Line::from(vec![key3("GW"), val_cyan(&info.gateway)]),
         Line::from(vec![key3("CONNECTIVITY"), connectivity_span]),
-        Line::from(vec![key3("DNS"),          dns_span]),
-        Line::from(vec![key3("NTP"),          ntp_span]),
+        Line::from(vec![key3("DNS"), dns_span]),
+        Line::from(vec![key3("NTP"), ntp_span]),
     ];
 
     frame.render_widget(Paragraph::new(lines), area);

@@ -35,15 +35,13 @@ pub enum VolumeState {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
+#[derive(Default)]
 pub enum VolumeBackend {
+    #[default]
     Local,
-    Nas { nas_id: String },
-}
-
-impl Default for VolumeBackend {
-    fn default() -> Self {
-        Self::Local
-    }
+    Nas {
+        nas_id: String,
+    },
 }
 
 impl VolumeBackend {

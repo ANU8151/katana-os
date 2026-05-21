@@ -27,6 +27,8 @@ use crate::error::{KatanaRuntimeError, Result};
 use crate::vm::{MicroVm, WorkloadTierExt};
 
 pub const KATA_RUNTIME: &str = "io.containerd.kata.v2";
+/// Native runc runtime — used when KVM is entirely unavailable (VirtMode::RuncFallback).
+pub const RUNC_RUNTIME: &str = "io.containerd.runc.v2";
 pub const CONTAINERD_SOCK: &str = "/run/containerd/containerd.sock";
 pub const CONTAINERD_ADDR: &str = "unix:///run/containerd/containerd.sock";
 pub const NAMESPACE: &str = "katana";
@@ -316,12 +318,17 @@ impl ContainerdClient {
     }
 
     /// Create a container record in containerd.
+    ///
+    /// `runtime_name` selects the OCI runtime shim — use `KATA_RUNTIME` for
+    /// Kata/Dragonball microVMs or `RUNC_RUNTIME` for native runc fallback when
+    /// KVM is unavailable (`VirtMode::RuncFallback`).
     pub async fn create_container(
         &self,
         id: &str,
         image_ref: &str,
         snapshot_key: &str,
         oci_spec_bytes: Vec<u8>,
+        runtime_name: &str,
     ) -> Result<()> {
         let spec = Any {
             type_url: OCI_SPEC_TYPE_URL.to_string(),
@@ -334,7 +341,7 @@ impl ContainerdClient {
             snapshot_key: snapshot_key.to_string(),
             snapshotter: SNAPSHOTTER.to_string(),
             runtime: Some(container::Runtime {
-                name: KATA_RUNTIME.to_string(),
+                name: runtime_name.to_string(),
                 options: None,
             }),
             spec: Some(spec),
@@ -351,7 +358,11 @@ impl ContainerdClient {
                 KatanaRuntimeError::ContainerdApi(format!("create container {id}: {s}"))
             })?;
 
-        info!(container_id = id, "containerd container created");
+        info!(
+            container_id = id,
+            runtime = runtime_name,
+            "containerd container created"
+        );
         Ok(())
     }
 

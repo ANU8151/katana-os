@@ -25,6 +25,183 @@ type IoctlRequest = libc::c_ulong;
 const KVM_GET_API_VERSION: IoctlRequest = 0xAE00 as IoctlRequest;
 const KVM_CREATE_VM: IoctlRequest = 0xAE01 as IoctlRequest;
 
+/// Virtualization mode detected at runtime startup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VirtMode {
+    /// Direct hardware KVM — bare-metal or full KVM passthrough.
+    HardwareAccelerated,
+    /// KVM device present but `KVM_GET_API_VERSION` or `KVM_CREATE_VM` returns
+    /// EINVAL (errno 22), indicating strict nested-virtualization ioctl
+    /// constraints from a parent hypervisor.  Kata config is patched to
+    /// `disable_nested_virtualization = true` at startup.
+    NestedCompatibility,
+    /// `/dev/kvm` not accessible.  Workloads fall back to `io.containerd.runc.v2`.
+    RuncFallback,
+}
+
+impl VirtMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::HardwareAccelerated => "hardware-accelerated",
+            Self::NestedCompatibility => "nested-compatibility",
+            Self::RuncFallback => "runc-fallback",
+        }
+    }
+
+    pub fn display_label(self) -> &'static str {
+        match self {
+            Self::HardwareAccelerated => "Active (Hardware Accelerated)",
+            Self::NestedCompatibility => "Active (Nested Compatibility Mode)",
+            Self::RuncFallback => "Unavailable (Fallback: Native runc)",
+        }
+    }
+}
+
+/// Overwrite a TOML key in `content` with `value`, or append it if not found.
+fn set_toml_key(content: &str, key: &str, value: &str) -> String {
+    let mut found = false;
+    let lines: Vec<String> = content
+        .lines()
+        .map(|line| {
+            let trimmed = line.trim_start();
+            let is_key = trimmed.starts_with(&format!("{key} "))
+                || trimmed.starts_with(&format!("{key}="))
+                || trimmed == key;
+            if is_key && !trimmed.starts_with('#') {
+                found = true;
+                format!("{key} = {value}")
+            } else {
+                line.to_string()
+            }
+        })
+        .collect();
+
+    if found {
+        lines.join("\n")
+    } else {
+        format!("{}\n{key} = {value}", lines.join("\n"))
+    }
+}
+
+fn patch_kata_config_for_nested() {
+    const CONFIG_PATH: &str = "/etc/kata-containers/configuration.toml";
+    let content = match std::fs::read_to_string(CONFIG_PATH) {
+        Ok(c) => c,
+        Err(e) => {
+            warn!(error = %e, path = CONFIG_PATH, "nested KVM: cannot read Kata config for patching");
+            return;
+        }
+    };
+    let patched = set_toml_key(
+        &set_toml_key(
+            &set_toml_key(&content, "disable_nested_virtualization", "true"),
+            "enable_virtio_fs",
+            "true",
+        ),
+        "enable_iommu",
+        "false",
+    );
+    match std::fs::write(CONFIG_PATH, &patched) {
+        Ok(()) => info!(
+            path = CONFIG_PATH,
+            "Kata config patched for nested KVM compatibility \
+             (disable_nested_virtualization=true, enable_virtio_fs=true, enable_iommu=false)"
+        ),
+        Err(e) => {
+            warn!(error = %e, path = CONFIG_PATH, "failed to patch Kata config for nested KVM")
+        }
+    }
+}
+
+fn write_virt_state(mode: VirtMode) {
+    let _ = std::fs::create_dir_all("/run/katana");
+    if let Err(e) = std::fs::write("/run/katana/virt-state", mode.as_str()) {
+        warn!(error = %e, "failed to write /run/katana/virt-state");
+    }
+}
+
+/// Probe KVM availability and determine the appropriate virtualization mode.
+///
+/// Side effects:
+/// - If `NestedCompatibility`: patches `/etc/kata-containers/configuration.toml`.
+/// - Always writes `/run/katana/virt-state` with the mode string.
+pub fn probe_kvm_mode() -> VirtMode {
+    let kvm = match OpenOptions::new().read(true).write(true).open("/dev/kvm") {
+        Ok(f) => f,
+        Err(e) => {
+            warn!(
+                reason = %format!("cannot open /dev/kvm: {e}"),
+                "KVM unavailable — workloads will use native runc isolation (io.containerd.runc.v2)"
+            );
+            write_virt_state(VirtMode::RuncFallback);
+            return VirtMode::RuncFallback;
+        }
+    };
+
+    // SAFETY: KVM_GET_API_VERSION is a read-only ioctl on a valid /dev/kvm fd.
+    let api_version = unsafe { libc::ioctl(kvm.as_raw_fd(), KVM_GET_API_VERSION) };
+    if api_version < 0 {
+        let err = std::io::Error::last_os_error();
+        let errno = err.raw_os_error().unwrap_or(0);
+        if errno == libc::EINVAL {
+            warn!(
+                "KVM_GET_API_VERSION returned EINVAL (errno 22) — parent hypervisor enforces \
+                 strict nested virt constraints; patching Kata config for NestedCompatibility mode"
+            );
+            patch_kata_config_for_nested();
+            write_virt_state(VirtMode::NestedCompatibility);
+            return VirtMode::NestedCompatibility;
+        }
+        warn!(
+            reason = %format!("KVM_GET_API_VERSION failed: {err}"),
+            errno,
+            "KVM unavailable — falling back to native runc isolation"
+        );
+        write_virt_state(VirtMode::RuncFallback);
+        return VirtMode::RuncFallback;
+    }
+
+    if api_version != KVM_API_VERSION {
+        warn!(
+            api_version,
+            expected = KVM_API_VERSION,
+            "unexpected KVM API version — falling back to native runc isolation"
+        );
+        write_virt_state(VirtMode::RuncFallback);
+        return VirtMode::RuncFallback;
+    }
+
+    // SAFETY: KVM_CREATE_VM probes whether the kernel will allow VM creation.
+    let vm_fd = unsafe { libc::ioctl(kvm.as_raw_fd(), KVM_CREATE_VM, 0) };
+    if vm_fd < 0 {
+        let err = std::io::Error::last_os_error();
+        let errno = err.raw_os_error().unwrap_or(0);
+        if errno == libc::EINVAL {
+            warn!(
+                "KVM_CREATE_VM returned EINVAL (errno 22) — nested hypervisor disallows VM \
+                 creation; patching Kata config for NestedCompatibility mode"
+            );
+            patch_kata_config_for_nested();
+            write_virt_state(VirtMode::NestedCompatibility);
+            return VirtMode::NestedCompatibility;
+        }
+        warn!(
+            reason = %format!("KVM_CREATE_VM failed: {err}"),
+            errno,
+            "KVM_CREATE_VM probe failed — falling back to native runc isolation"
+        );
+        write_virt_state(VirtMode::RuncFallback);
+        return VirtMode::RuncFallback;
+    }
+
+    // SAFETY: vm_fd was returned by KVM_CREATE_VM and is owned by this scope.
+    unsafe { libc::close(vm_fd) };
+
+    info!("KVM hardware acceleration available (HardwareAccelerated mode)");
+    write_virt_state(VirtMode::HardwareAccelerated);
+    VirtMode::HardwareAccelerated
+}
+
 // ── Events ─────────────────────────────────────────────────────────────────
 
 /// Lifecycle events emitted by the RuntimeManager.
@@ -62,60 +239,18 @@ pub struct WorkloadSummary {
     pub volume_ids: Vec<String>,
 }
 
-fn warn_if_kvm_unavailable(vm_id: &str) {
-    let kvm = match OpenOptions::new().read(true).write(true).open("/dev/kvm") {
-        Ok(kvm) => kvm,
-        Err(e) => {
-            warn!(
-                vm_id,
-                reason = %format!("cannot open /dev/kvm: {e}"),
-                "KVM unavailable. Falling back to TCG emulation."
-            );
-            return;
-        }
-    };
-
-    // SAFETY: KVM_GET_API_VERSION is a read-only ioctl on a valid /dev/kvm fd.
-    let api_version = unsafe { libc::ioctl(kvm.as_raw_fd(), KVM_GET_API_VERSION) };
-    if api_version < 0 {
-        let err = std::io::Error::last_os_error();
-        warn!(
+fn log_virt_mode_for_workload(vm_id: &str, mode: VirtMode) {
+    match mode {
+        VirtMode::HardwareAccelerated => info!(vm_id, "workload: KVM hardware acceleration active"),
+        VirtMode::NestedCompatibility => warn!(
             vm_id,
-            reason = %format!("KVM_GET_API_VERSION failed: {err}"),
-            "KVM unavailable. Falling back to TCG emulation."
-        );
-        return;
-    }
-
-    if api_version != KVM_API_VERSION {
-        warn!(
+            "workload: nested KVM compatibility mode — Kata config patched, using vCPU blocks"
+        ),
+        VirtMode::RuncFallback => warn!(
             vm_id,
-            api_version,
-            expected = KVM_API_VERSION,
-            "KVM unavailable. Falling back to TCG emulation."
-        );
-        return;
+            "workload: KVM unavailable — using native runc isolation (io.containerd.runc.v2)"
+        ),
     }
-
-    // SAFETY: KVM_CREATE_VM is the kernel-supported capability probe used by
-    // KVM userspace. A successful returned fd is closed immediately below.
-    let vm_fd = unsafe { libc::ioctl(kvm.as_raw_fd(), KVM_CREATE_VM, 0) };
-    if vm_fd < 0 {
-        let err = std::io::Error::last_os_error();
-        warn!(
-            vm_id,
-            reason = %format!("KVM_CREATE_VM failed: {err}"),
-            "KVM unavailable. Falling back to TCG emulation."
-        );
-        return;
-    }
-
-    // SAFETY: vm_fd was returned by KVM_CREATE_VM and is owned by this function.
-    unsafe {
-        libc::close(vm_fd);
-    }
-
-    info!(vm_id, "KVM hardware acceleration available for workload");
 }
 
 async fn cleanup_failed_containerd_launch(ctd: &crate::containerd::ContainerdClient, vm_id: &str) {
@@ -135,13 +270,26 @@ pub struct RuntimeManager {
     cid_counter: AtomicU32,
     containerd: RwLock<Option<Arc<crate::containerd::ContainerdClient>>>,
     self_weak: std::sync::RwLock<Option<Weak<RuntimeManager>>>,
+    /// Virtualization mode probed once at startup.
+    pub virt_mode: VirtMode,
 }
 
 impl RuntimeManager {
     /// Create a new RuntimeManager with the given configuration.
+    ///
+    /// Probes KVM availability once at startup; patches the Kata config if a
+    /// nested-virtualization EINVAL is detected; writes `/run/katana/virt-state`.
     pub async fn new(cfg: DragonballConfig) -> Result<Self> {
         let (event_tx, _) = broadcast::channel(256);
         let cid_base = cfg.vsock_cid_base;
+
+        let virt_mode = probe_kvm_mode();
+        info!(
+            mode = virt_mode.as_str(),
+            label = virt_mode.display_label(),
+            "VIRTUALIZATION: {}",
+            virt_mode.display_label()
+        );
 
         let containerd = match crate::containerd::ContainerdClient::connect_with_retry(
             crate::containerd::CONTAINERD_ADDR,
@@ -168,6 +316,7 @@ impl RuntimeManager {
             cid_counter: AtomicU32::new(cid_base),
             containerd: RwLock::new(containerd),
             self_weak: std::sync::RwLock::new(None),
+            virt_mode,
         })
     }
 
@@ -351,9 +500,14 @@ impl RuntimeManager {
             }
         };
 
-        // 3. Create container record.
+        // 3. Create container record — use runc when KVM is unavailable.
+        let runtime_name = if self.virt_mode == VirtMode::RuncFallback {
+            crate::containerd::RUNC_RUNTIME
+        } else {
+            crate::containerd::KATA_RUNTIME
+        };
         if let Err(e) = ctd
-            .create_container(&vm_id, &req.image, &vm_id, oci_bytes)
+            .create_container(&vm_id, &req.image, &vm_id, oci_bytes, runtime_name)
             .await
         {
             let _ = ctd.remove_snapshot(&vm_id).await;
@@ -370,8 +524,9 @@ impl RuntimeManager {
         // 4. Create + start task.
         let task_launch_timeout =
             Duration::from_millis(self.config.boot_timeout_ms.max(MIN_TASK_LAUNCH_TIMEOUT_MS));
+        let virt_mode = self.virt_mode;
         let pid = match tokio::time::timeout(task_launch_timeout, async {
-            warn_if_kvm_unavailable(&vm_id);
+            log_virt_mode_for_workload(&vm_id, virt_mode);
             let pid = ctd.create_task(&vm_id, mounts).await?;
             ctd.start_task(&vm_id).await?;
             Ok::<u32, KatanaRuntimeError>(pid)
@@ -555,8 +710,13 @@ impl RuntimeManager {
         // Prepare snapshot.
         let mounts = ctd.prepare_snapshot(vm_id, &image).await?;
 
-        // Create container.
-        ctd.create_container(vm_id, &image, vm_id, oci_bytes)
+        // Create container — preserve the same runtime class used at creation.
+        let runtime_name = if self.virt_mode == VirtMode::RuncFallback {
+            crate::containerd::RUNC_RUNTIME
+        } else {
+            crate::containerd::KATA_RUNTIME
+        };
+        ctd.create_container(vm_id, &image, vm_id, oci_bytes, runtime_name)
             .await?;
 
         // Create + start task.

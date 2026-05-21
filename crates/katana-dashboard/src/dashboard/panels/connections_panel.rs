@@ -41,8 +41,11 @@ fn render_table(frame: &mut Frame, area: Rect, conns: &[ConnEntry]) {
                 Cell::from(c.proto).style(Style::default().fg(proto_color)),
                 Cell::from(c.local_addr.clone()).style(Style::default().fg(Color::White)),
                 Cell::from(c.remote_addr.clone()).style(Style::default().fg(Color::DarkGray)),
-                Cell::from(c.state.as_str())
-                    .style(Style::default().fg(state_color).add_modifier(Modifier::BOLD)),
+                Cell::from(c.state.as_str()).style(
+                    Style::default()
+                        .fg(state_color)
+                        .add_modifier(Modifier::BOLD),
+                ),
             ])
         })
         .collect();
@@ -55,32 +58,47 @@ fn render_table(frame: &mut Frame, area: Rect, conns: &[ConnEntry]) {
     ];
 
     let title = format!(" LIVE CONNECTIONS ({}) ", conns.len());
-    let table = Table::new(rows, widths)
-        .header(header)
-        .block(
-            Block::default()
-                .title(title)
-                .borders(Borders::ALL)
-                .border_style(Style::default().fg(Color::DarkGray)),
-        );
+    let table = Table::new(rows, widths).header(header).block(
+        Block::default()
+            .title(title)
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(Color::DarkGray)),
+    );
 
     frame.render_widget(table, area);
 }
 
 fn render_summary(frame: &mut Frame, area: Rect, conns: &[ConnEntry]) {
-    let established = conns.iter().filter(|c| c.state == ConnState::Established).count();
-    let listen = conns.iter().filter(|c| c.state == ConnState::Listen).count();
+    let established = conns
+        .iter()
+        .filter(|c| c.state == ConnState::Established)
+        .count();
+    let listen = conns
+        .iter()
+        .filter(|c| c.state == ConnState::Listen)
+        .count();
     let tcp = conns.iter().filter(|c| c.proto == "TCP").count();
     let udp = conns.iter().filter(|c| c.proto == "UDP").count();
     let time_wait = conns
         .iter()
-        .filter(|c| matches!(c.state, ConnState::TimeWait | ConnState::CloseWait | ConnState::Closing))
+        .filter(|c| {
+            matches!(
+                c.state,
+                ConnState::TimeWait | ConnState::CloseWait | ConnState::Closing
+            )
+        })
         .count();
 
     let dim = Style::default().fg(Color::DarkGray);
-    let val = Style::default().fg(Color::White).add_modifier(Modifier::BOLD);
-    let green = Style::default().fg(Color::Green).add_modifier(Modifier::BOLD);
-    let cyan = Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD);
+    let val = Style::default()
+        .fg(Color::White)
+        .add_modifier(Modifier::BOLD);
+    let green = Style::default()
+        .fg(Color::Green)
+        .add_modifier(Modifier::BOLD);
+    let cyan = Style::default()
+        .fg(Color::Cyan)
+        .add_modifier(Modifier::BOLD);
     let yellow = Style::default().fg(Color::Yellow);
 
     let line = Line::from(vec![

@@ -104,6 +104,7 @@ impl StorageManager {
     // ── Volume lifecycle ─────────────────────────────────────────────────
 
     /// Create a new volume.
+    #[allow(clippy::too_many_arguments)]
     pub async fn create_volume(
         &self,
         tenant_id: &str,

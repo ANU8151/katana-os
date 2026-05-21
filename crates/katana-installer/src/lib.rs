@@ -28,7 +28,6 @@ use tracing::{error, info, warn};
 fn install_debug_log(message: impl AsRef<str>) {
     for path in ["/dev/ttyS0", "/tmp/katana-install-debug-fallback.log"] {
         if let Ok(mut file) = fs::OpenOptions::new()
-            .write(true)
             .create(path.starts_with("/tmp/"))
             .append(true)
             .open(path)
@@ -68,9 +67,9 @@ const MNT_STATE_CFG: &str = "/run/katana-installer/state";
 
 // ── Layout constants ─────────────────────────────────────────────────────────
 
-/// Minimum disk size required for the full install.  256 MiB ESP + 1 GiB ROOT-A
-/// + a bit of slack for the GPT itself ≈ 1.3 GiB.  The 2.5 GiB floor leaves a
-/// useful DATA/STATE partition on small test VMs.
+/// Minimum disk size required for the full install.
+/// 256 MiB ESP + 1 GiB ROOT-A + a bit of slack for the GPT itself ≈ 1.3 GiB.
+/// The 2.5 GiB floor leaves a useful DATA/STATE partition on small test VMs.
 const MIN_DISK_GIB: f64 = 2.5;
 
 /// ROOT-A holds the raw squashfs image.  Anything

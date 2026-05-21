@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
-use crate::service_status::{read_all, ServiceStatus};
 use super::panels::log_panel::{LogEntry, LogLevel, LogPanel};
+use crate::service_status::{read_all, ServiceStatus};
 
 /// Which tab is currently rendered in the dynamic bottom section.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -99,7 +99,8 @@ impl App {
                 .entry(svc.name.clone())
                 .or_insert_with(|| svc.state.clone());
             if *prev != svc.state {
-                self.log_panel.push_state_change(&svc.name, prev, &svc.state);
+                self.log_panel
+                    .push_state_change(&svc.name, prev, &svc.state);
                 *prev = svc.state.clone();
             }
         }

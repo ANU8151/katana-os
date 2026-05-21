@@ -42,6 +42,10 @@ use tracing_subscriber::EnvFilter;
 use registry::Registry;
 
 const MODPROBE_TIMEOUT: Duration = Duration::from_secs(3);
+/// Maximum seconds to wait for a DHCP address before unblocking boot.
+/// After this timeout the system continues with loopback-only maintenance API
+/// and no network-dependent PKI SAN — it never hard-blocks forever.
+const PKI_NETWORK_TIMEOUT_SECS: u64 = 45;
 
 /// Minimal staged-upgrade record (matches katana-api's StagedUpgrade struct).
 #[derive(Debug, Deserialize)]
@@ -536,24 +540,60 @@ async fn main() -> anyhow::Result<()> {
     // Runs on a dedicated OS thread; evdev reads are blocking.
     controllers::power::spawn();
 
-    // ── 5e. Bootstrap PKI — wait for address assignment ───────────────────
+    // ── 5e. Bootstrap PKI — wait for address assignment (45s escape hatch) ──
     //
-    // PKI must run AFTER DHCP so the real node IP is included in the server cert
-    // SAN.  katana-network writes /run/katana/network/address-assigned once
-    // DHCP has configured an address.
+    // PKI must run AFTER DHCP so the real node IP is included in the server
+    // cert SAN.  katana-network writes /run/katana/network/address-assigned
+    // once DHCP has configured an address.
+    //
+    // Escape hatch: if no address arrives within PKI_NETWORK_TIMEOUT_SECS the
+    // boot loop MUST NOT block forever.  We log a WARN, mark the node as
+    // network-degraded, and continue — PKI bootstrap runs without a network
+    // SAN (localhost only).  This keeps bare-metal boards with no cable and
+    // VMs without a valid DHCP scope usable via the loopback maintenance API.
     //
     // Skip in dev mode (no mTLS).
     let first_boot_pki = if dev_mode {
         warn!("katana.dev=1 — skipping PKI bootstrap, services will run WITHOUT mTLS");
         false
     } else {
-        info!("katana-init: waiting for DHCP address before PKI bootstrap...");
+        info!(
+            timeout_secs = PKI_NETWORK_TIMEOUT_SECS,
+            "katana-init: waiting for DHCP address before PKI bootstrap"
+        );
         let address_marker = std::path::Path::new("/run/katana/network/address-assigned");
-        while !address_marker.exists() {
+        let deadline =
+            tokio::time::Instant::now() + std::time::Duration::from_secs(PKI_NETWORK_TIMEOUT_SECS);
+        let network_ready = loop {
+            if address_marker.exists() {
+                break true;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                let msg = format!(
+                    "WARN: network address discovery timed out after {PKI_NETWORK_TIMEOUT_SECS}s \
+                     — maintenance API will bind loopback only; proceeding with localhost-only PKI"
+                );
+                kmsg(&msg);
+                warn!(
+                    timeout_secs = PKI_NETWORK_TIMEOUT_SECS,
+                    "network address timed out — entering loopback-only degraded boot mode"
+                );
+                runfs::write_secure("network-degraded", "1");
+                // Spawn dashboard immediately so the display is always active.
+                if let Err(e) = spawn_katana_dashboard() {
+                    warn!(error = %e, "escape hatch: failed to spawn dashboard after network timeout");
+                }
+                break false;
+            }
             tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        };
+
+        if network_ready {
+            let address = std::fs::read_to_string(address_marker).unwrap_or_default();
+            info!(address = %address.trim(), "DHCP address assigned — proceeding with PKI bootstrap");
+        } else {
+            info!("no network address assigned — PKI bootstrap will use localhost SAN only");
         }
-        let address = std::fs::read_to_string(address_marker).unwrap_or_default();
-        info!(address = %address.trim(), "address assigned — proceeding with PKI bootstrap");
 
         match pki::bootstrap() {
             Ok(first_boot) => {
@@ -570,10 +610,15 @@ async fn main() -> anyhow::Result<()> {
                 first_boot && !node_configured
             }
             Err(e) => {
-                error!(error = %e, "PKI bootstrap failed — halting");
+                // Never panic on PKI failure — the node must remain accessible via
+                // the loopback maintenance API so the operator can diagnose and recover.
+                error!(error = %e, "PKI bootstrap failed — entering maintenance mode (not halting)");
                 runfs::write_secure("maintenance", "1");
                 runfs::write_secure("pki-error", e.to_string());
-                panic!("PKI bootstrap failed: {e}");
+                kmsg(&format!(
+                    "ERROR: PKI bootstrap failed: {e} — entering maintenance mode"
+                ));
+                false
             }
         }
     };

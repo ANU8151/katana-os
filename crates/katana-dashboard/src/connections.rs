@@ -137,7 +137,12 @@ fn parse_proc_net(path: &str, proto: &'static str, is_v6: bool, out: &mut Vec<Co
             remote
         };
 
-        out.push(ConnEntry { proto, local_addr: local, remote_addr: remote_display, state });
+        out.push(ConnEntry {
+            proto,
+            local_addr: local,
+            remote_addr: remote_display,
+            state,
+        });
     }
 }
 

@@ -28,7 +28,6 @@ type DiskUsageStream = Pin<Box<dyn Stream<Item = Result<DiskUsageEntry, Status>>
 #[allow(dead_code)]
 type ServiceListStream = Pin<Box<dyn Stream<Item = Result<ServiceEntry, Status>> + Send>>;
 
-
 /// Two-sample CPU utilisation snapshot from `/proc/stat`.
 #[derive(Clone)]
 struct CpuSnapshot {
@@ -782,9 +781,14 @@ impl MachineService for MachineServiceImpl {
             ))
         })?;
 
-        let (client_cert_pem, client_key_pem) =
-            crate::certs::issue_client_cert(&ca_key_pem, &ca_cert_pem, &client_id, &role, validity_days)
-                .map_err(|e| Status::internal(format!("cert issuance failed: {e}")))?;
+        let (client_cert_pem, client_key_pem) = crate::certs::issue_client_cert(
+            &ca_key_pem,
+            &ca_cert_pem,
+            &client_id,
+            &role,
+            validity_days,
+        )
+        .map_err(|e| Status::internal(format!("cert issuance failed: {e}")))?;
 
         info!(client_id, role, validity_days, "issued client certificate");
 
