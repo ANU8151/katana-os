@@ -527,6 +527,19 @@ pub fn handle_gen_config(
         Some(disk) => format!("  install:\n    disk: {disk}\n"),
         None => String::new(),
     };
+
+    // Build cert_sans — always include loopback SANs so the maintenance API is
+    // reachable via loopback regardless of DHCP state.  Remote management hosts
+    // need the real node IP; include ep_host when it adds a distinct entry.
+    let mut san_list: Vec<String> = vec![
+        "\"127.0.0.1\"".to_string(),
+        "\"localhost\"".to_string(),
+    ];
+    if !ep_host.is_empty() && ep_host != "127.0.0.1" && ep_host != "localhost" {
+        san_list.push(format!("\"{ep_host}\""));
+    }
+    let cert_sans_yaml = san_list.join(", ");
+
     let machine_config = format!(
         "apiVersion: katana.io/v1alpha1\n\
          kind: MachineConfig\n\
@@ -543,7 +556,7 @@ pub fn handle_gen_config(
          \x20\x20\x20\x20allowed_management_cidrs: []\n\
          \x20\x20security:\n\
          \x20\x20\x20\x20tpm_enabled: false\n\
-         \x20\x20\x20\x20cert_sans: [\"{ep_host}\"]\n\
+         \x20\x20\x20\x20cert_sans: [{cert_sans}]\n\
          \x20\x20\x20\x20ca:\n\
          \x20\x20\x20\x20\x20\x20crt: \"{ca_crt}\"\n\
          \x20\x20\x20\x20\x20\x20key: \"{ca_key}\"\n\
@@ -561,7 +574,7 @@ pub fn handle_gen_config(
          \x20\x20\x20\x20name: {cluster}\n\
          \x20\x20\x20\x20endpoint: {endpoint}\n",
         hostname = node_hostname,
-        ep_host = ep_host,
+        cert_sans = cert_sans_yaml,
         ca_crt = ca_crt_b64,
         ca_key = ca_key_b64,
         install = install_section,

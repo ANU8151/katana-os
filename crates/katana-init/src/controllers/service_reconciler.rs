@@ -626,6 +626,29 @@ impl ServiceReconciler {
         let name = svc.entry.name;
         let bin = svc.entry.bin_path;
 
+        // Pre-check: if the binary does not exist on disk, skip the service
+        // gracefully rather than letting Command::new() fail at spawn time.
+        // This allows optional services (e.g. katana-ntpd) to be omitted from a
+        // rootfs image without blocking the rest of the boot sequence or leaving
+        // the service permanently in Failed state.
+        if !std::path::Path::new(bin).exists() {
+            warn!(
+                service = name,
+                bin_path = bin,
+                "optional service binary not found on disk — skipping (not bundled in this image)"
+            );
+            let old = self.services[idx].state.clone();
+            self.services[idx].state = ServiceState::Stopped { exit_code: None };
+            self.services[idx].abort_health();
+            // Mark healthy in the registry so any service that declares
+            // `depends_on` this one is not permanently blocked waiting for a
+            // health check that will never arrive.
+            self.registry.service_health.write().await.insert(name, true);
+            self.registry.notify();
+            self.emit_event(name, old, self.services[idx].state.clone());
+            return;
+        }
+
         if name == "containerd" {
             if let Err(e) = ensure_containerd_config() {
                 let old = self.services[idx].state.clone();
