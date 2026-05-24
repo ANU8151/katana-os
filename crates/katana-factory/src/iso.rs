@@ -104,12 +104,17 @@ fn build_hybrid_iso_blocking(build_dir: &Path) -> Result<PathBuf, BuildError> {
         .arg("mkisofs")
         .arg("-V")
         .arg(ISO_VOLUME_ID)
-        .arg("-e")
-        .arg("EFI/BOOT/efiboot.img")
-        .arg("-no-emul-boot")
-        .arg("-isohybrid-gpt-basdat")
         .arg("-o")
         .arg(&output_path)
+        .arg("-no-emul-boot")
+        .arg("-boot-load-size")
+        .arg("4")
+        .arg("-boot-info-table")
+        .arg("--efi-boot")
+        .arg("EFI/BOOT/efiboot.img")
+        .arg("--efi-boot-part")
+        .arg("--efi-boot-image")
+        .arg("-isohybrid-gpt-basdat")
         .arg(&iso_root))?;
 
     info!(
