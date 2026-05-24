@@ -1,14 +1,12 @@
 use std::path::{Path, PathBuf};
 
 use flate2::read::GzDecoder;
-use tokio::process::Command;
 use tracing::{info, warn};
 
 use crate::models::{BuildError, BuildImageResponse, Schematic};
 
 const FACTORY_ASSET_DIR: &str = "build/_factory/assets";
 const DEFAULT_BASE_IMAGE: &str = "ghcr.io/anu8151/katana:v0.1.0";
-const GRUB_MOD_DIR: &str = "/usr/lib/grub/i386-pc";
 
 pub async fn build_image(
     id: &str,
@@ -284,168 +282,36 @@ async fn assemble_iso(
     work_dir: &Path,
     artifact_dir: &Path,
 ) -> Result<PathBuf, BuildError> {
-    let iso_root = work_dir.join("iso-root");
-    let boot_dir = iso_root.join("boot");
-    let grub_dir = boot_dir.join("grub");
-    let loader_entries_dir = iso_root.join("loader/entries");
-    let output_path = artifact_dir.join(format!("katana-custom-{id}.iso"));
-
-    ensure_dir(&grub_dir).await?;
-    ensure_dir(&loader_entries_dir).await?;
-
     let kernel_src = find_asset(asset_dir, &["vmlinuz", "kernel", "bzImage"]).await?;
     let rootfs_src = find_asset(asset_dir, &["rootfs.squashfs"]).await?;
-    let initrd_path = work_dir.join("katana.initrd");
+    let bootloader_src = find_asset(asset_dir, &["systemd-bootx64.efi", "BOOTX64.EFI"]).await?;
+    let build_dir = workspace_root().join("build");
+    let initrd_path = build_dir.join("initrd");
 
-    tokio::fs::copy(&kernel_src, boot_dir.join("vmlinuz"))
-        .await
-        .map_err(|e| BuildError::new(format!("copy kernel asset: {e}")))?;
-    tokio::fs::copy(&rootfs_src, boot_dir.join("rootfs.squashfs"))
-        .await
-        .map_err(|e| BuildError::new(format!("copy rootfs asset: {e}")))?;
+    ensure_dir(&build_dir).await?;
     assemble_initrd(schematic, asset_dir, &initrd_path, work_dir).await?;
-    tokio::fs::copy(&initrd_path, boot_dir.join("katana.initrd"))
+    tokio::fs::copy(&kernel_src, build_dir.join("vmlinuz"))
         .await
-        .map_err(|e| BuildError::new(format!("copy assembled initrd: {e}")))?;
-
-    let kernel_args = kernel_cmdline(schematic);
-    write_bootloader_configs(&iso_root, &kernel_args).await?;
-    copy_optional_efi_assets(asset_dir, &iso_root).await?;
-    let bios_boot = prepare_bios_boot(asset_dir, &iso_root, work_dir).await?;
-
-    let mut cmd = Command::new("xorriso");
-    cmd.arg("-as")
-        .arg("mkisofs")
-        .arg("-iso-level")
-        .arg("4")
-        .arg("-r")
-        .arg("-J")
-        .arg("-V")
-        .arg("KATANA");
-
-    if bios_boot {
-        cmd.arg("-b")
-            .arg("boot/grub/bios-eltorito.img")
-            .arg("-no-emul-boot")
-            .arg("-boot-load-size")
-            .arg("4")
-            .arg("-boot-info-table");
-
-        let hybrid_mbr = Path::new(GRUB_MOD_DIR).join("boot_hybrid.img");
-        if hybrid_mbr.is_file() {
-            cmd.arg("--embedded-boot").arg(hybrid_mbr);
-        }
-    }
-
-    let esp_img = iso_root.join("boot/esp.img");
-    if esp_img.exists() {
-        cmd.arg("-eltorito-alt-boot")
-            .arg("--efi-boot")
-            .arg("boot/esp.img")
-            .arg("-efi-boot-part")
-            .arg("--efi-boot-image");
-    }
-
-    cmd.arg("-c")
-        .arg("boot/boot.cat")
-        .arg("-o")
-        .arg(&output_path)
-        .arg(&iso_root);
-
-    let output = cmd
-        .output()
+        .map_err(|e| BuildError::new(format!("stage build/vmlinuz for ISO: {e}")))?;
+    tokio::fs::copy(&rootfs_src, build_dir.join("rootfs.squashfs"))
         .await
-        .map_err(|e| BuildError::new(format!("execute xorriso: {e}")))?;
-    if !output.status.success() {
-        return Err(BuildError::new(format!(
-            "xorriso failed with status {}\nstdout:\n{}\nstderr:\n{}",
-            output.status,
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        )));
-    }
+        .map_err(|e| BuildError::new(format!("stage build/rootfs.squashfs for ISO: {e}")))?;
+    tokio::fs::copy(&bootloader_src, build_dir.join("systemd-bootx64.efi"))
+        .await
+        .map_err(|e| BuildError::new(format!("stage build/systemd-bootx64.efi for ISO: {e}")))?;
 
-    Ok(output_path)
-}
-
-async fn prepare_bios_boot(
-    asset_dir: &Path,
-    iso_root: &Path,
-    work_dir: &Path,
-) -> Result<bool, BuildError> {
-    let grub_dir = iso_root.join("boot/grub");
-    let bios_img_dst = grub_dir.join("bios-eltorito.img");
-
-    if let Some(cached_bios_img) = find_optional_asset(asset_dir, &["bios-eltorito.img"]).await? {
-        tokio::fs::copy(&cached_bios_img, &bios_img_dst)
-            .await
-            .map_err(|e| BuildError::new(format!("copy cached BIOS El Torito image: {e}")))?;
-        info!(
-            source = %cached_bios_img.display(),
-            "using cached GRUB BIOS El Torito image"
-        );
-        return Ok(true);
-    }
-
-    let grub_mod_dir = Path::new(GRUB_MOD_DIR);
-    if !grub_mod_dir.is_dir() {
-        warn!(
-            grub_mod_dir = GRUB_MOD_DIR,
-            "GRUB i386-pc module directory not found; generated ISO will not BIOS boot"
-        );
-        return Ok(false);
-    }
-
-    let bios_img = work_dir.join("bios-eltorito.img");
-    let output = Command::new("grub-mkimage")
-        .arg("-O")
-        .arg("i386-pc-eltorito")
-        .arg("-d")
-        .arg(grub_mod_dir)
-        .arg("-o")
-        .arg(&bios_img)
-        .arg("-p")
-        .arg("/boot/grub")
-        .args([
-            "biosdisk",
-            "iso9660",
-            "linux",
-            "echo",
-            "search",
-            "normal",
-            "search_label",
-        ])
-        .output()
-        .await;
-
-    match output {
-        Ok(output) if output.status.success() => {
-            copy_dir_recursive(grub_mod_dir, &grub_dir.join("i386-pc")).await?;
-            tokio::fs::copy(&bios_img, &bios_img_dst)
-                .await
-                .map_err(|e| {
-                    BuildError::new(format!("copy generated BIOS El Torito image: {e}"))
-                })?;
-            info!(
-                image = %bios_img.display(),
-                "generated GRUB BIOS El Torito image"
-            );
-            Ok(true)
-        }
-        Ok(output) => {
-            warn!(
-                status = %output.status,
-                stderr = %String::from_utf8_lossy(&output.stderr),
-                "grub-mkimage failed; generated ISO will not BIOS boot"
-            );
-            Ok(false)
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            warn!("grub-mkimage not found; generated ISO will not BIOS boot");
-            Ok(false)
-        }
-        Err(e) => Err(BuildError::new(format!("execute grub-mkimage: {e}"))),
-    }
+    let output_path = crate::iso::build_hybrid_iso(&build_dir).await?;
+    let dist_path = artifact_dir.join(format!("katana-custom-{id}.iso"));
+    tokio::fs::copy(&output_path, &dist_path)
+        .await
+        .map_err(|e| {
+            BuildError::new(format!(
+                "copy generated ISO {} -> {}: {e}",
+                output_path.display(),
+                dist_path.display()
+            ))
+        })?;
+    Ok(dist_path)
 }
 
 async fn assemble_initrd(
@@ -546,62 +412,6 @@ fn repack_initrd_with_config(
 
     let size = std::fs::metadata(output_path).map(|m| m.len()).unwrap_or(0);
     info!(bytes = size, "unified merged initrd written");
-
-    Ok(())
-}
-
-async fn write_bootloader_configs(iso_root: &Path, kernel_args: &str) -> Result<(), BuildError> {
-    let loader_conf = "default        katana.conf\ntimeout        3\neditor         yes\nauto-firmware  yes\nconsole-mode   keep\n";
-    let entry_conf = format!(
-        "title   Katana OS\nlinux   /boot/vmlinuz\ninitrd  /boot/katana.initrd\noptions {kernel_args}\n"
-    );
-    let grub_cfg = format!(
-        "search --no-floppy --file --set=root /boot/katana.initrd\n\
-         if serial --speed=115200 --unit=0 --word=8 --parity=no --stop=1; then\n\
-         \x20   terminal_input  serial console\n\
-         \x20   terminal_output serial console\n\
-         fi\n\
-         set default=0\n\
-         set timeout=3\n\
-         menuentry \"Katana OS\" {{\n\
-         \x20   linux  /boot/vmlinuz {kernel_args}\n\
-         \x20   initrd /boot/katana.initrd\n\
-         }}\n"
-    );
-
-    tokio::fs::write(iso_root.join("loader/loader.conf"), loader_conf)
-        .await
-        .map_err(|e| BuildError::new(format!("write loader.conf: {e}")))?;
-    tokio::fs::write(iso_root.join("loader/entries/katana.conf"), entry_conf)
-        .await
-        .map_err(|e| BuildError::new(format!("write systemd-boot entry: {e}")))?;
-    tokio::fs::write(iso_root.join("boot/grub/grub.cfg"), grub_cfg)
-        .await
-        .map_err(|e| BuildError::new(format!("write grub.cfg: {e}")))?;
-
-    Ok(())
-}
-
-async fn copy_optional_efi_assets(asset_dir: &Path, iso_root: &Path) -> Result<(), BuildError> {
-    if let Some(esp_img) = find_optional_asset(asset_dir, &["esp.img"]).await? {
-        ensure_dir(&iso_root.join("boot")).await?;
-        tokio::fs::copy(&esp_img, iso_root.join("boot/esp.img"))
-            .await
-            .map_err(|e| BuildError::new(format!("copy cached ESP image: {e}")))?;
-    }
-
-    if let Some(bootx64) =
-        find_optional_asset(asset_dir, &["BOOTX64.EFI", "systemd-bootx64.efi"]).await?
-    {
-        ensure_dir(&iso_root.join("EFI/BOOT")).await?;
-        ensure_dir(&iso_root.join("EFI/systemd")).await?;
-        tokio::fs::copy(&bootx64, iso_root.join("EFI/BOOT/BOOTX64.EFI"))
-            .await
-            .map_err(|e| BuildError::new(format!("copy BOOTX64.EFI: {e}")))?;
-        tokio::fs::copy(&bootx64, iso_root.join("EFI/systemd/systemd-bootx64.efi"))
-            .await
-            .map_err(|e| BuildError::new(format!("copy systemd-bootx64.efi: {e}")))?;
-    }
 
     Ok(())
 }
@@ -712,21 +522,6 @@ fn find_asset_recursive(asset_dir: &Path, names: &[String]) -> Result<Option<Pat
     Ok(None)
 }
 
-fn kernel_cmdline(schematic: &Schematic) -> String {
-    let mut args = vec![
-        "earlycon=uart8250,io,0x3f8,115200".to_string(),
-        "console=tty1".to_string(),
-        "console=ttyS0,115200".to_string(),
-        "loglevel=7".to_string(),
-        "nokaslr".to_string(),
-        "init=/usr/local/bin/katana-loader".to_string(),
-        "KATANA_CGROUP_DIR=/sys/fs/cgroup/katana".to_string(),
-        "panic=10".to_string(),
-    ];
-    args.extend(schematic.customization.kernel_args.iter().cloned());
-    args.join(" ")
-}
-
 fn decode_base64(input: &str) -> Result<Vec<u8>, BuildError> {
     let mut out = Vec::with_capacity(input.len() * 3 / 4);
     let mut chunk = [0u8; 4];
@@ -801,66 +596,6 @@ async fn reset_dir(path: &Path) -> Result<(), BuildError> {
         }
     }
     ensure_dir(path).await
-}
-
-async fn copy_dir_recursive(source: &Path, destination: &Path) -> Result<(), BuildError> {
-    let source = source.to_path_buf();
-    let destination = destination.to_path_buf();
-
-    tokio::task::spawn_blocking(move || {
-        if destination.exists() {
-            std::fs::remove_dir_all(&destination).map_err(|e| {
-                BuildError::new(format!(
-                    "remove stale directory {}: {e}",
-                    destination.display()
-                ))
-            })?;
-        }
-        std::fs::create_dir_all(&destination).map_err(|e| {
-            BuildError::new(format!("create directory {}: {e}", destination.display()))
-        })?;
-
-        let mut stack = vec![(source.clone(), destination.clone())];
-        while let Some((src_dir, dst_dir)) = stack.pop() {
-            for entry in std::fs::read_dir(&src_dir).map_err(|e| {
-                BuildError::new(format!("read directory {}: {e}", src_dir.display()))
-            })? {
-                let entry = entry.map_err(|e| {
-                    BuildError::new(format!(
-                        "read directory entry in {}: {e}",
-                        src_dir.display()
-                    ))
-                })?;
-                let src_path = entry.path();
-                let dst_path = dst_dir.join(entry.file_name());
-                let file_type = entry.file_type().map_err(|e| {
-                    BuildError::new(format!(
-                        "inspect directory entry {}: {e}",
-                        src_path.display()
-                    ))
-                })?;
-
-                if file_type.is_dir() {
-                    std::fs::create_dir_all(&dst_path).map_err(|e| {
-                        BuildError::new(format!("create directory {}: {e}", dst_path.display()))
-                    })?;
-                    stack.push((src_path, dst_path));
-                } else if file_type.is_file() {
-                    std::fs::copy(&src_path, &dst_path).map_err(|e| {
-                        BuildError::new(format!(
-                            "copy {} -> {}: {e}",
-                            src_path.display(),
-                            dst_path.display()
-                        ))
-                    })?;
-                }
-            }
-        }
-
-        Ok(())
-    })
-    .await
-    .map_err(|e| BuildError::new(format!("join recursive directory copy task: {e}")))?
 }
 
 fn workspace_root() -> PathBuf {
