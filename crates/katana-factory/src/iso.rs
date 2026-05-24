@@ -43,10 +43,6 @@ fn build_hybrid_iso_blocking(build_dir: &Path) -> Result<PathBuf, BuildError> {
         build_dir.join("rootfs.squashfs"),
         katana_dir.join("rootfs.squashfs"),
     )?;
-    copy_file(
-        build_dir.join("systemd-bootx64.efi"),
-        efi_boot_dir.join("BOOTX64.EFI"),
-    )?;
 
     std::fs::write(loader_dir.join("loader.conf"), LOADER_CONF)
         .map_err(|e| BuildError::new(format!("write loader.conf: {e}")))?;
@@ -79,25 +75,27 @@ fn build_hybrid_iso_blocking(build_dir: &Path) -> Result<PathBuf, BuildError> {
         .arg("-F")
         .arg("32")
         .arg(&efiboot_img))?;
+    run(Command::new("mmd")
+        .arg("-i")
+        .arg(&efiboot_img)
+        .arg("::/EFI"))?;
+    run(Command::new("mmd")
+        .arg("-i")
+        .arg(&efiboot_img)
+        .arg("::/EFI/BOOT"))?;
     run(Command::new("mcopy")
         .arg("-i")
         .arg(&efiboot_img)
-        .arg("-s")
-        .arg(iso_root.join("EFI"))
-        .arg("::"))?;
+        .arg(build_dir.join("systemd-bootx64.efi"))
+        .arg("::/EFI/BOOT/BOOTX64.EFI"))?;
     run(Command::new("mcopy")
         .arg("-i")
         .arg(&efiboot_img)
         .arg("-s")
         .arg(iso_root.join("loader"))
         .arg("::"))?;
-    std::fs::rename(&efiboot_img, &staged_efiboot_img).map_err(|e| {
-        BuildError::new(format!(
-            "move EFI boot image {} -> {}: {e}",
-            efiboot_img.display(),
-            staged_efiboot_img.display()
-        ))
-    })?;
+    verify_efi_boot_path(&efiboot_img)?;
+    copy_file(&efiboot_img, &staged_efiboot_img)?;
 
     run(Command::new("xorriso")
         .arg("-as")
@@ -112,9 +110,11 @@ fn build_hybrid_iso_blocking(build_dir: &Path) -> Result<PathBuf, BuildError> {
         .arg("-boot-info-table")
         .arg("--efi-boot")
         .arg("EFI/BOOT/efiboot.img")
-        .arg("--efi-boot-part")
-        .arg("--efi-boot-image")
         .arg("-isohybrid-gpt-basdat")
+        .arg("-append_partition")
+        .arg("2")
+        .arg("0xef")
+        .arg(&efiboot_img)
         .arg(&iso_root))?;
 
     info!(
@@ -158,7 +158,43 @@ fn copy_file(source: impl AsRef<Path>, destination: impl AsRef<Path>) -> Result<
     Ok(())
 }
 
+fn verify_efi_boot_path(efiboot_img: &Path) -> Result<(), BuildError> {
+    let output = run_output(
+        Command::new("mdir")
+            .arg("-i")
+            .arg(efiboot_img)
+            .arg("::/EFI/BOOT/"),
+    )?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    info!(
+        efiboot_img = %efiboot_img.display(),
+        stdout = %stdout,
+        stderr = %stderr,
+        "verified EFI boot directory inside FAT image with mdir"
+    );
+
+    if !stdout.contains("BOOTX64") || !stdout.contains("EFI") {
+        return Err(BuildError::new(format!(
+            "efiboot.img does not contain ::/EFI/BOOT/BOOTX64.EFI\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        )));
+    }
+
+    Ok(())
+}
+
 fn run(command: &mut Command) -> Result<(), BuildError> {
+    let output = run_output(command)?;
+
+    if output.status.success() {
+        return Ok(());
+    }
+
+    Err(format_failed_command(command, &output))
+}
+
+fn run_output(command: &mut Command) -> Result<std::process::Output, BuildError> {
     let program = command.get_program().to_owned();
     let args = command
         .get_args()
@@ -172,17 +208,23 @@ fn run(command: &mut Command) -> Result<(), BuildError> {
             args
         ))
     })?;
+    Ok(output)
+}
 
-    if output.status.success() {
-        return Ok(());
-    }
+fn format_failed_command(command: &Command, output: &std::process::Output) -> BuildError {
+    let program = command.get_program().to_owned();
+    let args = command
+        .get_args()
+        .map(OsStr::to_string_lossy)
+        .collect::<Vec<_>>()
+        .join(" ");
 
-    Err(BuildError::new(format!(
+    BuildError::new(format!(
         "{} {} failed with status {}\nstdout:\n{}\nstderr:\n{}",
         program.to_string_lossy(),
         args,
         output.status,
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
-    )))
+    ))
 }
