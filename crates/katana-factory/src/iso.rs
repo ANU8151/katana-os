@@ -23,6 +23,8 @@ pub async fn build_hybrid_iso(build_dir: &Path) -> Result<PathBuf, BuildError> {
 }
 
 fn build_hybrid_iso_blocking(build_dir: &Path) -> Result<PathBuf, BuildError> {
+    prepare_build_dir(build_dir)?;
+
     let iso_root = build_dir.join("iso_root");
     let efi_boot_dir = iso_root.join("EFI/BOOT");
     let loader_dir = iso_root.join("loader");
@@ -126,6 +128,39 @@ fn build_hybrid_iso_blocking(build_dir: &Path) -> Result<PathBuf, BuildError> {
     Ok(output_path)
 }
 
+fn prepare_build_dir(build_dir: &Path) -> Result<(), BuildError> {
+    create_dir(build_dir)?;
+
+    let metadata = std::fs::metadata(build_dir).map_err(|e| {
+        BuildError::new(format!(
+            "inspect build directory {}: {e}",
+            build_dir.display()
+        ))
+    })?;
+    if !metadata.is_dir() {
+        return Err(BuildError::new(format!(
+            "build path {} exists but is not a directory",
+            build_dir.display()
+        )));
+    }
+
+    let probe = build_dir.join(".katana-factory-write-test");
+    std::fs::write(&probe, b"ok").map_err(|e| {
+        BuildError::new(format!(
+            "build directory {} is not writable: {e}",
+            build_dir.display()
+        ))
+    })?;
+    std::fs::remove_file(&probe).map_err(|e| {
+        BuildError::new(format!(
+            "remove build directory write probe {}: {e}",
+            probe.display()
+        ))
+    })?;
+
+    Ok(())
+}
+
 fn reset_dir(path: &Path) -> Result<(), BuildError> {
     match std::fs::remove_dir_all(path) {
         Ok(()) => {}
@@ -165,6 +200,13 @@ fn verify_efi_boot_path(efiboot_img: &Path) -> Result<(), BuildError> {
             .arg(efiboot_img)
             .arg("::/EFI/BOOT/"),
     )?;
+    if !output.status.success() {
+        return Err(format_failed_command(
+            "verify EFI boot directory with mdir",
+            &output,
+        ));
+    }
+
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
 
@@ -175,7 +217,8 @@ fn verify_efi_boot_path(efiboot_img: &Path) -> Result<(), BuildError> {
         "verified EFI boot directory inside FAT image with mdir"
     );
 
-    if !stdout.contains("BOOTX64") || !stdout.contains("EFI") {
+    let normalized_listing = stdout.to_ascii_uppercase().replace(' ', "");
+    if !normalized_listing.contains("BOOTX64EFI") {
         return Err(BuildError::new(format!(
             "efiboot.img does not contain ::/EFI/BOOT/BOOTX64.EFI\nstdout:\n{stdout}\nstderr:\n{stderr}"
         )));
@@ -191,7 +234,7 @@ fn run(command: &mut Command) -> Result<(), BuildError> {
         return Ok(());
     }
 
-    Err(format_failed_command(command, &output))
+    Err(format_failed_command(command_display(command), &output))
 }
 
 fn run_output(command: &mut Command) -> Result<std::process::Output, BuildError> {
@@ -211,18 +254,20 @@ fn run_output(command: &mut Command) -> Result<std::process::Output, BuildError>
     Ok(output)
 }
 
-fn format_failed_command(command: &Command, output: &std::process::Output) -> BuildError {
+fn command_display(command: &Command) -> String {
     let program = command.get_program().to_owned();
     let args = command
         .get_args()
         .map(OsStr::to_string_lossy)
         .collect::<Vec<_>>()
         .join(" ");
+    format!("{} {}", program.to_string_lossy(), args)
+}
 
+fn format_failed_command(command: impl AsRef<str>, output: &std::process::Output) -> BuildError {
     BuildError::new(format!(
-        "{} {} failed with status {}\nstdout:\n{}\nstderr:\n{}",
-        program.to_string_lossy(),
-        args,
+        "{} failed with status {}\nstdout:\n{}\nstderr:\n{}",
+        command.as_ref(),
         output.status,
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
