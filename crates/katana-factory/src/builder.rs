@@ -15,12 +15,14 @@ const SYSTEMD_BOOTLOADER_SYSTEM_PATHS: &[&str] = &[
     "/usr/lib/systemd/boot/efi/systemd-bootx64.efi.signed",
     "/usr/lib/systemd/boot/efi/BOOTX64.EFI.signed",
 ];
-const INITRD_ENTRYPOINT: &str = "init";
-const INITRD_INIT_CANDIDATES: &[&str] = &[
-    "usr/local/bin/katana-loader",
+const STATIC_KATANA_INIT_BINARY: &str =
+    "/tmp/iron-kata-target/x86_64-unknown-linux-musl/release/katana-init";
+const INITRD_INIT_PATHS: &[&str] = &[
+    "init",
     "utoy/utoy",
     "sbin/init",
     "bin/init",
+    "usr/local/bin/katana-loader",
 ];
 
 pub async fn build_image(
@@ -545,7 +547,7 @@ fn normalize_initrd_entrypoint_blocking(
         )));
     }
 
-    ensure_initrd_entrypoint(&unpack_dir)?;
+    install_utoy_init_entrypoint(&unpack_dir)?;
 
     let repack = std::process::Command::new("sh")
         .arg("-c")
@@ -603,84 +605,106 @@ fn safe_move(source: &Path, destination: &Path) -> Result<(), BuildError> {
     }
 }
 
-fn ensure_initrd_entrypoint(unpack_dir: &Path) -> Result<(), BuildError> {
-    let init_path = unpack_dir.join(INITRD_ENTRYPOINT);
-    match std::fs::symlink_metadata(&init_path) {
-        Ok(metadata) if init_path.exists() => {
-            if metadata.file_type().is_file() || metadata.file_type().is_symlink() {
-                ensure_executable(&init_path)?;
-                return Ok(());
-            }
+fn install_utoy_init_entrypoint(unpack_dir: &Path) -> Result<(), BuildError> {
+    let katana_init = static_katana_init_binary_path()?;
+    verify_static_init_binary(&katana_init)?;
 
-            return Err(BuildError::new(format!(
-                "initrd /init exists but is not a file or symlink: {}",
-                init_path.display()
-            )));
-        }
-        Ok(metadata) if metadata.file_type().is_symlink() => {
-            std::fs::remove_file(&init_path).map_err(|e| {
+    for relative_path in INITRD_INIT_PATHS {
+        remove_existing_init_path(unpack_dir, relative_path)?;
+    }
+
+    let init_path = unpack_dir.join("init");
+    let utoy_path = unpack_dir.join("utoy").join("utoy");
+    copy_static_init_binary(&katana_init, &init_path)?;
+    std::fs::create_dir_all(unpack_dir.join("utoy")).map_err(|e| {
+        BuildError::new(format!(
+            "create initrd /utoy dir {}: {e}",
+            unpack_dir.join("utoy").display()
+        ))
+    })?;
+    copy_static_init_binary(&katana_init, &utoy_path)?;
+
+    verify_static_init_binary(&init_path)?;
+    verify_static_init_binary(&utoy_path)?;
+    info!(
+        source = %katana_init.display(),
+        init = %init_path.display(),
+        utoy = %utoy_path.display(),
+        "forcefully installed static katana-init into initrd entrypoints"
+    );
+
+    Ok(())
+}
+
+fn static_katana_init_binary_path() -> Result<PathBuf, BuildError> {
+    let binary = PathBuf::from(STATIC_KATANA_INIT_BINARY);
+    if !binary.is_file() {
+        return Err(BuildError::new(format!(
+            "static katana-init binary is missing: {}; build it before packaging",
+            binary.display(),
+        )));
+    }
+
+    info!(
+        binary = %binary.display(),
+        "using static katana-init binary"
+    );
+    Ok(binary)
+}
+
+fn remove_existing_init_path(unpack_dir: &Path, relative_path: &str) -> Result<(), BuildError> {
+    let path = unpack_dir.join(relative_path);
+    match std::fs::symlink_metadata(&path) {
+        Ok(metadata) if metadata.file_type().is_file() || metadata.file_type().is_symlink() => {
+            std::fs::remove_file(&path).map_err(|e| {
                 BuildError::new(format!(
-                    "remove dangling initrd /init symlink {}: {e}",
-                    init_path.display()
+                    "remove existing initrd /{} {} before installing katana-init: {e}",
+                    relative_path,
+                    path.display()
                 ))
             })?;
+            info!(
+                path = %format!("/{relative_path}"),
+                "removed registry-provided init binary from initrd staging"
+            );
         }
         Ok(_) => {
             return Err(BuildError::new(format!(
-                "initrd /init exists but is not executable: {}",
-                init_path.display()
+                "initrd /{} exists but is not replaceable as a regular file or symlink: {}",
+                relative_path,
+                path.display()
             )));
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => {
             return Err(BuildError::new(format!(
-                "inspect initrd /init {}: {e}",
-                init_path.display()
+                "inspect initrd /{} {}: {e}",
+                relative_path,
+                path.display()
             )));
         }
     }
 
-    let mut candidates = Vec::new();
-    if let Some(path) = env_path("KATANA_FACTORY_INIT_BINARY") {
-        candidates.push(path);
-    }
-    candidates.extend(INITRD_INIT_CANDIDATES.iter().map(PathBuf::from));
+    Ok(())
+}
 
-    let target = candidates
-        .into_iter()
-        .map(|path| path.strip_prefix("/").map(PathBuf::from).unwrap_or(path))
-        .find(|path| unpack_dir.join(path).is_file())
-        .ok_or_else(|| {
+fn copy_static_init_binary(source: &Path, destination: &Path) -> Result<(), BuildError> {
+    if let Some(parent) = destination.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| {
             BuildError::new(format!(
-                "initrd is missing /init and no executable init candidate was found; expected one of {} or set KATANA_FACTORY_INIT_BINARY",
-                INITRD_INIT_CANDIDATES
-                    .iter()
-                    .map(|path| format!("/{path}"))
-                    .collect::<Vec<_>>()
-                    .join(", ")
+                "create initrd init parent dir {}: {e}",
+                parent.display()
             ))
         })?;
-    ensure_executable(&unpack_dir.join(&target))?;
-
-    match std::os::unix::fs::symlink(&target, &init_path) {
-        Ok(()) => {
-            info!(
-                init_target = %format!("/{}", target.display()),
-                "created initrd /init symlink"
-            );
-            Ok(())
-        }
-        Err(e) => {
-            warn!(
-                error = %e,
-                init_target = %format!("/{}", target.display()),
-                "failed to create initrd /init symlink; copying init binary instead"
-            );
-            std::fs::copy(unpack_dir.join(&target), &init_path)
-                .map_err(|e| BuildError::new(format!("copy initrd /init fallback: {e}")))?;
-            ensure_executable(&init_path)
-        }
     }
+    std::fs::copy(source, destination).map_err(|e| {
+        BuildError::new(format!(
+            "copy static katana-init {} -> {}: {e}",
+            source.display(),
+            destination.display()
+        ))
+    })?;
+    ensure_executable(destination)
 }
 
 fn ensure_executable(path: &Path) -> Result<(), BuildError> {
@@ -696,14 +720,62 @@ fn ensure_executable(path: &Path) -> Result<(), BuildError> {
 
     let mut permissions = metadata.permissions();
     let mode = permissions.mode();
-    if mode & 0o111 == 0 {
-        permissions.set_mode(mode | 0o755);
+    let executable_mode = mode | 0o111;
+    if mode != executable_mode {
+        permissions.set_mode(executable_mode);
         std::fs::set_permissions(path, permissions).map_err(|e| {
             BuildError::new(format!(
                 "chmod +x initrd entrypoint {}: {e}",
                 path.display()
             ))
         })?;
+    }
+
+    Ok(())
+}
+
+fn verify_static_init_binary(path: &Path) -> Result<(), BuildError> {
+    let output = std::process::Command::new("file")
+        .arg(path)
+        .output()
+        .map_err(|e| BuildError::new(format!("execute file {}: {e}", path.display())))?;
+    if !output.status.success() {
+        return Err(BuildError::new(format!(
+            "file {} failed (exit {}): {}",
+            path.display(),
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        )));
+    }
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    info!(
+        init = %path.display(),
+        file = %stdout.trim(),
+        "verified init binary file type"
+    );
+
+    let file_output = stdout.to_ascii_lowercase();
+    if file_output.contains("shared object") || file_output.contains("dynamically linked") {
+        return Err(BuildError::new(format!(
+            "init binary {} is not a static executable and may fail with ENOEXEC in initrd; build it as a static musl binary before packaging\nfile output: {}",
+            path.display(),
+            stdout.trim()
+        )));
+    }
+    if !file_output.contains("statically linked") && !file_output.contains("static-pie linked") {
+        return Err(BuildError::new(format!(
+            "init binary {} is not reported as statically linked\nfile output: {}",
+            path.display(),
+            stdout.trim()
+        )));
+    }
+    if !file_output.contains("elf") {
+        return Err(BuildError::new(format!(
+            "init binary {} is not an ELF executable\nfile output: {}",
+            path.display(),
+            stdout.trim()
+        )));
     }
 
     Ok(())
@@ -725,12 +797,19 @@ fn verify_initrd_entrypoint_archive(initrd_path: &Path) -> Result<(), BuildError
     }
 
     let stdout = String::from_utf8_lossy(&listing.stdout);
-    let has_init = stdout
+    let entries = stdout
         .lines()
-        .any(|line| line.trim_start_matches("./") == "init");
-    if !has_init {
+        .map(|line| line.trim_start_matches("./"))
+        .collect::<Vec<_>>();
+    if !entries.contains(&"init") {
         return Err(BuildError::new(format!(
             "normalized initrd {} does not contain /init",
+            initrd_path.display()
+        )));
+    }
+    if !entries.contains(&"utoy/utoy") {
+        return Err(BuildError::new(format!(
+            "normalized initrd {} does not contain /utoy/utoy",
             initrd_path.display()
         )));
     }
