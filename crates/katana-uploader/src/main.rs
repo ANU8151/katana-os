@@ -110,6 +110,19 @@ fn resolve_auth(anonymous: bool) -> Result<RegistryAuth> {
         return Ok(RegistryAuth::Anonymous);
     }
 
+    let cr_user = std::env::var("CR_USER").unwrap_or_default();
+    let cr_pat = std::env::var("CR_PAT").unwrap_or_default();
+    if !cr_user.is_empty() || !cr_pat.is_empty() {
+        if cr_user.is_empty() {
+            bail!("CR_USER must not be empty when CR_PAT is set");
+        }
+        if cr_pat.is_empty() {
+            bail!("CR_PAT must not be empty when CR_USER is set");
+        }
+
+        return Ok(RegistryAuth::Basic(cr_user, cr_pat));
+    }
+
     let token = std::env::var("KATANA_REGISTRY_TOKEN").unwrap_or_default();
     if token.is_empty() {
         return Ok(RegistryAuth::Anonymous);
