@@ -1,3 +1,4 @@
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use flate2::read::GzDecoder;
@@ -13,6 +14,13 @@ const SYSTEMD_BOOTLOADER_SYSTEM_PATHS: &[&str] = &[
     "/usr/lib/systemd/boot/efi/BOOTX64.EFI",
     "/usr/lib/systemd/boot/efi/systemd-bootx64.efi.signed",
     "/usr/lib/systemd/boot/efi/BOOTX64.EFI.signed",
+];
+const INITRD_ENTRYPOINT: &str = "init";
+const INITRD_INIT_CANDIDATES: &[&str] = &[
+    "usr/local/bin/katana-loader",
+    "utoy/utoy",
+    "sbin/init",
+    "bin/init",
 ];
 
 pub async fn build_image(
@@ -383,18 +391,28 @@ async fn assemble_initrd(
                     output_path.display()
                 ))
             })?;
+        normalize_initrd_entrypoint(output_path, work_dir).await?;
         return Ok(());
     };
 
     let config_bytes = decode_base64(machine_config)?;
     let work_dir = work_dir.to_path_buf();
     let output_path = output_path.to_path_buf();
+    let repack_work_dir = work_dir.clone();
+    let repack_output_path = output_path.clone();
 
     tokio::task::spawn_blocking(move || {
-        repack_initrd_with_config(&base_initrd, &config_bytes, &work_dir, &output_path)
+        repack_initrd_with_config(
+            &base_initrd,
+            &config_bytes,
+            &repack_work_dir,
+            &repack_output_path,
+        )
     })
     .await
-    .map_err(|e| BuildError::new(format!("join initrd repack task: {e}")))?
+    .map_err(|e| BuildError::new(format!("join initrd repack task: {e}")))??;
+
+    normalize_initrd_entrypoint(&output_path, &work_dir).await
 }
 
 fn repack_initrd_with_config(
@@ -464,6 +482,258 @@ fn repack_initrd_with_config(
 
     let size = std::fs::metadata(output_path).map(|m| m.len()).unwrap_or(0);
     info!(bytes = size, "unified merged initrd written");
+
+    Ok(())
+}
+
+async fn normalize_initrd_entrypoint(
+    initrd_path: &Path,
+    work_dir: &Path,
+) -> Result<(), BuildError> {
+    let initrd_path = initrd_path.to_path_buf();
+    let work_dir = work_dir.to_path_buf();
+
+    tokio::task::spawn_blocking(move || {
+        normalize_initrd_entrypoint_blocking(&initrd_path, &work_dir)
+    })
+    .await
+    .map_err(|e| BuildError::new(format!("join initrd entrypoint normalization task: {e}")))?
+}
+
+fn normalize_initrd_entrypoint_blocking(
+    initrd_path: &Path,
+    work_dir: &Path,
+) -> Result<(), BuildError> {
+    let unpack_dir = work_dir.join("initrd-entrypoint");
+    let normalized_initrd = work_dir.join("initrd.normalized");
+
+    if unpack_dir.exists() {
+        std::fs::remove_dir_all(&unpack_dir).map_err(|e| {
+            BuildError::new(format!(
+                "remove stale initrd entrypoint dir {}: {e}",
+                unpack_dir.display()
+            ))
+        })?;
+    }
+    std::fs::create_dir_all(&unpack_dir).map_err(|e| {
+        BuildError::new(format!(
+            "create initrd entrypoint dir {}: {e}",
+            unpack_dir.display()
+        ))
+    })?;
+    if normalized_initrd.exists() {
+        std::fs::remove_file(&normalized_initrd).map_err(|e| {
+            BuildError::new(format!(
+                "remove stale normalized initrd {}: {e}",
+                normalized_initrd.display()
+            ))
+        })?;
+    }
+
+    let extract = std::process::Command::new("sh")
+        .arg("-c")
+        .arg("zcat \"$INITRD\" | cpio -idm 2>&1")
+        .env("INITRD", initrd_path)
+        .current_dir(&unpack_dir)
+        .output()
+        .map_err(|e| BuildError::new(format!("execute zcat | cpio for initrd check: {e}")))?;
+    if !extract.status.success() {
+        return Err(BuildError::new(format!(
+            "initrd entrypoint extraction failed (exit {}): {}",
+            extract.status,
+            String::from_utf8_lossy(&extract.stdout)
+        )));
+    }
+
+    ensure_initrd_entrypoint(&unpack_dir)?;
+
+    let repack = std::process::Command::new("sh")
+        .arg("-c")
+        .arg("find . | cpio -o -H newc | gzip -9 > \"$OUT\"")
+        .env("OUT", &normalized_initrd)
+        .current_dir(&unpack_dir)
+        .output()
+        .map_err(|e| {
+            BuildError::new(format!("execute find | cpio | gzip for initrd check: {e}"))
+        })?;
+    if !repack.status.success() {
+        return Err(BuildError::new(format!(
+            "initrd entrypoint repack failed (exit {}): {}",
+            repack.status,
+            String::from_utf8_lossy(&repack.stderr)
+        )));
+    }
+    verify_initrd_entrypoint_archive(&normalized_initrd)?;
+
+    safe_move(&normalized_initrd, initrd_path)?;
+
+    info!(
+        initrd = %initrd_path.display(),
+        entrypoint = "/init",
+        "verified normalized initrd entrypoint"
+    );
+
+    Ok(())
+}
+
+fn safe_move(source: &Path, destination: &Path) -> Result<(), BuildError> {
+    match std::fs::rename(source, destination) {
+        Ok(()) => Ok(()),
+        Err(e) if e.raw_os_error() == Some(18) => {
+            std::fs::copy(source, destination).map_err(|copy_err| {
+                BuildError::new(format!(
+                    "copy {} -> {} after cross-device rename failure: {copy_err}",
+                    source.display(),
+                    destination.display()
+                ))
+            })?;
+            std::fs::remove_file(source).map_err(|remove_err| {
+                BuildError::new(format!(
+                    "remove {} after cross-device move copy: {remove_err}",
+                    source.display()
+                ))
+            })?;
+            Ok(())
+        }
+        Err(e) => Err(BuildError::new(format!(
+            "move {} -> {}: {e}",
+            source.display(),
+            destination.display()
+        ))),
+    }
+}
+
+fn ensure_initrd_entrypoint(unpack_dir: &Path) -> Result<(), BuildError> {
+    let init_path = unpack_dir.join(INITRD_ENTRYPOINT);
+    match std::fs::symlink_metadata(&init_path) {
+        Ok(metadata) if init_path.exists() => {
+            if metadata.file_type().is_file() || metadata.file_type().is_symlink() {
+                ensure_executable(&init_path)?;
+                return Ok(());
+            }
+
+            return Err(BuildError::new(format!(
+                "initrd /init exists but is not a file or symlink: {}",
+                init_path.display()
+            )));
+        }
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            std::fs::remove_file(&init_path).map_err(|e| {
+                BuildError::new(format!(
+                    "remove dangling initrd /init symlink {}: {e}",
+                    init_path.display()
+                ))
+            })?;
+        }
+        Ok(_) => {
+            return Err(BuildError::new(format!(
+                "initrd /init exists but is not executable: {}",
+                init_path.display()
+            )));
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(BuildError::new(format!(
+                "inspect initrd /init {}: {e}",
+                init_path.display()
+            )));
+        }
+    }
+
+    let mut candidates = Vec::new();
+    if let Some(path) = env_path("KATANA_FACTORY_INIT_BINARY") {
+        candidates.push(path);
+    }
+    candidates.extend(INITRD_INIT_CANDIDATES.iter().map(PathBuf::from));
+
+    let target = candidates
+        .into_iter()
+        .map(|path| path.strip_prefix("/").map(PathBuf::from).unwrap_or(path))
+        .find(|path| unpack_dir.join(path).is_file())
+        .ok_or_else(|| {
+            BuildError::new(format!(
+                "initrd is missing /init and no executable init candidate was found; expected one of {} or set KATANA_FACTORY_INIT_BINARY",
+                INITRD_INIT_CANDIDATES
+                    .iter()
+                    .map(|path| format!("/{path}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ))
+        })?;
+    ensure_executable(&unpack_dir.join(&target))?;
+
+    match std::os::unix::fs::symlink(&target, &init_path) {
+        Ok(()) => {
+            info!(
+                init_target = %format!("/{}", target.display()),
+                "created initrd /init symlink"
+            );
+            Ok(())
+        }
+        Err(e) => {
+            warn!(
+                error = %e,
+                init_target = %format!("/{}", target.display()),
+                "failed to create initrd /init symlink; copying init binary instead"
+            );
+            std::fs::copy(unpack_dir.join(&target), &init_path)
+                .map_err(|e| BuildError::new(format!("copy initrd /init fallback: {e}")))?;
+            ensure_executable(&init_path)
+        }
+    }
+}
+
+fn ensure_executable(path: &Path) -> Result<(), BuildError> {
+    let metadata = std::fs::metadata(path).map_err(|e| {
+        BuildError::new(format!("inspect initrd entrypoint {}: {e}", path.display()))
+    })?;
+    if !metadata.is_file() {
+        return Err(BuildError::new(format!(
+            "initrd entrypoint {} is not a regular executable file",
+            path.display()
+        )));
+    }
+
+    let mut permissions = metadata.permissions();
+    let mode = permissions.mode();
+    if mode & 0o111 == 0 {
+        permissions.set_mode(mode | 0o755);
+        std::fs::set_permissions(path, permissions).map_err(|e| {
+            BuildError::new(format!(
+                "chmod +x initrd entrypoint {}: {e}",
+                path.display()
+            ))
+        })?;
+    }
+
+    Ok(())
+}
+
+fn verify_initrd_entrypoint_archive(initrd_path: &Path) -> Result<(), BuildError> {
+    let listing = std::process::Command::new("sh")
+        .arg("-c")
+        .arg("zcat \"$INITRD\" | cpio -t --quiet")
+        .env("INITRD", initrd_path)
+        .output()
+        .map_err(|e| BuildError::new(format!("execute initrd archive listing: {e}")))?;
+    if !listing.status.success() {
+        return Err(BuildError::new(format!(
+            "initrd archive listing failed (exit {}): {}",
+            listing.status,
+            String::from_utf8_lossy(&listing.stderr)
+        )));
+    }
+
+    let stdout = String::from_utf8_lossy(&listing.stdout);
+    let has_init = stdout
+        .lines()
+        .any(|line| line.trim_start_matches("./") == "init");
+    if !has_init {
+        return Err(BuildError::new(format!(
+            "normalized initrd {} does not contain /init",
+            initrd_path.display()
+        )));
+    }
 
     Ok(())
 }

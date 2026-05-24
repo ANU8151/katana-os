@@ -13,7 +13,7 @@ const LOADER_CONF: &str = "default katana-live\ntimeout 3\n";
 const LIVE_ENTRY_CONF: &str = "title Katana OS (Live/Install)\n\
 linux /katana/vmlinuz\n\
 initrd /katana/initrd\n\
-options console=tty0 console=ttyS0,115200 katana.squashfs=/katana/rootfs.squashfs init=/usr/local/bin/katana-loader loglevel=7\n";
+options console=tty0 console=ttyS0,115200 katana.squashfs=/katana/rootfs.squashfs rdinit=/init loglevel=7\n";
 
 pub async fn build_hybrid_iso(build_dir: &Path) -> Result<PathBuf, BuildError> {
     let build_dir = build_dir.to_path_buf();
