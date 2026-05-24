@@ -7,6 +7,13 @@ use crate::models::{BuildError, BuildImageResponse, Schematic};
 
 const FACTORY_ASSET_DIR: &str = "build/_factory/assets";
 const DEFAULT_BASE_IMAGE: &str = "ghcr.io/anu8151/katana:v0.1.0";
+const SYSTEMD_BOOTLOADER_NAMES: &[&str] = &["systemd-bootx64.efi", "BOOTX64.EFI"];
+const SYSTEMD_BOOTLOADER_SYSTEM_PATHS: &[&str] = &[
+    "/usr/lib/systemd/boot/efi/systemd-bootx64.efi",
+    "/usr/lib/systemd/boot/efi/BOOTX64.EFI",
+    "/usr/lib/systemd/boot/efi/systemd-bootx64.efi.signed",
+    "/usr/lib/systemd/boot/efi/BOOTX64.EFI.signed",
+];
 
 pub async fn build_image(
     id: &str,
@@ -144,6 +151,7 @@ async fn pull_oci_assets(schematic: &Schematic, work_dir: &Path) -> Result<PathB
             crate::registry::MEDIA_TYPE_KERNEL,
             crate::registry::MEDIA_TYPE_INITRD,
             crate::registry::MEDIA_TYPE_ROOTFS,
+            crate::registry::MEDIA_TYPE_SYSTEMD_BOOT_EFI,
             "application/vnd.oci.image.layer.v1.tar",
             "application/vnd.oci.image.layer.v1.tar+gzip",
             "application/vnd.docker.image.rootfs.diff.tar.gzip",
@@ -230,6 +238,7 @@ fn katana_layer_filename(media_type: &str) -> Option<&'static str> {
         crate::registry::MEDIA_TYPE_KERNEL => Some("vmlinuz"),
         crate::registry::MEDIA_TYPE_INITRD => Some("initrd"),
         crate::registry::MEDIA_TYPE_ROOTFS => Some("rootfs.squashfs"),
+        crate::registry::MEDIA_TYPE_SYSTEMD_BOOT_EFI => Some("systemd-bootx64.efi"),
         other if other.starts_with("application/vnd.katana.") => Some("katana-artifact.bin"),
         _ => None,
     }
@@ -284,7 +293,7 @@ async fn assemble_iso(
 ) -> Result<PathBuf, BuildError> {
     let kernel_src = find_asset(asset_dir, &["vmlinuz", "kernel", "bzImage"]).await?;
     let rootfs_src = find_asset(asset_dir, &["rootfs.squashfs"]).await?;
-    let bootloader_src = find_asset(asset_dir, &["systemd-bootx64.efi", "BOOTX64.EFI"]).await?;
+    let bootloader_src = resolve_systemd_bootloader(asset_dir).await?;
     let build_dir = workspace_root().join("build");
     let initrd_path = build_dir.join("initrd");
 
@@ -312,6 +321,49 @@ async fn assemble_iso(
             ))
         })?;
     Ok(dist_path)
+}
+
+async fn resolve_systemd_bootloader(asset_dir: &Path) -> Result<PathBuf, BuildError> {
+    if let Some(bootloader) = find_optional_asset(asset_dir, SYSTEMD_BOOTLOADER_NAMES).await? {
+        info!(
+            bootloader = %bootloader.display(),
+            "using systemd-boot EFI executable from factory assets"
+        );
+        return Ok(bootloader);
+    }
+
+    if let Some(path) = env_path("KATANA_FACTORY_SYSTEMD_BOOT_EFI") {
+        if is_file(&path).await? {
+            info!(
+                bootloader = %path.display(),
+                "using systemd-boot EFI executable from KATANA_FACTORY_SYSTEMD_BOOT_EFI"
+            );
+            return Ok(path);
+        }
+
+        return Err(BuildError::new(format!(
+            "KATANA_FACTORY_SYSTEMD_BOOT_EFI points to {}, but it is not a file",
+            path.display()
+        )));
+    }
+
+    for path in SYSTEMD_BOOTLOADER_SYSTEM_PATHS.iter().map(PathBuf::from) {
+        if is_file(&path).await? {
+            info!(
+                bootloader = %path.display(),
+                "using systemd-boot EFI executable from host system"
+            );
+            return Ok(path);
+        }
+    }
+
+    Err(BuildError::new(format!(
+        "missing systemd-boot EFI executable; expected one of {} in {}, \
+         an OCI layer with media type {}, or set KATANA_FACTORY_SYSTEMD_BOOT_EFI to a local file",
+        SYSTEMD_BOOTLOADER_NAMES.join(", "),
+        asset_dir.display(),
+        crate::registry::MEDIA_TYPE_SYSTEMD_BOOT_EFI
+    )))
 }
 
 async fn assemble_initrd(
@@ -474,6 +526,22 @@ async fn find_optional_asset(
     tokio::task::spawn_blocking(move || find_asset_recursive(&asset_dir, &names))
         .await
         .map_err(|e| BuildError::new(format!("join recursive asset lookup task: {e}")))?
+}
+
+async fn is_file(path: &Path) -> Result<bool, BuildError> {
+    match tokio::fs::metadata(path).await {
+        Ok(metadata) => Ok(metadata.is_file()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(BuildError::new(format!("inspect {}: {e}", path.display()))),
+    }
+}
+
+fn env_path(name: &str) -> Option<PathBuf> {
+    std::env::var(name)
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
 }
 
 fn find_asset_recursive(asset_dir: &Path, names: &[String]) -> Result<Option<PathBuf>, BuildError> {
