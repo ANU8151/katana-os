@@ -1,8 +1,11 @@
-//! Maintenance gRPC service (port 50000, plain gRPC — no TLS).
+//! Maintenance gRPC service.
 //!
 //! Analogous to Talos's machined maintenance API.  Exposed only until the
 //! node is fully bootstrapped; the only surface reachable by an operator
 //! who does not yet hold a client certificate.
+//! The temporary-identity TLS listener is served on port 50001. Port 50000
+//! exposes only `GetCACert` so an operator can retrieve the temporary CA and
+//! verify its fingerprint out of band before sending any configuration.
 //!
 //! Three RPCs:
 //! - `ApplyConfig`        — write machineconfig.yaml; only in maintenance mode.
@@ -20,18 +23,29 @@ use katana_proto::maintenance::{
 use tonic::{Request, Response, Status};
 use tracing::{info, warn};
 
+#[derive(Clone)]
 pub struct MaintenanceServiceImpl {
     ca_path: PathBuf,
     ca_key_path: PathBuf,
     config_path: PathBuf,
+    state_root: PathBuf,
+    allow_mutations: bool,
 }
 
 impl MaintenanceServiceImpl {
-    pub fn new(ca_path: PathBuf, ca_key_path: PathBuf, config_path: PathBuf) -> Self {
+    pub fn new(
+        ca_path: PathBuf,
+        ca_key_path: PathBuf,
+        config_path: PathBuf,
+        state_root: PathBuf,
+        allow_mutations: bool,
+    ) -> Self {
         Self {
             ca_path,
             ca_key_path,
             config_path,
+            state_root,
+            allow_mutations,
         }
     }
 
@@ -105,6 +119,11 @@ impl MaintenanceService for MaintenanceServiceImpl {
         &self,
         req: Request<ApplyConfigRequest>,
     ) -> Result<Response<ApplyConfigResponse>, Status> {
+        if !self.allow_mutations {
+            return Err(Status::unauthenticated(
+                "ApplyConfig requires the pinned temporary TLS maintenance endpoint",
+            ));
+        }
         let in_maint = Self::in_maintenance_mode();
         if !in_maint {
             // Log before rejecting so we can see the RPC arrived.
@@ -242,22 +261,16 @@ impl MaintenanceService for MaintenanceServiceImpl {
             // Write a persistent flag on the STATE partition so pki.rs installing
             // the operator CA on the next boot (first_boot=true) does NOT trigger
             // maintenance mode — this is a configured reboot, not a genuine first boot.
-            let flag_path = self
-                .ca_path
-                .parent()
-                .and_then(|p| p.parent())
-                .map(|p| p.join("node-configured"));
-            if let Some(ref flag) = flag_path {
-                match tokio::fs::write(flag, b"1").await {
+            let flag_path = self.state_root.join("node-configured");
+            {
+                match tokio::fs::write(&flag_path, b"1").await {
                     Ok(()) => {
-                        info!(peer, path = %flag.display(), "maintenance: node-configured flag written")
+                        info!(peer, path = %flag_path.display(), "maintenance: node-configured flag written")
                     }
                     Err(e) => {
-                        warn!(peer, error = %e, path = %flag.display(), "maintenance: could not write node-configured flag (non-fatal for live ISO)")
+                        warn!(peer, error = %e, path = %flag_path.display(), "maintenance: could not write node-configured flag (non-fatal for live ISO)")
                     }
                 }
-            } else {
-                warn!(peer, ca_path = %self.ca_path.display(), "maintenance: could not compute node-configured flag path");
             }
         }
 
@@ -366,6 +379,11 @@ impl MaintenanceService for MaintenanceServiceImpl {
         &self,
         req: Request<IssueCertificateRequest>,
     ) -> Result<Response<IssueCertificateResponse>, Status> {
+        if !self.allow_mutations {
+            return Err(Status::unauthenticated(
+                "IssueCertificate requires the pinned temporary TLS maintenance endpoint",
+            ));
+        }
         let peer = req
             .remote_addr()
             .map(|a| a.to_string())

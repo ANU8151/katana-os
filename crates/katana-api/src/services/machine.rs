@@ -1498,16 +1498,27 @@ fn run_diagnostics(pki_dir: &std::path::Path) -> DiagnosticsResponse {
         .as_secs() as i64;
 
     let mut checks = Vec::new();
+    let maintenance = std::path::Path::new("/run/katana/maintenance").exists();
 
     // 1. API cert expiry.
-    let cert_path = pki_dir.join("server.crt");
+    let cert_pki_dir = if maintenance {
+        std::env::var("KATANA_PKI_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|_| pki_dir.to_path_buf())
+    } else {
+        pki_dir.to_path_buf()
+    };
+    let cert_path = cert_pki_dir.join("server.crt");
     checks.push(check_cert_expiry(&cert_path, now));
 
-    // 2. eBPF gateway loaded (checks /run/katana/gateway-loaded flag).
-    checks.push(check_gateway_loaded(now));
+    // The gateway is intentionally deferred while waiting for first-boot
+    // configuration, so it is not an actionable maintenance-mode health check.
+    if !maintenance {
+        checks.push(check_gateway_loaded(now));
+    }
 
     // 3. Service health via /run/katana/service-status.json.
-    checks.extend(check_service_health(now));
+    checks.extend(check_service_health(now, maintenance));
 
     // 4. Disk usage.
     checks.push(check_disk_usage("/var/lib/katana", now));
@@ -1593,19 +1604,22 @@ fn check_gateway_loaded(now_unix: i64) -> DiagnosticCheck {
     }
 }
 
-fn check_service_health(now_unix: i64) -> Vec<DiagnosticCheck> {
+fn check_service_health(now_unix: i64, maintenance: bool) -> Vec<DiagnosticCheck> {
     let content = std::fs::read_to_string("/run/katana/service-status.json").unwrap_or_default();
-    let Ok(map): Result<std::collections::HashMap<String, serde_json::Value>, _> =
-        serde_json::from_str(&content)
-    else {
+    let Ok(entries): Result<Vec<serde_json::Value>, _> = serde_json::from_str(&content) else {
         return vec![];
     };
-    let critical = ["katana-api", "katana-gateway", "containerd"];
+    let critical: &[&str] = if maintenance {
+        &["katana-api", "containerd"]
+    } else {
+        &["katana-api", "katana-gateway", "containerd"]
+    };
     critical
         .iter()
         .map(|svc| {
-            let state = map
-                .get(*svc)
+            let state = entries
+                .iter()
+                .find(|entry| entry.get("name").and_then(|v| v.as_str()) == Some(*svc))
                 .and_then(|v| v.get("state"))
                 .and_then(|s| s.as_str())
                 .unwrap_or("unknown");

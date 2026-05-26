@@ -23,6 +23,7 @@ WORKSPACE_ROOT := $(shell cd .. && pwd)
 # When invoked via sudo, HOME points to /root — use the invoking user's home.
 REAL_HOME      := $(shell getent passwd $${SUDO_USER:-$$USER} | cut -d: -f6)
 CARGO          ?= $(REAL_HOME)/.cargo/bin/cargo
+export CARGO
 export RUSTUP_HOME ?= $(REAL_HOME)/.rustup
 export CARGO_HOME  ?= $(REAL_HOME)/.cargo
 KERNEL_TARBALL  = linux-$(KERNEL_VERSION).tar.xz
@@ -50,7 +51,7 @@ KATA_STATIC_URL    ?= https://github.com/kata-containers/kata-containers/release
 
 .PHONY: all kernel kernel-image kernel-clean rootfs image iso uki disk verity-info katanactl katanactl-dist katanactl-windows clean sign check qemu-uefi fetch-external
 
-all: kernel rootfs image iso katanactl-dist
+all: kernel rootfs iso disk katanactl-dist
 	@echo "==> Katana build complete. Image: $(IMAGE)"
 
 ISO = $(OUTPUT_DIR)/katana.iso
@@ -235,11 +236,9 @@ kata-guest-artifacts:
 
 # ── Disk image ───────────────────────────────────────────────────────────────
 
-image: $(IMAGE)
-	@echo "==> Disk image: $(IMAGE)"
-
-$(IMAGE): $(SQUASHFS) $(BUILD_DIR)/vmlinuz | $(OUTPUT_DIR)
-	./image.sh $(BUILD_DIR) $(OUTPUT_DIR) $(SQUASHFS) $(BUILD_DIR)/vmlinuz
+image: disk
+	cp $(OUTPUT_DIR)/katana-disk.img $(IMAGE)
+	@echo "==> Disk image alias: $(IMAGE) (canonical disk builder)"
 
 $(OUTPUT_DIR):
 	mkdir -p $(OUTPUT_DIR)
@@ -387,13 +386,13 @@ dev-iso: rust-binaries $(BUILD_DIR)/vmlinuz
 # ── systemd-boot ESP info ─────────────────────────────────────────────────────
 #
 # iso.sh builds a FAT32 ESP image (boot/esp.img inside the ISO) containing
-# systemd-boot + loader entries for slot-a, slot-b, and dev mode.
+# systemd-boot + the single canonical Type #2 UKI at EFI/Linux/katana.efi.
 # disk.sh installs systemd-boot directly onto the EFI System Partition.
 
 uki: iso
 	@if [ -f "$(BUILD_DIR)/esp.img" ]; then \
 		echo "==> systemd-boot ESP: $(BUILD_DIR)/esp.img ($(shell du -sh $(BUILD_DIR)/esp.img | awk '{print $$1}'))"; \
-		echo "    Entries: slot-a, slot-b, dev mode"; \
+		echo "    UKI: EFI/Linux/katana.efi"; \
 	else \
 		echo "==> systemd-boot ESP not built (install systemd-boot: apt install systemd-boot)"; \
 	fi
@@ -401,16 +400,24 @@ uki: iso
 # ── UEFI QEMU test (systemd-boot path) ───────────────────────────────────────
 
 qemu-uefi: iso
-	@if [ ! -f "/usr/share/ovmf/OVMF.fd" ] && [ ! -f "/usr/share/OVMF/OVMF_CODE.fd" ]; then \
+	@if [ ! -f "/usr/share/ovmf/OVMF.fd" ] && [ ! -f "/usr/share/OVMF/OVMF_CODE.fd" ] && { [ ! -f "/usr/share/OVMF/OVMF_CODE_4M.fd" ] || [ ! -f "/usr/share/OVMF/OVMF_VARS_4M.fd" ]; }; then \
 		echo "ERROR: OVMF not found — install: apt install ovmf"; exit 1; \
 	fi
-	@OVMF="$$(ls /usr/share/ovmf/OVMF.fd /usr/share/OVMF/OVMF_CODE.fd 2>/dev/null | head -1)"; \
-	echo "==> Booting $(ISO) with systemd-boot (UEFI via OVMF)..."; \
-	echo "    DEV MODE entry: select 'Katana ... DEV MODE' in the systemd-boot menu"; \
+	@OVMF_ARGS=""; \
+	if [ -f "/usr/share/OVMF/OVMF_CODE_4M.fd" ] && [ -f "/usr/share/OVMF/OVMF_VARS_4M.fd" ]; then \
+		cp "/usr/share/OVMF/OVMF_VARS_4M.fd" "$(BUILD_DIR)/OVMF_VARS_4M.fd"; \
+		OVMF_ARGS="-drive if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd -drive if=pflash,format=raw,file=$(BUILD_DIR)/OVMF_VARS_4M.fd"; \
+	else \
+		OVMF="$$(ls /usr/share/ovmf/OVMF.fd /usr/share/OVMF/OVMF_CODE.fd 2>/dev/null | head -1)"; \
+		OVMF_ARGS="-bios $$OVMF"; \
+	fi; \
+	echo "==> Booting $(ISO) as a USB disk with systemd-boot (UEFI via OVMF)..."; \
+	echo "    UEFI entry: Katana OS UKI"; \
 	qemu-system-x86_64 -m 2G -smp 2 -enable-kvm -cpu host \
-	  -bios "$$OVMF" \
-	  -cdrom $(ISO) \
-	  -drive file=$(OUTPUT_DIR)/state.img,if=virtio,format=raw \
+	  $$OVMF_ARGS \
+	  -device qemu-xhci \
+	  -drive if=none,id=installer,format=raw,file=$(ISO),readonly=on \
+	  -device usb-storage,drive=installer \
 	  -netdev "user,id=net0,hostfwd=tcp::15054-:50051" \
 	  -device virtio-net-pci,netdev=net0 \
 	  -nographic -no-reboot
@@ -438,7 +445,7 @@ disk: iso
 
 # ── Sign ─────────────────────────────────────────────────────────────────────
 
-sign: $(IMAGE)
+sign: image
 	./sign.sh $(OUTPUT_DIR) $(BUILD_DIR)
 
 # ── Clean ────────────────────────────────────────────────────────────────────

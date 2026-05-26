@@ -290,6 +290,8 @@ impl Default for ApiSpec {
 pub struct StorageSpec {
     /// Block device holding the STATE partition (e.g. "/dev/vda").
     pub state_device: Option<String>,
+    /// Block device holding operational writable data (e.g. "/dev/vda4").
+    pub ephemeral_device: Option<String>,
     /// Base directory for persistent runtime data.
     pub data_dir: String,
 }
@@ -298,6 +300,7 @@ impl Default for StorageSpec {
     fn default() -> Self {
         Self {
             state_device: None,
+            ephemeral_device: None,
             data_dir: "/var/lib/katana".into(),
         }
     }

@@ -124,7 +124,7 @@ async fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
             return Ok(());
         }
         Command::Machine(commands::machine::MachineCmd::ApplyConfig { ref node, ref file }) => {
-            commands::machine::handle_apply_config(node, file).await?;
+            commands::machine::handle_apply_config(node, file, cli.ca.as_deref()).await?;
             return Ok(());
         }
         Command::Machine(commands::machine::MachineCmd::ConfigApply {
@@ -133,11 +133,16 @@ async fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
             ref mode,
             warnings_as_errors: false,
         }) if cli.insecure && cli.node.is_some() && mode == "no-reboot" => {
-            commands::machine::handle_apply_config(cli.node.as_deref().unwrap(), file).await?;
+            commands::machine::handle_apply_config(
+                cli.node.as_deref().unwrap(),
+                file,
+                cli.ca.as_deref(),
+            )
+            .await?;
             return Ok(());
         }
-        // IssueCert without --internal → maintenance endpoint (port 50000, no mTLS required).
-        // This is the Talos-style bootstrap flow: bootstrap → issue-cert → mTLS.
+        // IssueCert without --internal uses the temporary TLS maintenance identity.
+        // Flow: bootstrap and fingerprint check -> pinned temporary TLS -> mTLS.
         Command::Machine(commands::machine::MachineCmd::IssueCert {
             ref client_id,
             ref role,
@@ -153,6 +158,7 @@ async fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
                 days,
                 bootstrap_token.as_deref(),
                 out_dir.as_deref(),
+                cli.ca.as_deref(),
             )
             .await?;
             return Ok(());

@@ -2,11 +2,12 @@
 # disk.sh — Create a production GPT disk image with A/B slots for Katana OS
 #
 # Partition layout:
-#   Part 1 (EFI,  100 MiB, FAT32)  — systemd-boot + loader entries (UEFI)
+#   Part 1 (EFI,  256 MiB, FAT32)  — systemd-boot + Type #2 UKIs (UEFI)
 #   Part 2 (slot-a, squashfs+pad)  — active rootfs squashfs (slot A)
 #   Part 3 (slot-b, same size)     — upgrade target (initially zeroed)
 #   Part 4 (META, 1 MiB, raw)      — active_slot env for GRUB
-#   Part 5 (STATE, remaining ext4) — /var/lib/katana persistent data
+#   Part 5 (STATE, 256 MiB ext4)   — identity, config and PKI
+#   Part 6 (EPHEMERAL, remaining)  — operational writable data
 #
 # Usage:
 #   ./disk.sh <build_dir> <output_dir>
@@ -30,7 +31,7 @@ OUTPUT_DIR="$(cd "${OUTPUT_DIR}" && pwd)"
 SQUASHFS="${BUILD_DIR}/rootfs.squashfs"
 DISK="${OUTPUT_DIR}/katana-disk.img"
 KERNEL="${BUILD_DIR}/vmlinuz"
-INITRD="${BUILD_DIR}/katana.initrd"
+INITRD="${BUILD_DIR}/katana-disk.initrd"
 GRUB_CFG="${BUILD_DIR}/iso-root/boot/grub/grub.cfg"
 UKI="${OUTPUT_DIR}/katana.efi"
 
@@ -55,11 +56,12 @@ SQUASHFS_BYTES="$(stat -c%s "${SQUASHFS}")"
 SQUASHFS_MIB=$(( (SQUASHFS_BYTES + 1024*1024 - 1) / (1024*1024) ))
 SLOT_MIB=$(( SQUASHFS_MIB + 16 ))   # +16 MiB padding per slot
 
-EFI_MIB=100
+EFI_MIB=256
 META_MIB=1
-STATE_MIB=512
+STATE_MIB=256
+EPHEMERAL_MIB=512
 # Extra 32 MiB for GPT headers + alignment.
-TOTAL_MIB=$(( EFI_MIB + SLOT_MIB * 2 + META_MIB + STATE_MIB + 32 ))
+TOTAL_MIB=$(( EFI_MIB + SLOT_MIB * 2 + META_MIB + STATE_MIB + EPHEMERAL_MIB + 32 ))
 
 echo "    Squashfs  : ${SQUASHFS_MIB} MiB"
 echo "    Slot size : ${SLOT_MIB} MiB (each)"
@@ -82,9 +84,10 @@ sgdisk \
     -n 2:0:+${SLOT_MIB}M  -t 2:8300 -c 2:"KATANA-A" \
     -n 3:0:+${SLOT_MIB}M  -t 3:8300 -c 3:"KATANA-B" \
     -n 4:0:+${META_MIB}M  -t 4:8300 -c 4:"KATANA-META" \
-    -n 5:0:0              -t 5:8300 -c 5:"KATANA-STATE" \
+    -n 5:0:+${STATE_MIB}M -t 5:8300 -c 5:"KATANA_STATE" \
+    -n 6:0:0              -t 6:8300 -c 6:"KATANA_EPHEMERAL" \
     "${DISK}"
-echo "  partitioned: GPT with 5 partitions"
+echo "  partitioned: GPT with 6 partitions"
 
 # ── Mount partitions via loop device ─────────────────────────────────────────
 # We use losetup --partscan to get sub-devices /dev/loopNp1 … /dev/loopNp5.
@@ -111,6 +114,7 @@ SLOT_A_DEV="${LOOP}p2"
 SLOT_B_DEV="${LOOP}p3"
 META_DEV="${LOOP}p4"
 STATE_DEV="${LOOP}p5"
+EPHEMERAL_DEV="${LOOP}p6"
 
 # ── Format partitions ─────────────────────────────────────────────────────────
 
@@ -121,6 +125,8 @@ echo "  formatted: EFI partition (FAT32)"
 # STATE — ext4
 mkfs.ext4 -L "KATANA_STATE" -F -q "${STATE_DEV}"
 echo "  formatted: STATE partition (ext4, label KATANA_STATE)"
+mkfs.ext4 -L "KATANA_EPHEMERAL" -F -q "${EPHEMERAL_DEV}"
+echo "  formatted: EPHEMERAL partition (ext4, label KATANA_EPHEMERAL)"
 
 # META — raw 1 MiB; write initial GRUB env (active_slot=a).
 # grub-editenv requires a real file then we dd it in.
@@ -163,12 +169,15 @@ if [ -f "${VERITY_INFO}" ]; then
     fi
 fi
 
-BASE_OPTS="console=tty0 console=ttyS0,115200 ${SQUASHFS_PARAM} katana.state=PARTLABEL=KATANA-STATE${VERITY_PARAM} KATANA_CGROUP_DIR=/sys/fs/cgroup/katana panic=10 loglevel=7"
+# The portable raw image does not know whether it will appear as vda, sda or
+# nvme0n1. Enable PID-1 GPT discovery only for this transportable image; the
+# on-node installer bakes concrete partition paths into its UKI.
+BASE_OPTS="console=tty0 console=ttyS0,115200 ${SQUASHFS_PARAM} katana.storage.early-discovery=1${VERITY_PARAM} KATANA_CGROUP_DIR=/sys/fs/cgroup/katana panic=10 loglevel=7"
 
 mkdir -p \
     "${MNT_EFI}/EFI/BOOT" \
     "${MNT_EFI}/EFI/systemd" \
-    "${MNT_EFI}/loader/entries" \
+    "${MNT_EFI}/EFI/Linux" \
     "${MNT_EFI}/katana" \
     "${MNT_EFI}/boot/grub"
 
@@ -197,36 +206,39 @@ if [ -n "${SDBOOT_EFI}" ]; then
     cp "${SDBOOT_EFI}" "${MNT_EFI}/EFI/systemd/systemd-bootx64.efi"
     echo "  systemd-boot: installed ($(du -sh "${SDBOOT_EFI}" | awk '{print $1}'))"
 
-    cat > "${MNT_EFI}/loader/loader.conf" << LOADEREOF
-default        katana-slot-a.conf
-timeout        3
-editor         yes
-auto-firmware  yes
-console-mode   keep
-LOADEREOF
-
-    cat > "${MNT_EFI}/loader/entries/katana-slot-a.conf" << ENTRYEOF
-title   Katana ${VERSION} [slot-a] (${GIT_SHA})
-linux   /katana/vmlinuz
-initrd  /katana/initrd
-options ${BASE_OPTS} katana.slot=a
-ENTRYEOF
-
-    cat > "${MNT_EFI}/loader/entries/katana-slot-b.conf" << ENTRYEOF
-title   Katana ${VERSION} [slot-b]
-linux   /katana/vmlinuz
-initrd  /katana/initrd
-options ${BASE_OPTS} katana.slot=b
-ENTRYEOF
-
-    cat > "${MNT_EFI}/loader/entries/katana-dev.conf" << ENTRYEOF
-title   Katana ${VERSION} — DEV MODE (no mTLS)
-linux   /katana/vmlinuz
-initrd  /katana/initrd
-options ${BASE_OPTS} katana.dev=1 panic=60
-ENTRYEOF
-
-    echo "  systemd-boot: loader entries written (slot-a, slot-b, dev)"
+    EFISTUB="/usr/lib/systemd/boot/efi/linuxx64.efi.stub"
+    [ -f "${EFISTUB}" ] || { echo "ERROR: linuxx64.efi.stub required for UKI disk image" >&2; exit 1; }
+    command -v objdump >/dev/null 2>&1 || { echo "ERROR: objdump required for UKI disk image" >&2; exit 1; }
+    IMAGE_BASE_HEX="$(objdump -p "${EFISTUB}" | awk '$1 == "ImageBase" { print $2; exit }')"
+    [ -n "${IMAGE_BASE_HEX}" ] || { echo "ERROR: cannot read PE ImageBase from ${EFISTUB}" >&2; exit 1; }
+    IMAGE_BASE=$((0x${IMAGE_BASE_HEX}))
+    KERNEL_BYTES="$(wc -c < "${KERNEL}" | tr -d ' ')"
+    INITRD_RVA=$((0x40000 + KERNEL_BYTES))
+    [ "${INITRD_RVA}" -ge $((0x3000000)) ] || INITRD_RVA=$((0x3000000))
+    INITRD_RVA=$(((INITRD_RVA + 4095) / 4096 * 4096))
+    OSREL_VMA="$(printf '0x%x' "$((IMAGE_BASE + 0x20000))")"
+    CMDLINE_VMA="$(printf '0x%x' "$((IMAGE_BASE + 0x30000))")"
+    LINUX_VMA="$(printf '0x%x' "$((IMAGE_BASE + 0x40000))")"
+    INITRD_VMA="$(printf '0x%x' "$((IMAGE_BASE + INITRD_RVA))")"
+    make_disk_uki() {
+        _slot="$1"
+        _cmdline="$(mktemp)"
+        _osrel="$(mktemp)"
+        printf '%s katana.slot=%s' "${BASE_OPTS}" "${_slot}" > "${_cmdline}"
+        printf 'NAME="Katana OS"\nID=katana\nPRETTY_NAME="Katana OS"\n' > "${_osrel}"
+        objcopy \
+            --add-section .osrel="${_osrel}" --change-section-vma .osrel="${OSREL_VMA}" \
+            --add-section .cmdline="${_cmdline}" --change-section-vma .cmdline="${CMDLINE_VMA}" \
+            --add-section .linux="${KERNEL}" --change-section-vma .linux="${LINUX_VMA}" \
+            --add-section .initrd="${INITRD}" --change-section-vma .initrd="${INITRD_VMA}" \
+            "${EFISTUB}" "${MNT_EFI}/EFI/Linux/katana-${_slot}.efi"
+        rm -f "${_cmdline}" "${_osrel}"
+    }
+    make_disk_uki a
+    make_disk_uki b
+    mkdir -p "${MNT_EFI}/loader"
+    printf 'default katana-a.efi\ntimeout 3\neditor yes\n' > "${MNT_EFI}/loader/loader.conf"
+    echo "  systemd-boot: UKIs installed (EFI/Linux/katana-{a,b}.efi)"
 else
     echo "  WARN: systemd-bootx64.efi not found (install systemd-boot package)" >&2
     echo "        Falling back to UKI as BOOTX64.EFI" >&2

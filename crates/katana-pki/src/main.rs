@@ -1,6 +1,7 @@
 use std::fs;
-use std::net::IpAddr;
-use std::os::unix::fs::PermissionsExt;
+use std::io::Write;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use thiserror::Error;
@@ -13,13 +14,23 @@ const MACHINE_CONFIG_PATH: &str = "/etc/katana/config.yaml";
 const RUN_DIR: &str = "/run/katana";
 
 const PKI_DIR: &str = "/var/lib/katana/pki";
+const MAINTENANCE_PKI_DIR: &str = "/run/katana/maintenance-pki";
 const CA_MARKER: &str = "ca.crt";
 
 fn main() -> std::process::ExitCode {
+    std::panic::set_hook(Box::new(|info| {
+        eprintln!("[pki] fatal Rust panic: {info}");
+        eprintln!(
+            "[pki] backtrace:\n{}",
+            std::backtrace::Backtrace::force_capture()
+        );
+    }));
+
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
         )
+        .with_ansi(false)
         .with_target(true)
         .init();
 
@@ -55,26 +66,30 @@ pub enum PkiError {
 /// Returns `true` on first boot (CA generated), `false` on subsequent boots
 /// (CA already present, only leaf certs refreshed).
 pub fn bootstrap() -> Result<bool, PkiError> {
-    let pki_dir = Path::new(PKI_DIR);
-
-    // PKI dir should exist from STATE mount, but create defensively.
-    if !pki_dir.exists() {
-        fs::create_dir_all(pki_dir).map_err(|e| PkiError::Write {
-            path: PKI_DIR.into(),
-            source: e,
-        })?;
-    }
-
     let hostname = read_hostname();
     let node_ips = collect_node_ips();
+    let persistent_pki_dir = Path::new(PKI_DIR);
+    let first_boot = !persistent_pki_dir.join(CA_MARKER).exists();
+    let operator_ca = first_boot.then(read_operator_ca).flatten();
+    let transient_maintenance_identity = first_boot && operator_ca.is_none();
+    let pki_dir = if transient_maintenance_identity {
+        Path::new(MAINTENANCE_PKI_DIR)
+    } else {
+        persistent_pki_dir
+    };
 
-    let first_boot = !pki_dir.join(CA_MARKER).exists();
+    ensure_dir(pki_dir)?;
+    let run_dir = Path::new(RUN_DIR);
+    ensure_dir(run_dir)?;
+    write_file(
+        &run_dir.join("pki-dir"),
+        pki_dir.display().to_string().as_bytes(),
+        0o600,
+    )?;
 
     if first_boot {
         // Check if the machine config provides an operator CA (Talos-style gen-config).
         // If so, use it instead of generating a new one — the client already has certs.
-        let operator_ca = read_operator_ca();
-
         let (ca_cert_pem_owned, ca_key_pem_owned);
         let (ca_cert_pem, ca_key_pem) = if let Some((crt, key)) = operator_ca {
             info!(target: "pki", "using operator-supplied CA from machine config");
@@ -86,7 +101,8 @@ pub fn bootstrap() -> Result<bool, PkiError> {
                 target: "pki",
                 hostname = %hostname,
                 ip_count = node_ips.len(),
-                "first boot — generating node PKI (CA + leaf certs)"
+                pki_dir = MAINTENANCE_PKI_DIR,
+                "first boot — generating temporary maintenance identity"
             );
             let pki = katana_crypto::pki::generate_node_pki(&hostname, &node_ips)?;
             ca_cert_pem_owned = pki.ca_cert_pem.clone();
@@ -104,32 +120,39 @@ pub fn bootstrap() -> Result<bool, PkiError> {
         write_key(pki_dir.join("server.key"), &server_key_pem)?;
         write_cert(pki_dir.join("gateway.crt"), &gateway_cert_pem)?;
         write_key(pki_dir.join("gateway.key"), &gateway_key_pem)?;
-        info!(target: "pki", pki_dir = PKI_DIR, "PKI bootstrap complete");
+        info!(
+            target: "pki",
+            pki_dir = %pki_dir.display(),
+            transient = transient_maintenance_identity,
+            "PKI bootstrap complete"
+        );
 
-        let _ = fs::create_dir_all(RUN_DIR);
-        let _ = fs::write(format!("{RUN_DIR}/first-boot"), "1");
+        write_file(&run_dir.join("first-boot"), b"1", 0o600)?;
 
         let fingerprint = sha256_fingerprint_pem(ca_cert_pem);
         let banner = format!(
             "\n\
              ╔══════════════════════════════════════════════════════════════╗\n\
-             ║          KATANA — FIRST BOOT — PKI BOOTSTRAP COMPLETE        ║\n\
+             ║       KATANA — FIRST BOOT — TEMPORARY MAINTENANCE TLS       ║\n\
              ║                                                              ║\n\
              ║  CA fingerprint (SHA-256):                                   ║\n\
              ║  {fingerprint:<60}  ║\n\
              ║                                                              ║\n\
              ║  Verify this matches:  katanactl machine bootstrap --node <IP> ║\n\
-             ║  Then issue a client cert and exit maintenance mode.         ║\n\
+             ║  Apply operator config to activate persistent mTLS identity.  ║\n\
              ╚══════════════════════════════════════════════════════════════╝\n"
         );
         // Write to /dev/console so it appears on the physical screen even before
         // the TUI dashboard starts. Ignore errors (headless / serial-only nodes).
         if let Ok(mut con) = fs::OpenOptions::new().write(true).open("/dev/console") {
-            use std::io::Write;
             let _ = con.write_all(banner.as_bytes());
         }
         // Also write the fingerprint to a file so the dashboard can display it.
-        let _ = fs::write(format!("{RUN_DIR}/ca-fingerprint"), &fingerprint);
+        write_file(
+            &run_dir.join("ca-fingerprint"),
+            fingerprint.as_bytes(),
+            0o600,
+        )?;
     } else {
         // CA stays — only regenerate leaf certs so the SAN reflects the current IP.
         // Also check if existing certs are expiring within 30 days.
@@ -178,48 +201,110 @@ pub fn bootstrap() -> Result<bool, PkiError> {
 
 // ── Internal helpers ──────────────────────────────────────────────────────────
 
-/// Enumerate non-loopback interface addresses assigned after DHCP.
+/// Collect addresses that are safe to put in node server certificate SANs.
 ///
-/// These are added to the server cert SAN so that remote `katanactl` clients
-/// connecting by IP (e.g. `https://192.168.1.10:50051`) pass TLS verification.
+/// Loopback addresses are always included, allowing air-gapped boots to
+/// generate usable local certificates. Non-loopback addresses are appended
+/// when DHCP or static configuration has made them available.
 fn collect_node_ips() -> Vec<IpAddr> {
     use nix::sys::socket::SockaddrLike;
-    let mut ips = Vec::new();
-    if let Ok(addrs) = nix::ifaddrs::getifaddrs() {
-        for ifaddr in addrs {
-            let is_loopback = ifaddr
-                .flags
-                .contains(nix::net::if_::InterfaceFlags::IFF_LOOPBACK);
-            if is_loopback {
-                continue;
+    let mut ips = vec![
+        IpAddr::V4(Ipv4Addr::LOCALHOST),
+        IpAddr::V6(Ipv6Addr::LOCALHOST),
+    ];
+
+    let addrs = match nix::ifaddrs::getifaddrs() {
+        Ok(addrs) => addrs,
+        Err(e) => {
+            warn!(target: "pki", error = %e, "interface discovery failed — using loopback-only certificate SANs");
+            return ips;
+        }
+    };
+
+    for ifaddr in addrs {
+        if ifaddr
+            .flags
+            .contains(nix::net::if_::InterfaceFlags::IFF_LOOPBACK)
+        {
+            continue;
+        }
+        let Some(addr) = ifaddr.address else {
+            continue;
+        };
+        let discovered = match addr.family() {
+            Some(nix::sys::socket::AddressFamily::Inet) => addr
+                .as_sockaddr_in()
+                .map(|socket_addr| IpAddr::V4(socket_addr.ip()))
+                .filter(|ip| !ip.is_loopback()),
+            Some(nix::sys::socket::AddressFamily::Inet6) => {
+                addr.as_sockaddr_in6().and_then(|socket_addr| {
+                    let ip = socket_addr.ip();
+                    let [first_segment, ..] = ip.segments();
+                    let is_link_local = first_segment & 0xffc0 == 0xfe80;
+                    (!ip.is_loopback() && !is_link_local).then_some(IpAddr::V6(ip))
+                })
             }
-            if let Some(addr) = ifaddr.address {
-                match addr.family() {
-                    Some(nix::sys::socket::AddressFamily::Inet) => {
-                        if let Some(s) = addr.as_sockaddr_in() {
-                            ips.push(IpAddr::V4(s.ip()));
-                        }
-                    }
-                    Some(nix::sys::socket::AddressFamily::Inet6) => {
-                        if let Some(s) = addr.as_sockaddr_in6() {
-                            let raw = s.ip();
-                            // Skip link-local (fe80::/10)
-                            if !raw.is_loopback() && (raw.segments()[0] & 0xffc0 != 0xfe80) {
-                                ips.push(IpAddr::V6(raw));
-                            }
-                        }
-                    }
-                    _ => {}
-                }
+            _ => None,
+        };
+        if let Some(ip) = discovered {
+            if !ips.contains(&ip) {
+                ips.push(ip);
             }
         }
     }
-    if !ips.is_empty() {
+
+    if ips.len() > 2 {
         info!(target: "pki", ?ips, "node IPs included in server cert SAN");
     } else {
-        warn!(target: "pki", "no non-loopback IPs found — server cert SAN will only cover localhost");
+        warn!(
+            target: "pki",
+            ?ips,
+            "no non-loopback IPs found — using loopback-only certificate SANs"
+        );
     }
     ips
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn certificate_sans_always_include_loopback_addresses() {
+        let ips = collect_node_ips();
+
+        assert!(ips.contains(&IpAddr::V4(Ipv4Addr::LOCALHOST)));
+        assert!(ips.contains(&IpAddr::V6(Ipv6Addr::LOCALHOST)));
+    }
+
+    #[test]
+    fn localhost_only_identity_can_be_generated() -> anyhow::Result<()> {
+        let ips = [
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            IpAddr::V6(Ipv6Addr::LOCALHOST),
+        ];
+        let pki = katana_crypto::pki::generate_node_pki("katana-node", &ips)?;
+
+        assert!(pki.ca_cert_pem.contains("BEGIN CERTIFICATE"));
+        assert!(pki.server_cert_pem.contains("BEGIN CERTIFICATE"));
+        assert!(pki.gateway_cert_pem.contains("BEGIN CERTIFICATE"));
+        Ok(())
+    }
+
+    #[test]
+    fn key_write_creates_parent_with_private_mode() -> Result<(), Box<dyn std::error::Error>> {
+        let root = std::env::temp_dir().join(format!("katana-pki-test-{}", std::process::id()));
+        let key = root.join("nested").join("server.key");
+        let _ = fs::remove_dir_all(&root);
+
+        write_key(key.clone(), "test-private-key")?;
+
+        assert_eq!(fs::read_to_string(&key)?, "test-private-key");
+        assert_eq!(fs::metadata(&key)?.permissions().mode() & 0o777, 0o600);
+
+        fs::remove_dir_all(&root)?;
+        Ok(())
+    }
 }
 
 fn read_hostname() -> String {
@@ -231,15 +316,7 @@ fn read_hostname() -> String {
 }
 
 fn write_cert(path: PathBuf, pem: &str) -> Result<(), PkiError> {
-    fs::write(&path, pem.as_bytes()).map_err(|e| PkiError::Write {
-        path: path.display().to_string(),
-        source: e,
-    })?;
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).map_err(|e| PkiError::Write {
-        path: path.display().to_string(),
-        source: e,
-    })?;
-    Ok(())
+    write_file(&path, pem.as_bytes(), 0o644)
 }
 
 /// Compute the SHA-256 fingerprint of a PEM certificate in colon-separated
@@ -432,15 +509,7 @@ fn read_operator_ca() -> Option<(String, String)> {
 }
 
 fn write_key(path: PathBuf, pem: &str) -> Result<(), PkiError> {
-    // Write with 0o600 from the start — never world-readable even briefly.
-    fs::write(&path, pem.as_bytes()).map_err(|e| PkiError::Write {
-        path: path.display().to_string(),
-        source: e,
-    })?;
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).map_err(|e| PkiError::Write {
-        path: path.display().to_string(),
-        source: e,
-    })?;
+    write_file(&path, pem.as_bytes(), 0o600)?;
 
     // Warn if permissions couldn't restrict visibility (e.g., non-Unix FS).
     if let Ok(meta) = fs::metadata(&path) {
@@ -455,5 +524,42 @@ fn write_key(path: PathBuf, pem: &str) -> Result<(), PkiError> {
         }
     }
 
+    Ok(())
+}
+
+fn ensure_dir(path: &Path) -> Result<(), PkiError> {
+    fs::create_dir_all(path).map_err(|e| PkiError::Write {
+        path: path.display().to_string(),
+        source: e,
+    })
+}
+
+fn write_file(path: &Path, contents: &[u8], mode: u32) -> Result<(), PkiError> {
+    if let Some(parent) = path.parent() {
+        ensure_dir(parent)?;
+    }
+
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(mode)
+        .open(path)
+        .map_err(|e| PkiError::Write {
+            path: path.display().to_string(),
+            source: e,
+        })?;
+    file.write_all(contents).map_err(|e| PkiError::Write {
+        path: path.display().to_string(),
+        source: e,
+    })?;
+    file.sync_all().map_err(|e| PkiError::Write {
+        path: path.display().to_string(),
+        source: e,
+    })?;
+    fs::set_permissions(path, fs::Permissions::from_mode(mode)).map_err(|e| PkiError::Write {
+        path: path.display().to_string(),
+        source: e,
+    })?;
     Ok(())
 }

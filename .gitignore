@@ -9,10 +9,18 @@ target/
 
 # Build artifacts
 build/_build/
+build/_factory/
 build/dist/
+build/iso_root/
 build/kernel/
 build/squashfs-root/
+build/efiboot.img
+build/initrd
+build/katana-amd64.iso
 build/katana-serial.log
+build/rootfs.squashfs
+build/systemd-bootx64.efi
+build/vmlinuz
 *.o
 
 # Downloaded packages

@@ -99,5 +99,11 @@ impl ApiConfig {
                 self.bind_addr = addr;
             }
         }
+        if let Ok(dir) = std::env::var("KATANA_PKI_DIR") {
+            let dir = PathBuf::from(dir);
+            self.tls_cert_path = dir.join("server.crt");
+            self.tls_key_path = dir.join("server.key");
+            self.ca_cert_path = dir.join("ca.crt");
+        }
     }
 }

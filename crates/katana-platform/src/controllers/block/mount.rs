@@ -158,9 +158,14 @@ impl Controller for MountController {
                 continue;
             }
 
-            // For STATE partition: format if blank.
-            if entry.key.name == "STATE" {
-                if let Err(e) = format_if_needed(&req.dev_path, "KATANA_STATE") {
+            // Format well-known owned partitions when the controller receives a blank target.
+            if entry.key.name == "STATE" || entry.key.name == "EPHEMERAL" {
+                let label = if entry.key.name == "STATE" {
+                    "KATANA_STATE"
+                } else {
+                    "KATANA_EPHEMERAL"
+                };
+                if let Err(e) = format_if_needed(&req.dev_path, label) {
                     warn!(controller = "block.mount", dev = %req.dev_path, error = %e, "format failed");
                     let status = MountStatusSpec {
                         dev_path: req.dev_path.clone(),

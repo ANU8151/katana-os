@@ -13,7 +13,7 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
-use models::{BuildImageResponse, CreateSchematicResponse, Customization, Schematic};
+use models::{BootModel, BuildImageResponse, CreateSchematicResponse, Customization, Schematic};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::sync::RwLock;
@@ -37,6 +37,20 @@ async fn main() -> anyhow::Result<()> {
                 .unwrap_or_else(|_| "katana_factory=info,tower_http=info".into()),
         )
         .init();
+
+    if let Some(build_dir) = std::env::args()
+        .skip(1)
+        .collect::<Vec<_>>()
+        .as_slice()
+        .strip_prefix(&["package-uki-iso".to_string()])
+        .and_then(|args| args.first())
+    {
+        let output = iso::build_hybrid_iso(std::path::Path::new(build_dir))
+            .await
+            .map_err(|e| anyhow::anyhow!(e.message))?;
+        println!("{}", output.display());
+        return Ok(());
+    }
 
     let state = AppState {
         schematics: Arc::new(RwLock::new(HashMap::new())),
@@ -232,6 +246,7 @@ async fn wizard_finalize(
 
     let schematic = Schematic {
         base_version: version,
+        boot_model: BootModel::UkiV1,
         customization: Customization {
             system_extensions: extension_names,
             kernel_args: vec![format!("katana.target={target}")],

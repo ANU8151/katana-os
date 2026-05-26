@@ -67,6 +67,15 @@ RTEOF
 mkdir -p "${ROOTFS}/etc/containerd"
 cat > "${ROOTFS}/etc/containerd/config.toml" << 'CTDEOF'
 version = 2
+disabled_plugins = [
+  "io.containerd.grpc.v1.cri",
+  "io.containerd.internal.v1.opt",
+  "io.containerd.snapshotter.v1.aufs",
+  "io.containerd.snapshotter.v1.blockfile",
+  "io.containerd.snapshotter.v1.btrfs",
+  "io.containerd.snapshotter.v1.devmapper",
+  "io.containerd.snapshotter.v1.zfs",
+]
 
 [grpc]
   address = "/run/containerd/containerd.sock"

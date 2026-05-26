@@ -74,6 +74,7 @@ pub struct PlatformInfo {
 #[derive(Debug, Clone)]
 pub struct KvmProbe {
     pub available: bool,
+    pub nested_compatibility: bool,
     pub reason: Option<String>,
 }
 
@@ -83,6 +84,7 @@ pub fn probe_kvm() -> KvmProbe {
         Err(e) => {
             return KvmProbe {
                 available: false,
+                nested_compatibility: false,
                 reason: Some(format!("cannot open /dev/kvm: {e}")),
             };
         }
@@ -91,18 +93,25 @@ pub fn probe_kvm() -> KvmProbe {
     // SAFETY: KVM_GET_API_VERSION is a read-only ioctl on a valid /dev/kvm fd.
     let api_version = unsafe { libc::ioctl(kvm.as_raw_fd(), KVM_GET_API_VERSION) };
     if api_version < 0 {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::EINVAL) {
+            return KvmProbe {
+                available: true,
+                nested_compatibility: true,
+                reason: Some("KVM_GET_API_VERSION returned EINVAL under parent hypervisor".into()),
+            };
+        }
         return KvmProbe {
             available: false,
-            reason: Some(format!(
-                "KVM_GET_API_VERSION failed: {}",
-                std::io::Error::last_os_error()
-            )),
+            nested_compatibility: false,
+            reason: Some(format!("KVM_GET_API_VERSION failed: {err}")),
         };
     }
 
     if api_version != KVM_API_VERSION {
         return KvmProbe {
             available: false,
+            nested_compatibility: false,
             reason: Some(format!(
                 "unexpected KVM API version {api_version}, expected {KVM_API_VERSION}"
             )),
@@ -113,12 +122,18 @@ pub fn probe_kvm() -> KvmProbe {
     // is owned by this function and closed immediately.
     let vm_fd = unsafe { libc::ioctl(kvm.as_raw_fd(), KVM_CREATE_VM, 0) };
     if vm_fd < 0 {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::EINVAL) {
+            return KvmProbe {
+                available: true,
+                nested_compatibility: true,
+                reason: Some("KVM_CREATE_VM returned EINVAL under parent hypervisor".into()),
+            };
+        }
         return KvmProbe {
             available: false,
-            reason: Some(format!(
-                "KVM_CREATE_VM failed: {}",
-                std::io::Error::last_os_error()
-            )),
+            nested_compatibility: false,
+            reason: Some(format!("KVM_CREATE_VM failed: {err}")),
         };
     }
 
@@ -129,6 +144,7 @@ pub fn probe_kvm() -> KvmProbe {
 
     KvmProbe {
         available: true,
+        nested_compatibility: false,
         reason: None,
     }
 }

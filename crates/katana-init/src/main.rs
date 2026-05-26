@@ -29,9 +29,7 @@ mod services;
 mod shutdown;
 mod watchdog;
 
-use std::process::Output;
 use std::sync::Arc;
-use std::time::Duration;
 
 use serde::Deserialize;
 use tracing::{error, info, warn};
@@ -41,7 +39,6 @@ use tracing_subscriber::EnvFilter;
 
 use registry::Registry;
 
-const MODPROBE_TIMEOUT: Duration = Duration::from_secs(3);
 /// Maximum seconds to wait for a DHCP address before unblocking boot.
 /// After this timeout the system continues with loopback-only maintenance API
 /// and no network-dependent PKI SAN — it never hard-blocks forever.
@@ -114,148 +111,6 @@ fn create_bootstrap_token() -> anyhow::Result<String> {
     Ok(token)
 }
 
-#[derive(Debug)]
-enum ModprobeRunError {
-    Timeout,
-    Exec(std::io::Error),
-}
-
-impl std::fmt::Display for ModprobeRunError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Timeout => write!(f, "timed out after {}s", MODPROBE_TIMEOUT.as_secs()),
-            Self::Exec(e) => write!(f, "execution failed: {e}"),
-        }
-    }
-}
-
-async fn run_modprobe(args: &[&str]) -> Result<Output, ModprobeRunError> {
-    let output = tokio::process::Command::new("modprobe")
-        .args(args)
-        .kill_on_drop(true)
-        .output();
-
-    match tokio::time::timeout(MODPROBE_TIMEOUT, output).await {
-        Ok(Ok(output)) => Ok(output),
-        Ok(Err(e)) => Err(ModprobeRunError::Exec(e)),
-        Err(_) => Err(ModprobeRunError::Timeout),
-    }
-}
-
-async fn resolve_modalias(alias: &str) -> String {
-    let output = run_modprobe(&["--resolve-alias", alias]).await;
-
-    match output {
-        Ok(output) if output.status.success() => {
-            let modules = String::from_utf8_lossy(&output.stdout)
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .join(",");
-            if modules.is_empty() {
-                "<none>".to_string()
-            } else {
-                modules
-            }
-        }
-        _ => "<unresolved>".to_string(),
-    }
-}
-
-async fn modprobe_pci_modalias(alias: &str, pci_device: &str, pci_path: &std::path::Path) {
-    let modules = resolve_modalias(alias).await;
-    let pci_path = pci_path.display().to_string();
-
-    kmsg(&format!(
-        "step 5c: about to modprobe pci_device={pci_device} modules={modules} alias={alias}"
-    ));
-    info!(
-        pci_device = %pci_device,
-        pci_path = %pci_path,
-        modalias = %alias,
-        modules = %modules,
-        "about to load PCI module(s) via modalias"
-    );
-
-    match run_modprobe(&[alias]).await {
-        Ok(output) if output.status.success() => {
-            kmsg(&format!(
-                "step 5c: modprobe complete pci_device={pci_device} modules={modules} alias={alias}"
-            ));
-            info!(
-                pci_device = %pci_device,
-                pci_path = %pci_path,
-                modalias = %alias,
-                modules = %modules,
-                "PCI module(s) loaded via modalias"
-            );
-        }
-        Ok(output) => {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            kmsg(&format!(
-                "step 5c: modprobe failed pci_device={pci_device} modules={modules} status={}",
-                output.status
-            ));
-            warn!(
-                pci_device = %pci_device,
-                pci_path = %pci_path,
-                modalias = %alias,
-                modules = %modules,
-                status = %output.status,
-                stderr = %stderr.trim(),
-                "PCI modalias modprobe failed"
-            );
-        }
-        Err(e) => {
-            kmsg(&format!(
-                "step 5c: modprobe failed pci_device={pci_device} modules={modules} error={e}"
-            ));
-            warn!(
-                pci_device = %pci_device,
-                pci_path = %pci_path,
-                modalias = %alias,
-                modules = %modules,
-                error = %e,
-                "failed to execute modprobe for PCI modalias; continuing boot"
-            );
-        }
-    }
-}
-
-async fn modprobe_kvm_module(module: &str) {
-    kmsg(&format!("step 5c: about to modprobe {module}"));
-    info!(module, "about to load KVM CPU module");
-
-    match run_modprobe(&[module]).await {
-        Ok(output) if output.status.success() => {
-            kmsg(&format!("step 5c: modprobe complete module={module}"));
-            info!(module, "KVM CPU module loaded");
-        }
-        Ok(output) => {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            kmsg(&format!(
-                "step 5c: modprobe skipped module={module} status={}",
-                output.status
-            ));
-            warn!(
-                module,
-                status = %output.status,
-                stderr = %stderr.trim(),
-                "KVM CPU module load skipped"
-            );
-        }
-        Err(e) => {
-            kmsg(&format!(
-                "step 5c: modprobe failed module={module} error={e}"
-            ));
-            warn!(
-                module,
-                error = %e,
-                "failed to execute modprobe for KVM CPU module; continuing boot"
-            );
-        }
-    }
-}
-
 fn node_configured_from_state() -> bool {
     let marker = std::path::Path::new("/var/lib/katana/node-configured");
     if marker.exists() {
@@ -289,8 +144,31 @@ fn spawn_katana_dashboard() -> anyhow::Result<()> {
     Ok(())
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+fn main() -> anyhow::Result<()> {
+    std::panic::set_hook(Box::new(|info| {
+        println!("\n\n========================================");
+        println!("KATANA-INIT FATAL RUST PANIC!");
+        println!("========================================");
+        println!("{info}");
+        println!("Backtrace:");
+        println!("{}", std::backtrace::Backtrace::force_capture());
+        println!("========================================");
+        use std::io::Write as _;
+        let _ = std::io::stdout().flush();
+
+        // PID 1 must stay alive so firmware-console diagnostics remain visible.
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(60));
+        }
+    }));
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    runtime.block_on(run())
+}
+
+async fn run() -> anyhow::Result<()> {
     // ── -1. Initrd detection (Talos-style single binary) ───────────────────
     if std::path::Path::new("/rootfs.squashfs").exists() {
         initrd::run(); // never returns
@@ -402,12 +280,13 @@ async fn main() -> anyhow::Result<()> {
                 } else if unattended_install {
                     katana_installer::run_autoselect()
                 } else {
-                    katana_installer::run()
+                    None
                 }
             }
         };
 
         if let Some(dev) = chosen_dev {
+            std::env::set_var("KATANA_STATE_DEVICE_BOOTSTRAP", &dev);
             if !mounts::mount_state() {
                 warn!(device = %dev, "STATE mount failed after formatting — running ephemeral");
                 mounts::setup_ephemeral_dirs();
@@ -415,7 +294,7 @@ async fn main() -> anyhow::Result<()> {
                 info!(device = %dev, "STATE disk installed and mounted");
             }
         } else {
-            warn!("no STATE disk selected — running with ephemeral storage");
+            warn!("no usable STATE disk selected — running with ephemeral storage");
             mounts::setup_ephemeral_dirs();
         }
         seq.transition(sequencer::Phase::Bootstrap);
@@ -504,30 +383,9 @@ async fn main() -> anyhow::Result<()> {
 
     seq.transition(sequencer::Phase::Bootstrap);
 
-    // ── 5c. Load PCI hardware modules (NIC, storage) ───────────────────────
-    kmsg("step 5c: PCI modalias scan — loading NIC/storage modules");
-    info!("katana-init: mounts OK — scanning PCI devices for driver modules");
-    if let Ok(pci_devs) = std::fs::read_dir("/sys/bus/pci/devices") {
-        for dev_entry in pci_devs.flatten() {
-            let pci_path = dev_entry.path();
-            let pci_device = dev_entry.file_name().to_string_lossy().to_string();
-            let modalias_path = pci_path.join("modalias");
-            if let Ok(alias) = std::fs::read_to_string(&modalias_path) {
-                let alias = alias.trim();
-                if !alias.is_empty() {
-                    modprobe_pci_modalias(alias, &pci_device, &pci_path).await;
-                }
-            }
-        }
-        info!("PCI modalias scan complete — NIC/storage modules loaded");
-    }
-    kmsg("step 5c: loading KVM CPU modules for nested virtualization");
-    for kmod in &["kvm", "kvm_intel", "kvm_amd"] {
-        modprobe_kvm_module(kmod).await;
-    }
-
-    // ── 5d. Create the service registry ────────────────────────────────────
-    kmsg("step 5d: creating service registry; katana-network owns network controllers");
+    // Hardware and module discovery belongs to platform reconcilers after the
+    // control plane starts; PID 1 must not synchronously probe hardware here.
+    kmsg("step 5c: creating service registry; hardware discovery delegated to reconcilers");
     info!("katana-init: network stack delegated to katana-network service");
     let registry = Registry::new();
 
@@ -632,7 +490,12 @@ async fn main() -> anyhow::Result<()> {
             let kvm_probe = katana_platform::probe_kvm();
             info.kvm_available = kvm_probe.available;
 
-            if kvm_probe.available {
+            if kvm_probe.nested_compatibility {
+                info!(
+                    reason = %kvm_probe.reason.as_deref().unwrap_or("nested hypervisor constraint"),
+                    "KVM nested compatibility mode detected"
+                );
+            } else if kvm_probe.available {
                 info!("KVM hardware acceleration is ACTIVE");
             } else {
                 warn!(
@@ -735,7 +598,7 @@ async fn main() -> anyhow::Result<()> {
     }
 
     // ── A/B boot confirmation ──────────────────────────────────────────────
-    {
+    if node_configured {
         match katana_bootloader::detect() {
             Ok(bl) => {
                 let current_slot = bl
@@ -756,6 +619,8 @@ async fn main() -> anyhow::Result<()> {
                 warn!(error = %e, "bootloader not detected — skipping boot confirmation");
             }
         }
+    } else {
+        info!("bootloader: live/unconfigured boot, confirmation not applicable");
     }
 
     // ── 9. Enter service reconciler ─────────────────────────────────────────

@@ -48,6 +48,7 @@ fn mount_pseudo() {
         ("sysfs", "/sys", "sysfs"),
         ("devtmpfs", "/dev", "devtmpfs"),
         ("devpts", "/dev/pts", "devpts"),
+        ("tmpfs", "/run", "tmpfs"),
     ] {
         let _ = fs::create_dir_all(dst);
         let src_c = CString::new(src).unwrap();

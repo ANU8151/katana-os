@@ -155,10 +155,10 @@ async fn apply_lease(lease: &katana_platform::dhcp::DhcpLease) {
 
     let addr_status = tokio::process::Command::new("ip")
         .args(["addr", "add", &ip_arg, "dev", iface])
-        .status()
+        .output()
         .await;
     match addr_status {
-        Ok(s) if s.success() => info!(iface, ip = %ip_arg, "ip addr add OK"),
+        Ok(output) if output.status.success() => info!(iface, ip = %ip_arg, "ip addr add OK"),
         Ok(_) => {} // non-zero is usually EEXIST — ignore
         Err(e) => warn!(iface, error = %e, "ip addr add error"),
     }
@@ -167,7 +167,7 @@ async fn apply_lease(lease: &katana_platform::dhcp::DhcpLease) {
     // operstate=UP but the interface flag may still need setting).
     let _ = tokio::process::Command::new("ip")
         .args(["link", "set", iface, "up"])
-        .status()
+        .output()
         .await;
 
     if let Some(gw) = lease.gateway {
@@ -175,14 +175,16 @@ async fn apply_lease(lease: &katana_platform::dhcp::DhcpLease) {
         // Delete any existing default route before adding the new one.
         let _ = tokio::process::Command::new("ip")
             .args(["route", "del", "default"])
-            .status()
+            .output()
             .await;
         let route_status = tokio::process::Command::new("ip")
             .args(["route", "add", "default", "via", &gw_str, "dev", iface])
-            .status()
+            .output()
             .await;
         match route_status {
-            Ok(s) if s.success() => info!(iface, gateway = %gw_str, "default route set"),
+            Ok(output) if output.status.success() => {
+                info!(iface, gateway = %gw_str, "default route set")
+            }
             Ok(_) => {}
             Err(e) => warn!(iface, error = %e, "ip route add error"),
         }

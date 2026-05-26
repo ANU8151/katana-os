@@ -140,16 +140,16 @@ pub enum MachineCmd {
         ca_key: String,
     },
 
-    /// Bootstrap trust with a new node: fetch its CA cert and create a context entry.
+    /// Bootstrap trust with a new node: fetch and verify its temporary CA.
     ///
-    /// Connects to the plain HTTP CA endpoint (port 9090) on the target node,
-    /// downloads the CA cert, and saves it to disk. You can then use it with
-    /// `katanactl ctx add --ca <path>`.
+    /// Connects to the CA discovery endpoint, downloads the temporary CA cert,
+    /// and saves it to disk. Verify its fingerprint on the physical node before
+    /// using it for maintenance TLS.
     ///
     /// SECURITY: verify the CA fingerprint printed below matches the one on the
     /// physical node (visible in the boot dashboard) before trusting it.
     Bootstrap {
-        /// Node IP or hostname (connects to http://<node>:9090/ca.crt)
+        /// Node IP or hostname (connects to the CA discovery endpoint on port 50000)
         #[arg(long)]
         node: String,
 
@@ -158,21 +158,20 @@ pub enum MachineCmd {
         out: Option<String>,
     },
 
-    /// Push machineconfig.yaml to a fresh node (no client cert required).
+    /// Push machineconfig.yaml to a fresh node through pinned temporary TLS.
     ///
-    /// Connects to the plain HTTP bootstrap endpoint (port 9090) and POSTs the
-    /// config file.  Only works while the node is in maintenance mode (first boot
-    /// or katana.maintenance=1 cmdline).
+    /// Requires global `--ca <node-ca.crt>` from `machine bootstrap`, after its
+    /// fingerprint has been verified on the physical node. Only works while the
+    /// node is in maintenance mode.
     ///
     /// Flow:
     ///   1. katanactl machine gen-config cluster https://IP:50051 --install-disk /dev/sda
-    ///   2. katanactl machine apply-config --node IP -f machineconfig.yaml
-    ///   3. katanactl machine bootstrap --node IP          (fetch + verify CA)
-    ///   4. katanactl --internal machine issue-cert ...    (get client cert)
-    ///   5. katanactl machine maintenance --exit           (start all services)
+    ///   2. katanactl machine bootstrap --node IP          (fetch + verify temporary CA)
+    ///   3. katanactl --ca node-ca.crt machine apply-config --node IP -f machineconfig.yaml
+    ///   4. connect with the operator-provided persistent mTLS identity after reboot
     #[command(name = "apply-config")]
     ApplyConfig {
-        /// Node IP or hostname (connects to http://<node>:9090/config)
+        /// Node IP or hostname (connects to TLS maintenance endpoint on port 50001)
         #[arg(long)]
         node: String,
 
@@ -181,7 +180,7 @@ pub enum MachineCmd {
         file: String,
     },
 
-    /// Issue a client certificate for mTLS access (requires --internal, no mTLS needed)
+    /// Issue a client certificate through internal access or pinned maintenance TLS
     IssueCert {
         /// Certificate subject identifier (e.g., "alice", "ops-laptop")
         #[arg(long)]
@@ -531,10 +530,7 @@ pub fn handle_gen_config(
     // Build cert_sans — always include loopback SANs so the maintenance API is
     // reachable via loopback regardless of DHCP state.  Remote management hosts
     // need the real node IP; include ep_host when it adds a distinct entry.
-    let mut san_list: Vec<String> = vec![
-        "\"127.0.0.1\"".to_string(),
-        "\"localhost\"".to_string(),
-    ];
+    let mut san_list: Vec<String> = vec!["\"127.0.0.1\"".to_string(), "\"localhost\"".to_string()];
     if !ep_host.is_empty() && ep_host != "127.0.0.1" && ep_host != "localhost" {
         san_list.push(format!("\"{ep_host}\""));
     }
@@ -637,15 +633,18 @@ pub fn handle_gen_config(
     println!();
     println!("Next steps:");
     println!("  # 1. Boot the node (production ISO — no katana.dev=1).");
-    println!("  #    Maintenance API becomes available on port 50000.");
+    println!("  #    TLS maintenance API becomes available on port 50001.");
     println!();
-    println!("  # 2. Push config (plain gRPC, no certs needed) — node auto-reboots:");
+    println!("  # 2. Fetch the temporary CA and verify its fingerprint on the node:");
+    println!("  katanactl machine bootstrap --node {ep_host} --out node-ca.crt");
+    println!();
+    println!("  # 3. Push config through pinned temporary TLS — node auto-reboots:");
     println!(
-        "  katanactl machine apply-config --node {ep_host} -f {}/machineconfig.yaml",
+        "  katanactl --ca node-ca.crt machine apply-config --node {ep_host} -f {}/machineconfig.yaml",
         out.display()
     );
     println!();
-    println!("  # 3. Connect with mTLS after reboot — certs already in kataconfig:");
+    println!("  # 4. Connect with persistent mTLS after reboot — certs already in kataconfig:");
     println!(
         "  katanactl --config {}/kataconfig machine version",
         out.display()
@@ -654,8 +653,9 @@ pub fn handle_gen_config(
     Ok(())
 }
 
-/// Bootstrap trust with a new node: fetch its CA cert, print fingerprint,
-/// and write the base64-encoded CA into the active kataconfig context.
+/// Bootstrap trust with a new node: fetch its temporary CA and print its
+/// fingerprint. The temporary CA is intentionally not persisted in kataconfig;
+/// operator-provided PKI replaces it when configuration is applied.
 pub async fn handle_bootstrap(node: &str, out: Option<&str>) -> Result<()> {
     let out_path = out.unwrap_or("node-ca.crt");
     let ca_pem = fetch_ca_cert(node).await?;
@@ -672,48 +672,22 @@ pub async fn handle_bootstrap(node: &str, out: Option<&str>) -> Result<()> {
     println!("SECURITY: verify this fingerprint matches the one shown in the");
     println!("node dashboard before trusting it.");
 
-    // Update kataconfig with the CA cert as base64.
-    let ca_b64 = crate::config::base64_encode(ca_pem.as_bytes());
-    let kataconfig_path = crate::config::KatanaConfig::config_path();
-    if let Ok(mut cfg) = crate::config::KatanaConfig::load_from(&kataconfig_path) {
-        // Prefer a context whose primary endpoint matches the node's gRPC URL.
-        let node_host = node
-            .trim_start_matches("http://")
-            .trim_start_matches("https://")
-            .split(':')
-            .next()
-            .unwrap_or(node);
-        let grpc_url = format!("https://{node_host}:50051");
-        let ctx_name = cfg
-            .contexts
-            .iter()
-            .find(|(_, c)| c.primary_endpoint() == grpc_url)
-            .map(|(n, _)| n.clone())
-            .unwrap_or_else(|| cfg.active_context.clone());
-        if let Some(ctx) = cfg.contexts.get_mut(&ctx_name) {
-            ctx.ca = ca_b64;
-            if let Err(e) = cfg.save_to(&kataconfig_path) {
-                eprintln!("WARN: could not update kataconfig: {e}");
-            } else {
-                println!("CA cert written to kataconfig context '{ctx_name}'.");
-            }
-        }
-    }
-
     println!();
     println!("Next steps:");
-    println!("  # Issue a client cert (run on the node via --internal):");
-    println!("  katanactl --internal machine issue-cert --client-id ops --role os:admin");
+    println!("  # After fingerprint verification, use this CA only for maintenance TLS:");
+    println!(
+        "  katanactl --ca {out_path} machine apply-config --node <node> -f machineconfig.yaml"
+    );
     Ok(())
 }
 
 /// Push machineconfig.yaml to a fresh node via the maintenance gRPC endpoint.
-pub async fn handle_apply_config(node: &str, file: &str) -> Result<()> {
+pub async fn handle_apply_config(node: &str, file: &str, ca_path: Option<&str>) -> Result<()> {
     let yaml = std::fs::read_to_string(file).map_err(|e| KatanaError::InvalidFile {
         path: file.into(),
         reason: e.to_string(),
     })?;
-    apply_config_insecure(node, &yaml).await?;
+    apply_config_tls(node, &yaml, ca_path).await?;
     println!("Config applied to {node} — node is rebooting.");
     println!();
     println!("Wait ~30s, then connect directly with mTLS:");
@@ -721,10 +695,10 @@ pub async fn handle_apply_config(node: &str, file: &str) -> Result<()> {
     Ok(())
 }
 
-/// Issue a client certificate via the maintenance endpoint (port 50000, plain gRPC).
+/// Issue a client certificate via the pinned temporary TLS maintenance endpoint.
 ///
-/// Analogous to Talos's pre-bootstrap cert issuance — no mTLS required.
-/// The operator has already verified the CA fingerprint via `katanactl machine bootstrap`.
+/// No client certificate is required, but the operator must have verified the
+/// temporary CA fingerprint via `katanactl machine bootstrap`.
 pub async fn handle_issue_cert_maintenance(
     node: &str,
     client_id: &str,
@@ -732,11 +706,12 @@ pub async fn handle_issue_cert_maintenance(
     validity_days: u32,
     bootstrap_token: Option<&str>,
     out_dir: Option<&str>,
+    ca_path: Option<&str>,
 ) -> crate::error::Result<()> {
     use katana_proto::maintenance::maintenance_service_client::MaintenanceServiceClient;
     use katana_proto::maintenance::IssueCertificateRequest;
 
-    let channel = maintenance_channel(node).await?;
+    let channel = maintenance_tls_channel(node, ca_path).await?;
     let mut client = MaintenanceServiceClient::new(channel);
     let token = bootstrap_token
         .map(ToOwned::to_owned)
@@ -802,50 +777,12 @@ pub async fn handle_issue_cert_maintenance(
         let _ = std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600));
     }
 
-    let ca_b64 = crate::config::base64_encode(&resp.ca_cert_pem);
-    let crt_b64 = crate::config::base64_encode(&resp.client_cert_pem);
-    let key_b64 = crate::config::base64_encode(&resp.client_key_pem);
-
-    let kataconfig_path = crate::config::KatanaConfig::config_path();
-    let mut kataconfig_updated = false;
-    if let Ok(mut cfg) = crate::config::KatanaConfig::load_from(&kataconfig_path) {
-        let ctx_name = cfg.active_context.clone();
-        if let Some(ctx) = cfg.contexts.get_mut(&ctx_name) {
-            ctx.ca = ca_b64;
-            ctx.crt = crt_b64;
-            ctx.key = key_b64;
-            if let Err(e) = cfg.save_to(&kataconfig_path) {
-                eprintln!("WARN: could not update kataconfig: {e}");
-            } else {
-                kataconfig_updated = true;
-            }
-        }
-    }
-
-    println!("Certificate issued for '{client_id}' (role: {role}, valid: {validity_days}d)");
+    println!("Temporary maintenance certificate issued for '{client_id}' (role: {role}, valid: {validity_days}d)");
     println!("  cert: {}", cert_path.display());
     println!("  key:  {}", key_path.display());
     println!("  ca:   {}", ca_path.display());
-    if kataconfig_updated {
-        println!();
-        println!("kataconfig updated (active context).");
-    } else {
-        let node_host = node
-            .trim_start_matches("http://")
-            .trim_start_matches("https://")
-            .split(':')
-            .next()
-            .unwrap_or(node);
-        println!();
-        println!("Next:");
-        println!(
-            "  katanactl --node https://{}:50051 --ca {} --cert {} --key {} machine version",
-            node_host,
-            ca_path.display(),
-            cert_path.display(),
-            key_path.display(),
-        );
-    }
+    println!();
+    println!("This identity is for the maintenance phase only; persistent mTLS comes from applied operator configuration.");
     Ok(())
 }
 
@@ -1799,11 +1736,9 @@ fn human_bytes(bytes: u64) -> String {
     }
 }
 
-/// Build an insecure (plain gRPC, no TLS) channel to the node's maintenance
-/// API on port 50000.  Analogous to Talos's `--insecure` flag.
-async fn maintenance_channel(node: &str) -> Result<tonic::transport::Channel> {
-    // Accept full URLs (http://host:port), host:port, or bare host.
-    // Default port is 50000; explicit port overrides (useful for QEMU NAT).
+/// Build the non-mutating CA discovery channel. All configuration changes use
+/// `maintenance_tls_channel` after the returned CA is verified out of band.
+async fn maintenance_discovery_channel(node: &str) -> Result<tonic::transport::Channel> {
     let endpoint = if node.starts_with("http://") || node.starts_with("https://") {
         node.to_string()
     } else if let Some((host, port)) = node.split_once(':') {
@@ -1820,7 +1755,7 @@ async fn maintenance_channel(node: &str) -> Result<tonic::transport::Channel> {
 
     crate::client::retry_connect(
         &endpoint,
-        "cannot reach maintenance API (port 50000)",
+        "cannot reach maintenance CA discovery endpoint (port 50000)",
         || {
             let endpoint_builder = endpoint_builder.clone();
             async move { endpoint_builder.connect().await }
@@ -1829,11 +1764,63 @@ async fn maintenance_channel(node: &str) -> Result<tonic::transport::Channel> {
     .await
 }
 
-/// Send machineconfig YAML to the node's maintenance gRPC API (port 50000).
+/// Build a TLS channel to the mutating maintenance API after the temporary CA
+/// was fetched and verified against the node's displayed fingerprint.
+async fn maintenance_tls_channel(
+    node: &str,
+    ca_path: Option<&str>,
+) -> Result<tonic::transport::Channel> {
+    let ca_path = ca_path.ok_or_else(|| {
+        KatanaError::Other(
+            "maintenance TLS requires --ca <node-ca.crt>; run `machine bootstrap`, verify the fingerprint on the node, then retry"
+                .to_string(),
+        )
+    })?;
+    let ca_pem = std::fs::read(ca_path).map_err(|e| KatanaError::InvalidFile {
+        path: ca_path.into(),
+        reason: e.to_string(),
+    })?;
+    let endpoint = if node.starts_with("https://") {
+        node.to_string()
+    } else if node.starts_with("http://") {
+        return Err(KatanaError::Other(
+            "mutating maintenance operations require an https:// endpoint".to_string(),
+        ));
+    } else if let Some((host, port)) = node.split_once(':') {
+        format!("https://{host}:{port}")
+    } else {
+        format!("https://{node}:50001")
+    };
+    let tls = tonic::transport::ClientTlsConfig::new()
+        .ca_certificate(tonic::transport::Certificate::from_pem(ca_pem));
+    let endpoint_builder = tonic::transport::Channel::from_shared(endpoint.clone())
+        .map_err(|e| KatanaError::ConnectionFailed {
+            endpoint: endpoint.clone(),
+            reason: e.to_string(),
+        })?
+        .tls_config(tls)
+        .map_err(|e| KatanaError::ConnectionFailed {
+            endpoint: endpoint.clone(),
+            reason: format!("TLS config: {e}"),
+        })?
+        .connect_timeout(std::time::Duration::from_secs(10));
+
+    crate::client::retry_connect(
+        &endpoint,
+        "cannot reach pinned TLS maintenance API (port 50001)",
+        || {
+            let endpoint_builder = endpoint_builder.clone();
+            async move { endpoint_builder.connect().await }
+        },
+    )
+    .await
+}
+
+/// Send machineconfig YAML to the node's TLS maintenance API (port 50001).
 ///
 /// Only accepted while the node is in maintenance mode — returns
 /// `FAILED_PRECONDITION` otherwise.
-async fn apply_config_insecure(node: &str, yaml: &str) -> Result<()> {
+async fn apply_config_tls(node: &str, yaml: &str, ca_path: Option<&str>) -> Result<()> {
     use katana_proto::maintenance::maintenance_service_client::MaintenanceServiceClient;
     use katana_proto::maintenance::ApplyConfigRequest;
 
@@ -1842,7 +1829,7 @@ async fn apply_config_insecure(node: &str, yaml: &str) -> Result<()> {
     };
     let mut last_status = None;
     for delay in GRPC_RETRY_DELAYS {
-        let channel = maintenance_channel(node).await?;
+        let channel = maintenance_tls_channel(node, ca_path).await?;
         let mut client = MaintenanceServiceClient::new(channel);
         match client.apply_config(request.clone()).await {
             Ok(_) => return Ok(()),
@@ -1859,7 +1846,7 @@ async fn apply_config_insecure(node: &str, yaml: &str) -> Result<()> {
         }
     }
 
-    let channel = maintenance_channel(node).await?;
+    let channel = maintenance_tls_channel(node, ca_path).await?;
     let mut client = MaintenanceServiceClient::new(channel);
     client.apply_config(request).await.map_err(|status| {
         let status = last_status.unwrap_or(status);
@@ -1871,12 +1858,12 @@ async fn apply_config_insecure(node: &str, yaml: &str) -> Result<()> {
     Ok(())
 }
 
-/// Fetch the CA cert PEM from the node's maintenance gRPC API (port 50000).
+/// Fetch the temporary CA PEM from the read-only discovery endpoint (port 50000).
 async fn fetch_ca_cert(node: &str) -> Result<String> {
     use katana_proto::maintenance::maintenance_service_client::MaintenanceServiceClient;
     use katana_proto::maintenance::GetCaCertRequest;
 
-    let channel = maintenance_channel(node).await?;
+    let channel = maintenance_discovery_channel(node).await?;
     let mut client = MaintenanceServiceClient::new(channel);
     let resp = client.get_ca_cert(GetCaCertRequest {}).await.map_err(|s| {
         KatanaError::ConnectionFailed {

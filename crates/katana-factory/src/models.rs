@@ -16,12 +16,26 @@ impl BuildError {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Schematic {
     pub base_version: String,
+    #[serde(default)]
+    pub boot_model: BootModel,
     pub customization: Customization,
     pub machine_config: Option<String>,
     /// OCI image reference to pull boot assets from (e.g. `ghcr.io/owner/katana:v1.0.0`).
     /// When set the factory pulls vmlinuz / initrd / rootfs.squashfs directly from the
     /// registry instead of relying on the base-version OCI source or local fallback assets.
     pub oci_src: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum BootModel {
+    UkiV1,
+}
+
+impl Default for BootModel {
+    fn default() -> Self {
+        Self::UkiV1
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]

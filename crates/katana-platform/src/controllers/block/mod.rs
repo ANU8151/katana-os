@@ -71,10 +71,10 @@ pub struct DiscoveredVolumeSpec {
     pub size_bytes: u64,
 }
 
-/// Identifies the system STATE disk.
+/// Identifies a well-known system partition (`state` or `ephemeral`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SystemDiskSpec {
-    /// Device path of the STATE partition (e.g. `/dev/sda1`).
+    /// Device path of the selected partition (e.g. `/dev/sda3`).
     pub dev_path: String,
     /// How it was discovered: `cmdline`, `label`, `gpt`, `virtio-fallback`.
     pub discovery_method: String,

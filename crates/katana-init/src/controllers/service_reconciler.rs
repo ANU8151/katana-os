@@ -105,6 +105,25 @@ fn backoff_duration(attempt: u32) -> Duration {
     Duration::from_secs(secs)
 }
 
+fn log_service_stderr(service: &'static str, line: &str) {
+    let lowercase = line.to_ascii_lowercase();
+    if lowercase.contains("level=info")
+        || lowercase.contains("\"level\":\"info\"")
+        || lowercase.contains("level=debug")
+        || lowercase.contains("\"level\":\"debug\"")
+    {
+        info!(service, "{}", line);
+    } else if lowercase.contains("level=error")
+        || lowercase.contains("\"level\":\"error\"")
+        || lowercase.contains("level=fatal")
+        || lowercase.contains("\"level\":\"fatal\"")
+    {
+        error!(service, "{}", line);
+    } else {
+        warn!(service, "{}", line);
+    }
+}
+
 // ── ServiceReconciler ─────────────────────────────────────────────────────────
 
 /// Declarative service controller.  Replaces the legacy `ServiceManager`.
@@ -168,7 +187,8 @@ impl ServiceReconciler {
     /// Create a new reconciler.
     ///
     /// `maintenance_mode` — when true, only the minimal control-plane services
-    /// start immediately; remaining services are deferred until
+    /// and the local workload runtime daemon start immediately; remaining
+    /// services are deferred until
     /// `/run/katana/maintenance` is removed (operator exits maintenance mode via
     /// `katanactl machine maintenance --exit`).
     pub fn new(
@@ -188,7 +208,7 @@ impl ServiceReconciler {
                     entry.depends_on = &[];
                     entry.network_deps = &[];
                     entry.health_check = Some(HealthCheckKind::Tcp {
-                        addr: "[::1]:50000",
+                        addr: "[::1]:50001",
                     });
                 }
                 ManagedService::new(entry)
@@ -197,7 +217,7 @@ impl ServiceReconciler {
                 !maintenance_mode
                     || matches!(
                         s.entry.name,
-                        "katana-network" | "katana-trustd" | "katana-api"
+                        "katana-network" | "containerd" | "katana-trustd" | "katana-api"
                     )
             });
 
@@ -643,7 +663,11 @@ impl ServiceReconciler {
             // Mark healthy in the registry so any service that declares
             // `depends_on` this one is not permanently blocked waiting for a
             // health check that will never arrive.
-            self.registry.service_health.write().await.insert(name, true);
+            self.registry
+                .service_health
+                .write()
+                .await
+                .insert(name, true);
             self.registry.notify();
             self.emit_event(name, old, self.services[idx].state.clone());
             return;
@@ -674,7 +698,7 @@ impl ServiceReconciler {
 
         match result {
             Ok(mut child) => {
-                // Stream stdout → info!, stderr → warn! via KmsgLayer → /dev/kmsg.
+                // Preserve structured child severity even when a daemon logs on stderr.
                 if let Some(stdout) = child.stdout.take() {
                     let svc_name = name;
                     tokio::spawn(async move {
@@ -689,7 +713,7 @@ impl ServiceReconciler {
                     tokio::spawn(async move {
                         let mut lines = tokio::io::BufReader::new(stderr).lines();
                         while let Ok(Some(line)) = lines.next_line().await {
-                            warn!(service = svc_name, "{}", line);
+                            log_service_stderr(svc_name, &line);
                         }
                     });
                 }
@@ -1102,6 +1126,15 @@ fn ensure_containerd_config() -> std::io::Result<()> {
 }
 
 const CONTAINERD_CONFIG: &str = r#"version = 2
+disabled_plugins = [
+  "io.containerd.grpc.v1.cri",
+  "io.containerd.internal.v1.opt",
+  "io.containerd.snapshotter.v1.aufs",
+  "io.containerd.snapshotter.v1.blockfile",
+  "io.containerd.snapshotter.v1.btrfs",
+  "io.containerd.snapshotter.v1.devmapper",
+  "io.containerd.snapshotter.v1.zfs",
+]
 
 [grpc]
   address = "/run/containerd/containerd.sock"

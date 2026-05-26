@@ -28,11 +28,18 @@ fn is_module_loaded(name: &str) -> bool {
         .any(|line| line.split_whitespace().next() == Some(name))
 }
 
+fn modules_available() -> bool {
+    std::path::Path::new("/lib/modules").is_dir()
+}
+
 fn load_module(name: &str, params: &[String]) -> bool {
     let mut args = vec![name.to_string()];
     args.extend(params.iter().cloned());
-    let status = std::process::Command::new("modprobe").args(&args).status();
-    matches!(status, Ok(s) if s.success())
+    std::process::Command::new("modprobe")
+        .args(&args)
+        .output()
+        .map(|output| output.status.success())
+        .unwrap_or(false)
 }
 
 #[async_trait]
@@ -73,9 +80,10 @@ impl Controller for KernelModuleController {
             }
         }
 
+        let can_load_modules = modules_available();
         for (mod_name, params) in &modules {
             let already_loaded = is_module_loaded(mod_name);
-            if !already_loaded {
+            if can_load_modules && !already_loaded {
                 let ok = load_module(mod_name, params);
                 if ok {
                     info!(controller = "runtime.kernel_module", module = %mod_name, "loaded");

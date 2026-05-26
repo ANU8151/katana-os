@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use flight_recorder::{configured_capacity, FlightRecorder};
 use registry::Registry;
-use tracing::{info, warn};
+use tracing::info;
 use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
@@ -31,7 +31,7 @@ async fn main() -> anyhow::Result<()> {
     let tracing = match connection_tracing::ConnectionTracing::start(recorder.clone()) {
         Ok(tracing) => tracing,
         Err(error) => {
-            warn!(%error, "katana-network eBPF connection tracing disabled");
+            info!(%error, "katana-network optional eBPF connection tracing unavailable");
             None
         }
     };

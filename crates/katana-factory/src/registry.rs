@@ -23,6 +23,9 @@ pub const MEDIA_TYPE_ROOTFS: &str = "application/vnd.katana.rootfs.v1+squashfs";
 /// Layer media type for the systemd-boot x64 EFI executable.
 pub const MEDIA_TYPE_SYSTEMD_BOOT_EFI: &str = "application/vnd.katana.systemd-bootx64.v1+efi";
 
+/// Layer media type for the systemd UKI PE stub used to assemble `katana.efi`.
+pub const MEDIA_TYPE_UKI_STUB: &str = "application/vnd.katana.linuxx64-uki-stub.v1+efi";
+
 pub(crate) struct PulledLayer {
     pub media_type: String,
     pub digest: String,
@@ -172,6 +175,7 @@ pub async fn pull_katana_oci_assets(oci_src: &str, asset_dir: &Path) -> Result<(
             MEDIA_TYPE_INITRD,
             MEDIA_TYPE_ROOTFS,
             MEDIA_TYPE_SYSTEMD_BOOT_EFI,
+            MEDIA_TYPE_UKI_STUB,
             "application/vnd.oci.image.layer.v1.tar",
             "application/vnd.oci.image.layer.v1.tar+gzip",
             "application/vnd.docker.image.rootfs.diff.tar.gzip",
@@ -226,6 +230,19 @@ pub async fn pull_katana_oci_assets(oci_src: &str, asset_dir: &Path) -> Result<(
                 tokio::fs::copy(&pulled.path, &dest)
                     .await
                     .map_err(|e| BuildError::new(format!("write systemd-bootx64.efi: {e}")))?;
+                info!(
+                    media_type = %pulled.media_type,
+                    digest = %pulled.digest,
+                    size_mb = layer_mb(pulled.downloaded_size),
+                    file = %dest.display(),
+                    "successfully pulled layer into asset file"
+                );
+            }
+            MEDIA_TYPE_UKI_STUB => {
+                let dest = asset_dir.join("linuxx64.efi.stub");
+                tokio::fs::copy(&pulled.path, &dest)
+                    .await
+                    .map_err(|e| BuildError::new(format!("write linuxx64.efi.stub: {e}")))?;
                 info!(
                     media_type = %pulled.media_type,
                     digest = %pulled.digest,

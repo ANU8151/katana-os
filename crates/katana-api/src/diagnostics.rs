@@ -126,15 +126,27 @@ pub fn load_snapshot() -> HashMap<String, CheckState> {
 // ── Individual checks ─────────────────────────────────────────────────────────
 
 fn run_all_checks(pki_dir: &Path) -> Vec<(String, CheckStatus, String)> {
-    vec![
-        check_cert_expiry(pki_dir),
-        check_gateway_loaded(),
+    let maintenance = std::path::Path::new("/run/katana/maintenance").exists();
+    let cert_pki_dir = maintenance_cert_dir(pki_dir, maintenance);
+    let mut checks = vec![
+        check_cert_expiry(&cert_pki_dir),
         check_disk_usage("/var/lib/katana"),
         check_disk_usage("/run"),
-    ]
-    .into_iter()
-    .chain(check_services())
-    .collect()
+    ];
+    if !maintenance {
+        checks.push(check_gateway_loaded());
+    }
+    checks.extend(check_services(maintenance));
+    checks
+}
+
+fn maintenance_cert_dir(pki_dir: &Path, maintenance: bool) -> std::path::PathBuf {
+    if maintenance {
+        if let Ok(path) = std::env::var("KATANA_PKI_DIR") {
+            return path.into();
+        }
+    }
+    pki_dir.to_path_buf()
 }
 
 fn check_cert_expiry(pki_dir: &Path) -> (String, CheckStatus, String) {
@@ -180,17 +192,22 @@ fn check_gateway_loaded() -> (String, CheckStatus, String) {
     }
 }
 
-fn check_services() -> Vec<(String, CheckStatus, String)> {
+fn check_services(maintenance: bool) -> Vec<(String, CheckStatus, String)> {
     let content = std::fs::read_to_string("/run/katana/service-status.json").unwrap_or_default();
-    let Ok(map): Result<HashMap<String, serde_json::Value>, _> = serde_json::from_str(&content)
-    else {
+    let Ok(entries): Result<Vec<serde_json::Value>, _> = serde_json::from_str(&content) else {
         return vec![];
     };
-    ["katana-api", "katana-gateway", "containerd"]
+    let critical: &[&str] = if maintenance {
+        &["katana-api", "containerd"]
+    } else {
+        &["katana-api", "katana-gateway", "containerd"]
+    };
+    critical
         .iter()
         .map(|svc| {
-            let state = map
-                .get(*svc)
+            let state = entries
+                .iter()
+                .find(|entry| entry.get("name").and_then(|v| v.as_str()) == Some(*svc))
                 .and_then(|v| v.get("state"))
                 .and_then(|s| s.as_str())
                 .unwrap_or("unknown");

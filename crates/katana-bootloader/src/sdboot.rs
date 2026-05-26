@@ -2,10 +2,10 @@ use std::path::PathBuf;
 
 use crate::{Bootloader, BootloaderError, Slot};
 
-/// systemd-boot (sd-boot) bootloader — manages slots via loader.conf entries.
+/// systemd-boot (sd-boot) bootloader — manages UKI slots via loader.conf.
 ///
-/// Slot entries are named `katana-a.conf` and `katana-b.conf` under
-/// `<esp>/loader/entries/`. The active slot is set by writing `default katana-<slot>.conf`
+/// Slot UKIs are named `katana-a.efi` and `katana-b.efi` under
+/// `<esp>/EFI/Linux/`. The active slot is set by writing `default katana-<slot>.efi`
 /// to `<esp>/loader/loader.conf`.
 pub struct SdBootBootloader {
     esp: PathBuf,
@@ -49,7 +49,7 @@ impl Bootloader for SdBootBootloader {
     async fn set_next_slot(&self, slot: Slot) -> Result<(), BootloaderError> {
         // For sd-boot, set_next_slot writes a oneshot loader entry via bootctl.
         let slot_str = slot.to_string();
-        let entry = format!("katana-{slot_str}.conf");
+        let entry = format!("katana-{slot_str}.efi");
         let out = tokio::process::Command::new("bootctl")
             .args(["set-oneshot", &entry])
             .output()
@@ -75,7 +75,7 @@ impl Bootloader for SdBootBootloader {
             .unwrap_or_default();
 
         let slot_str = slot.to_string();
-        let new_default = format!("default katana-{slot_str}.conf");
+        let new_default = format!("default katana-{slot_str}.efi");
 
         let updated: String = content
             .lines()

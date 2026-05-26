@@ -459,6 +459,15 @@ done
 mkdir -p "${ROOTFS_DIR}/etc/containerd"
 cat > "${ROOTFS_DIR}/etc/containerd/config.toml" << 'CTDEOF'
 version = 2
+disabled_plugins = [
+  "io.containerd.grpc.v1.cri",
+  "io.containerd.internal.v1.opt",
+  "io.containerd.snapshotter.v1.aufs",
+  "io.containerd.snapshotter.v1.blockfile",
+  "io.containerd.snapshotter.v1.btrfs",
+  "io.containerd.snapshotter.v1.devmapper",
+  "io.containerd.snapshotter.v1.zfs",
+]
 
 [grpc]
   address = "/run/containerd/containerd.sock"
@@ -960,6 +969,28 @@ else
     echo "  WARN: systemd-bootx64.efi not found — disk installer EFI boot unavailable" >&2
 fi
 
+# Target disk device paths are determined at install time; embed the UKI
+# assembly inputs so the installer emits a target-specific UKI.
+_EFISTUB_SRC=""
+for _stub_candidate in \
+    /usr/lib/systemd/boot/efi/linuxx64.efi.stub \
+    /usr/lib/gummiboot/linuxx64.efi.stub \
+    /usr/lib/efi/linuxx64.efi.stub; do
+    if [ -f "${_stub_candidate}" ]; then
+        _EFISTUB_SRC="${_stub_candidate}"
+        break
+    fi
+done
+if [ -n "${_EFISTUB_SRC}" ] && command -v objcopy >/dev/null 2>&1; then
+    mkdir -p "${ROOTFS_DIR}/usr/lib/katana/efi" "${ROOTFS_DIR}/usr/local/bin"
+    cp "${_EFISTUB_SRC}" "${ROOTFS_DIR}/usr/lib/katana/efi/linuxx64.efi.stub"
+    cp "$(command -v objcopy)" "${ROOTFS_DIR}/usr/local/bin/objcopy"
+    copy_shared_lib_deps "${ROOTFS_DIR}/usr/local/bin/objcopy"
+    echo "  embedded: UKI stub + objcopy for installed-disk UKI assembly"
+else
+    echo "  WARN: UKI stub/objcopy unavailable — full disk UEFI install unavailable" >&2
+fi
+
 # Installer tools: mkfs.fat (ESP formatting). GPT partitioning is native Rust.
 for mkfat_candidate in /usr/sbin/mkfs.fat /sbin/mkfs.fat /usr/bin/mkfs.fat \
                        /usr/sbin/mkdosfs /sbin/mkdosfs; do
@@ -1292,7 +1323,7 @@ VERITY_PARAM=""
 if [ -n "${VERITY_ROOT_HASH}" ]; then
     VERITY_PARAM=" katana.verity_root=${VERITY_ROOT_HASH}"
 fi
-BASE_OPTS="console=tty1 console=ttyS0,115200${VERITY_PARAM} KATANA_CGROUP_DIR=/sys/fs/cgroup/katana panic=10 loglevel=7 nokaslr init=/usr/local/bin/katana-loader"
+BASE_OPTS="console=tty0 console=ttyS0,115200${VERITY_PARAM} KATANA_CGROUP_DIR=/sys/fs/cgroup/katana panic=10 loglevel=7 nokaslr init=/usr/local/bin/katana-loader"
 
 # ── Step E2: Build UKI (Unified Kernel Image) ─────────────────────────────────
 #
@@ -1326,6 +1357,8 @@ if [ -z "${EFISTUB}" ]; then
     echo "        Install: sudo apt install systemd-boot-efi" >&2
 elif ! command -v objcopy >/dev/null 2>&1; then
     echo "  WARN: objcopy not found — UKI skipped (install: apt install binutils)" >&2
+elif ! command -v objdump >/dev/null 2>&1; then
+    echo "  WARN: objdump not found — UKI skipped (install: apt install binutils)" >&2
 else
     if ! rm -rf "${UKI_DIR}" 2>/dev/null; then
         sudo rm -rf "${UKI_DIR}" 2>/dev/null || mv "${UKI_DIR}" "${UKI_DIR}.stale.$$"
@@ -1337,16 +1370,28 @@ else
     printf 'NAME="Katana OS"\nID=katana\nVERSION="%s"\nBUILD_ID="%s"\nPRETTY_NAME="Katana OS %s (%s)"\n' \
         "${VERSION}" "${GIT_SHA}" "${VERSION}" "${GIT_SHA}" > "${_OSREL}"
 
+    _IMAGE_BASE_HEX="$(objdump -p "${EFISTUB}" | awk '$1 == "ImageBase" { print $2; exit }')"
+    [ -n "${_IMAGE_BASE_HEX}" ] || { echo "ERROR: cannot read PE ImageBase from ${EFISTUB}" >&2; exit 1; }
+    _IMAGE_BASE=$((0x${_IMAGE_BASE_HEX}))
+    _KERNEL_BYTES="$(wc -c < "${KERNEL}" | tr -d ' ')"
+    _INITRD_RVA=$((0x40000 + _KERNEL_BYTES))
+    [ "${_INITRD_RVA}" -ge $((0x3000000)) ] || _INITRD_RVA=$((0x3000000))
+    _INITRD_RVA=$(((_INITRD_RVA + 4095) / 4096 * 4096))
+    _OSREL_VMA="$(printf '0x%x' "$((_IMAGE_BASE + 0x20000))")"
+    _CMDLINE_VMA="$(printf '0x%x' "$((_IMAGE_BASE + 0x30000))")"
+    _LINUX_VMA="$(printf '0x%x' "$((_IMAGE_BASE + 0x40000))")"
+    _INITRD_VMA="$(printf '0x%x' "$((_IMAGE_BASE + _INITRD_RVA))")"
+
     # Build the single production UKI.
     _make_uki() {
         local _label="$1" _cmdline="$2" _out="$3"
         local _cl; _cl=$(mktemp /tmp/katana-cl-XXXXXX)
         printf '%s' "${_cmdline}" > "${_cl}"
         objcopy \
-            --add-section .osrel="${_OSREL}"  --change-section-vma .osrel=0x20000 \
-            --add-section .cmdline="${_cl}"   --change-section-vma .cmdline=0x30000 \
-            --add-section .linux="${KERNEL}"  --change-section-vma .linux=0x40000 \
-            --add-section .initrd="${INITRD}" --change-section-vma .initrd=0x3000000 \
+            --add-section .osrel="${_OSREL}"  --change-section-vma .osrel="${_OSREL_VMA}" \
+            --add-section .cmdline="${_cl}"   --change-section-vma .cmdline="${_CMDLINE_VMA}" \
+            --add-section .linux="${KERNEL}"  --change-section-vma .linux="${_LINUX_VMA}" \
+            --add-section .initrd="${INITRD}" --change-section-vma .initrd="${_INITRD_VMA}" \
             "${EFISTUB}" "${_out}" 2>/dev/null \
             && echo "  UKI [${_label}]: $(du -sh "${_out}" | awk '{print $1}')" \
             || echo "  WARN: objcopy failed for ${_label}" >&2
@@ -1354,7 +1399,7 @@ else
     }
 
     _BASE="${BASE_OPTS}"
-    _make_uki "production" "${_BASE} panic=10" "${UKI_PROD}"
+    _make_uki "production" "${_BASE}" "${UKI_PROD}"
 
     rm -f "${_OSREL}"
 
@@ -1366,18 +1411,53 @@ else
     fi
 fi
 
-# ── Step F: Build systemd-boot ESP (FAT32 image for UEFI El Torito) ──────────
+# ── Canonical UEFI ISO packaging ─────────────────────────────────────────────
 #
-# Creates a self-contained FAT32 ESP image containing:
-#   EFI/BOOT/BOOTX64.EFI            — systemd-boot binary (UEFI loads this)
-#   EFI/systemd/systemd-bootx64.efi — canonical path (for bootctl)
-#   loader/loader.conf               — default entry + timeout
-#   loader/entries/katana.conf     — production entry
-#   katana/vmlinuz                 — kernel
-#   katana/initrd                  — mini-initrd
+# `katana-factory` owns the ESP/GPT/xorriso recipe. This local build path only
+# assembles the rootfs and initrd; once a UKI can be produced it stages the
+# inputs and delegates packaging to exactly the same Rust implementation used
+# by factory API builds.
+if [ "${UKI_BUILT}" = true ] && [ "${KATANA_LEGACY_ISO_RECIPE:-0}" != "1" ]; then
+    _CANON_SDBOOT=""
+    for _candidate in \
+        /usr/lib/systemd/boot/efi/systemd-bootx64.efi \
+        /usr/lib/sd-boot/systemd-bootx64.efi \
+        /usr/share/systemd/systemd-bootx64.efi; do
+        if [ -f "${_candidate}" ]; then
+            _CANON_SDBOOT="${_candidate}"
+            break
+        fi
+    done
+    if [ -n "${_CANON_SDBOOT}" ]; then
+        CANONICAL_STAGE="${BUILD_DIR}/canonical-iso"
+        rm -rf "${CANONICAL_STAGE}"
+        mkdir -p "${CANONICAL_STAGE}"
+        cp "${KERNEL}" "${CANONICAL_STAGE}/vmlinuz"
+        cp "${INITRD}" "${CANONICAL_STAGE}/initrd"
+        cp "${_CANON_SDBOOT}" "${CANONICAL_STAGE}/systemd-bootx64.efi"
+        cp "${EFISTUB}" "${CANONICAL_STAGE}/linuxx64.efi.stub"
+        printf '%s\n' "${BASE_OPTS}" > "${CANONICAL_STAGE}/uki.cmdline"
+        echo "==> Delegating UEFI ISO packaging to katana-factory (uki-v1)..."
+        ( cd "${WORKSPACE_ROOT}" && "${CARGO:-cargo}" run --quiet -p katana-factory -- \
+            package-uki-iso "${CANONICAL_STAGE}" )
+        cp "${CANONICAL_STAGE}/katana-amd64.iso" "${ISO_OUT}"
+        cp "${CANONICAL_STAGE}/katana.efi" "${UKI_OUT}"
+        ISO_SHA256="$(sha256sum "${ISO_OUT}" | awk '{print $1}')"
+        printf '%s\n' "${ISO_SHA256}" > "${ISO_OUT}.sha256"
+        echo "==> ISO complete: ${ISO_OUT}"
+        echo "    Boot model     : uki-v1 (katana-factory canonical packager)"
+        echo "    Size           : $(du -sh "${ISO_OUT}" | awk '{print $1}')"
+        echo "    SHA256         : ${ISO_SHA256}"
+        echo "    UKI            : ${UKI_OUT}"
+        exit 0
+    fi
+fi
+
+# ── Step F: Build canonical systemd-boot + UKI ESP ───────────────────────────
 #
-# xorriso embeds this image as the El Torito EFI boot entry so UEFI firmware
-# mounts it as a virtual FAT ESP and executes EFI/BOOT/BOOTX64.EFI directly.
+# UEFI has one boot model: firmware launches systemd-boot and systemd-boot
+# discovers the Type #2 UKI at EFI/Linux/katana.efi. The kernel, initrd and
+# command line never appear as separate UEFI loader-entry payloads.
 
 ESP_IMG="${BUILD_DIR}/esp.img"
 ESP_BUILT=false
@@ -1394,14 +1474,10 @@ for candidate in \
     fi
 done
 
-echo "==> Building systemd-boot ESP..."
-if [ -n "${SDBOOT_EFI}" ]; then
-    KERNEL_MB="$(( ($(stat -c%s "${KERNEL}") + 1048575) / 1048576 ))"
-    INITRD_MB="$(( ($(stat -c%s "${INITRD}") + 1048575) / 1048576 ))"
-    # ESP holds: systemd-boot + vmlinuz + initrd + loader entries. UKIs are NOT
-    # embedded here — they are generated as standalone dist/ artifacts to avoid
-    # tripling the ISO size (each UKI ≈ kernel+initrd ≈ 130 MiB).
-    ESP_MB="$(( KERNEL_MB + INITRD_MB + 32 ))"
+echo "==> Building canonical systemd-boot + UKI ESP..."
+if [ -n "${SDBOOT_EFI}" ] && [ "${UKI_BUILT}" = true ]; then
+    UKI_MB="$(( ($(stat -c%s "${UKI_PROD}") + 1048575) / 1048576 ))"
+    ESP_MB="$(( UKI_MB + 32 ))"
     [ "${ESP_MB}" -lt 64 ] && ESP_MB=64
 
     rm -f "${ESP_IMG}"
@@ -1410,36 +1486,17 @@ if [ -n "${SDBOOT_EFI}" ]; then
 
     mmd -i "${ESP_IMG}" \
         ::/EFI ::/EFI/BOOT ::/EFI/systemd \
-        ::/loader ::/loader/entries ::/katana
+        ::/EFI/Linux
 
     mcopy -i "${ESP_IMG}" "${SDBOOT_EFI}" ::/EFI/BOOT/BOOTX64.EFI
     mcopy -i "${ESP_IMG}" "${SDBOOT_EFI}" ::/EFI/systemd/systemd-bootx64.efi
-
-    IK_LOADER_CONF="$(mktemp /tmp/ik-loader-XXXXXX.conf)"
-    IK_ENTRY_CONF="$(mktemp /tmp/ik-entry-XXXXXX.conf)"
-
-    printf 'default        katana.conf\ntimeout        3\neditor         yes\nauto-firmware  yes\nconsole-mode   keep\n' \
-        > "${IK_LOADER_CONF}"
-    mcopy -i "${ESP_IMG}" "${IK_LOADER_CONF}" ::/loader/loader.conf
-
-    # Production entry — slot is tracked internally by katanactl upgrade, not shown to user.
-    printf 'title   Katana OS\nlinux   /katana/vmlinuz\ninitrd  /katana/initrd\noptions %s\n' \
-        "${BASE_OPTS}" > "${IK_ENTRY_CONF}"
-    mcopy -i "${ESP_IMG}" "${IK_ENTRY_CONF}" ::/loader/entries/katana.conf
-
-    mcopy -i "${ESP_IMG}" "${KERNEL}" ::/katana/vmlinuz
-    mcopy -i "${ESP_IMG}" "${INITRD}" ::/katana/initrd
-
-    # UKIs are NOT embedded in the ESP to keep the ISO manageable.
-    # The UKI is available as standalone dist/katana.efi for use on dedicated
-    # UEFI USB sticks or Secure Boot deployments.
-    # systemd-boot uses the loader/entries/*.conf + /katana/{vmlinuz,initrd} instead.
-    if [ "${UKI_BUILT}" = true ]; then
-        echo "  UKI: dist/katana.efi (standalone, not in ISO ESP)"
-    fi
+    mcopy -i "${ESP_IMG}" "${UKI_PROD}" ::/EFI/Linux/katana.efi
 
     ESP_BUILT=true
-    echo "  systemd-boot ESP: ${ESP_IMG} (${ESP_MB} MiB) — entry: Katana OS"
+    echo "  systemd-boot ESP: ${ESP_IMG} (${ESP_MB} MiB) — UKI: EFI/Linux/katana.efi"
+elif [ -n "${SDBOOT_EFI}" ]; then
+    echo "  WARN: UKI unavailable — UEFI systemd-boot ESP not generated" >&2
+    echo "        Install systemd-boot-efi/binutils so katana.efi can be assembled" >&2
 else
     echo "  WARN: systemd-bootx64.efi not found — EFI will fall back to GRUB" >&2
     echo "        (install: apt install systemd-boot)" >&2
@@ -1459,7 +1516,7 @@ cp "${INITRD}"   "${ISO_ROOT}/boot/katana.initrd"
 
 # GRUB config — used for the BIOS El Torito path and grub-mkrescue fallback.
 # GRUB cmdline mirrors BASE_OPTS (earlycon + loglevel=7) — verity hash appended below.
-BASE_CMDLINE="earlycon=uart8250,io,0x3f8,115200 console=tty1 console=ttyS0,115200 loglevel=7 nokaslr init=/usr/local/bin/katana-loader"
+BASE_CMDLINE="earlycon=uart8250,io,0x3f8,115200 console=tty0 console=ttyS0,115200 loglevel=7 nokaslr init=/usr/local/bin/katana-loader"
 if [ -n "${VERITY_ROOT_HASH}" ]; then
     BASE_CMDLINE="${BASE_CMDLINE} katana.verity_root=${VERITY_ROOT_HASH}"
 fi
@@ -1497,7 +1554,7 @@ GRUBCFG
 
 # Populate /EFI/BOOT in the ISO root so xorriso doesn't warn about the missing
 # directory and Windows USB tools (Rufus, etc.) can find the EFI loader directly.
-# UKIs stay only inside the ESP image to avoid doubling the ISO size.
+# UEFI uses the UKI inside the ESP image; these ISO-root loaders aid tooling.
 if [ -n "${SDBOOT_EFI:-}" ] && [ -f "${SDBOOT_EFI}" ]; then
     mkdir -p "${ISO_ROOT}/EFI/BOOT" "${ISO_ROOT}/EFI/systemd"
     cp "${SDBOOT_EFI}" "${ISO_ROOT}/EFI/BOOT/BOOTX64.EFI"

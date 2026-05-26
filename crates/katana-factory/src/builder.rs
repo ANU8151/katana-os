@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use flate2::read::GzDecoder;
 use tracing::{info, warn};
 
-use crate::models::{BuildError, BuildImageResponse, Schematic};
+use crate::models::{BootModel, BuildError, BuildImageResponse, Schematic};
 
 const FACTORY_ASSET_DIR: &str = "build/_factory/assets";
 const DEFAULT_BASE_IMAGE: &str = "ghcr.io/anu8151/katana:v0.1.0";
@@ -15,21 +15,27 @@ const SYSTEMD_BOOTLOADER_SYSTEM_PATHS: &[&str] = &[
     "/usr/lib/systemd/boot/efi/systemd-bootx64.efi.signed",
     "/usr/lib/systemd/boot/efi/BOOTX64.EFI.signed",
 ];
-const STATIC_KATANA_INIT_BINARY: &str =
-    "/tmp/iron-kata-target/x86_64-unknown-linux-musl/release/katana-init";
-const INITRD_INIT_PATHS: &[&str] = &[
-    "init",
-    "utoy/utoy",
-    "sbin/init",
-    "bin/init",
-    "usr/local/bin/katana-loader",
+const UKI_STUB_NAMES: &[&str] = &["linuxx64.efi.stub"];
+const UKI_STUB_SYSTEM_PATHS: &[&str] = &[
+    "/usr/lib/systemd/boot/efi/linuxx64.efi.stub",
+    "/usr/lib/gummiboot/linuxx64.efi.stub",
+    "/usr/lib/efi/linuxx64.efi.stub",
 ];
+const KATANA_INIT_MUSL_BINARY: &str = "target/x86_64-unknown-linux-musl/release/katana-init";
+const LEGACY_KATANA_INIT_MUSL_BINARY: &str =
+    "/tmp/iron-kata-target/x86_64-unknown-linux-musl/release/katana-init";
+const INITRD_INIT_PATHS: &[&str] = &["init", "utoy/utoy"];
 
 pub async fn build_image(
     id: &str,
     format: &str,
     schematic: &Schematic,
 ) -> Result<BuildImageResponse, BuildError> {
+    if schematic.boot_model != BootModel::UkiV1 {
+        return Err(BuildError::new(
+            "unsupported boot model; factory only emits uki-v1 images",
+        ));
+    }
     let workspace = workspace_root();
     let factory_dir = workspace.join("build/_factory");
     let schematic_dir = factory_dir.join("schematics");
@@ -162,6 +168,7 @@ async fn pull_oci_assets(schematic: &Schematic, work_dir: &Path) -> Result<PathB
             crate::registry::MEDIA_TYPE_INITRD,
             crate::registry::MEDIA_TYPE_ROOTFS,
             crate::registry::MEDIA_TYPE_SYSTEMD_BOOT_EFI,
+            crate::registry::MEDIA_TYPE_UKI_STUB,
             "application/vnd.oci.image.layer.v1.tar",
             "application/vnd.oci.image.layer.v1.tar+gzip",
             "application/vnd.docker.image.rootfs.diff.tar.gzip",
@@ -249,6 +256,7 @@ fn katana_layer_filename(media_type: &str) -> Option<&'static str> {
         crate::registry::MEDIA_TYPE_INITRD => Some("initrd"),
         crate::registry::MEDIA_TYPE_ROOTFS => Some("rootfs.squashfs"),
         crate::registry::MEDIA_TYPE_SYSTEMD_BOOT_EFI => Some("systemd-bootx64.efi"),
+        crate::registry::MEDIA_TYPE_UKI_STUB => Some("linuxx64.efi.stub"),
         other if other.starts_with("application/vnd.katana.") => Some("katana-artifact.bin"),
         _ => None,
     }
@@ -304,6 +312,7 @@ async fn assemble_iso(
     let kernel_src = find_asset(asset_dir, &["vmlinuz", "kernel", "bzImage"]).await?;
     let rootfs_src = find_asset(asset_dir, &["rootfs.squashfs"]).await?;
     let bootloader_src = resolve_systemd_bootloader(asset_dir).await?;
+    let uki_stub_src = resolve_uki_stub(asset_dir).await?;
     let build_dir = workspace_root().join("build");
     let initrd_path = build_dir.join("initrd");
 
@@ -318,6 +327,19 @@ async fn assemble_iso(
     tokio::fs::copy(&bootloader_src, build_dir.join("systemd-bootx64.efi"))
         .await
         .map_err(|e| BuildError::new(format!("stage build/systemd-bootx64.efi for ISO: {e}")))?;
+    tokio::fs::copy(&uki_stub_src, build_dir.join("linuxx64.efi.stub"))
+        .await
+        .map_err(|e| BuildError::new(format!("stage build/linuxx64.efi.stub for ISO: {e}")))?;
+    let mut cmdline = String::from("console=tty0 console=ttyS0 init=/init RUST_BACKTRACE=1");
+    for arg in &schematic.customization.kernel_args {
+        if !arg.trim().is_empty() {
+            cmdline.push(' ');
+            cmdline.push_str(arg.trim());
+        }
+    }
+    tokio::fs::write(build_dir.join("uki.cmdline"), cmdline)
+        .await
+        .map_err(|e| BuildError::new(format!("stage build/uki.cmdline for ISO: {e}")))?;
 
     let output_path = crate::iso::build_hybrid_iso(&build_dir).await?;
     let dist_path = artifact_dir.join(format!("katana-custom-{id}.iso"));
@@ -373,6 +395,39 @@ async fn resolve_systemd_bootloader(asset_dir: &Path) -> Result<PathBuf, BuildEr
         SYSTEMD_BOOTLOADER_NAMES.join(", "),
         asset_dir.display(),
         crate::registry::MEDIA_TYPE_SYSTEMD_BOOT_EFI
+    )))
+}
+
+async fn resolve_uki_stub(asset_dir: &Path) -> Result<PathBuf, BuildError> {
+    if let Some(stub) = find_optional_asset(asset_dir, UKI_STUB_NAMES).await? {
+        info!(stub = %stub.display(), "using UKI stub from factory boot artifacts");
+        return Ok(stub);
+    }
+
+    if let Some(path) = env_path("KATANA_FACTORY_UKI_STUB") {
+        if is_file(&path).await? {
+            info!(stub = %path.display(), "using UKI stub from KATANA_FACTORY_UKI_STUB");
+            return Ok(path);
+        }
+        return Err(BuildError::new(format!(
+            "KATANA_FACTORY_UKI_STUB points to {}, but it is not a file",
+            path.display()
+        )));
+    }
+
+    for path in UKI_STUB_SYSTEM_PATHS.iter().map(PathBuf::from) {
+        if is_file(&path).await? {
+            info!(stub = %path.display(), "using UKI stub from host system");
+            return Ok(path);
+        }
+    }
+
+    Err(BuildError::new(format!(
+        "missing UKI stub; expected {} in {}, an OCI layer with media type {}, \
+         or set KATANA_FACTORY_UKI_STUB to a local file",
+        UKI_STUB_NAMES.join(", "),
+        asset_dir.display(),
+        crate::registry::MEDIA_TYPE_UKI_STUB
     )))
 }
 
@@ -462,6 +517,8 @@ fn repack_initrd_with_config(
     std::fs::write(unpack_dir.join("etc-katana/config.yaml"), config)
         .map_err(|e| BuildError::new(format!("write etc-katana/config.yaml: {e}")))?;
 
+    install_static_init_entrypoints(&unpack_dir)?;
+
     info!(
         output = %output_path.display(),
         "repacking unified initrd via find | cpio -o -H newc | gzip -9"
@@ -547,7 +604,7 @@ fn normalize_initrd_entrypoint_blocking(
         )));
     }
 
-    install_utoy_init_entrypoint(&unpack_dir)?;
+    install_static_init_entrypoints(&unpack_dir)?;
 
     let repack = std::process::Command::new("sh")
         .arg("-c")
@@ -605,81 +662,86 @@ fn safe_move(source: &Path, destination: &Path) -> Result<(), BuildError> {
     }
 }
 
-fn install_utoy_init_entrypoint(unpack_dir: &Path) -> Result<(), BuildError> {
-    let katana_init = static_katana_init_binary_path()?;
-    verify_static_init_binary(&katana_init)?;
+fn install_static_init_entrypoints(staging_dir: &Path) -> Result<(), BuildError> {
+    let binary = static_katana_init_binary()?;
+    verify_static_init_binary(&binary)?;
 
     for relative_path in INITRD_INIT_PATHS {
-        remove_existing_init_path(unpack_dir, relative_path)?;
+        let destination = staging_dir.join(relative_path);
+        if let Some(parent) = destination.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| {
+                BuildError::new(format!(
+                    "create initrd init parent dir {}: {e}",
+                    parent.display()
+                ))
+            })?;
+        }
+        remove_existing_init_entrypoint(&destination)?;
+        std::fs::copy(&binary, &destination).map_err(|e| {
+            BuildError::new(format!(
+                "copy static katana-init {} -> {}: {e}",
+                binary.display(),
+                destination.display()
+            ))
+        })?;
+        chmod_executable(&destination)?;
+        verify_static_init_binary(&destination)?;
     }
 
-    let init_path = unpack_dir.join("init");
-    let utoy_path = unpack_dir.join("utoy").join("utoy");
-    copy_static_init_binary(&katana_init, &init_path)?;
-    std::fs::create_dir_all(unpack_dir.join("utoy")).map_err(|e| {
-        BuildError::new(format!(
-            "create initrd /utoy dir {}: {e}",
-            unpack_dir.join("utoy").display()
-        ))
-    })?;
-    copy_static_init_binary(&katana_init, &utoy_path)?;
-
-    verify_static_init_binary(&init_path)?;
-    verify_static_init_binary(&utoy_path)?;
     info!(
-        source = %katana_init.display(),
-        init = %init_path.display(),
-        utoy = %utoy_path.display(),
-        "forcefully installed static katana-init into initrd entrypoints"
+        source = %binary.display(),
+        staging_dir = %staging_dir.display(),
+        "forcefully installed static katana-init into all initrd entrypoints"
     );
 
     Ok(())
 }
 
-fn static_katana_init_binary_path() -> Result<PathBuf, BuildError> {
-    let binary = PathBuf::from(STATIC_KATANA_INIT_BINARY);
-    if !binary.is_file() {
-        return Err(BuildError::new(format!(
-            "static katana-init binary is missing: {}; build it before packaging",
-            binary.display(),
-        )));
+fn static_katana_init_binary() -> Result<PathBuf, BuildError> {
+    let mut candidates = Vec::new();
+    if let Some(path) = env_path("KATANA_FACTORY_STATIC_INIT") {
+        candidates.push(path);
+    }
+    candidates.push(workspace_root().join(KATANA_INIT_MUSL_BINARY));
+    candidates.push(PathBuf::from(LEGACY_KATANA_INIT_MUSL_BINARY));
+
+    for binary in &candidates {
+        if binary.is_file() {
+            info!(binary = %binary.display(), "using prebuilt static katana-init binary");
+            return Ok(binary.clone());
+        }
     }
 
-    info!(
-        binary = %binary.display(),
-        "using static katana-init binary"
-    );
-    Ok(binary)
+    Err(BuildError::new(format!(
+        "missing prebuilt static katana-init binary; expected KATANA_FACTORY_STATIC_INIT or one of {}. Build katana-init for x86_64-unknown-linux-musl before starting the factory.",
+        candidates
+            .iter()
+            .map(|path| path.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
+    )))
 }
 
-fn remove_existing_init_path(unpack_dir: &Path, relative_path: &str) -> Result<(), BuildError> {
-    let path = unpack_dir.join(relative_path);
-    match std::fs::symlink_metadata(&path) {
+fn remove_existing_init_entrypoint(path: &Path) -> Result<(), BuildError> {
+    match std::fs::symlink_metadata(path) {
         Ok(metadata) if metadata.file_type().is_file() || metadata.file_type().is_symlink() => {
-            std::fs::remove_file(&path).map_err(|e| {
+            std::fs::remove_file(path).map_err(|e| {
                 BuildError::new(format!(
-                    "remove existing initrd /{} {} before installing katana-init: {e}",
-                    relative_path,
+                    "remove existing initrd entrypoint {} before installing katana-init: {e}",
                     path.display()
                 ))
             })?;
-            info!(
-                path = %format!("/{relative_path}"),
-                "removed registry-provided init binary from initrd staging"
-            );
         }
         Ok(_) => {
             return Err(BuildError::new(format!(
-                "initrd /{} exists but is not replaceable as a regular file or symlink: {}",
-                relative_path,
+                "initrd entrypoint {} exists but is not replaceable as a regular file or symlink",
                 path.display()
             )));
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => {
             return Err(BuildError::new(format!(
-                "inspect initrd /{} {}: {e}",
-                relative_path,
+                "inspect initrd entrypoint {}: {e}",
                 path.display()
             )));
         }
@@ -688,50 +750,18 @@ fn remove_existing_init_path(unpack_dir: &Path, relative_path: &str) -> Result<(
     Ok(())
 }
 
-fn copy_static_init_binary(source: &Path, destination: &Path) -> Result<(), BuildError> {
-    if let Some(parent) = destination.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| {
-            BuildError::new(format!(
-                "create initrd init parent dir {}: {e}",
-                parent.display()
-            ))
-        })?;
-    }
-    std::fs::copy(source, destination).map_err(|e| {
-        BuildError::new(format!(
-            "copy static katana-init {} -> {}: {e}",
-            source.display(),
-            destination.display()
-        ))
-    })?;
-    ensure_executable(destination)
-}
-
-fn ensure_executable(path: &Path) -> Result<(), BuildError> {
+fn chmod_executable(path: &Path) -> Result<(), BuildError> {
     let metadata = std::fs::metadata(path).map_err(|e| {
         BuildError::new(format!("inspect initrd entrypoint {}: {e}", path.display()))
     })?;
-    if !metadata.is_file() {
-        return Err(BuildError::new(format!(
-            "initrd entrypoint {} is not a regular executable file",
-            path.display()
-        )));
-    }
-
     let mut permissions = metadata.permissions();
-    let mode = permissions.mode();
-    let executable_mode = mode | 0o111;
-    if mode != executable_mode {
-        permissions.set_mode(executable_mode);
-        std::fs::set_permissions(path, permissions).map_err(|e| {
-            BuildError::new(format!(
-                "chmod +x initrd entrypoint {}: {e}",
-                path.display()
-            ))
-        })?;
-    }
-
-    Ok(())
+    permissions.set_mode(permissions.mode() | 0o111);
+    std::fs::set_permissions(path, permissions).map_err(|e| {
+        BuildError::new(format!(
+            "chmod +x initrd entrypoint {}: {e}",
+            path.display()
+        ))
+    })
 }
 
 fn verify_static_init_binary(path: &Path) -> Result<(), BuildError> {
@@ -758,7 +788,7 @@ fn verify_static_init_binary(path: &Path) -> Result<(), BuildError> {
     let file_output = stdout.to_ascii_lowercase();
     if file_output.contains("shared object") || file_output.contains("dynamically linked") {
         return Err(BuildError::new(format!(
-            "init binary {} is not a static executable and may fail with ENOEXEC in initrd; build it as a static musl binary before packaging\nfile output: {}",
+            "init binary {} is not static and may fail in initrd\nfile output: {}",
             path.display(),
             stdout.trim()
         )));
@@ -813,7 +843,6 @@ fn verify_initrd_entrypoint_archive(initrd_path: &Path) -> Result<(), BuildError
             initrd_path.display()
         )));
     }
-
     Ok(())
 }
 

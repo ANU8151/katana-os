@@ -1,4 +1,4 @@
-//! PciController — enumerates PCI devices and loads kernel modules via modalias.
+//! PciController — enumerates PCI devices and loads modalias modules on modular kernels.
 
 use async_trait::async_trait;
 use std::sync::Arc;
@@ -59,11 +59,19 @@ fn scan_pci_devices() -> Vec<PciDeviceSpec> {
     devices
 }
 
-fn load_modalias(alias: &str) {
+fn modules_available() -> bool {
+    std::path::Path::new("/lib/modules").is_dir()
+}
+
+fn load_modalias(alias: &str) -> bool {
     if alias.is_empty() {
-        return;
+        return false;
     }
-    let _ = std::process::Command::new("modprobe").arg(alias).output();
+    std::process::Command::new("modprobe")
+        .arg(alias)
+        .output()
+        .map(|output| output.status.success())
+        .unwrap_or(false)
 }
 
 #[async_trait]
@@ -82,11 +90,16 @@ impl Controller for PciController {
     ) -> Result<ReconcileResult, ControllerError> {
         let devices = scan_pci_devices();
         let mut loaded = 0;
+        let can_load_modules = modules_available();
 
         for dev in &devices {
-            // Load driver via modalias if not already bound.
-            if dev.driver.is_empty() && !dev.modalias.is_empty() {
-                load_modalias(&dev.modalias);
+            // The Katana production kernel is monolithic; only modular builds
+            // have a module tree and need modalias-driven loading.
+            if can_load_modules
+                && dev.driver.is_empty()
+                && !dev.modalias.is_empty()
+                && load_modalias(&dev.modalias)
+            {
                 loaded += 1;
             }
 

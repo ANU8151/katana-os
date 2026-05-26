@@ -65,10 +65,9 @@ async fn main() -> anyhow::Result<()> {
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
-    // Bind and spawn the plain maintenance endpoint before heavier API setup.
-    // Bootstrap clients use this unauthenticated surface to apply first-boot
-    // config, so the socket must exist while TLS, stores, and runtime managers
-    // are still initializing.
+    // Bind maintenance discovery and TLS endpoints before heavier API setup.
+    // Plain discovery returns only the temporary CA; all mutations require a
+    // client that verified that CA on the TLS endpoint.
     let maintenance_handle =
         spawn_maintenance_server(data_root.clone(), shutdown_rx.clone()).await?;
 
@@ -159,7 +158,7 @@ async fn main() -> anyhow::Result<()> {
             Arc::clone(&storage_manager),
         ));
 
-        // ── Register platform network controllers ─────────────────────────────
+        // ── Register platform reconcilers ────────────────────────────────────
         // Get the store reference first so we can:
         //  1. Pre-populate MachineConfig before controllers start.
         //  2. Pass the store to platform controllers (they read config live).
@@ -188,6 +187,15 @@ async fn main() -> anyhow::Result<()> {
 
         let platform = katana_platform::detect();
         for c in platform.network_controllers(Arc::clone(&store)) {
+            ctrl_runtime.register_boxed(c);
+        }
+        for c in platform.block_controllers(Arc::clone(&store)) {
+            ctrl_runtime.register_boxed(c);
+        }
+        for c in platform.hardware_controllers(Arc::clone(&store)) {
+            ctrl_runtime.register_boxed(c);
+        }
+        for c in platform.runtime_controllers(Arc::clone(&store)) {
             ctrl_runtime.register_boxed(c);
         }
 
@@ -487,33 +495,80 @@ async fn spawn_maintenance_server(
     data_root: PathBuf,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> anyhow::Result<JoinHandle<anyhow::Result<()>>> {
-    // ── Maintenance gRPC endpoint (:50000, plain gRPC — no TLS) ─────────────
+    // ── Maintenance gRPC endpoints ─────────────────────────────────────────
     // Analogous to Talos's machined maintenance API.  Exposes two RPCs:
     //   GetCACert   → public CA cert for out-of-band fingerprint verification
     //   ApplyConfig → write machineconfig.yaml (maintenance mode only)
-    // No TLS — this is the pre-bootstrap surface; the operator has no certs yet.
-    let ca_path = data_root.join("pki/ca.crt");
-    let ca_key_path = data_root.join("pki/ca.key");
+    // :50001 presents the temporary maintenance identity without requiring a
+    // client cert. :50000 exposes only CA discovery; mutation RPCs there are
+    // rejected so configuration and certificate issuance always use TLS.
+    let pki_dir = std::env::var("KATANA_PKI_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| data_root.join("pki"));
+    let ca_path = pki_dir.join("ca.crt");
+    let ca_key_path = pki_dir.join("ca.key");
     let config_path = PathBuf::from("/etc/katana/config.yaml");
-    let maint_impl = maintenance::MaintenanceServiceImpl::new(ca_path, ca_key_path, config_path);
-    let maint_addr: std::net::SocketAddr = "[::]:50000".parse().unwrap();
-    let listener = tokio::net::TcpListener::bind(maint_addr)
+    let discovery_impl = maintenance::MaintenanceServiceImpl::new(
+        ca_path.clone(),
+        ca_key_path.clone(),
+        config_path.clone(),
+        data_root.clone(),
+        false,
+    );
+    let tls_impl = maintenance::MaintenanceServiceImpl::new(
+        ca_path,
+        ca_key_path,
+        config_path,
+        data_root,
+        true,
+    );
+    let discovery_addr: std::net::SocketAddr = "[::]:50000"
+        .parse()
+        .map_err(|e| anyhow::anyhow!("invalid maintenance discovery address: {e}"))?;
+    let listener = tokio::net::TcpListener::bind(discovery_addr)
         .await
-        .map_err(|e| anyhow::anyhow!("maintenance bind {maint_addr}: {e}"))?;
+        .map_err(|e| anyhow::anyhow!("maintenance bind {discovery_addr}: {e}"))?;
     let incoming = TcpListenerStream::new(listener);
+    let tls_cert = tokio::fs::read(pki_dir.join("server.crt"))
+        .await
+        .map_err(|e| anyhow::anyhow!("maintenance TLS certificate is required: {e}"))?;
+    let tls_key = tokio::fs::read(pki_dir.join("server.key"))
+        .await
+        .map_err(|e| anyhow::anyhow!("maintenance TLS key is required: {e}"))?;
+    let tls_addr: std::net::SocketAddr = "[::]:50001"
+        .parse()
+        .map_err(|e| anyhow::anyhow!("invalid maintenance TLS address: {e}"))?;
+    let tls_listener = tokio::net::TcpListener::bind(tls_addr)
+        .await
+        .map_err(|e| anyhow::anyhow!("maintenance TLS bind {tls_addr}: {e}"))?;
+    let tls_incoming = TcpListenerStream::new(tls_listener);
+    let tls_config = ServerTlsConfig::new().identity(Identity::from_pem(tls_cert, tls_key));
 
     info!(
         addr = "[::]:50000",
-        "maintenance gRPC server starting (plain gRPC, no TLS)"
+        "maintenance CA discovery endpoint starting"
+    );
+    info!(
+        addr = "[::]:50001",
+        "maintenance temporary TLS endpoint starting"
     );
 
     Ok(tokio::spawn(async move {
-        Server::builder()
-            .add_service(MaintenanceServiceServer::new(maint_impl))
+        let mut discovery_shutdown = shutdown_rx.clone();
+        let discovery = Server::builder()
+            .add_service(MaintenanceServiceServer::new(discovery_impl))
             .serve_with_incoming_shutdown(incoming, async move {
+                discovery_shutdown.changed().await.ok();
+            });
+        let secure = Server::builder()
+            .tls_config(tls_config)
+            .map_err(|e| anyhow::anyhow!("maintenance TLS config: {e}"))?
+            .add_service(MaintenanceServiceServer::new(tls_impl))
+            .serve_with_incoming_shutdown(tls_incoming, async move {
                 shutdown_rx.changed().await.ok();
-            })
-            .await
+            });
+        tokio::try_join!(discovery, secure)
+            .map(|_| ())
             .map_err(|e| anyhow::anyhow!("maintenance server: {e}"))
     }))
 }

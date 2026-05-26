@@ -163,7 +163,7 @@ pub fn setup_run() -> Result<(), MountError> {
 /// Mount all required filesystems for Katana boot.
 ///
 /// Each mount is idempotent — already-mounted targets are skipped.
-/// Optional mounts (e.g. debugfs) log a warning on failure instead of returning an error.
+/// Optional mounts (e.g. debugfs) report unavailability without failing boot.
 pub fn setup() -> Result<(), MountError> {
     for spec in MOUNTS {
         if is_mounted(spec.target) {
@@ -173,7 +173,12 @@ pub fn setup() -> Result<(), MountError> {
 
         if let Err(e) = ensure_dir(spec.target) {
             if spec.optional {
-                tracing::warn!(target: "mounts", mount = spec.target, "skipping optional mount: {e}");
+                tracing::info!(
+                    target: "mounts",
+                    mount = spec.target,
+                    error = %e,
+                    "optional mount unavailable, skipping"
+                );
                 continue;
             }
             return Err(e);
@@ -198,11 +203,11 @@ pub fn setup() -> Result<(), MountError> {
                 );
             }
             Err(e) if spec.optional => {
-                tracing::warn!(
+                tracing::info!(
                     target: "mounts",
                     mount = spec.target,
                     error = %e,
-                    "optional mount failed, continuing"
+                    "optional mount unavailable, skipping"
                 );
             }
             Err(e) => {
@@ -222,24 +227,19 @@ pub fn setup() -> Result<(), MountError> {
 // ── STATE partition ───────────────────────────────────────────────────────────
 
 const STATE_MOUNT: &str = "/var/lib/katana";
-const STATE_SUBDIRS: &[&str] = &[
-    "pki",
-    "pki/tenants",
-    "tenants",
-    "volumes",
-    "secrets",
-    "kernel",
-    "kata-rootfs",
-    "containerd",
-    "etc-katana",
-    "log",
-];
+const EPHEMERAL_MOUNT: &str = "/var/lib/katana-data";
+const STATE_SUBDIRS: &[&str] = &["pki", "pki/tenants", "secrets", "kernel", "etc-katana"];
 
-/// Directories on the read-only squashfs rootfs that need writable backing
-/// from the STATE partition. Each tuple is (state_subdir, target_mountpoint).
-const WRITABLE_BIND_MOUNTS: &[(&str, &str)] = &[
+/// Identity and configuration remain on the small persistent STATE partition.
+const STATE_BIND_MOUNTS: &[(&str, &str)] = &[("etc-katana", "/etc/katana")];
+
+/// Operational writable state belongs on EPHEMERAL, never on identity STATE.
+const OPERATIONAL_SUBDIRS: &[&str] = &["containerd", "tenants", "volumes", "kata-rootfs", "log"];
+const OPERATIONAL_BIND_MOUNTS: &[(&str, &str)] = &[
     ("containerd", "/var/lib/containerd"),
-    ("etc-katana", "/etc/katana"),
+    ("tenants", "/var/lib/katana/tenants"),
+    ("volumes", "/var/lib/katana/volumes"),
+    ("kata-rootfs", "/var/lib/katana/kata-rootfs"),
     ("log", "/var/log/katana"),
 ];
 
@@ -250,15 +250,19 @@ const WRITABLE_BIND_MOUNTS: &[(&str, &str)] = &[
 /// sorted alphabetically within each group.
 ///
 /// Skips virtual/optical device types: loop, ram, sr, zram, fd, dm-*.
-pub fn enumerate_storage_devices() -> Vec<String> {
+fn try_enumerate_storage_devices() -> std::io::Result<Vec<String>> {
     let mut devices = Vec::new();
 
-    let Ok(block_dir) = fs::read_dir("/sys/block") else {
-        warn!(target: "mounts", "cannot read /sys/block");
-        return devices;
-    };
+    let block_dir = fs::read_dir("/sys/block")?;
 
-    for disk_entry in block_dir.flatten() {
+    for disk_entry in block_dir {
+        let disk_entry = match disk_entry {
+            Ok(entry) => entry,
+            Err(e) => {
+                warn!(target: "mounts", error = %e, "cannot read sysfs block device entry");
+                continue;
+            }
+        };
         let disk_name = disk_entry.file_name().to_string_lossy().to_string();
 
         // Skip non-storage device classes.
@@ -277,22 +281,33 @@ pub fn enumerate_storage_devices() -> Vec<String> {
 
         // Partitions: subdirs of /sys/block/<disk>/ whose name starts with the
         // disk name (e.g. "sda" → "sda1"; "nvme0n1" → "nvme0n1p1").
-        if let Ok(sub_entries) = fs::read_dir(disk_entry.path()) {
-            let mut parts: Vec<String> = sub_entries
-                .flatten()
-                .filter(|e| {
-                    let n = e.file_name().to_string_lossy().to_string();
-                    n.starts_with(&disk_name) && e.path().is_dir()
-                })
-                .map(|e| format!("/dev/{}", e.file_name().to_string_lossy()))
-                .collect();
-            parts.sort();
-            devices.extend(parts);
+        let sub_entries = match fs::read_dir(disk_entry.path()) {
+            Ok(entries) => entries,
+            Err(e) => {
+                warn!(target: "mounts", disk = %disk_name, error = %e, "cannot enumerate disk partitions");
+                continue;
+            }
+        };
+        let mut parts = Vec::new();
+        for part_entry in sub_entries {
+            let part_entry = match part_entry {
+                Ok(entry) => entry,
+                Err(e) => {
+                    warn!(target: "mounts", disk = %disk_name, error = %e, "cannot read partition sysfs entry");
+                    continue;
+                }
+            };
+            let part_name = part_entry.file_name().to_string_lossy().to_string();
+            if part_name.starts_with(&disk_name) && part_entry.path().is_dir() {
+                parts.push(format!("/dev/{part_name}"));
+            }
         }
+        parts.sort();
+        devices.extend(parts);
     }
 
     devices.sort();
-    devices
+    Ok(devices)
 }
 
 /// Read the ext4 volume label from a block device's superblock (no udev required).
@@ -300,22 +315,27 @@ pub fn enumerate_storage_devices() -> Vec<String> {
 /// The ext4 superblock starts at byte 1024; `s_volume_name` is at offset 120
 /// within the superblock (absolute byte 1144), and is 16 null-padded bytes.
 fn read_ext4_label(device: &str) -> Option<String> {
-    let Ok(mut f) = fs::File::open(device) else {
-        return None;
-    };
-    if f.seek(SeekFrom::Start(1144)).is_err() {
-        return None;
+    match try_read_ext4_label(device) {
+        Ok(label) => label,
+        Err(e) => {
+            warn!(target: "mounts", device = %device, error = %e, "failed to probe ext4 label");
+            None
+        }
     }
+}
+
+fn try_read_ext4_label(device: &str) -> std::io::Result<Option<String>> {
+    let mut f = fs::File::open(device)?;
+    f.seek(SeekFrom::Start(1144))?;
     let mut label = [0u8; 16];
-    if f.read_exact(&mut label).is_err() {
-        return None;
-    }
-    let label = std::str::from_utf8(&label).ok()?;
+    f.read_exact(&mut label)?;
+    let label = std::str::from_utf8(&label)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
     let label = label.trim_end_matches('\0');
     if label.is_empty() {
-        None
+        Ok(None)
     } else {
-        Some(label.to_string())
+        Ok(Some(label.to_string()))
     }
 }
 
@@ -333,46 +353,93 @@ fn read_ext4_label(device: &str) -> Option<String> {
 ///     - bytes 0–15  : partition type GUID
 ///     - bytes 56–127: partition name, UTF-16LE, null-padded
 fn find_gpt_partition_named(disk_dev: &str, target_name: &str) -> Option<String> {
-    let Ok(mut f) = fs::File::open(disk_dev) else {
-        return None;
-    };
+    match try_find_gpt_partition_named(disk_dev, target_name) {
+        Ok(partition) => partition,
+        Err(e) => {
+            warn!(target: "mounts", device = %disk_dev, error = %e, "failed to probe GPT partition table");
+            None
+        }
+    }
+}
+
+fn try_find_gpt_partition_named(
+    disk_dev: &str,
+    target_name: &str,
+) -> std::io::Result<Option<String>> {
+    let mut f = fs::File::open(disk_dev)?;
 
     // GPT header at LBA 1 = byte 512.
-    f.seek(SeekFrom::Start(512)).ok()?;
+    f.seek(SeekFrom::Start(512))?;
     let mut hdr = [0u8; 92];
-    f.read_exact(&mut hdr).ok()?;
+    f.read_exact(&mut hdr)?;
 
-    if &hdr[0..8] != b"EFI PART" {
-        return None; // Not a GPT disk.
+    if hdr.get(0..8) != Some(b"EFI PART".as_slice()) {
+        return Ok(None); // Not a GPT disk.
     }
 
-    let entry_lba = u64::from_le_bytes(hdr[72..80].try_into().ok()?);
-    let num_entries = u32::from_le_bytes(hdr[80..84].try_into().ok()?);
-    let entry_size = u32::from_le_bytes(hdr[84..88].try_into().ok()?) as u64;
+    let entry_lba = u64::from_le_bytes(read_array::<8>(&hdr, 72, "GPT entry LBA")?);
+    let num_entries = u32::from_le_bytes(read_array::<4>(&hdr, 80, "GPT entry count")?);
+    let entry_size = u64::from(u32::from_le_bytes(read_array::<4>(
+        &hdr,
+        84,
+        "GPT entry size",
+    )?));
 
     if entry_size < 128 || num_entries > 128 {
-        return None; // Sanity check.
+        warn!(
+            target: "mounts",
+            device = %disk_dev,
+            num_entries,
+            entry_size,
+            "GPT header failed sanity check"
+        );
+        return Ok(None);
     }
+    let entry_len = usize::try_from(entry_size).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "GPT entry size is too large",
+        )
+    })?;
 
-    // GPT partition numbering starts at 1 and counts only non-empty entries.
-    let mut part_number: u32 = 0;
     for i in 0..num_entries {
-        let offset = entry_lba * 512 + i as u64 * entry_size;
-        f.seek(SeekFrom::Start(offset)).ok()?;
-        let mut entry = vec![0u8; entry_size as usize];
-        f.read_exact(&mut entry).ok()?;
+        let offset = entry_lba
+            .checked_mul(512)
+            .and_then(|base| {
+                u64::from(i)
+                    .checked_mul(entry_size)
+                    .and_then(|delta| base.checked_add(delta))
+            })
+            .ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::InvalidData, "GPT entry offset overflow")
+            })?;
+        f.seek(SeekFrom::Start(offset))?;
+        let mut entry = vec![0u8; entry_len];
+        f.read_exact(&mut entry)?;
 
         // Empty entry: type GUID all zeros.
-        if entry[0..16].iter().all(|&b| b == 0) {
+        let partition_type = entry.get(0..16).ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, "GPT entry is truncated")
+        })?;
+        if partition_type.iter().all(|&b| b == 0) {
             continue;
         }
-        part_number += 1;
 
         // Partition name: bytes 56–127, UTF-16LE, null-terminated.
-        let name_u16: Vec<u16> = entry[56..128]
-            .chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
-            .collect();
+        let name_bytes = entry.get(56..128).ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "GPT name field is truncated",
+            )
+        })?;
+        let mut name_u16 = Vec::with_capacity(name_bytes.len() / 2);
+        for pair in name_bytes.chunks_exact(2) {
+            name_u16.push(u16::from_le_bytes(read_array::<2>(
+                pair,
+                0,
+                "GPT name code unit",
+            )?));
+        }
         let part_name: String = char::decode_utf16(name_u16.iter().copied())
             .map(|r| r.unwrap_or(char::REPLACEMENT_CHARACTER))
             .take_while(|&c| c != '\0')
@@ -382,14 +449,10 @@ fn find_gpt_partition_named(disk_dev: &str, target_name: &str) -> Option<String>
             continue;
         }
 
-        // Construct partition device path.
-        // NVMe and MMC use a "p" separator: nvme0n1 → nvme0n1p1.
-        let disk_base = disk_dev.trim_start_matches("/dev/");
-        let part_dev = if disk_base.contains("nvme") || disk_base.contains("mmcblk") {
-            format!("/dev/{}p{part_number}", disk_base)
-        } else {
-            format!("/dev/{}{part_number}", disk_base)
-        };
+        // Linux partition device numbers match GPT entry indexes, not the
+        // count of non-empty entries.
+        let part_number = i + 1;
+        let part_dev = partition_device_path(disk_dev, part_number);
 
         info!(
             target: "mounts",
@@ -398,10 +461,64 @@ fn find_gpt_partition_named(disk_dev: &str, target_name: &str) -> Option<String>
             name = %part_name,
             "GPT partition match"
         );
-        return Some(part_dev);
+        return Ok(Some(part_dev));
     }
 
-    None
+    Ok(None)
+}
+
+fn read_array<const N: usize>(bytes: &[u8], start: usize, field: &str) -> std::io::Result<[u8; N]> {
+    let end = start.checked_add(N).ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidData, "byte range overflow")
+    })?;
+    let slice = bytes.get(start..end).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("{field} is truncated"),
+        )
+    })?;
+    slice.try_into().map_err(|_| {
+        std::io::Error::new(std::io::ErrorKind::InvalidData, format!("invalid {field}"))
+    })
+}
+
+fn block_device_name(dev: &str) -> Option<&str> {
+    dev.strip_prefix("/dev/").filter(|name| !name.is_empty())
+}
+
+fn is_partition_device(dev: &str) -> std::io::Result<bool> {
+    let Some(name) = block_device_name(dev) else {
+        return Ok(false);
+    };
+    let path = Path::new("/sys/class/block").join(name).join("partition");
+    match fs::metadata(path) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+fn partition_device_path(disk_dev: &str, partition_number: u32) -> String {
+    let disk_base = disk_dev.trim_start_matches("/dev/");
+    if disk_base
+        .chars()
+        .next_back()
+        .is_some_and(|c| c.is_ascii_digit())
+    {
+        format!("/dev/{disk_base}p{partition_number}")
+    } else {
+        format!("/dev/{disk_base}{partition_number}")
+    }
+}
+
+fn early_block_discovery_enabled() -> bool {
+    fs::read_to_string("/proc/cmdline")
+        .map(|cmdline| {
+            cmdline
+                .split_whitespace()
+                .any(|token| token == "katana.storage.early-discovery=1")
+        })
+        .unwrap_or(false)
 }
 
 /// Detect the STATE block device.
@@ -409,18 +526,25 @@ fn find_gpt_partition_named(disk_dev: &str, target_name: &str) -> Option<String>
 /// Resolution order (mirrors Talos Linux's block device resolution):
 ///   1. Kernel cmdline `katana.state=<dev>` — explicit override
 ///   2. `/dev/disk/by-label/KATANA_STATE` symlink — if udev is running
-///   3. `/sys/block/` enumeration (hardware-agnostic, no udev):
+///   3. Opt-in recovery only: `/sys/block/` enumeration:
 ///      a. ext4 label "KATANA_STATE" read directly from superblock
 ///      b. GPT partition named "KATANA_STATE" on any disk
-///   4. Virtio blank-disk fallback — QEMU bootstrap with unformatted disk
-fn detect_state_device() -> Option<String> {
+///   4. Opt-in recovery only: virtio blank-disk fallback
+fn detect_state_device() -> std::io::Result<Option<String>> {
+    if let Ok(dev) = std::env::var("KATANA_STATE_DEVICE_BOOTSTRAP") {
+        if Path::new(&dev).exists() {
+            info!(target: "mounts", device = %dev, "STATE device selected by installer");
+            return Ok(Some(dev));
+        }
+    }
+
     // 1. Kernel cmdline.
     if let Ok(cmdline) = fs::read_to_string("/proc/cmdline") {
         for token in cmdline.split_whitespace() {
             if let Some(dev) = token.strip_prefix("katana.state=") {
                 if Path::new(dev).exists() {
                     info!(target: "mounts", device = %dev, "STATE device from cmdline");
-                    return Some(dev.to_string());
+                    return Ok(Some(dev.to_string()));
                 }
                 warn!(target: "mounts", device = %dev, "cmdline STATE device not found");
             }
@@ -430,15 +554,32 @@ fn detect_state_device() -> Option<String> {
     // 2. by-label symlink (requires udev).
     let label_link = Path::new("/dev/disk/by-label/KATANA_STATE");
     if label_link.exists() {
-        if let Ok(canon) = std::fs::canonicalize(label_link) {
-            let dev = canon.to_string_lossy().into_owned();
-            info!(target: "mounts", device = %dev, "STATE device from by-label");
-            return Some(dev);
+        match std::fs::canonicalize(label_link) {
+            Ok(canon) => {
+                let dev = canon.to_string_lossy().into_owned();
+                info!(target: "mounts", device = %dev, "STATE device from by-label");
+                return Ok(Some(dev));
+            }
+            Err(e) => {
+                warn!(target: "mounts", error = %e, "cannot resolve STATE by-label link");
+            }
         }
     }
 
+    if !early_block_discovery_enabled() {
+        info!(
+            target: "mounts",
+            "STATE not explicitly selected at early boot; controller discovery will reconcile it later"
+        );
+        return Ok(None);
+    }
+    warn!(
+        target: "mounts",
+        "katana.storage.early-discovery=1: PID 1 raw block discovery compatibility mode enabled"
+    );
+
     // 3. Enumerate /sys/block/ — hardware-agnostic, no udev, no hardcoded paths.
-    let candidates = enumerate_storage_devices();
+    let candidates = try_enumerate_storage_devices()?;
     let mut virtio_fallback: Option<String> = None;
 
     for dev in &candidates {
@@ -449,19 +590,26 @@ fn detect_state_device() -> Option<String> {
         // 3a. ext4 label scan (works on whole disks and pre-formatted partitions).
         if read_ext4_label(dev).as_deref() == Some("KATANA_STATE") {
             info!(target: "mounts", device = %dev, "STATE device found by ext4 label");
-            return Some(dev.clone());
+            return Ok(Some(dev.clone()));
         }
 
         // 3b. GPT partition name scan (works before formatting; whole disks only).
         // Partitions are reported separately in `candidates`; skip them here to
         // avoid reading GPT from a partition device.
-        let is_whole_disk = !dev.chars().next_back().is_some_and(|c| c.is_ascii_digit());
+        let is_whole_disk = match is_partition_device(dev) {
+            Ok(is_partition) => !is_partition,
+            Err(e) => {
+                warn!(target: "mounts", device = %dev, error = %e, "cannot determine block-device partition status");
+                continue;
+            }
+        };
         if is_whole_disk {
             if let Some(part_dev) = find_gpt_partition_named(dev, "KATANA_STATE") {
                 if Path::new(&part_dev).exists() {
                     info!(target: "mounts", device = %part_dev, "STATE device found by GPT name");
-                    return Some(part_dev);
+                    return Ok(Some(part_dev));
                 }
+                warn!(target: "mounts", device = %part_dev, "GPT STATE partition has no device node");
             }
         }
 
@@ -476,28 +624,84 @@ fn detect_state_device() -> Option<String> {
     // on real hardware.
     if let Some(dev) = virtio_fallback {
         info!(target: "mounts", device = %dev, "STATE device fallback (blank virtio disk)");
-        return Some(dev);
+        return Ok(Some(dev));
     }
 
-    None
+    Ok(None)
+}
+
+/// Locate the operational writable-data partition. Unlike STATE, there is no
+/// blank-device fallback: claiming an arbitrary disk for runtime data is unsafe.
+fn detect_ephemeral_device() -> std::io::Result<Option<String>> {
+    if let Ok(cmdline) = fs::read_to_string("/proc/cmdline") {
+        for token in cmdline.split_whitespace() {
+            if let Some(dev) = token.strip_prefix("katana.ephemeral=") {
+                if Path::new(dev).exists() {
+                    info!(target: "mounts", device = %dev, "EPHEMERAL device from cmdline");
+                    return Ok(Some(dev.to_string()));
+                }
+                warn!(target: "mounts", device = %dev, "cmdline EPHEMERAL device not found");
+            }
+        }
+    }
+
+    let label_link = Path::new("/dev/disk/by-label/KATANA_EPHEMERAL");
+    if label_link.exists() {
+        match fs::canonicalize(label_link) {
+            Ok(canon) => return Ok(Some(canon.to_string_lossy().into_owned())),
+            Err(e) => warn!(target: "mounts", error = %e, "cannot resolve EPHEMERAL by-label link"),
+        }
+    }
+
+    if !early_block_discovery_enabled() {
+        return Ok(None);
+    }
+
+    for dev in try_enumerate_storage_devices()? {
+        if !Path::new(&dev).exists() {
+            continue;
+        }
+        if read_ext4_label(&dev).as_deref() == Some("KATANA_EPHEMERAL") {
+            return Ok(Some(dev));
+        }
+        let is_whole_disk = match is_partition_device(&dev) {
+            Ok(partition) => !partition,
+            Err(e) => {
+                warn!(target: "mounts", device = %dev, error = %e, "cannot determine EPHEMERAL candidate type");
+                continue;
+            }
+        };
+        if is_whole_disk {
+            if let Some(part_dev) = find_gpt_partition_named(&dev, "KATANA_EPHEMERAL") {
+                if Path::new(&part_dev).exists() {
+                    return Ok(Some(part_dev));
+                }
+            }
+        }
+    }
+    Ok(None)
 }
 
 /// Return true if `device` contains an ext4 superblock.
 ///
 /// Checks the magic bytes at offset 1080 (superblock base 1024 + magic offset 56).
-fn is_ext4(device: &str) -> bool {
-    let Ok(mut f) = fs::File::open(device) else {
-        return false;
-    };
-    if f.seek(SeekFrom::Start(1080)).is_err() {
-        return false;
+fn is_ext4(device: &str) -> Option<bool> {
+    match try_is_ext4(device) {
+        Ok(is_ext4) => Some(is_ext4),
+        Err(e) => {
+            warn!(target: "mounts", device = %device, error = %e, "failed to probe ext4 magic");
+            None
+        }
     }
+}
+
+fn try_is_ext4(device: &str) -> std::io::Result<bool> {
+    let mut f = fs::File::open(device)?;
+    f.seek(SeekFrom::Start(1080))?;
     let mut magic = [0u8; 2];
-    if f.read_exact(&mut magic).is_err() {
-        return false;
-    }
+    f.read_exact(&mut magic)?;
     // ext4 magic: 0xEF53 little-endian → bytes [0x53, 0xEF]
-    magic == [0x53, 0xEF]
+    Ok(magic == [0x53, 0xEF])
 }
 
 // ── LUKS2 encryption helpers ──────────────────────────────────────────────────
@@ -673,13 +877,45 @@ fn format_ext4(device: &str) -> bool {
 /// Returns `true` if the partition was successfully mounted, `false` if no
 /// device was found or mounting failed (boot continues in ephemeral mode).
 pub fn mount_state() -> bool {
-    let Some(raw_device) = detect_state_device() else {
-        warn!(
-            target: "mounts",
-            "no STATE partition found — /var/lib/katana is ephemeral \
-             (create one with: make -C build state-disk)"
-        );
-        return false;
+    match std::panic::catch_unwind(mount_state_inner) {
+        Ok(mounted) => mounted,
+        Err(payload) => {
+            let msg = if let Some(s) = payload.downcast_ref::<&str>() {
+                *s
+            } else if let Some(s) = payload.downcast_ref::<String>() {
+                s.as_str()
+            } else {
+                "unknown panic"
+            };
+            tracing::error!(
+                target: "mounts",
+                panic = %msg,
+                "STATE mount path panicked — continuing in ephemeral mode"
+            );
+            false
+        }
+    }
+}
+
+fn mount_state_inner() -> bool {
+    let raw_device = match detect_state_device() {
+        Ok(Some(device)) => device,
+        Ok(None) => {
+            warn!(
+                target: "mounts",
+                "no STATE partition found — /var/lib/katana is ephemeral \
+                 (create one with: make -C build state-disk)"
+            );
+            return false;
+        }
+        Err(e) => {
+            warn!(
+                target: "mounts",
+                error = %e,
+                "STATE device discovery failed — continuing in ephemeral mode"
+            );
+            return false;
+        }
     };
 
     if is_mounted(STATE_MOUNT) {
@@ -718,41 +954,54 @@ pub fn mount_state() -> bool {
                     return false;
                 }
             }
-        } else if !is_ext4(&raw_device) {
-            // Blank device — format as LUKS2 + ext4.
-            warn!(
-                target: "mounts",
-                device = %raw_device,
-                "blank device: creating LUKS2 encrypted STATE partition"
-            );
-            if !format_luks2_state(&raw_device, key_file) {
-                warn!(target: "mounts", "LUKS2 format failed — continuing in ephemeral mode");
-                return false;
-            }
-            match open_luks_state(&raw_device, key_file) {
-                Some(mapper) => mapper,
+        } else {
+            match is_ext4(&raw_device) {
+                Some(false) => {
+                    // Blank device — format as LUKS2 + ext4.
+                    warn!(
+                        target: "mounts",
+                        device = %raw_device,
+                        "blank device: creating LUKS2 encrypted STATE partition"
+                    );
+                    if !format_luks2_state(&raw_device, key_file) {
+                        warn!(target: "mounts", "LUKS2 format failed — continuing in ephemeral mode");
+                        return false;
+                    }
+                    match open_luks_state(&raw_device, key_file) {
+                        Some(mapper) => mapper,
+                        None => {
+                            warn!(target: "mounts", "failed to open LUKS2 device after format");
+                            return false;
+                        }
+                    }
+                }
+                Some(true) => {
+                    // Device already has a plain ext4 filesystem — migration path.
+                    // Mount as-is and warn the operator.
+                    warn!(
+                        target: "mounts",
+                        device = %raw_device,
+                        "STATE device has unencrypted ext4 — mounting as plain ext4 \
+                         (migration: backup, wipe, and let Katana re-format as LUKS2)"
+                    );
+                    raw_device.clone()
+                }
                 None => {
-                    warn!(target: "mounts", "failed to open LUKS2 device after format");
+                    warn!(target: "mounts", device = %raw_device, "STATE filesystem probe failed — continuing in ephemeral mode");
                     return false;
                 }
             }
-        } else {
-            // Device already has a plain ext4 filesystem — migration path.
-            // Mount as-is and warn the operator.
-            warn!(
-                target: "mounts",
-                device = %raw_device,
-                "STATE device has unencrypted ext4 — mounting as plain ext4 \
-                 (migration: backup, wipe, and let Katana re-format as LUKS2)"
-            );
-            raw_device.clone()
         }
     } else {
         // Encryption disabled via cmdline.
         info!(target: "mounts", "STATE encryption disabled (katana.state.encrypt=0)");
 
         // Format plain ext4 if blank.
-        if !is_ext4(&raw_device) {
+        let Some(device_is_ext4) = is_ext4(&raw_device) else {
+            warn!(target: "mounts", device = %raw_device, "STATE filesystem probe failed — continuing in ephemeral mode");
+            return false;
+        };
+        if !device_is_ext4 {
             warn!(target: "mounts", device = %raw_device, "STATE device is not ext4, attempting format");
             if !format_ext4(&raw_device) {
                 warn!(target: "mounts", "STATE partition unusable — continuing in ephemeral mode");
@@ -831,10 +1080,15 @@ pub fn mount_state() -> bool {
         }
     }
 
-    // Bind-mount writable STATE subdirs over read-only rootfs paths so that
-    // system daemons (containerd, etc.) can write to them.
-    for (subdir, target) in WRITABLE_BIND_MOUNTS {
-        let source = format!("{STATE_MOUNT}/{subdir}");
+    bind_subdirectories(STATE_MOUNT, STATE_BIND_MOUNTS);
+    mount_operational_data();
+
+    true
+}
+
+fn bind_subdirectories(source_root: &str, bindings: &[(&str, &str)]) {
+    for (subdir, target) in bindings {
+        let source = format!("{source_root}/{subdir}");
         if let Err(e) = ensure_dir(target) {
             warn!(target: "mounts", path = %target, error = %e, "failed to create bind-mount target");
             continue;
@@ -858,8 +1112,64 @@ pub fn mount_state() -> bool {
             }
         }
     }
+}
 
-    true
+fn mount_operational_data() {
+    if let Err(e) = ensure_dir(EPHEMERAL_MOUNT) {
+        warn!(target: "mounts", path = EPHEMERAL_MOUNT, error = %e, "cannot create EPHEMERAL mount point");
+        return;
+    }
+
+    let persistent = match detect_ephemeral_device() {
+        Ok(Some(device)) if is_ext4(&device) == Some(true) => {
+            match mount(
+                Some(device.as_str()),
+                EPHEMERAL_MOUNT,
+                Some("ext4"),
+                MsFlags::MS_RELATIME,
+                None::<&str>,
+            ) {
+                Ok(()) => {
+                    info!(target: "mounts", device = %device, mount = EPHEMERAL_MOUNT, "EPHEMERAL operational data mounted");
+                    true
+                }
+                Err(e) => {
+                    warn!(target: "mounts", device = %device, error = %e, "EPHEMERAL mount failed; using tmpfs operational data");
+                    false
+                }
+            }
+        }
+        Ok(Some(device)) => {
+            warn!(target: "mounts", device = %device, "EPHEMERAL partition is not readable ext4; using tmpfs operational data");
+            false
+        }
+        Ok(None) => false,
+        Err(e) => {
+            warn!(target: "mounts", error = %e, "EPHEMERAL discovery failed; using tmpfs operational data");
+            false
+        }
+    };
+
+    if !persistent && !is_mounted(EPHEMERAL_MOUNT) {
+        if let Err(e) = mount(
+            Some("tmpfs"),
+            EPHEMERAL_MOUNT,
+            Some("tmpfs"),
+            MsFlags::MS_NOSUID | MsFlags::MS_NODEV,
+            Some("mode=0755"),
+        ) {
+            warn!(target: "mounts", error = %e, "failed to create tmpfs EPHEMERAL backing");
+            return;
+        }
+        info!(target: "mounts", mount = EPHEMERAL_MOUNT, "using tmpfs EPHEMERAL operational data");
+    }
+
+    for subdir in OPERATIONAL_SUBDIRS {
+        if let Err(e) = ensure_dir(&format!("{EPHEMERAL_MOUNT}/{subdir}")) {
+            warn!(target: "mounts", subdir = %subdir, error = %e, "cannot create operational data directory");
+        }
+    }
+    bind_subdirectories(EPHEMERAL_MOUNT, OPERATIONAL_BIND_MOUNTS);
 }
 
 /// Construct the writable runtime directory tree for ephemeral (no STATE disk) mode.
@@ -954,6 +1264,27 @@ pub fn setup_ephemeral_dirs() {
 
 /// Unmount the STATE partition. Called during shutdown before virtual FS teardown.
 pub fn teardown_state() {
+    for (_, target) in OPERATIONAL_BIND_MOUNTS
+        .iter()
+        .rev()
+        .chain(STATE_BIND_MOUNTS.iter().rev())
+    {
+        if is_mounted(target) {
+            if let Err(e) = nix::mount::umount(*target) {
+                warn!(target: "mounts", mount = %target, error = %e, "bind mount unmount failed");
+            }
+        }
+    }
+    if is_mounted(EPHEMERAL_MOUNT) {
+        match nix::mount::umount(EPHEMERAL_MOUNT) {
+            Ok(()) => {
+                info!(target: "mounts", mount = EPHEMERAL_MOUNT, "EPHEMERAL partition unmounted")
+            }
+            Err(e) => {
+                warn!(target: "mounts", mount = EPHEMERAL_MOUNT, error = %e, "EPHEMERAL unmount failed")
+            }
+        }
+    }
     if !is_mounted(STATE_MOUNT) {
         return;
     }

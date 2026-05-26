@@ -46,9 +46,24 @@ pub fn read_cmdline_key() -> Option<Vec<u8>> {
         );
         return None;
     }
-    (0..32)
-        .map(|i| u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).ok())
-        .collect()
+    let mut key = Vec::with_capacity(32);
+    for pair in hex.as_bytes().chunks_exact(2) {
+        let pair = match std::str::from_utf8(pair) {
+            Ok(pair) => pair,
+            Err(e) => {
+                warn!(error = %e, "cmdline state key: invalid UTF-8, ignoring");
+                return None;
+            }
+        };
+        match u8::from_str_radix(pair, 16) {
+            Ok(byte) => key.push(byte),
+            Err(e) => {
+                warn!(error = %e, "cmdline state key: invalid hexadecimal, ignoring");
+                return None;
+            }
+        }
+    }
+    Some(key)
 }
 
 /// Read the STATE key from the EFI NVRAM variable.
@@ -65,7 +80,7 @@ pub fn read_efi_key() -> Option<Vec<u8>> {
         return None;
     }
     // First 4 bytes = EFI attribute flags; next 32 = key.
-    Some(data[4..36].to_vec())
+    data.get(4..36).map(<[u8]>::to_vec)
 }
 
 /// Write the STATE key to the EFI NVRAM variable.

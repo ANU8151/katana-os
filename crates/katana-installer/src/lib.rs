@@ -6,14 +6,15 @@
 //!   Used when the node boots from ISO and the user only wants persistent
 //!   storage without installing the OS to disk.
 //!
-//! - **Full install**: partitions the target disk into 3 GPT partitions
-//!   (EFI, ROOT-A, DATA/STATE), copies the running squashfs + bootloader
+//! - **Full install**: partitions the target disk into 4 GPT partitions
+//!   (EFI, ROOT-A, STATE, EPHEMERAL), copies the running squashfs + bootloader
 //!   files, and returns `Ok(())` to signal the caller to reboot.
 //!
 //! The full install requires the following artifacts in the running squashfs:
 //! - `/usr/lib/katana/kernel/vmlinuz`    — kernel (embedded by iso.sh)
 //! - `/usr/lib/katana/kernel/initrd`     — disk-boot initrd (embedded by iso.sh)
 //! - `/usr/lib/katana/efi/systemd-bootx64.efi` — EFI binary (bundled by iso.sh)
+//! - `/usr/lib/katana/efi/linuxx64.efi.stub` and `/usr/local/bin/objcopy` — UKI assembly
 
 use std::fs;
 use std::io::{self, BufRead, BufWriter, Read, Seek, SeekFrom, Write};
@@ -54,6 +55,8 @@ const SRC_INITRD: &str = "/usr/lib/katana/kernel/initrd";
 /// systemd-boot UEFI binary.  Copied to `/EFI/BOOT/BOOTX64.EFI` and
 /// `/EFI/systemd/systemd-bootx64.efi` on the ESP.
 const SRC_SYSTEMD_BOOT: &str = "/usr/lib/katana/efi/systemd-bootx64.efi";
+const SRC_UKI_STUB: &str = "/usr/lib/katana/efi/linuxx64.efi.stub";
+const SRC_OBJCOPY: &str = "/usr/local/bin/objcopy";
 
 /// Authoritative rootfs payload bind-mounted by `katana-loader` from the ISO
 /// initrd's embedded `/rootfs.squashfs` before `switch_root`.
@@ -68,8 +71,7 @@ const MNT_STATE_CFG: &str = "/run/katana-installer/state";
 // ── Layout constants ─────────────────────────────────────────────────────────
 
 /// Minimum disk size required for the full install.
-/// 256 MiB ESP + 1 GiB ROOT-A + a bit of slack for the GPT itself ≈ 1.3 GiB.
-/// The 2.5 GiB floor leaves a useful DATA/STATE partition on small test VMs.
+/// 256 MiB ESP + 1 GiB ROOT-A + 256 MiB STATE plus usable EPHEMERAL space.
 const MIN_DISK_GIB: f64 = 2.5;
 
 /// ROOT-A holds the raw squashfs image.  Anything
@@ -77,6 +79,7 @@ const MIN_DISK_GIB: f64 = 2.5;
 /// with a clear error rather than truncating.
 const BOOT_PARTITION_BYTES: u64 = 1024 * 1024 * 1024;
 const EFI_PARTITION_BYTES: u64 = 256 * 1024 * 1024;
+const STATE_PARTITION_BYTES: u64 = 256 * 1024 * 1024;
 const WIPE_BYTES: u64 = 4 * 1024 * 1024;
 
 // ── Mount guard ──────────────────────────────────────────────────────────────
@@ -272,7 +275,7 @@ impl Drop for PrintkGuard {
 
 /// Write `msg` to the VGA console and read one line of keyboard input.
 ///
-/// With `console=tty1 console=ttyS0,115200`, `/dev/console` resolves to ttyS0
+/// With `console=tty0 console=ttyS0,115200`, `/dev/console` resolves to ttyS0
 /// (the last `console=` wins), so the installer prompt would be invisible on
 /// the physical monitor.  We explicitly open `/dev/tty1` (VGA) first so the
 /// interactive UI is visible regardless of the console= ordering.
@@ -647,9 +650,10 @@ fn format_state_disk(device: &str) -> bool {
 /// |---|---------------|------|-----------------------------|
 /// | 1 | KATANA_EFI    | 256M | FAT32 (EFI system)          |
 /// | 2 | katana-root | 1G   | raw squashfs (active root)    |
-/// | 3 | katana-data | rest | ext4 (persistent state)       |
+/// | 3 | KATANA_STATE     | 256M | ext4 (identity/config/PKI) |
+/// | 4 | KATANA_EPHEMERAL | rest | ext4 (operational data)    |
 ///
-/// Total minimum disk size: ~1.3 GiB plus usable DATA/STATE space. Fits inside
+/// Total minimum disk size: ~1.5 GiB plus usable EPHEMERAL space. Fits inside
 /// the 4 GiB test disk.
 fn partition_disk(disk: &str) -> anyhow::Result<()> {
     // ── Pre-flight: verify device exists and is large enough ──────────────────
@@ -725,15 +729,24 @@ fn partition_disk(disk: &str) -> anyhow::Result<()> {
             None,
         )
         .map_err(|e| anyhow::anyhow!("add katana-root GPT partition: {e}"))?;
-    let data_bytes = gpt_disk
+    let state_id = gpt_disk
+        .add_partition(
+            "KATANA_STATE",
+            STATE_PARTITION_BYTES,
+            linux_type.clone(),
+            0,
+            None,
+        )
+        .map_err(|e| anyhow::anyhow!("add KATANA_STATE GPT partition: {e}"))?;
+    let ephemeral_bytes = gpt_disk
         .find_free_sectors()
         .into_iter()
         .map(|(_start, len)| len * 512)
         .max()
-        .ok_or_else(|| anyhow::anyhow!("GPT has no remaining usable space for katana-data"))?;
-    let data_id = gpt_disk
-        .add_partition("katana-data", data_bytes, linux_type, 0, None)
-        .map_err(|e| anyhow::anyhow!("add katana-data GPT partition: {e}"))?;
+        .ok_or_else(|| anyhow::anyhow!("GPT has no remaining usable space for KATANA_EPHEMERAL"))?;
+    let ephemeral_id = gpt_disk
+        .add_partition("KATANA_EPHEMERAL", ephemeral_bytes, linux_type, 0, None)
+        .map_err(|e| anyhow::anyhow!("add KATANA_EPHEMERAL GPT partition: {e}"))?;
 
     let msg = format!("{disk}: installer: writing GPT structures to disk");
     install_debug_log(&msg);
@@ -774,12 +787,13 @@ fn partition_disk(disk: &str) -> anyhow::Result<()> {
         disk,
         efi = efi_id,
         root = root_id,
-        data = data_id,
+        state = state_id,
+        ephemeral = ephemeral_id,
         pmbr_size,
         "installer: native GPT + Protective MBR written"
     );
     install_debug_log(format!(
-        "{disk}: installer: native GPT + Protective MBR written efi={efi_id} root={root_id} data={data_id} pmbr_size={pmbr_size}"
+        "{disk}: installer: native GPT + Protective MBR written efi={efi_id} root={root_id} state={state_id} ephemeral={ephemeral_id} pmbr_size={pmbr_size}"
     ));
 
     // BLKRRPART can fail with EBUSY if the GPT writer fd is still open with
@@ -826,16 +840,17 @@ fn partition_disk(disk: &str) -> anyhow::Result<()> {
     info!(disk, "installer: post-BLKRRPART sleep complete");
 
     // ── Wait for the kernel to create partition device nodes ──────────────────
-    wait_for_partition_device(disk, 1, 20, std::time::Duration::from_millis(500)).inspect_err(
-        |_e| {
-            let part1 = partition_dev(disk, 1);
-            error!(
-                disk,
-                device = %part1,
-                "installer: partition device nodes never appeared after GPT write"
-            );
-        },
-    )?;
+    for partition in 1..=4 {
+        wait_for_partition_device(disk, partition, 20, std::time::Duration::from_millis(500))
+            .inspect_err(|_e| {
+                let dev = partition_dev(disk, partition);
+                error!(
+                    disk,
+                    device = %dev,
+                    "installer: partition device node never appeared after GPT write"
+                );
+            })?;
+    }
     info!(disk, "installer: all partition device nodes are ready");
     Ok(())
 }
@@ -1010,7 +1025,7 @@ fn wait_for_partition_device(
     )
 }
 
-/// Format the EFI and STATE partitions on `disk`.
+/// Format the EFI, STATE, and EPHEMERAL partitions on `disk`.
 ///
 /// ROOT-A is NOT formatted here — it receives the raw squashfs image written
 /// directly to the block device by `install_squashfs()`.  The disk-boot loader
@@ -1020,10 +1035,11 @@ fn format_partitions(disk: &str) -> anyhow::Result<()> {
     let esp = partition_dev(disk, 1);
     let root = partition_dev(disk, 2);
     let state = partition_dev(disk, 3);
+    let ephemeral = partition_dev(disk, 4);
 
     // Verify partition device nodes exist before attempting to format them.
     // If they are missing, partitioning failed silently.
-    for dev in [&esp, &state] {
+    for dev in [&esp, &state, &ephemeral] {
         if !Path::new(dev.as_str()).exists() {
             error!(
                 disk,
@@ -1064,6 +1080,21 @@ fn format_partitions(disk: &str) -> anyhow::Result<()> {
     install_debug_log(format!(
         "{disk}: installer: STATE partition format returned success state={state}"
     ));
+    info!(
+        disk,
+        ephemeral, "installer: formatting EPHEMERAL partition (ext4)"
+    );
+    run_mkfs_with_retry(
+        "mkfs.ext4",
+        &["-L", "KATANA_EPHEMERAL", "-F", &ephemeral],
+        None,
+        disk,
+        &ephemeral,
+    )?;
+    info!(
+        disk,
+        ephemeral, "installer: EPHEMERAL partition formatted OK (ext4)"
+    );
 
     // ROOT-A intentionally stays raw. Step 4 writes the verified squashfs image
     // directly to this partition, so formatting it here would destroy the
@@ -1251,10 +1282,12 @@ fn run_mkfs_with_retry(
 /// operation — if any artifact is missing we abort the install with a clear
 /// error and the operator's existing data is untouched.
 fn preflight_source_artifacts() -> anyhow::Result<()> {
-    let required: [(&str, &str); 3] = [
+    let required: [(&str, &str); 5] = [
         (SRC_VMLINUZ, "kernel image"),
         (SRC_INITRD, "disk-boot initrd"),
         (SRC_SYSTEMD_BOOT, "systemd-boot UEFI binary"),
+        (SRC_UKI_STUB, "UKI EFI stub"),
+        (SRC_OBJCOPY, "UKI assembler"),
     ];
 
     let missing: Vec<&str> = required
@@ -1319,11 +1352,12 @@ fn squashfs_source_payload_path() -> anyhow::Result<&'static str> {
     ))
 }
 
-/// Install the EFI bootloader, kernel, initrd, and loader entries to the ESP.
+/// Install systemd-boot and a target-specific Type #2 UKI to the ESP.
 fn install_efi(
     esp_dev: &str,
     boot_a_dev: &str,
     state_dev: &str,
+    ephemeral_dev: &str,
     extra_kernel_args: &[String],
 ) -> anyhow::Result<()> {
     fn copy_with_trace(esp_dev: &str, src: &str, dst: &str, label: &str) -> anyhow::Result<u64> {
@@ -1366,29 +1400,6 @@ fn install_efi(
         }
     }
 
-    fn write_with_trace(
-        esp_dev: &str,
-        path: &str,
-        bytes: &[u8],
-        label: &str,
-    ) -> anyhow::Result<()> {
-        install_debug_log(format!(
-            "{esp_dev}: installer: EFI write starting label={label} path={path} bytes={}",
-            bytes.len()
-        ));
-        fs::write(path, bytes).map_err(|e| {
-            install_debug_log(format!(
-                "{esp_dev}: installer: EFI write FAILED label={label} path={path} error={e}"
-            ));
-            anyhow::anyhow!("write {label} to {path} failed: {e}")
-        })?;
-        install_debug_log(format!(
-            "{esp_dev}: installer: EFI write completed label={label} path={path} bytes={}",
-            bytes.len()
-        ));
-        Ok(())
-    }
-
     install_debug_log(format!(
         "{esp_dev}: installer: STEP 3 install_efi starting mountpoint={MNT_EFI}"
     ));
@@ -1398,7 +1409,7 @@ fn install_efi(
     ));
 
     // Directory structure.
-    for dir in &["EFI/BOOT", "EFI/systemd", "loader/entries", "katana"] {
+    for dir in &["EFI/BOOT", "EFI/systemd", "EFI/Linux"] {
         let path = format!("{MNT_EFI}/{dir}");
         install_debug_log(format!(
             "{esp_dev}: installer: creating EFI directory {path}"
@@ -1429,34 +1440,6 @@ fn install_efi(
     )?;
     info!(src = SRC_SYSTEMD_BOOT, "EFI: systemd-boot installed");
 
-    // Kernel + initrd.
-    copy_with_trace(
-        esp_dev,
-        SRC_VMLINUZ,
-        &format!("{MNT_EFI}/katana/vmlinuz"),
-        "kernel vmlinuz",
-    )?;
-    info!(src = SRC_VMLINUZ, "EFI: vmlinuz copied");
-    install_debug_log(format!(
-        "{esp_dev}: installer: copying disk-boot initrd - THIS MAY TAKE A WHILE"
-    ));
-    copy_with_trace(
-        esp_dev,
-        SRC_INITRD,
-        &format!("{MNT_EFI}/katana/initrd"),
-        "disk-boot initrd",
-    )?;
-    info!(src = SRC_INITRD, "EFI: disk-boot initrd copied");
-
-    // loader.conf
-    write_with_trace(
-        esp_dev,
-        &format!("{MNT_EFI}/loader/loader.conf"),
-        b"default        katana-root.conf\ntimeout        3\neditor         yes\n",
-        "loader.conf",
-    )?;
-
-    // Build base kernel cmdline.
     let extra = if extra_kernel_args.is_empty() {
         String::new()
     } else {
@@ -1464,20 +1447,50 @@ fn install_efi(
     };
     let base_a = format!(
         "console=tty0 console=ttyS0,115200 katana.squashfs={boot_a_dev} \
-         katana.state={state_dev} KATANA_CGROUP_DIR=/sys/fs/cgroup/katana \
+         katana.state={state_dev} katana.ephemeral={ephemeral_dev} \
+         KATANA_CGROUP_DIR=/sys/fs/cgroup/katana \
          panic=10 loglevel=7{extra}"
     );
+    let cmdline_path = "/run/katana-installer/installed-uki.cmdline";
+    let osrel_path = "/run/katana-installer/installed-uki.os-release";
+    fs::write(cmdline_path, format!("{base_a} katana.slot=a"))
+        .map_err(|e| anyhow::anyhow!("write installed UKI cmdline: {e}"))?;
+    fs::write(
+        osrel_path,
+        b"NAME=\"Katana OS\"\nID=katana\nPRETTY_NAME=\"Katana OS\"\n",
+    )
+    .map_err(|e| anyhow::anyhow!("write installed UKI os-release: {e}"))?;
 
-    // Root-A entry (default).
-    let entry = format!(
-        "title   Katana OS\nlinux   /katana/vmlinuz\ninitrd  /katana/initrd\noptions {base_a} katana.slot=a\n"
-    );
-    write_with_trace(
-        esp_dev,
-        &format!("{MNT_EFI}/loader/entries/katana-root.conf"),
-        entry.as_bytes(),
-        "katana-root.conf",
-    )?;
+    let image_base = pe_image_base(SRC_UKI_STUB)?;
+    let kernel_len = fs::metadata(SRC_VMLINUZ)
+        .map_err(|e| anyhow::anyhow!("read installed UKI kernel size: {e}"))?
+        .len();
+    let osrel_vma = image_base + 0x20_000;
+    let cmdline_vma = image_base + 0x30_000;
+    let linux_vma = image_base + 0x40_000;
+    let initrd_rva = (0x40_000_u64 + kernel_len).max(0x300_0000).div_ceil(0x1000) * 0x1000;
+    let initrd_vma = image_base + initrd_rva;
+    let uki_path = format!("{MNT_EFI}/EFI/Linux/katana.efi");
+    let output = Command::new(SRC_OBJCOPY)
+        .arg(format!("--add-section=.osrel={osrel_path}"))
+        .arg(format!("--change-section-vma=.osrel=0x{osrel_vma:x}"))
+        .arg(format!("--add-section=.cmdline={cmdline_path}"))
+        .arg(format!("--change-section-vma=.cmdline=0x{cmdline_vma:x}"))
+        .arg(format!("--add-section=.linux={SRC_VMLINUZ}"))
+        .arg(format!("--change-section-vma=.linux=0x{linux_vma:x}"))
+        .arg(format!("--add-section=.initrd={SRC_INITRD}"))
+        .arg(format!("--change-section-vma=.initrd=0x{initrd_vma:x}"))
+        .arg(SRC_UKI_STUB)
+        .arg(&uki_path)
+        .output()
+        .map_err(|e| anyhow::anyhow!("execute installed UKI assembler: {e}"))?;
+    if !output.status.success() {
+        anyhow::bail!(
+            "installed UKI assembly failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    info!(esp = esp_dev, uki = %uki_path, "EFI: installed UKI assembled");
     install_debug_log(format!(
         "{esp_dev}: installer: EFI copy and config write operations completed; syncing ESP"
     ));
@@ -1489,6 +1502,31 @@ fn install_efi(
         "{esp_dev}: installer: ESP synced and unmounted after EFI install"
     ));
     Ok(())
+}
+
+fn pe_image_base(stub_path: &str) -> anyhow::Result<u64> {
+    let bytes = fs::read(stub_path)
+        .map_err(|e| anyhow::anyhow!("read UKI PE stub {stub_path} for image base: {e}"))?;
+    let pe_offset = bytes
+        .get(0x3c..0x40)
+        .and_then(|field| field.try_into().ok())
+        .map(u32::from_le_bytes)
+        .ok_or_else(|| anyhow::anyhow!("UKI PE stub has no DOS PE header pointer"))?
+        as usize;
+    let optional = pe_offset
+        .checked_add(24)
+        .ok_or_else(|| anyhow::anyhow!("UKI PE stub optional header offset overflow"))?;
+    if bytes.get(pe_offset..pe_offset + 4) != Some(b"PE\0\0") {
+        anyhow::bail!("UKI stub is not a valid PE executable");
+    }
+    if bytes.get(optional..optional + 2) != Some(&[0x0b, 0x02]) {
+        anyhow::bail!("UKI stub is not a PE32+ EFI executable");
+    }
+    bytes
+        .get(optional + 24..optional + 32)
+        .and_then(|field| field.try_into().ok())
+        .map(u64::from_le_bytes)
+        .ok_or_else(|| anyhow::anyhow!("UKI PE stub has no readable image base"))
 }
 
 /// Stream the embedded squashfs payload directly to the raw ROOT-A block device.
@@ -1812,12 +1850,14 @@ pub fn run_full_install(
     let esp_dev = partition_dev(disk, 1);
     let root_dev = partition_dev(disk, 2);
     let state_dev = partition_dev(disk, 3);
+    let ephemeral_dev = partition_dev(disk, 4);
 
     info!(
         disk,
         esp = %esp_dev,
         root = %root_dev,
         state = %state_dev,
+        ephemeral = %ephemeral_dev,
         "installer: partition device paths"
     );
 
@@ -1826,7 +1866,7 @@ pub fn run_full_install(
         "  Target : {} ({:.1} GiB, {}, {})",
         disk_info.dev, disk_info.size_gib, disk_info.kind, disk_info.model
     );
-    println!("  Layout : EFI(256M) + ROOT-A(1G) + DATA/STATE(rest)");
+    println!("  Layout : EFI(256M) + ROOT-A(1G) + STATE(256M) + EPHEMERAL(rest)");
     println!();
 
     // ── Step 1: GPT partitioning ──────────────────────────────────────────────
@@ -1839,7 +1879,7 @@ pub fn run_full_install(
     info!(disk, "installer: STEP 1/5 complete — GPT written");
 
     // ── Step 2: Format EFI + STATE ────────────────────────────────────────────
-    println!("[2/5] Formatting EFI + STATE partitions...");
+    println!("[2/5] Formatting EFI + STATE + EPHEMERAL partitions...");
     info!(disk, "installer: STEP 2/5 — formatting partitions");
     format_partitions(disk).map_err(|e| {
         error!(disk, error = %e, "installer: STEP 2 FAILED — format");
@@ -1851,9 +1891,12 @@ pub fn run_full_install(
     install_debug_log(format!(
         "{disk}: installer: STEP 2 format_partitions returned Ok"
     ));
-    info!(disk, "installer: STEP 2/5 complete — EFI+STATE formatted");
+    info!(
+        disk,
+        "installer: STEP 2/5 complete — EFI+STATE+EPHEMERAL formatted"
+    );
     install_debug_log(format!(
-        "{disk}: installer: STEP 2/5 complete — EFI+STATE formatted; preparing to persist config before STEP 3"
+        "{disk}: installer: STEP 2/5 complete — EFI+STATE+EPHEMERAL formatted; preparing to persist config before STEP 3"
     ));
 
     // Persist operator config to STATE now — before anything is overwritten.
@@ -1896,7 +1939,14 @@ pub fn run_full_install(
         "{disk}: installer: STEP 3/5 starting — installing EFI bootloader esp={esp_dev}"
     ));
     info!(disk, esp = %esp_dev, "installer: STEP 3/5 — installing EFI bootloader");
-    install_efi(&esp_dev, &root_dev, &state_dev, extra_kernel_args).map_err(|e| {
+    install_efi(
+        &esp_dev,
+        &root_dev,
+        &state_dev,
+        &ephemeral_dev,
+        extra_kernel_args,
+    )
+    .map_err(|e| {
         error!(disk, esp = %esp_dev, error = %e, "installer: STEP 3 FAILED — EFI install");
         e
     })?;

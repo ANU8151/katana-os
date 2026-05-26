@@ -47,13 +47,16 @@ pub trait Bootloader: Send + Sync {
 ///
 /// Resolution order:
 ///   1. GRUB    — `/boot/grub/grubenv` exists
-///   2. sd-boot — `/boot/efi/loader/loader.conf` exists
+///   2. sd-boot — loader configuration or a Type #2 UKI exists on the ESP
 pub fn detect() -> Result<Box<dyn Bootloader>, BootloaderError> {
     if Path::new("/boot/grub/grubenv").exists() {
         tracing::info!(bootloader = "grub", "bootloader detected");
         return Ok(Box::new(GrubBootloader::new("/boot/grub/grubenv")));
     }
-    if Path::new("/boot/efi/loader/loader.conf").exists() {
+    if Path::new("/boot/efi/loader/loader.conf").exists()
+        || Path::new("/boot/efi/EFI/Linux/katana.efi").exists()
+        || Path::new("/boot/efi/EFI/Linux/katana-a.efi").exists()
+    {
         tracing::info!(bootloader = "sd-boot", "bootloader detected");
         return Ok(Box::new(SdBootBootloader::new("/boot/efi")));
     }
