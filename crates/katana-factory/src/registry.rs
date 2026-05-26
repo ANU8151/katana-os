@@ -148,6 +148,38 @@ pub(crate) async fn pull_oci_layers(
     Ok(layers)
 }
 
+pub(crate) async fn verify_cosign_reference(oci_src: &str) -> Result<(), BuildError> {
+    let Ok(public_key) = std::env::var("KATANA_FACTORY_COSIGN_PUBLIC_KEY") else {
+        return Ok(());
+    };
+    if public_key.trim().is_empty() {
+        return Err(BuildError::new(
+            "KATANA_FACTORY_COSIGN_PUBLIC_KEY must not be empty when configured",
+        ));
+    }
+    let dir = tempfile::tempdir()
+        .map_err(|e| BuildError::new(format!("create cosign key directory: {e}")))?;
+    let key_path = dir.path().join("cosign.pub");
+    tokio::fs::write(&key_path, public_key)
+        .await
+        .map_err(|e| BuildError::new(format!("write cosign public key: {e}")))?;
+    let output = tokio::process::Command::new("cosign")
+        .args(["verify", "--key"])
+        .arg(&key_path)
+        .arg(oci_src)
+        .output()
+        .await
+        .map_err(|e| BuildError::new(format!("execute cosign verify for {oci_src}: {e}")))?;
+    if !output.status.success() {
+        return Err(BuildError::new(format!(
+            "cosign verification failed for {oci_src}: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    info!(image = %oci_src, "cosign OCI signature verified for factory input");
+    Ok(())
+}
+
 /// Pull Katana boot assets from an OCI image reference.
 ///
 /// Layers carrying Katana-specific media types are saved directly under

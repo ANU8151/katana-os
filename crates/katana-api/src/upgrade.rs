@@ -41,15 +41,6 @@ pub fn clear_staged_upgrade() {
     let _ = std::fs::remove_file(STAGED_UPGRADE_PATH);
 }
 
-pub fn configured_installer_image() -> anyhow::Result<String> {
-    let config = std::fs::read_to_string("/etc/katana/config.yaml")?;
-    katana_common::machine_config::parse_machine_config(&config)?
-        .machine
-        .install
-        .and_then(|install| install.image)
-        .ok_or_else(|| anyhow::anyhow!("machine.install.image is required for upgrade"))
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Slot {
     A,
@@ -119,22 +110,19 @@ pub async fn perform_upgrade(
         .machine
         .install
         .ok_or_else(|| anyhow::anyhow!("machine.install is required for upgrade"))?;
-    let configured_image = install
-        .image
-        .ok_or_else(|| anyhow::anyhow!("machine.install.image is required for upgrade"))?;
-    if image != configured_image {
-        anyhow::bail!(
-            "requested upgrade image is not machine.install.image; apply the desired signed installer image in machine config first"
-        );
-    }
     let public_key = install.image_public_key.ok_or_else(|| {
         anyhow::anyhow!("machine.install.image_public_key is required for upgrade")
     })?;
+    let cosign_public_key = install.image_cosign_public_key;
     let _ = progress_tx
         .send((20, "Pulling and verifying signed installer OCI".into()))
         .await;
-    let (payload_dir, _manifest) =
-        katana_installer::pull_and_verify_installer(&configured_image, &public_key).await?;
+    let (payload_dir, _manifest) = katana_installer::pull_and_verify_installer(
+        image,
+        &public_key,
+        cosign_public_key.as_deref(),
+    )
+    .await?;
     let (root, verity) = match target_slot {
         Slot::A => (
             "/dev/disk/by-partlabel/KATANA-ROOT-A",

@@ -165,6 +165,11 @@ pub fn verify_manifest_signature(
     signature_hex: &str,
     public_key_hex: &str,
 ) -> Result<()> {
+    verify_bytes(&manifest_bytes(manifest)?, signature_hex, public_key_hex)
+        .context("installer manifest signature verification failed")
+}
+
+pub fn verify_bytes(bytes: &[u8], signature_hex: &str, public_key_hex: &str) -> Result<()> {
     let key = decode_fixed::<32>(public_key_hex, "installer public key")?;
     let verifying_key =
         VerifyingKey::from_bytes(&key).context("parse installer Ed25519 public key")?;
@@ -173,8 +178,8 @@ pub fn verify_manifest_signature(
     )
     .context("parse installer Ed25519 signature")?;
     verifying_key
-        .verify(&manifest_bytes(manifest)?, &signature)
-        .context("installer manifest signature verification failed")
+        .verify(bytes, &signature)
+        .context("Ed25519 signature verification failed")
 }
 
 pub fn verify_payload_dir(dir: &Path, public_key_hex: &str) -> Result<InstallerManifest> {

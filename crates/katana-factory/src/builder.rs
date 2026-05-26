@@ -2,7 +2,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use flate2::read::GzDecoder;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tracing::info;
 
@@ -59,7 +59,9 @@ pub async fn build_image(
         .await
         .map_err(|e| BuildError::new(format!("write schematic: {e}")))?;
 
-    let resolved_asset_dir = resolve_asset_dir(schematic, &asset_dir, &work_dir).await?;
+    let source_asset_dir = resolve_asset_dir(schematic, &asset_dir, &work_dir).await?;
+    let resolved_asset_dir =
+        materialize_extensions(schematic, &source_asset_dir, &work_dir).await?;
 
     let artifact_path = match format {
         "iso" => assemble_iso(id, schematic, &resolved_asset_dir, &work_dir, &artifact_dir).await?,
@@ -122,12 +124,46 @@ pub async fn build_image(
     })
 }
 
-#[derive(Serialize)]
+#[derive(Deserialize, Serialize)]
 struct FactoryAttestation<'a> {
-    schema_version: &'static str,
+    schema_version: String,
     schematic_id: &'a str,
     format: &'a str,
     artifact: katana_common::installer_artifact::PayloadDigest,
+}
+
+pub async fn verify_factory_artifact(artifact_path: &Path) -> Result<(), BuildError> {
+    let bytes = tokio::fs::read(format!("{}.attestation.json", artifact_path.display()))
+        .await
+        .map_err(|e| BuildError::new(format!("read factory attestation: {e}")))?;
+    let attestation: FactoryAttestation<'_> = serde_json::from_slice(&bytes)
+        .map_err(|e| BuildError::new(format!("parse factory attestation: {e}")))?;
+    let signature =
+        tokio::fs::read_to_string(format!("{}.attestation.ed25519", artifact_path.display()))
+            .await
+            .map_err(|e| BuildError::new(format!("read factory attestation signature: {e}")))?;
+    let public_key = match std::env::var("KATANA_FACTORY_VERIFY_PUBLIC_KEY_HEX") {
+        Ok(key) => key,
+        Err(_) => {
+            let signing_key = std::env::var("KATANA_FACTORY_SIGNING_KEY_HEX").map_err(|_| {
+                BuildError::new(
+                    "KATANA_FACTORY_VERIFY_PUBLIC_KEY_HEX is required to verify served artifacts",
+                )
+            })?;
+            katana_common::installer_artifact::public_key_hex(&signing_key)
+                .map_err(|e| BuildError::new(format!("derive factory verification key: {e}")))?
+        }
+    };
+    katana_common::installer_artifact::verify_bytes(&bytes, &signature, &public_key)
+        .map_err(|e| BuildError::new(format!("verify factory attestation signature: {e}")))?;
+    let actual = katana_common::installer_artifact::digest_file(artifact_path)
+        .map_err(|e| BuildError::new(format!("digest served factory output: {e}")))?;
+    if actual != attestation.artifact {
+        return Err(BuildError::new(
+            "factory cached artifact differs from its signed attestation",
+        ));
+    }
+    Ok(())
 }
 
 async fn write_factory_attestation(
@@ -139,7 +175,7 @@ async fn write_factory_attestation(
         BuildError::new("KATANA_FACTORY_SIGNING_KEY_HEX is required to sign factory output")
     })?;
     let attestation = FactoryAttestation {
-        schema_version: "katana.io/factory-attestation/v1alpha1",
+        schema_version: "katana.io/factory-attestation/v1alpha1".into(),
         schematic_id: id,
         format,
         artifact: katana_common::installer_artifact::digest_file(artifact_path)
@@ -179,6 +215,7 @@ async fn resolve_asset_dir(
     }
 
     if let Some(oci_src) = schematic.oci_src.as_deref() {
+        crate::registry::verify_cosign_reference(oci_src).await?;
         let asset_dir = work_dir.join("oci-assets");
         reset_dir(&asset_dir).await?;
         crate::registry::pull_katana_oci_assets(oci_src, &asset_dir).await?;
@@ -216,6 +253,7 @@ async fn pull_oci_assets(schematic: &Schematic, work_dir: &Path) -> Result<PathB
         base_version = %base_version,
         "pulling Katana base artifacts from OCI registry"
     );
+    crate::registry::verify_cosign_reference(&image_ref).await?;
 
     let layers = crate::registry::pull_oci_layers(
         &image_ref,
@@ -313,6 +351,187 @@ async fn validate_asset_dir(asset_dir: &Path, schematic: &Schematic) -> Result<(
         }
     }
     Ok(())
+}
+
+async fn materialize_extensions(
+    schematic: &Schematic,
+    source_asset_dir: &Path,
+    work_dir: &Path,
+) -> Result<PathBuf, BuildError> {
+    if schematic.customization.system_extensions.is_empty() {
+        return Ok(source_asset_dir.to_path_buf());
+    }
+    let manifest: katana_common::installer_artifact::InstallerManifest = serde_json::from_slice(
+        &tokio::fs::read(source_asset_dir.join(katana_common::installer_artifact::MANIFEST_FILE))
+            .await
+            .map_err(|e| BuildError::new(format!("read extension source manifest: {e}")))?,
+    )
+    .map_err(|e| BuildError::new(format!("parse extension source manifest: {e}")))?;
+    let selected = schematic
+        .customization
+        .system_extensions
+        .iter()
+        .map(|name| {
+            manifest
+                .extensions
+                .iter()
+                .find(|extension| extension.name == *name)
+                .cloned()
+                .ok_or_else(|| BuildError::new(format!("extension {name} missing from catalog")))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let composed_assets = work_dir.join("composed-assets");
+    reset_dir(&composed_assets).await?;
+    copy_directory(source_asset_dir, &composed_assets).await?;
+    let root_dir = work_dir.join("extension-rootfs");
+    reset_dir(&root_dir).await?;
+    let extension_overlay = work_dir.join("extension-overlay");
+    reset_dir(&extension_overlay).await?;
+    let squashfs = composed_assets.join("rootfs.squashfs");
+    let extract = tokio::process::Command::new("unsquashfs")
+        .args(["-no-progress", "-d"])
+        .arg(&root_dir)
+        .arg(&squashfs)
+        .output()
+        .await
+        .map_err(|e| BuildError::new(format!("execute unsquashfs for extensions: {e}")))?;
+    if !extract.status.success() {
+        return Err(BuildError::new(format!(
+            "extract rootfs for extension composition: {}",
+            String::from_utf8_lossy(&extract.stderr).trim()
+        )));
+    }
+    for extension in &selected {
+        apply_extension_overlay(extension, &extension_overlay, work_dir).await?;
+    }
+    copy_directory(&extension_overlay, &root_dir).await?;
+    let status_dir = root_dir.join("usr/lib/katana/extensions");
+    ensure_dir(&status_dir).await?;
+    let status_bytes = serde_json::to_vec_pretty(&selected)
+        .map_err(|e| BuildError::new(format!("serialize installed extensions: {e}")))?;
+    tokio::fs::write(status_dir.join("installed.json"), &status_bytes)
+        .await
+        .map_err(|e| BuildError::new(format!("write installed extension status: {e}")))?;
+    tokio::fs::write(
+        composed_assets.join("extensions-installed.json"),
+        status_bytes,
+    )
+    .await
+    .map_err(|e| BuildError::new(format!("stage initrd extension status: {e}")))?;
+    normalize_initrd_entrypoint(
+        &composed_assets.join("initrd"),
+        work_dir,
+        Some(&composed_assets.join("extensions-installed.json")),
+        Some(&extension_overlay),
+    )
+    .await?;
+    let rebuilt = composed_assets.join("rootfs.squashfs.composed");
+    let output = tokio::process::Command::new("mksquashfs")
+        .arg(&root_dir)
+        .arg(&rebuilt)
+        .args(["-noappend", "-no-progress"])
+        .output()
+        .await
+        .map_err(|e| BuildError::new(format!("execute mksquashfs for extensions: {e}")))?;
+    if !output.status.success() {
+        return Err(BuildError::new(format!(
+            "compose extension rootfs: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    tokio::fs::rename(&rebuilt, &squashfs)
+        .await
+        .map_err(|e| BuildError::new(format!("install composed rootfs: {e}")))?;
+    regenerate_verity(&composed_assets).await?;
+    info!(
+        extensions = selected.len(),
+        rootfs = %squashfs.display(),
+        "materialized verified extension OCI overlays into generated rootfs"
+    );
+    Ok(composed_assets)
+}
+
+async fn apply_extension_overlay(
+    extension: &katana_common::installer_artifact::ExtensionArtifact,
+    target_root: &Path,
+    work_dir: &Path,
+) -> Result<(), BuildError> {
+    let reference: oci_distribution::Reference = extension
+        .image
+        .parse()
+        .map_err(|e| BuildError::new(format!("parse extension image {}: {e}", extension.image)))?;
+    crate::registry::verify_cosign_reference(&extension.image).await?;
+    let client = oci_distribution::client::Client::default();
+    let (_, digest) = client
+        .pull_image_manifest(&reference, &crate::registry::registry_auth())
+        .await
+        .map_err(|e| {
+            BuildError::new(format!("pull extension manifest {}: {e}", extension.image))
+        })?;
+    if digest != extension.digest {
+        return Err(BuildError::new(format!(
+            "extension {} resolved to {}, signed catalog requires {}",
+            extension.name, digest, extension.digest
+        )));
+    }
+    let layer_dir = work_dir
+        .join("extension-layers")
+        .join(hex_sha256(extension.name.as_bytes()));
+    reset_dir(&layer_dir).await?;
+    let layers = crate::registry::pull_oci_layers(
+        &extension.image,
+        &[
+            "application/vnd.oci.image.layer.v1.tar",
+            "application/vnd.oci.image.layer.v1.tar+gzip",
+            "application/vnd.docker.image.rootfs.diff.tar",
+            "application/vnd.docker.image.rootfs.diff.tar.gzip",
+        ],
+        &layer_dir,
+    )
+    .await?;
+    for layer in &layers {
+        extract_oci_layer(layer, target_root).await?;
+    }
+    info!(extension = %extension.name, image = %extension.image, "composed extension OCI filesystem overlay");
+    Ok(())
+}
+
+async fn regenerate_verity(asset_dir: &Path) -> Result<(), BuildError> {
+    let rootfs = asset_dir.join("rootfs.squashfs");
+    let tree = asset_dir.join("rootfs.squashfs.verity");
+    let _ = tokio::fs::remove_file(&tree).await;
+    let output = tokio::process::Command::new("veritysetup")
+        .arg("format")
+        .arg(&rootfs)
+        .arg(&tree)
+        .output()
+        .await
+        .map_err(|e| BuildError::new(format!("execute veritysetup for composed rootfs: {e}")))?;
+    if !output.status.success() {
+        return Err(BuildError::new(format!(
+            "generate extension rootfs verity tree: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let value = |prefix: &str| {
+        text.lines()
+            .find_map(|line| line.trim().strip_prefix(prefix))
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| BuildError::new(format!("veritysetup output missing {prefix}")))
+    };
+    tokio::fs::write(
+        asset_dir.join("verity.params"),
+        format!(
+            "DATA_BLOCKS={}\nHASH_START=1\nROOT_HASH={}\nSALT={}\n",
+            value("Data blocks:")?,
+            value("Root hash:")?,
+            value("Salt:")?,
+        ),
+    )
+    .await
+    .map_err(|e| BuildError::new(format!("write composed verity parameters: {e}")))
 }
 
 async fn process_oci_layer(
@@ -526,6 +745,42 @@ async fn assemble_installer_bundle(
     Ok(output)
 }
 
+pub async fn publish_installer_layout(
+    id: &str,
+    schematic: &Schematic,
+) -> Result<PathBuf, BuildError> {
+    let archive = workspace_root()
+        .join("build/dist")
+        .join(format!("katana-installer-{id}.tar"));
+    if archive.exists() {
+        verify_factory_artifact(&archive).await?;
+    } else {
+        let response = build_image(id, "installer-oci", schematic).await?;
+        let built_archive = PathBuf::from(response.artifact_path);
+        verify_factory_artifact(&built_archive).await?;
+    }
+    verify_factory_artifact(&archive).await?;
+    let registry_tmp = workspace_root().join("build/_factory/registry/requests");
+    ensure_dir(&registry_tmp).await?;
+    let repository = tempfile::Builder::new()
+        .prefix(&format!("installer-{id}-"))
+        .tempdir_in(&registry_tmp)
+        .map_err(|e| BuildError::new(format!("create verified OCI serving layout: {e}")))?
+        .keep();
+    let archive_path = archive.clone();
+    let target = repository.clone();
+    tokio::task::spawn_blocking(move || {
+        let file = std::fs::File::open(&archive_path)
+            .map_err(|e| BuildError::new(format!("open verified installer archive: {e}")))?;
+        tar::Archive::new(file)
+            .unpack(&target)
+            .map_err(|e| BuildError::new(format!("publish installer OCI layout: {e}")))
+    })
+    .await
+    .map_err(|e| BuildError::new(format!("join OCI publication task: {e}")))??;
+    Ok(repository)
+}
+
 async fn assemble_pxe_bundle(
     schematic: &Schematic,
     asset_dir: &Path,
@@ -575,6 +830,19 @@ async fn assemble_raw_disk(
             .await
             .map_err(|e| BuildError::new(format!("stage raw disk asset {filename}: {e}")))?;
     }
+    let layout = katana_common::disk_layout::DiskLayout::for_payload(
+        tokio::fs::metadata(work_dir.join("rootfs.squashfs"))
+            .await
+            .map_err(|e| BuildError::new(format!("stat raw rootfs payload: {e}")))?
+            .len(),
+        tokio::fs::metadata(work_dir.join("rootfs.squashfs.verity"))
+            .await
+            .map_err(|e| BuildError::new(format!("stat raw verity payload: {e}")))?
+            .len(),
+    );
+    tokio::fs::write(work_dir.join("disk-layout.env"), layout.shell_env())
+        .await
+        .map_err(|e| BuildError::new(format!("write shared raw disk layout contract: {e}")))?;
     let script = workspace_root().join("build/disk.sh");
     let build = work_dir.to_path_buf();
     let dist = artifact_dir.to_path_buf();
@@ -778,6 +1046,8 @@ async fn assemble_initrd(
     work_dir: &Path,
 ) -> Result<(), BuildError> {
     let base_initrd = find_asset(asset_dir, &["initrd", "katana.initrd", "base.initrd"]).await?;
+    let extension_status = asset_dir.join("extensions-installed.json");
+    let extension_status = extension_status.exists().then_some(extension_status);
 
     let Some(machine_config) = schematic.machine_config.as_deref() else {
         tokio::fs::copy(&base_initrd, output_path)
@@ -788,7 +1058,8 @@ async fn assemble_initrd(
                     output_path.display()
                 ))
             })?;
-        normalize_initrd_entrypoint(output_path, work_dir).await?;
+        normalize_initrd_entrypoint(output_path, work_dir, extension_status.as_deref(), None)
+            .await?;
         return Ok(());
     };
 
@@ -809,7 +1080,7 @@ async fn assemble_initrd(
     .await
     .map_err(|e| BuildError::new(format!("join initrd repack task: {e}")))??;
 
-    normalize_initrd_entrypoint(&output_path, &work_dir).await
+    normalize_initrd_entrypoint(&output_path, &work_dir, extension_status.as_deref(), None).await
 }
 
 fn repack_initrd_with_config(
@@ -888,12 +1159,21 @@ fn repack_initrd_with_config(
 async fn normalize_initrd_entrypoint(
     initrd_path: &Path,
     work_dir: &Path,
+    extension_status: Option<&Path>,
+    extension_overlay: Option<&Path>,
 ) -> Result<(), BuildError> {
     let initrd_path = initrd_path.to_path_buf();
     let work_dir = work_dir.to_path_buf();
+    let extension_status = extension_status.map(Path::to_path_buf);
+    let extension_overlay = extension_overlay.map(Path::to_path_buf);
 
     tokio::task::spawn_blocking(move || {
-        normalize_initrd_entrypoint_blocking(&initrd_path, &work_dir)
+        normalize_initrd_entrypoint_blocking(
+            &initrd_path,
+            &work_dir,
+            extension_status.as_deref(),
+            extension_overlay.as_deref(),
+        )
     })
     .await
     .map_err(|e| BuildError::new(format!("join initrd entrypoint normalization task: {e}")))?
@@ -902,6 +1182,8 @@ async fn normalize_initrd_entrypoint(
 fn normalize_initrd_entrypoint_blocking(
     initrd_path: &Path,
     work_dir: &Path,
+    extension_status: Option<&Path>,
+    extension_overlay: Option<&Path>,
 ) -> Result<(), BuildError> {
     let unpack_dir = work_dir.join("initrd-entrypoint");
     let normalized_initrd = work_dir.join("initrd.normalized");
@@ -944,7 +1226,18 @@ fn normalize_initrd_entrypoint_blocking(
         )));
     }
 
+    if let Some(overlay) = extension_overlay {
+        copy_directory_blocking(overlay, &unpack_dir)?;
+    }
+    // Extension contents may not replace the trusted boot entrypoints.
     install_static_init_entrypoints(&unpack_dir)?;
+    if let Some(status) = extension_status {
+        let destination = unpack_dir.join("usr/lib/katana/extensions/installed.json");
+        std::fs::create_dir_all(destination.parent().expect("extension status has parent"))
+            .map_err(|e| BuildError::new(format!("create initrd extension status dir: {e}")))?;
+        std::fs::copy(status, &destination)
+            .map_err(|e| BuildError::new(format!("inject initrd extension status: {e}")))?;
+    }
 
     let repack = std::process::Command::new("sh")
         .arg("-c")
@@ -1370,6 +1663,37 @@ async fn ensure_dir(path: &Path) -> Result<(), BuildError> {
         .map_err(|e| BuildError::new(format!("create directory {}: {e}", path.display())))
 }
 
+async fn copy_directory(source: &Path, destination: &Path) -> Result<(), BuildError> {
+    let source = source.to_path_buf();
+    let destination = destination.to_path_buf();
+    tokio::task::spawn_blocking(move || copy_directory_blocking(&source, &destination))
+        .await
+        .map_err(|e| BuildError::new(format!("join asset directory copy: {e}")))?
+}
+
+fn copy_directory_blocking(source: &Path, destination: &Path) -> Result<(), BuildError> {
+    std::fs::create_dir_all(destination)
+        .map_err(|e| BuildError::new(format!("create copied asset directory: {e}")))?;
+    for entry in std::fs::read_dir(source)
+        .map_err(|e| BuildError::new(format!("read asset directory {}: {e}", source.display())))?
+    {
+        let entry = entry.map_err(|e| BuildError::new(format!("read asset entry: {e}")))?;
+        let target = destination.join(entry.file_name());
+        if entry
+            .file_type()
+            .map_err(|e| BuildError::new(format!("read asset entry type: {e}")))?
+            .is_dir()
+        {
+            copy_directory_blocking(&entry.path(), &target)?;
+        } else {
+            std::fs::copy(entry.path(), &target).map_err(|e| {
+                BuildError::new(format!("copy asset {}: {e}", entry.path().display()))
+            })?;
+        }
+    }
+    Ok(())
+}
+
 async fn reset_dir(path: &Path) -> Result<(), BuildError> {
     match tokio::fs::remove_dir_all(path).await {
         Ok(()) => {}
@@ -1382,6 +1706,10 @@ async fn reset_dir(path: &Path) -> Result<(), BuildError> {
         }
     }
     ensure_dir(path).await
+}
+
+fn hex_sha256(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
 }
 
 fn workspace_root() -> PathBuf {

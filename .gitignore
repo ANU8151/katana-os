@@ -9,8 +9,10 @@ target/
 
 # Build artifacts
 build/_build/
+build/_build-current/
 build/_factory/
 build/dist/
+build/dist-current/
 build/iso_root/
 build/kernel/
 build/squashfs-root/

@@ -473,11 +473,9 @@ impl MachineService for MachineServiceImpl {
 
         let params = req.into_inner();
         info!(image = %params.image, preserve = params.preserve, staged = params.staged, "upgrade requested");
-        let configured_image = crate::upgrade::configured_installer_image()
-            .map_err(|e| Status::failed_precondition(e.to_string()))?;
-        if params.image != configured_image {
+        if params.image.trim().is_empty() {
             return Err(Status::failed_precondition(
-                "upgrade image must match machine.install.image; apply config before upgrading",
+                "upgrade image must be a non-empty signed installer OCI reference",
             ));
         }
 
@@ -1742,7 +1740,11 @@ fn read_boot_status() -> BootStatusResponse {
 // ── SBOM helpers ──────────────────────────────────────────────────────────────
 
 fn scan_sbom_files() -> Vec<SbomItem> {
-    let dirs = ["/usr/lib/katana/sbom", "/etc/katana/extensions.d"];
+    let dirs = [
+        "/usr/lib/katana/sbom",
+        "/etc/katana/extensions.d",
+        "/usr/lib/katana/extensions",
+    ];
     let mut items = Vec::new();
     for dir in &dirs {
         let Ok(entries) = std::fs::read_dir(dir) else {
@@ -1759,6 +1761,22 @@ fn scan_sbom_files() -> Vec<SbomItem> {
             let Ok(v): Result<serde_json::Value, _> = serde_json::from_str(&content) else {
                 continue;
             };
+            if path.file_name().and_then(|name| name.to_str()) == Some("installed.json") {
+                if let Ok(extensions) = serde_json::from_value::<
+                    Vec<katana_common::installer_artifact::ExtensionArtifact>,
+                >(v.clone())
+                {
+                    items.extend(extensions.into_iter().map(|extension| SbomItem {
+                        name: extension.name,
+                        version: extension.compatible_version,
+                        spdx_id: "KATANA-SYSTEM-EXTENSION".into(),
+                        license: "NOASSERTION".into(),
+                        supplier: extension.image,
+                        checksum: extension.digest,
+                    }));
+                }
+                continue;
+            }
             // Parse SPDX JSON minimally.
             if let Some(packages) = v.get("packages").and_then(|p| p.as_array()) {
                 for pkg in packages {

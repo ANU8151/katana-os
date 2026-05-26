@@ -59,20 +59,18 @@ fi
 
 echo "==> Building Katana GPT disk image..."
 
-# ── Compute partition sizes ───────────────────────────────────────────────────
+# ── Load the same partition capacity contract used by katana-installer ────────
 
 SQUASHFS_BYTES="$(stat -c%s "${SQUASHFS}")"
 SQUASHFS_MIB=$(( (SQUASHFS_BYTES + 1024*1024 - 1) / (1024*1024) ))
-SLOT_MIB=$(( SQUASHFS_MIB + 16 ))   # +16 MiB padding per slot
 VERITY_BYTES="$(stat -c%s "${VERITY_TREE}")"
-VERITY_MIB=$(( (VERITY_BYTES + 1024*1024 - 1) / (1024*1024) + 16 ))
-
-EFI_MIB=256
-META_MIB=1
-STATE_MIB=256
-EPHEMERAL_MIB=512
-# Extra 32 MiB for GPT headers + alignment.
-TOTAL_MIB=$(( EFI_MIB + SLOT_MIB * 2 + VERITY_MIB * 2 + META_MIB + STATE_MIB + EPHEMERAL_MIB + 32 ))
+LAYOUT_ENV="${BUILD_DIR}/disk-layout.env"
+if [ ! -f "${LAYOUT_ENV}" ]; then
+    echo "ERROR: ${LAYOUT_ENV} not found; raw builds must be sized through katana-common::disk_layout" >&2
+    exit 1
+fi
+# This file is emitted by katana-factory from typed integer values only.
+. "${LAYOUT_ENV}"
 
 echo "    Squashfs  : ${SQUASHFS_MIB} MiB"
 echo "    Slot size : ${SLOT_MIB} MiB (each)"

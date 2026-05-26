@@ -21,6 +21,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use gpt::mbr::ProtectiveMBR;
+use katana_common::disk_layout::{DiskLayout, MIB};
 use katana_common::installer_artifact;
 use oci_distribution::{
     client::{Client, ClientConfig},
@@ -59,20 +60,6 @@ const INSTALLER_PAYLOAD_DIR: &str = "/run/katana/installer-payload";
 const MNT_EFI: &str = "/run/katana-installer/efi";
 const MNT_STATE_CFG: &str = "/run/katana-installer/state";
 
-// ── Layout constants ─────────────────────────────────────────────────────────
-
-/// Minimum disk size required for the full install.
-/// 256 MiB ESP + 1 GiB ROOT-A + 256 MiB STATE plus usable EPHEMERAL space.
-const MIN_DISK_GIB: f64 = 4.0;
-
-/// ROOT-A holds the raw squashfs image.  Anything
-/// larger than this would overflow the 1 GiB partition; the installer aborts
-/// with a clear error rather than truncating.
-const BOOT_PARTITION_BYTES: u64 = 1024 * 1024 * 1024;
-const VERITY_PARTITION_BYTES: u64 = 256 * 1024 * 1024;
-const META_PARTITION_BYTES: u64 = 1024 * 1024;
-const EFI_PARTITION_BYTES: u64 = 256 * 1024 * 1024;
-const STATE_PARTITION_BYTES: u64 = 256 * 1024 * 1024;
 const WIPE_BYTES: u64 = 4 * 1024 * 1024;
 
 // ── Mount guard ──────────────────────────────────────────────────────────────
@@ -641,17 +628,17 @@ fn format_state_disk(device: &str) -> bool {
 ///
 /// | # | Label         | Size | Type                        |
 /// |---|---------------|------|-----------------------------|
-/// | 1 | KATANA_EFI    | 256M | FAT32 (EFI system)          |
-/// | 2 | KATANA-ROOT-A   | 1G   | raw squashfs slot A         |
-/// | 3 | KATANA-VERITY-A | 256M | raw dm-verity tree slot A   |
-/// | 4 | KATANA-ROOT-B   | 1G   | raw squashfs slot B         |
-/// | 5 | KATANA-VERITY-B | 256M | raw dm-verity tree slot B   |
-/// | 6 | KATANA-META     | 1M   | A/B metadata                |
-/// | 7 | KATANA_STATE    | 256M | ext4 identity/config/PKI   |
+/// | 1 | KATANA_EFI      | fixed         | FAT32 (EFI system)       |
+/// | 2 | KATANA-ROOT-A   | payload-sized | raw squashfs slot A      |
+/// | 3 | KATANA-VERITY-A | payload-sized | raw dm-verity tree A     |
+/// | 4 | KATANA-ROOT-B   | payload-sized | raw squashfs slot B      |
+/// | 5 | KATANA-VERITY-B | payload-sized | raw dm-verity tree B     |
+/// | 6 | KATANA-META     | fixed         | A/B metadata             |
+/// | 7 | KATANA_STATE    | fixed         | ext4 identity/config/PKI|
 /// | 8 | KATANA_EPHEMERAL| rest | ext4 operational data      |
 ///
-/// Minimum disk size is 4 GiB so both protected slots and writable partitions fit.
-fn partition_disk(disk: &str) -> anyhow::Result<()> {
+/// Sizes come from the same payload-derived contract used for raw images.
+fn partition_disk(disk: &str, layout: DiskLayout) -> anyhow::Result<()> {
     // ── Pre-flight: verify device exists and is large enough ──────────────────
     if !Path::new(disk).exists() {
         error!(disk, "installer: target disk device does not exist");
@@ -670,15 +657,16 @@ fn partition_disk(disk: &str) -> anyhow::Result<()> {
         "installer: partitioning disk"
     );
 
-    if size_gib < MIN_DISK_GIB && size_sectors > 0 {
+    let minimum_disk_gib = layout.minimum_disk_bytes() as f64 / 1_073_741_824.0;
+    if size_gib < minimum_disk_gib && size_sectors > 0 {
         error!(
             disk,
             size_gib,
-            min_gib = MIN_DISK_GIB,
+            min_gib = minimum_disk_gib,
             "installer: disk too small"
         );
         anyhow::bail!(
-            "disk {disk} is only {size_gib:.1} GiB; minimum required is {MIN_DISK_GIB} GiB"
+            "disk {disk} is only {size_gib:.1} GiB; payload layout requires {minimum_disk_gib:.1} GiB"
         );
     }
 
@@ -714,12 +702,12 @@ fn partition_disk(disk: &str) -> anyhow::Result<()> {
         .map_err(|e| anyhow::anyhow!("initialize blank GPT on {disk}: {e}"))?;
 
     let efi_id = gpt_disk
-        .add_partition("EFI", EFI_PARTITION_BYTES, efi_type, 0, None)
+        .add_partition("EFI", layout.efi_mib * MIB, efi_type, 0, None)
         .map_err(|e| anyhow::anyhow!("add EFI GPT partition: {e}"))?;
     let root_a_id = gpt_disk
         .add_partition(
             "KATANA-ROOT-A",
-            BOOT_PARTITION_BYTES,
+            layout.root_bytes(),
             linux_type.clone(),
             0,
             None,
@@ -728,7 +716,7 @@ fn partition_disk(disk: &str) -> anyhow::Result<()> {
     let verity_a_id = gpt_disk
         .add_partition(
             "KATANA-VERITY-A",
-            VERITY_PARTITION_BYTES,
+            layout.verity_bytes(),
             linux_type.clone(),
             0,
             None,
@@ -737,7 +725,7 @@ fn partition_disk(disk: &str) -> anyhow::Result<()> {
     let root_b_id = gpt_disk
         .add_partition(
             "KATANA-ROOT-B",
-            BOOT_PARTITION_BYTES,
+            layout.root_bytes(),
             linux_type.clone(),
             0,
             None,
@@ -746,7 +734,7 @@ fn partition_disk(disk: &str) -> anyhow::Result<()> {
     let verity_b_id = gpt_disk
         .add_partition(
             "KATANA-VERITY-B",
-            VERITY_PARTITION_BYTES,
+            layout.verity_bytes(),
             linux_type.clone(),
             0,
             None,
@@ -755,7 +743,7 @@ fn partition_disk(disk: &str) -> anyhow::Result<()> {
     let meta_id = gpt_disk
         .add_partition(
             "KATANA-META",
-            META_PARTITION_BYTES,
+            layout.meta_mib * MIB,
             linux_type.clone(),
             0,
             None,
@@ -764,7 +752,7 @@ fn partition_disk(disk: &str) -> anyhow::Result<()> {
     let state_id = gpt_disk
         .add_partition(
             "KATANA_STATE",
-            STATE_PARTITION_BYTES,
+            layout.state_mib * MIB,
             linux_type.clone(),
             0,
             None,
@@ -1600,6 +1588,7 @@ fn install_squashfs(
     payload_dir: &Path,
     boot_a_dev: &str,
     verity_a_dev: &str,
+    root_capacity: u64,
 ) -> anyhow::Result<()> {
     install_debug_log(format!(
         "{boot_a_dev}: installer: STEP 4 install_squashfs starting"
@@ -1631,7 +1620,7 @@ fn install_squashfs(
     install_debug_log(format!(
         "{boot_a_dev}: installer: STEP 4 reading ROOT-A target size"
     ));
-    let dst_bytes = file_or_block_size(boot_a_dev).unwrap_or(BOOT_PARTITION_BYTES);
+    let dst_bytes = file_or_block_size(boot_a_dev).unwrap_or(root_capacity);
     install_debug_log(format!(
         "{boot_a_dev}: installer: STEP 4 ROOT-A target size bytes={dst_bytes}"
     ));
@@ -1709,7 +1698,28 @@ fn install_squashfs(
 pub async fn pull_and_verify_installer(
     image: &str,
     public_key_hex: &str,
+    cosign_public_key: Option<&str>,
 ) -> anyhow::Result<(PathBuf, installer_artifact::InstallerManifest)> {
+    if let Some(cosign_key) = cosign_public_key.filter(|key| !key.trim().is_empty()) {
+        let key_path = PathBuf::from("/run/katana/cosign-installer.pub");
+        tokio::fs::write(&key_path, cosign_key)
+            .await
+            .map_err(|e| anyhow::anyhow!("stage cosign public key: {e}"))?;
+        let output = tokio::process::Command::new("cosign")
+            .args(["verify", "--key"])
+            .arg(&key_path)
+            .arg(image)
+            .output()
+            .await
+            .map_err(|e| anyhow::anyhow!("execute cosign verify for {image}: {e}"))?;
+        if !output.status.success() {
+            anyhow::bail!(
+                "cosign verification failed for {image}: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            );
+        }
+        info!(image, "installer: cosign OCI signature verified");
+    }
     let payload_dir = PathBuf::from(INSTALLER_PAYLOAD_DIR);
     if payload_dir.exists() {
         tokio::fs::remove_dir_all(&payload_dir)
@@ -2034,6 +2044,10 @@ pub fn run_full_install(
     // missing the previous code would wipe the disk and only fail at step 3,
     // leaving the operator's hardware with destroyed data and no working OS.
     preflight_source_artifacts(payload_dir)?;
+    let layout = DiskLayout::for_payload(
+        fs::metadata(payload_dir.join(installer_artifact::ROOTFS_FILE))?.len(),
+        fs::metadata(payload_dir.join(installer_artifact::VERITY_FILE))?.len(),
+    );
 
     if !Path::new(disk).exists() {
         error!(
@@ -2049,11 +2063,11 @@ pub fn run_full_install(
     // it exists, but we want to fail-fast on a clearly oversized image.)
     if let Some(loop_dev) = find_squashfs_loop_device() {
         if let Ok(sz) = file_or_block_size(&loop_dev) {
-            if sz > BOOT_PARTITION_BYTES {
+            if sz > layout.root_bytes() {
                 error!(
                     loop_dev,
                     bytes = sz,
-                    limit = BOOT_PARTITION_BYTES,
+                    limit = layout.root_bytes(),
                     "installer: squashfs exceeds ROOT-A partition size — aborting BEFORE wipe"
                 );
                 anyhow::bail!(
@@ -2061,8 +2075,8 @@ pub fn run_full_install(
                      larger than ROOT-A capacity {} bytes ({:.1} MiB)",
                     sz,
                     sz as f64 / 1_048_576.0,
-                    BOOT_PARTITION_BYTES,
-                    BOOT_PARTITION_BYTES as f64 / 1_048_576.0,
+                    layout.root_bytes(),
+                    layout.root_bytes() as f64 / 1_048_576.0,
                 );
             }
         }
@@ -2107,7 +2121,7 @@ pub fn run_full_install(
     // ── Step 1: GPT partitioning ──────────────────────────────────────────────
     println!("[1/5] Partitioning {}...", disk);
     info!(disk, "installer: STEP 1/5 — partitioning");
-    partition_disk(disk).map_err(|e| {
+    partition_disk(disk, layout).map_err(|e| {
         error!(disk, error = %e, "installer: STEP 1 FAILED — partitioning");
         e
     })?;
@@ -2206,7 +2220,7 @@ pub fn run_full_install(
         "{disk}: installer: STEP 4/5 starting — writing squashfs to ROOT-A root={root_dev}"
     ));
     info!(disk, root = %root_dev, "installer: STEP 4/5 — writing squashfs to ROOT-A");
-    install_squashfs(payload_dir, &root_dev, &verity_dev).map_err(|e| {
+    install_squashfs(payload_dir, &root_dev, &verity_dev, layout.root_bytes()).map_err(|e| {
         error!(disk, root = %root_dev, error = %e, "installer: STEP 4 FAILED — squashfs write");
         install_debug_log(format!(
             "{disk}: installer: STEP 4 FAILED — squashfs write root={root_dev} error={e}"

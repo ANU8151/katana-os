@@ -7,12 +7,12 @@ Katana OS is a Talos Linux-inspired immutable operating system designed for runn
 - **Immutable Design**: No SSH, no shell — everything is managed via a gRPC API with mTLS.
 - **Workload Isolation**: Runs workloads in Kata/Dragonball microVMs via runtime-rs (Rust-based Kata shim). Block devices (dm-crypt LUKS2 volumes) are hot-plugged into VMs via OCI spec bind mounts and cgroup device allowlist entries.
 - **Multi-Tenancy**: Per-tenant network isolation (netns, VXLAN) and encrypted storage.
-- **Security**: mTLS mandatory in production (hard-fail if certs missing), client authorization via X.509 SAN (`DNS:katana-operator`), TPM2-based attestation, dm-crypt encrypted STATE disk, and zero-downtime 4-phase CA rotation. `workload create` is gated behind an attestation policy check. Dev mode requires explicit `katana.dev=1` on the kernel cmdline.
+- **Security**: mTLS mandatory in production (hard-fail if certs missing), client authorization via X.509 SAN (`DNS:katana-operator`), TPM2-based attestation, dm-crypt encrypted STATE disk, verified A/B rootfs slots, and zero-downtime 4-phase CA rotation. Installer OCI payloads require signed manifest verification and can additionally require `cosign verify`. `workload create` is gated behind an attestation policy check. Dev mode requires explicit `katana.dev=1` on the kernel cmdline.
 - **Networking**: eBPF-based networking (XDP/TC) and L7 proxying via `katana-gateway`. A dedicated `katana-network` daemon owns NIC link monitoring, DHCP, and connectivity probing — fully decoupled from PID 1. `NetworkService` gRPC API: interface listing (CIDR addresses), DNS configuration, and WireGuard peer management via the kernel UAPI socket.
 - **Init System**: Custom Rust PID 1 (`katana-init`) with declarative service supervision (event-driven, zero polling). Network stack, PKI bootstrap, and dashboard each run as independent processes. `katana-dashboard` renders a Ratatui TUI on the VGA console.
-- **A/B Upgrades**: `katana-bootloader` manages GRUB/sd-boot slot switching. Staged upgrades write a record to STATE and execute on next boot. `katanactl machine upgrade` streams progress.
-- **Image Factory**: `katana-factory` is a web server (Axum + HTMX wizard UI) for building custom Katana ISOs with selected extensions and hardware targets. Boot assets are pulled from an OCI registry using Katana custom media types.
-- **Extension Services**: Custom services can be dropped into `/etc/katana/extensions.d/` as YAML specs and are supervised by katana-init alongside built-in services.
+- **A/B Upgrades**: `katana-bootloader` manages GRUB/sd-boot slot switching over a shared ROOT/VERITY A/B layout. Install and upgrade both pull a verified installer OCI payload; upgrades accept a new signed image reference.
+- **Image Factory**: `katana-factory` builds ISO, UKI, PXE, raw disk, and installer OCI artifacts from a schematic. Its pull-only OCI Distribution frontend publishes installer images on demand so `machine.install.image` can point directly at the factory.
+- **System Extensions**: Runtime service YAML remains supported under `/etc/katana/extensions.d/`. Factory system extensions are OCI overlays resolved by signed catalog digest, composed into generated rootfs/initrd, and reported through `machine sbom`.
 - **VM Auto-Restart**: `RuntimeManager` supervises workloads and automatically restarts crashed VMs via containerd re-create flow.
 - **Exec Streaming**: `workload exec` streams stdout from kata-agent over AF_VSOCK using length-prefixed ttrpc framing.
 
@@ -27,7 +27,7 @@ Katana OS is a Talos Linux-inspired immutable operating system designed for runn
 | `katana-pki` | PKI oneshot binary: CA + leaf cert generation on boot |
 | `katana-dashboard` | Standalone TUI daemon — 5-tab Ratatui UI on VGA console |
 | `katana-loader` | Stage-1 initrd: dm-verity verify + squashfs mount + switch_root |
-| `katana-installer` | Disk installer: GPT partition, squashfs copy, bootloader setup |
+| `katana-installer` | Signed OCI installer: verified A/B disk installation and upgrades |
 | `katana-bootloader` | A/B slot management (GRUB grubenv / sd-boot) |
 | `katana-gateway` | eBPF network gateway (XDP/TC) and L7 proxy |
 | `katana-runtime` | MicroVM lifecycle via containerd + runtime-rs shim |
@@ -36,12 +36,12 @@ Katana OS is a Talos Linux-inspired immutable operating system designed for runn
 | `katana-tenant` | Multi-tenancy: netns, VXLAN, per-tenant PKI |
 | `katana-trustd` | PKI daemon: CA key in memory, issues leaf certs over Unix socket |
 | `katana-crypto` | PKI primitives: rcgen-based cert generation, mTLS helpers |
-| `katana-common` | Shared types: MachineConfig schema, multi-doc YAML deep-merge |
+| `katana-common` | Shared types: MachineConfig, installer artifacts, A/B disk layout contract |
 | `katana-controller` | COSI-style controller/reconciler runtime |
 | `katana-platform` | Platform controllers: hardware detection, network/cluster/runtime reconciliation |
 | `katana-scheduler` | Resource scheduling and cgroup management |
-| `katana-factory` | Image factory: Axum web server + HTMX wizard for custom ISO builds |
-| `katana-uploader` | OCI artifact uploader: pushes vmlinuz/initrd/rootfs to registry |
+| `katana-factory` | Image factory: artifact builder and pull-only installer OCI registry frontend |
+| `katana-uploader` | OCI installer publisher: pushes kernel/initrd/rootfs/verity/signature layers |
 | `katana-proto` | Generated gRPC stubs (12 proto files) |
 
 ## Getting Started
@@ -50,7 +50,9 @@ Katana OS is a Talos Linux-inspired immutable operating system designed for runn
 
 - Rust (latest stable) with `x86_64-unknown-linux-musl` target
 - `protoc` at `/usr/bin/protoc`
-- `xorriso`, `mtools`, `squashfs-tools`, `zstd` for ISO builds
+- `xorriso`, `mtools`, `squashfs-tools`, `veritysetup`, `zstd` for verified image builds
+- `systemd-boot` and OVMF/QEMU for disk/UEFI validation
+- Optional: `cosign` when OCI signature verification is configured
 
 ### Build Commands
 
@@ -69,6 +71,12 @@ cargo clippy --workspace -- -D warnings
 
 # Build the full OS image
 make -C build iso
+
+# Build a raw A/B disk image (requires loop-device access)
+sudo make -C build disk
+
+# Run the image factory and installer OCI registry frontend
+cargo run -p katana-factory
 ```
 
 ### Testing
@@ -113,7 +121,7 @@ qemu-system-x86_64 -m 2G -smp 2 -enable-kvm -cpu host \
 
 ### Production Testing (QEMU UEFI, Talos-style mTLS)
 
-Two-phase test: the ISO installs Katana OS to a virtual disk, then the VM boots from that disk through the full Talos-style bootstrap flow. Both scripts pass `-cpu host,+vmx` to QEMU for nested KVM support.
+ISO and PXE images are maintenance boot media. Production installation supplies `machine.install.image`; the maintenance environment pulls and verifies that installer OCI image before writing the virtual disk. The resulting disk then boots through the dm-verity-protected rootfs flow. Both scripts pass `-cpu host,+vmx` to QEMU for nested KVM support.
 
 ```bash
 # CI-safe QEMU integration test — install phase + boot phase + mTLS bootstrap
@@ -154,19 +162,46 @@ katanactl CLI ──gRPC/mTLS──► katana-api ──► manager crates ─�
 6. `ServiceReconciler` starts and supervises: `ntpd`, `containerd`, `katana-trustd`, `katana-gateway`, `katana-api`
 7. If first boot (no config): enters **maintenance mode** on port 50000 — waits for `apply-config`
 
-**Talos-style operator flow:**
+### Installer OCI and Factory Flow
+
+The factory binds outputs to a schematic, version, architecture, and platform. Artifact downloads are checked against signed factory attestations before serving. Installer images are published on demand through the OCI Distribution path `/v2/installer/<schematic>/...`.
+For node consumption, expose the factory OCI endpoint behind TLS (or a TLS-terminating reverse proxy) and set `KATANA_FACTORY_REGISTRY_HOST` to that externally reachable registry host.
+
+```bash
+export KATANA_FACTORY_SIGNING_KEY_HEX=<factory-ed25519-private-key>
+export KATANA_FACTORY_VERIFY_PUBLIC_KEY_HEX=<factory-ed25519-public-key>
+export KATANA_FACTORY_TRUSTED_PUBLIC_KEY_HEX=<base-installer-public-key>
+export KATANA_FACTORY_REGISTRY_HOST=factory.example.com
+cargo run -p katana-factory
+
+curl -sS -X POST https://factory.example.com/schematics \
+  -H 'content-type: application/json' \
+  -d '{"base_version":"v1.0.0","architecture":"amd64","platform":"metal","boot_model":"uki-v1","customization":{"system_extensions":[],"kernel_args":[]}}'
+# {"id":"<schematic-id>","installer_image":"factory.example.com/installer/<schematic-id>:v1.0.0"}
 ```
-katanactl machine gen-config katana-prod https://<IP>:50051 --install-disk /dev/vda
-# → machineconfig.yaml (CA embedded under machine.security.ca)
-# → kataconfig (client cert pre-populated, no separate bootstrap step needed)
+
+Set `KATANA_FACTORY_COSIGN_PUBLIC_KEY` to additionally require cosign signatures when the factory pulls base or extension images.
+
+### Operator Installation and Upgrade
+
+```bash
+katanactl machine gen-config katana-prod https://<IP>:50051 \
+  --install-disk /dev/vda \
+  --installer-image factory.example.com/installer/<schematic-id>:v1.0.0 \
+  --installer-public-key <factory-ed25519-public-key>
+# → machineconfig.yaml and kataconfig with offline-generated operator PKI
 
 katanactl machine apply-config --node <IP> --file machineconfig.yaml
-# → node saves config, auto-reboots, comes up with mTLS on port 50051
+# → node verifies installer OCI, writes ROOT/VERITY-A, and boots with mTLS
 
-katanactl --config kataconfig machine version   # direct mTLS
+katanactl --config kataconfig machine upgrade \
+  --image factory.example.com/installer/<new-schematic-id>:v1.1.0
+# → node verifies the new image and writes the inactive ROOT/VERITY slot
 ```
 
-**Security model:** mTLS is mandatory — `build_tls_config()` hard-fails if certs are absent. Client identity is verified via DNS/URI SAN entries (not Subject CN). Dev mode (`katana.dev=1` on kernel cmdline or `KATANA_DEV=1` env) is the only bypass and emits a `WARN` per request. PKI bootstrap failure halts boot.
+To require cosign verification on a node, set `machine.install.image_cosign_public_key` in MachineConfig to a PEM public key. The Katana installer manifest signature remains required.
+
+**Security model:** mTLS is mandatory — `build_tls_config()` hard-fails if certs are absent. Client identity is verified via DNS/URI SAN entries (not Subject CN). Installation and upgrades verify signed OCI payloads before disk writes; disk boot mounts a dm-verity-verified rootfs. Dev mode (`katana.dev=1` on kernel cmdline or `KATANA_DEV=1` env) is the only API bypass and emits a `WARN` per request. PKI bootstrap failure halts boot.
 
 **CA rotation:** 4-phase zero-downtime rotation (AddNewCA → ReissueLeaf → SwapPrimary → RemoveOld). State persisted to `/var/lib/katana/pki/ca-rotation.json` for crash recovery.
 
@@ -196,17 +231,17 @@ All commands support `--output table|json|yaml` (`-o`) unless marked *local* (no
 | `machine security` | Show security status (TPM, SecureBoot, mTLS) |
 | `machine diagnostics` | Run system diagnostics |
 | `machine boot-status` | Show A/B slot boot status |
-| `machine sbom` | Show software bill of materials |
+| `machine sbom` | Show software bill of materials and installed system extensions |
 | `machine members` | Show cluster members |
 | `machine audit-log [--since T] [--limit N]` | Stream audit log |
 | `machine events [--tail N]` | Stream system events |
 | `machine reboot [--mode hard\|graceful]` | Reboot the node |
 | `machine shutdown` | Shutdown the node |
-| `machine upgrade --image <ref>` | A/B slot upgrade (streaming progress) |
+| `machine upgrade --image <installer-oci-ref>` | Verify and apply a new OCI payload to the inactive A/B slot |
 | `machine rotate-ca` | 4-phase zero-downtime CA rotation |
 | `machine reset [--wipe-data]` | Factory reset |
 | `machine maintenance [--enter\|--exit]` | Enter/exit maintenance mode |
-| `machine gen-config <cluster> <endpoint> [--install-disk D] [--out DIR]` | *local* — generate `machineconfig.yaml` + `kataconfig` |
+| `machine gen-config <cluster> <endpoint> [--install-disk D --installer-image REF --installer-public-key HEX] [--out DIR]` | *local* — generate `machineconfig.yaml` + `kataconfig` |
 | `machine apply-config --node <IP> --file <f>` | Push config via maintenance port 50000; node auto-reboots |
 | `machine config-apply --file <f>` | Apply MachineConfig via authenticated mTLS API |
 | `machine bootstrap --node <IP>` | Fetch CA cert from maintenance endpoint |

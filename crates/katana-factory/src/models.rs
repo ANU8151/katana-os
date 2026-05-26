@@ -61,6 +61,7 @@ pub struct Customization {
 #[derive(Debug, Clone, Serialize)]
 pub struct CreateSchematicResponse {
     pub id: String,
+    pub installer_image: String,
 }
 
 #[derive(Debug, Clone, Serialize)]

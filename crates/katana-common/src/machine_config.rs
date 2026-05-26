@@ -241,6 +241,9 @@ pub struct InstallConfig {
     pub image: Option<String>,
     /// Ed25519 public key (hex) trusted to sign installer image manifests.
     pub image_public_key: Option<String>,
+    /// Optional PEM public key used by `cosign verify` for standard OCI signatures.
+    /// When configured, both cosign and the Katana manifest signature must verify.
+    pub image_cosign_public_key: Option<String>,
     /// Extra kernel arguments appended to the GRUB cmdline.
     pub extra_kernel_args: Vec<String>,
 }

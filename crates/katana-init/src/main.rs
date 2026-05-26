@@ -53,22 +53,19 @@ struct StagedUpgradeRecord {
 
 async fn execute_staged_upgrade(record: &StagedUpgradeRecord) -> anyhow::Result<()> {
     let config = std::fs::read_to_string("/etc/katana/config.yaml")?;
-    let public_key = katana_common::machine_config::parse_machine_config(&config)?
+    let install = katana_common::machine_config::parse_machine_config(&config)?
         .machine
         .install
-        .ok_or_else(|| anyhow::anyhow!("machine.install is required for upgrade"))
-        .and_then(|install| {
-            if install.image.as_deref() != Some(record.image.as_str()) {
-                return Err(anyhow::anyhow!(
-                    "staged upgrade image does not match machine.install.image"
-                ));
-            }
-            install.image_public_key.ok_or_else(|| {
-                anyhow::anyhow!("machine.install.image_public_key is required for upgrade")
-            })
-        })?;
-    let (payload_dir, _) =
-        katana_installer::pull_and_verify_installer(&record.image, &public_key).await?;
+        .ok_or_else(|| anyhow::anyhow!("machine.install is required for upgrade"))?;
+    let public_key = install.image_public_key.ok_or_else(|| {
+        anyhow::anyhow!("machine.install.image_public_key is required for upgrade")
+    })?;
+    let (payload_dir, _) = katana_installer::pull_and_verify_installer(
+        &record.image,
+        &public_key,
+        install.image_cosign_public_key.as_deref(),
+    )
+    .await?;
     katana_installer::write_verified_slot_payload(
         &payload_dir,
         "b",
@@ -707,9 +704,10 @@ async fn run() -> anyhow::Result<()> {
                 .ok_or_else(|| anyhow::anyhow!("machine.install.image is required"))?;
             let public_key = install.image_public_key.as_deref()
                 .ok_or_else(|| anyhow::anyhow!("machine.install.image_public_key is required"))?;
+            let cosign_public_key = install.image_cosign_public_key.as_deref();
             let extra_args = install.extra_kernel_args.clone();
             let (payload_dir, _manifest) =
-                katana_installer::pull_and_verify_installer(image, public_key).await?;
+                katana_installer::pull_and_verify_installer(image, public_key, cosign_public_key).await?;
 
             // Stop services to free RAM — but do NOT call mounts::teardown*().
             // /proc, /sys, /dev, and the active squashfs mounts must remain

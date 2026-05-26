@@ -64,6 +64,8 @@ async fn main() -> anyhow::Result<()> {
         .route("/ui/wizard/finalize", post(wizard_finalize))
         .route("/schematics", post(create_schematic))
         .route("/image/:id/:format", get(build_image))
+        .route("/v2/", get(registry_ping))
+        .route("/v2/*path", get(registry_pull).head(registry_head))
         .with_state(state);
 
     let addr = SocketAddr::from(([0, 0, 0, 0], 8080));
@@ -256,6 +258,7 @@ async fn wizard_finalize(
         machine_config: None,
         oci_src: None,
     };
+    persist_schematic(&schematic_id, &schematic).await?;
     state
         .schematics
         .write()
@@ -377,11 +380,16 @@ async fn create_schematic(
     let payload = serde_json::to_vec(&schematic)
         .map_err(|e| FactoryError::internal(format!("serialize schematic: {e}")))?;
     let id = hex_sha256(&payload);
+    let installer_image = installer_image_ref(&id, &schematic.base_version);
 
+    persist_schematic(&id, &schematic).await?;
     state.schematics.write().await.insert(id.clone(), schematic);
 
     info!(schematic_id = %id, "schematic registered");
-    Ok(Json(CreateSchematicResponse { id }))
+    Ok(Json(CreateSchematicResponse {
+        id,
+        installer_image,
+    }))
 }
 
 async fn build_image(
@@ -394,21 +402,7 @@ async fn build_image(
         )));
     }
 
-    let schematic = {
-        let schematics = state.schematics.read().await;
-        match schematics.get(&id) {
-            Some(schematic) => schematic.clone(),
-            None => {
-                error!(
-                    schematic_id = %id,
-                    image_format = %format,
-                    "cannot build image: schematic id not found in memory"
-                );
-                warn!(schematic_id = %id, "schematic not found");
-                return Err(FactoryError::not_found(format!("schematic {id} not found")));
-            }
-        }
-    };
+    let schematic = lookup_schematic(&state, &id).await?;
 
     info!(
         schematic_id = %id,
@@ -433,6 +427,11 @@ async fn build_image(
 }
 
 async fn stream_artifact(image: BuildImageResponse) -> Result<Response, FactoryError> {
+    builder::verify_factory_artifact(std::path::Path::new(&image.artifact_path))
+        .await
+        .map_err(|e| {
+            FactoryError::internal(format!("refuse unverified factory output: {}", e.message))
+        })?;
     let file = tokio::fs::File::open(&image.artifact_path)
         .await
         .map_err(|e| {
@@ -477,6 +476,121 @@ async fn stream_artifact(image: BuildImageResponse) -> Result<Response, FactoryE
         .map_err(|e| FactoryError::internal(format!("build artifact stream response: {e}")))
 }
 
+async fn registry_ping() -> StatusCode {
+    StatusCode::OK
+}
+
+async fn registry_head(
+    State(state): State<AppState>,
+    Path(path): Path<String>,
+) -> Result<Response, FactoryError> {
+    registry_response(state, &path, true).await
+}
+
+async fn registry_pull(
+    State(state): State<AppState>,
+    Path(path): Path<String>,
+) -> Result<Response, FactoryError> {
+    registry_response(state, &path, false).await
+}
+
+async fn registry_response(
+    state: AppState,
+    path: &str,
+    head_only: bool,
+) -> Result<Response, FactoryError> {
+    let components = path.trim_matches('/').split('/').collect::<Vec<_>>();
+    if components.len() < 4 || components[0] != "installer" || !is_sha256_hex(components[1]) {
+        return Err(FactoryError::not_found(
+            "unsupported OCI repository path".into(),
+        ));
+    }
+    let id = components[1];
+    let schematic = lookup_schematic(&state, id).await?;
+    let layout = builder::publish_installer_layout(id, &schematic)
+        .await
+        .map_err(|e| FactoryError::internal(format!("publish installer OCI: {}", e.message)))?;
+
+    let (file_path, digest, media_type) = match (components[2], components[3]) {
+        ("blobs", digest) => {
+            let hex = digest
+                .strip_prefix("sha256:")
+                .filter(|hex| is_sha256_hex(hex))
+                .ok_or_else(|| {
+                    FactoryError::bad_request("OCI blob digest must be sha256".into())
+                })?;
+            (
+                layout.join("blobs/sha256").join(hex),
+                digest.to_string(),
+                "application/octet-stream".to_string(),
+            )
+        }
+        ("manifests", reference) => {
+            let index: serde_json::Value = serde_json::from_slice(
+                &tokio::fs::read(layout.join("index.json"))
+                    .await
+                    .map_err(|e| FactoryError::internal(format!("read OCI index: {e}")))?,
+            )
+            .map_err(|e| FactoryError::internal(format!("parse OCI index: {e}")))?;
+            let descriptor = index["manifests"]
+                .as_array()
+                .and_then(|entries| entries.first())
+                .ok_or_else(|| {
+                    FactoryError::internal("published OCI index has no manifest".into())
+                })?;
+            let digest = descriptor["digest"].as_str().ok_or_else(|| {
+                FactoryError::internal("published OCI manifest has no digest".into())
+            })?;
+            if reference != schematic.base_version
+                && reference != "latest"
+                && reference != id
+                && reference != digest
+            {
+                return Err(FactoryError::not_found(format!(
+                    "installer tag {reference} not found"
+                )));
+            }
+            let hex = digest.strip_prefix("sha256:").ok_or_else(|| {
+                FactoryError::internal("published OCI digest is not sha256".into())
+            })?;
+            (
+                layout.join("blobs/sha256").join(hex),
+                digest.to_string(),
+                "application/vnd.oci.image.manifest.v1+json".to_string(),
+            )
+        }
+        _ => {
+            return Err(FactoryError::not_found(
+                "unsupported OCI distribution operation".into(),
+            ))
+        }
+    };
+    let bytes = tokio::fs::read(&file_path).await;
+    tokio::fs::remove_dir_all(&layout)
+        .await
+        .map_err(|e| FactoryError::internal(format!("remove OCI serving layout: {e}")))?;
+    let bytes =
+        bytes.map_err(|_| FactoryError::not_found(format!("OCI content {digest} not found")))?;
+    let actual = format!("sha256:{}", hex_sha256(&bytes));
+    if actual != digest {
+        return Err(FactoryError::internal(format!(
+            "refuse corrupted OCI cache object {digest}"
+        )));
+    }
+    let body = if head_only {
+        Body::empty()
+    } else {
+        Body::from(bytes.clone())
+    };
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, media_type)
+        .header("Docker-Content-Digest", digest)
+        .header(header::CONTENT_LENGTH, bytes.len().to_string())
+        .body(body)
+        .map_err(|e| FactoryError::internal(format!("build OCI registry response: {e}")))
+}
+
 fn hex_sha256(bytes: &[u8]) -> String {
     let digest = Sha256::digest(bytes);
     let mut out = String::with_capacity(digest.len() * 2);
@@ -489,6 +603,54 @@ fn hex_sha256(bytes: &[u8]) -> String {
 
 fn is_sha256_hex(id: &str) -> bool {
     id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn installer_image_ref(id: &str, version: &str) -> String {
+    let host =
+        std::env::var("KATANA_FACTORY_REGISTRY_HOST").unwrap_or_else(|_| "localhost:8080".into());
+    format!("{host}/installer/{id}:{version}")
+}
+
+async fn lookup_schematic(state: &AppState, id: &str) -> Result<Schematic, FactoryError> {
+    if let Some(schematic) = state.schematics.read().await.get(id).cloned() {
+        return Ok(schematic);
+    }
+    let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(2)
+        .expect("katana-factory lives under crates/")
+        .join("build/_factory/schematics")
+        .join(format!("{id}.json"));
+    let bytes = tokio::fs::read(&path).await.map_err(|_| {
+        warn!(schematic_id = %id, "schematic not found");
+        FactoryError::not_found(format!("schematic {id} not found"))
+    })?;
+    let schematic: Schematic = serde_json::from_slice(&bytes)
+        .map_err(|e| FactoryError::internal(format!("parse persisted schematic: {e}")))?;
+    state
+        .schematics
+        .write()
+        .await
+        .insert(id.to_string(), schematic.clone());
+    Ok(schematic)
+}
+
+async fn persist_schematic(id: &str, schematic: &Schematic) -> Result<(), FactoryError> {
+    let directory = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(2)
+        .expect("katana-factory lives under crates/")
+        .join("build/_factory/schematics");
+    tokio::fs::create_dir_all(&directory)
+        .await
+        .map_err(|e| FactoryError::internal(format!("create schematic store: {e}")))?;
+    tokio::fs::write(
+        directory.join(format!("{id}.json")),
+        serde_json::to_vec_pretty(schematic)
+            .map_err(|e| FactoryError::internal(format!("serialize schematic: {e}")))?,
+    )
+    .await
+    .map_err(|e| FactoryError::internal(format!("persist schematic: {e}")))
 }
 
 fn escape_attr(value: &str) -> String {
