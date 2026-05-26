@@ -6,24 +6,28 @@
 //!   Used when the node boots from ISO and the user only wants persistent
 //!   storage without installing the OS to disk.
 //!
-//! - **Full install**: partitions the target disk into 4 GPT partitions
-//!   (EFI, ROOT-A, STATE, EPHEMERAL), copies the running squashfs + bootloader
-//!   files, and returns `Ok(())` to signal the caller to reboot.
+//! - **Full install**: verifies a signed installer OCI payload, partitions the
+//!   target disk into the canonical A/B + dm-verity layout, writes ROOT/VERITY-A,
+//!   installs UKIs, and returns `Ok(())` to signal the caller to reboot.
 //!
-//! The full install requires the following artifacts in the running squashfs:
-//! - `/usr/lib/katana/kernel/vmlinuz`    — kernel (embedded by iso.sh)
-//! - `/usr/lib/katana/kernel/initrd`     — disk-boot initrd (embedded by iso.sh)
-//! - `/usr/lib/katana/efi/systemd-bootx64.efi` — EFI binary (bundled by iso.sh)
-//! - `/usr/lib/katana/efi/linuxx64.efi.stub` and `/usr/local/bin/objcopy` — UKI assembly
+//! ISO and PXE are maintenance boot media only. Full install and upgrade both
+//! use the verified files under `/run/katana/installer-payload`.
 
 use std::fs;
 use std::io::{self, BufRead, BufWriter, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::io::AsRawFd;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use gpt::mbr::ProtectiveMBR;
+use katana_common::installer_artifact;
+use oci_distribution::{
+    client::{Client, ClientConfig},
+    secrets::RegistryAuth,
+    Reference,
+};
+use tokio::io::AsyncWriteExt;
 use tracing::{error, info, warn};
 
 fn install_debug_log(message: impl AsRef<str>) {
@@ -47,21 +51,8 @@ fn install_debug_log(message: impl AsRef<str>) {
 // (otherwise we wipe the user's data and then fail to install a working OS).
 
 /// Kernel image (`bzImage`).  Copied to `/katana/vmlinuz` on the ESP.
-const SRC_VMLINUZ: &str = "/usr/lib/katana/kernel/vmlinuz";
-
-/// Disk-boot initrd (no embedded squashfs).  Copied to `/katana/initrd` on the ESP.
-const SRC_INITRD: &str = "/usr/lib/katana/kernel/initrd";
-
-/// systemd-boot UEFI binary.  Copied to `/EFI/BOOT/BOOTX64.EFI` and
-/// `/EFI/systemd/systemd-bootx64.efi` on the ESP.
-const SRC_SYSTEMD_BOOT: &str = "/usr/lib/katana/efi/systemd-bootx64.efi";
-const SRC_UKI_STUB: &str = "/usr/lib/katana/efi/linuxx64.efi.stub";
 const SRC_OBJCOPY: &str = "/usr/local/bin/objcopy";
-
-/// Authoritative rootfs payload bind-mounted by `katana-loader` from the ISO
-/// initrd's embedded `/rootfs.squashfs` before `switch_root`.
-const SRC_ROOTFS_SQUASHFS: &str = "/usr/lib/katana/kernel/rootfs.squashfs";
-const SRC_ROOTFS_SQUASHFS_FALLBACK: &str = "/rootfs.squashfs";
+const INSTALLER_PAYLOAD_DIR: &str = "/run/katana/installer-payload";
 
 // ── Mountpoints used during install ──────────────────────────────────────────
 
@@ -72,12 +63,14 @@ const MNT_STATE_CFG: &str = "/run/katana-installer/state";
 
 /// Minimum disk size required for the full install.
 /// 256 MiB ESP + 1 GiB ROOT-A + 256 MiB STATE plus usable EPHEMERAL space.
-const MIN_DISK_GIB: f64 = 2.5;
+const MIN_DISK_GIB: f64 = 4.0;
 
 /// ROOT-A holds the raw squashfs image.  Anything
 /// larger than this would overflow the 1 GiB partition; the installer aborts
 /// with a clear error rather than truncating.
 const BOOT_PARTITION_BYTES: u64 = 1024 * 1024 * 1024;
+const VERITY_PARTITION_BYTES: u64 = 256 * 1024 * 1024;
+const META_PARTITION_BYTES: u64 = 1024 * 1024;
 const EFI_PARTITION_BYTES: u64 = 256 * 1024 * 1024;
 const STATE_PARTITION_BYTES: u64 = 256 * 1024 * 1024;
 const WIPE_BYTES: u64 = 4 * 1024 * 1024;
@@ -644,17 +637,20 @@ fn format_state_disk(device: &str) -> bool {
 
 // ── Full disk installer ───────────────────────────────────────────────────────
 
-/// Create a GPT on `disk` with 4 partitions:
+/// Create a GPT on `disk` with the canonical A/B + dm-verity partitions:
 ///
 /// | # | Label         | Size | Type                        |
 /// |---|---------------|------|-----------------------------|
 /// | 1 | KATANA_EFI    | 256M | FAT32 (EFI system)          |
-/// | 2 | katana-root | 1G   | raw squashfs (active root)    |
-/// | 3 | KATANA_STATE     | 256M | ext4 (identity/config/PKI) |
-/// | 4 | KATANA_EPHEMERAL | rest | ext4 (operational data)    |
+/// | 2 | KATANA-ROOT-A   | 1G   | raw squashfs slot A         |
+/// | 3 | KATANA-VERITY-A | 256M | raw dm-verity tree slot A   |
+/// | 4 | KATANA-ROOT-B   | 1G   | raw squashfs slot B         |
+/// | 5 | KATANA-VERITY-B | 256M | raw dm-verity tree slot B   |
+/// | 6 | KATANA-META     | 1M   | A/B metadata                |
+/// | 7 | KATANA_STATE    | 256M | ext4 identity/config/PKI   |
+/// | 8 | KATANA_EPHEMERAL| rest | ext4 operational data      |
 ///
-/// Total minimum disk size: ~1.5 GiB plus usable EPHEMERAL space. Fits inside
-/// the 4 GiB test disk.
+/// Minimum disk size is 4 GiB so both protected slots and writable partitions fit.
 fn partition_disk(disk: &str) -> anyhow::Result<()> {
     // ── Pre-flight: verify device exists and is large enough ──────────────────
     if !Path::new(disk).exists() {
@@ -720,15 +716,51 @@ fn partition_disk(disk: &str) -> anyhow::Result<()> {
     let efi_id = gpt_disk
         .add_partition("EFI", EFI_PARTITION_BYTES, efi_type, 0, None)
         .map_err(|e| anyhow::anyhow!("add EFI GPT partition: {e}"))?;
-    let root_id = gpt_disk
+    let root_a_id = gpt_disk
         .add_partition(
-            "katana-root",
+            "KATANA-ROOT-A",
             BOOT_PARTITION_BYTES,
             linux_type.clone(),
             0,
             None,
         )
-        .map_err(|e| anyhow::anyhow!("add katana-root GPT partition: {e}"))?;
+        .map_err(|e| anyhow::anyhow!("add KATANA-ROOT-A GPT partition: {e}"))?;
+    let verity_a_id = gpt_disk
+        .add_partition(
+            "KATANA-VERITY-A",
+            VERITY_PARTITION_BYTES,
+            linux_type.clone(),
+            0,
+            None,
+        )
+        .map_err(|e| anyhow::anyhow!("add KATANA-VERITY-A GPT partition: {e}"))?;
+    let root_b_id = gpt_disk
+        .add_partition(
+            "KATANA-ROOT-B",
+            BOOT_PARTITION_BYTES,
+            linux_type.clone(),
+            0,
+            None,
+        )
+        .map_err(|e| anyhow::anyhow!("add KATANA-ROOT-B GPT partition: {e}"))?;
+    let verity_b_id = gpt_disk
+        .add_partition(
+            "KATANA-VERITY-B",
+            VERITY_PARTITION_BYTES,
+            linux_type.clone(),
+            0,
+            None,
+        )
+        .map_err(|e| anyhow::anyhow!("add KATANA-VERITY-B GPT partition: {e}"))?;
+    let meta_id = gpt_disk
+        .add_partition(
+            "KATANA-META",
+            META_PARTITION_BYTES,
+            linux_type.clone(),
+            0,
+            None,
+        )
+        .map_err(|e| anyhow::anyhow!("add KATANA-META GPT partition: {e}"))?;
     let state_id = gpt_disk
         .add_partition(
             "KATANA_STATE",
@@ -786,14 +818,18 @@ fn partition_disk(disk: &str) -> anyhow::Result<()> {
     info!(
         disk,
         efi = efi_id,
-        root = root_id,
+        root_a = root_a_id,
+        verity_a = verity_a_id,
+        root_b = root_b_id,
+        verity_b = verity_b_id,
+        meta = meta_id,
         state = state_id,
         ephemeral = ephemeral_id,
         pmbr_size,
         "installer: native GPT + Protective MBR written"
     );
     install_debug_log(format!(
-        "{disk}: installer: native GPT + Protective MBR written efi={efi_id} root={root_id} state={state_id} ephemeral={ephemeral_id} pmbr_size={pmbr_size}"
+        "{disk}: installer: native GPT + Protective MBR written efi={efi_id} root_a={root_a_id} verity_a={verity_a_id} root_b={root_b_id} verity_b={verity_b_id} meta={meta_id} state={state_id} ephemeral={ephemeral_id} pmbr_size={pmbr_size}"
     ));
 
     // BLKRRPART can fail with EBUSY if the GPT writer fd is still open with
@@ -840,7 +876,7 @@ fn partition_disk(disk: &str) -> anyhow::Result<()> {
     info!(disk, "installer: post-BLKRRPART sleep complete");
 
     // ── Wait for the kernel to create partition device nodes ──────────────────
-    for partition in 1..=4 {
+    for partition in 1..=8 {
         wait_for_partition_device(disk, partition, 20, std::time::Duration::from_millis(500))
             .inspect_err(|_e| {
                 let dev = partition_dev(disk, partition);
@@ -1034,8 +1070,8 @@ fn wait_for_partition_device(
 fn format_partitions(disk: &str) -> anyhow::Result<()> {
     let esp = partition_dev(disk, 1);
     let root = partition_dev(disk, 2);
-    let state = partition_dev(disk, 3);
-    let ephemeral = partition_dev(disk, 4);
+    let state = partition_dev(disk, 7);
+    let ephemeral = partition_dev(disk, 8);
 
     // Verify partition device nodes exist before attempting to format them.
     // If they are missing, partitioning failed silently.
@@ -1281,83 +1317,87 @@ fn run_mkfs_with_retry(
 /// present in the running squashfs.  Called BEFORE any destructive disk
 /// operation — if any artifact is missing we abort the install with a clear
 /// error and the operator's existing data is untouched.
-fn preflight_source_artifacts() -> anyhow::Result<()> {
-    let required: [(&str, &str); 5] = [
-        (SRC_VMLINUZ, "kernel image"),
-        (SRC_INITRD, "disk-boot initrd"),
-        (SRC_SYSTEMD_BOOT, "systemd-boot UEFI binary"),
-        (SRC_UKI_STUB, "UKI EFI stub"),
-        (SRC_OBJCOPY, "UKI assembler"),
+fn preflight_source_artifacts(payload_dir: &Path) -> anyhow::Result<()> {
+    let required: [(PathBuf, &str); 8] = [
+        (
+            payload_dir.join(installer_artifact::KERNEL_FILE),
+            "kernel image",
+        ),
+        (
+            payload_dir.join(installer_artifact::INITRD_FILE),
+            "disk-boot initrd",
+        ),
+        (
+            payload_dir.join(installer_artifact::SYSTEMD_BOOT_FILE),
+            "systemd-boot UEFI binary",
+        ),
+        (
+            payload_dir.join(installer_artifact::UKI_STUB_FILE),
+            "UKI EFI stub",
+        ),
+        (
+            payload_dir.join(installer_artifact::ROOTFS_FILE),
+            "rootfs squashfs",
+        ),
+        (
+            payload_dir.join(installer_artifact::VERITY_FILE),
+            "rootfs verity tree",
+        ),
+        (
+            payload_dir.join(installer_artifact::VERITY_PARAMS_FILE),
+            "rootfs verity parameters",
+        ),
+        (PathBuf::from(SRC_OBJCOPY), "UKI assembler"),
     ];
 
-    let missing: Vec<&str> = required
+    let missing: Vec<String> = required
         .iter()
-        .filter(|(p, _)| !Path::new(p).exists())
-        .map(|(p, _)| *p)
+        .filter(|(p, _)| !p.exists())
+        .map(|(p, _)| p.display().to_string())
         .collect();
 
     if !missing.is_empty() {
         for (path, what) in required.iter() {
-            if !Path::new(path).exists() {
+            if !path.exists() {
                 error!(
-                    path,
+                    path = %path.display(),
                     what, "installer pre-flight: REQUIRED ARTIFACT MISSING"
                 );
             } else {
-                info!(path, what, "installer pre-flight: present");
+                info!(path = %path.display(), what, "installer pre-flight: present");
             }
         }
         anyhow::bail!(
             "installer pre-flight FAILED: missing source artifact(s) {:?} — \
-             rebuild the ISO; aborting BEFORE any disk modification",
+             fetch a complete signed installer image; aborting BEFORE any disk modification",
             missing
         );
     }
 
-    let squashfs_src = squashfs_source_payload_path()?;
+    let squashfs_src = payload_dir.join(installer_artifact::ROOTFS_FILE);
     info!(
-        path = squashfs_src,
+        path = %squashfs_src.display(),
         "installer pre-flight: rootfs squashfs payload present"
     );
     info!("installer pre-flight: all source artifacts present");
     Ok(())
 }
 
-fn squashfs_source_payload_path() -> anyhow::Result<&'static str> {
-    for path in [SRC_ROOTFS_SQUASHFS, SRC_ROOTFS_SQUASHFS_FALLBACK] {
-        match fs::metadata(path) {
-            Ok(meta) if meta.len() > 0 => {
-                install_debug_log(format!(
-                    "{path}: installer: STEP 4 selected squashfs source payload bytes={}",
-                    meta.len()
-                ));
-                return Ok(path);
-            }
-            Ok(_) => {
-                install_debug_log(format!(
-                    "{path}: installer: STEP 4 squashfs source payload is zero bytes"
-                ));
-            }
-            Err(e) => {
-                install_debug_log(format!(
-                    "{path}: installer: STEP 4 squashfs source payload not available error={e}"
-                ));
-            }
-        }
-    }
-
-    install_debug_log("FATAL: squashfs source payload image file not found!");
-    Err(anyhow::anyhow!(
-        "squashfs source payload image file not found at {SRC_ROOTFS_SQUASHFS} or {SRC_ROOTFS_SQUASHFS_FALLBACK}"
-    ))
+fn payload_file(payload_dir: &Path, filename: &str) -> String {
+    payload_dir.join(filename).display().to_string()
 }
 
 /// Install systemd-boot and a target-specific Type #2 UKI to the ESP.
 fn install_efi(
+    payload_dir: &Path,
     esp_dev: &str,
     boot_a_dev: &str,
+    verity_a_dev: &str,
+    boot_b_dev: &str,
+    verity_b_dev: &str,
     state_dev: &str,
     ephemeral_dev: &str,
+    verity: &installer_artifact::VerityDescriptor,
     extra_kernel_args: &[String],
 ) -> anyhow::Result<()> {
     fn copy_with_trace(esp_dev: &str, src: &str, dst: &str, label: &str) -> anyhow::Result<u64> {
@@ -1425,44 +1465,52 @@ fn install_efi(
         ));
     }
 
+    let systemd_boot = payload_file(payload_dir, installer_artifact::SYSTEMD_BOOT_FILE);
+    let uki_stub = payload_file(payload_dir, installer_artifact::UKI_STUB_FILE);
+    let kernel = payload_file(payload_dir, installer_artifact::KERNEL_FILE);
+    let initrd = payload_file(payload_dir, installer_artifact::INITRD_FILE);
+
     // systemd-boot EFI binary (existence already verified by preflight).
     copy_with_trace(
         esp_dev,
-        SRC_SYSTEMD_BOOT,
+        &systemd_boot,
         &format!("{MNT_EFI}/EFI/BOOT/BOOTX64.EFI"),
         "BOOTX64.EFI",
     )?;
     copy_with_trace(
         esp_dev,
-        SRC_SYSTEMD_BOOT,
+        &systemd_boot,
         &format!("{MNT_EFI}/EFI/systemd/systemd-bootx64.efi"),
         "systemd-bootx64.efi",
     )?;
-    info!(src = SRC_SYSTEMD_BOOT, "EFI: systemd-boot installed");
+    info!(src = %systemd_boot, "EFI: systemd-boot installed");
 
     let extra = if extra_kernel_args.is_empty() {
         String::new()
     } else {
         format!(" {}", extra_kernel_args.join(" "))
     };
-    let base_a = format!(
-        "console=tty0 console=ttyS0,115200 katana.squashfs={boot_a_dev} \
+    let base = |root: &str, hash: &str, slot: &str| {
+        format!(
+            "console=tty0 console=ttyS0,115200 katana.squashfs={root} katana.verity={hash} \
+         katana.verity_data_blocks={} katana.verity_hash_start={} \
+         katana.verity_root={} katana.verity_salt={} \
          katana.state={state_dev} katana.ephemeral={ephemeral_dev} \
          KATANA_CGROUP_DIR=/sys/fs/cgroup/katana \
-         panic=10 loglevel=7{extra}"
-    );
+         panic=10 loglevel=7{extra} katana.slot={slot}",
+            verity.data_blocks, verity.hash_start, verity.root_hash, verity.salt
+        )
+    };
     let cmdline_path = "/run/katana-installer/installed-uki.cmdline";
     let osrel_path = "/run/katana-installer/installed-uki.os-release";
-    fs::write(cmdline_path, format!("{base_a} katana.slot=a"))
-        .map_err(|e| anyhow::anyhow!("write installed UKI cmdline: {e}"))?;
     fs::write(
         osrel_path,
         b"NAME=\"Katana OS\"\nID=katana\nPRETTY_NAME=\"Katana OS\"\n",
     )
     .map_err(|e| anyhow::anyhow!("write installed UKI os-release: {e}"))?;
 
-    let image_base = pe_image_base(SRC_UKI_STUB)?;
-    let kernel_len = fs::metadata(SRC_VMLINUZ)
+    let image_base = pe_image_base(&uki_stub)?;
+    let kernel_len = fs::metadata(&kernel)
         .map_err(|e| anyhow::anyhow!("read installed UKI kernel size: {e}"))?
         .len();
     let osrel_vma = image_base + 0x20_000;
@@ -1470,27 +1518,34 @@ fn install_efi(
     let linux_vma = image_base + 0x40_000;
     let initrd_rva = (0x40_000_u64 + kernel_len).max(0x300_0000).div_ceil(0x1000) * 0x1000;
     let initrd_vma = image_base + initrd_rva;
-    let uki_path = format!("{MNT_EFI}/EFI/Linux/katana.efi");
-    let output = Command::new(SRC_OBJCOPY)
-        .arg(format!("--add-section=.osrel={osrel_path}"))
-        .arg(format!("--change-section-vma=.osrel=0x{osrel_vma:x}"))
-        .arg(format!("--add-section=.cmdline={cmdline_path}"))
-        .arg(format!("--change-section-vma=.cmdline=0x{cmdline_vma:x}"))
-        .arg(format!("--add-section=.linux={SRC_VMLINUZ}"))
-        .arg(format!("--change-section-vma=.linux=0x{linux_vma:x}"))
-        .arg(format!("--add-section=.initrd={SRC_INITRD}"))
-        .arg(format!("--change-section-vma=.initrd=0x{initrd_vma:x}"))
-        .arg(SRC_UKI_STUB)
-        .arg(&uki_path)
-        .output()
-        .map_err(|e| anyhow::anyhow!("execute installed UKI assembler: {e}"))?;
-    if !output.status.success() {
-        anyhow::bail!(
-            "installed UKI assembly failed: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        );
+    for (slot, root, hash) in [
+        ("a", boot_a_dev, verity_a_dev),
+        ("b", boot_b_dev, verity_b_dev),
+    ] {
+        fs::write(cmdline_path, base(root, hash, slot))
+            .map_err(|e| anyhow::anyhow!("write installed UKI cmdline: {e}"))?;
+        let uki_path = format!("{MNT_EFI}/EFI/Linux/katana-{slot}.efi");
+        let output = Command::new(SRC_OBJCOPY)
+            .arg(format!("--add-section=.osrel={osrel_path}"))
+            .arg(format!("--change-section-vma=.osrel=0x{osrel_vma:x}"))
+            .arg(format!("--add-section=.cmdline={cmdline_path}"))
+            .arg(format!("--change-section-vma=.cmdline=0x{cmdline_vma:x}"))
+            .arg(format!("--add-section=.linux={kernel}"))
+            .arg(format!("--change-section-vma=.linux=0x{linux_vma:x}"))
+            .arg(format!("--add-section=.initrd={initrd}"))
+            .arg(format!("--change-section-vma=.initrd=0x{initrd_vma:x}"))
+            .arg(&uki_stub)
+            .arg(&uki_path)
+            .output()
+            .map_err(|e| anyhow::anyhow!("execute installed UKI assembler: {e}"))?;
+        if !output.status.success() {
+            anyhow::bail!(
+                "installed UKI assembly failed for slot {slot}: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            );
+        }
+        info!(esp = esp_dev, uki = %uki_path, slot, "EFI: installed UKI assembled");
     }
-    info!(esp = esp_dev, uki = %uki_path, "EFI: installed UKI assembled");
     install_debug_log(format!(
         "{esp_dev}: installer: EFI copy and config write operations completed; syncing ESP"
     ));
@@ -1541,11 +1596,15 @@ fn pe_image_base(stub_path: &str) -> anyhow::Result<u64> {
 /// partition with a half-truncated squashfs which the disk-boot loader
 /// silently fails on (kernel mounts the device, mount returns EINVAL because
 /// the squashfs trailer is missing).
-fn install_squashfs(boot_a_dev: &str) -> anyhow::Result<()> {
+fn install_squashfs(
+    payload_dir: &Path,
+    boot_a_dev: &str,
+    verity_a_dev: &str,
+) -> anyhow::Result<()> {
     install_debug_log(format!(
         "{boot_a_dev}: installer: STEP 4 install_squashfs starting"
     ));
-    let squashfs_src = squashfs_source_payload_path()?;
+    let squashfs_src = payload_file(payload_dir, installer_artifact::ROOTFS_FILE);
     install_debug_log(format!(
         "{boot_a_dev}: installer: STEP 4 squashfs source resolved src={squashfs_src}"
     ));
@@ -1554,7 +1613,7 @@ fn install_squashfs(boot_a_dev: &str) -> anyhow::Result<()> {
     install_debug_log(format!(
         "{boot_a_dev}: installer: STEP 4 reading source size src={squashfs_src}"
     ));
-    let src_bytes = file_or_block_size(squashfs_src).map_err(|e| {
+    let src_bytes = file_or_block_size(&squashfs_src).map_err(|e| {
         install_debug_log(format!(
             "{boot_a_dev}: installer: STEP 4 source size FAILED src={squashfs_src} error={e}"
         ));
@@ -1607,7 +1666,7 @@ fn install_squashfs(boot_a_dev: &str) -> anyhow::Result<()> {
     install_debug_log(format!(
         "{boot_a_dev}: installer: STEP 4 starting pure Rust copy src={squashfs_src} dst={boot_a_dev} src_bytes={src_bytes} dst_bytes={dst_bytes}"
     ));
-    let bytes = copy_to_file(squashfs_src, boot_a_dev, "rootfs squashfs").inspect_err(|e| {
+    let bytes = copy_to_file(&squashfs_src, boot_a_dev, "rootfs squashfs").inspect_err(|e| {
         install_debug_log(format!(
             "{boot_a_dev}: installer: STEP 4 squashfs copy FAILED error={e}"
         ));
@@ -1633,6 +1692,10 @@ fn install_squashfs(boot_a_dev: &str) -> anyhow::Result<()> {
         mib = bytes as f64 / 1_048_576.0,
         "installer: squashfs written and fsynced to ROOT-A"
     );
+    let verity_src = payload_file(payload_dir, installer_artifact::VERITY_FILE);
+    copy_to_file(&verity_src, verity_a_dev, "rootfs verity tree")
+        .map_err(|e| anyhow::anyhow!("write verity tree to {verity_a_dev}: {e}"))?;
+    info!(src = %verity_src, dst = %verity_a_dev, "installer: verity tree written to VERITY-A");
     install_debug_log(format!(
         "{boot_a_dev}: installer: STEP 4 install_squashfs completed successfully"
     ));
@@ -1640,6 +1703,173 @@ fn install_squashfs(boot_a_dev: &str) -> anyhow::Result<()> {
 }
 
 // ── Public interface ──────────────────────────────────────────────────────────
+
+/// Pull a signed installer OCI image and verify every payload blob before a
+/// destructive install or upgrade operation begins.
+pub async fn pull_and_verify_installer(
+    image: &str,
+    public_key_hex: &str,
+) -> anyhow::Result<(PathBuf, installer_artifact::InstallerManifest)> {
+    let payload_dir = PathBuf::from(INSTALLER_PAYLOAD_DIR);
+    if payload_dir.exists() {
+        tokio::fs::remove_dir_all(&payload_dir)
+            .await
+            .map_err(|e| anyhow::anyhow!("remove prior installer payload: {e}"))?;
+    }
+    tokio::fs::create_dir_all(&payload_dir)
+        .await
+        .map_err(|e| anyhow::anyhow!("create installer payload directory: {e}"))?;
+
+    let reference: Reference = image
+        .parse()
+        .map_err(|e| anyhow::anyhow!("parse installer OCI reference {image}: {e}"))?;
+    let client = Client::new(ClientConfig {
+        max_concurrent_download: 1,
+        ..ClientConfig::default()
+    });
+    let (manifest, digest) = client
+        .pull_image_manifest(&reference, &RegistryAuth::Anonymous)
+        .await
+        .map_err(|e| anyhow::anyhow!("pull installer OCI manifest {image}: {e}"))?;
+    info!(image, manifest_digest = %digest, "installer: downloaded OCI manifest for verification");
+
+    for descriptor in &manifest.layers {
+        let filename = match descriptor.media_type.as_str() {
+            installer_artifact::MEDIA_TYPE_KERNEL => Some(installer_artifact::KERNEL_FILE),
+            installer_artifact::MEDIA_TYPE_INITRD => Some(installer_artifact::INITRD_FILE),
+            installer_artifact::MEDIA_TYPE_ROOTFS => Some(installer_artifact::ROOTFS_FILE),
+            installer_artifact::MEDIA_TYPE_VERITY => Some(installer_artifact::VERITY_FILE),
+            installer_artifact::MEDIA_TYPE_VERITY_PARAMS => {
+                Some(installer_artifact::VERITY_PARAMS_FILE)
+            }
+            installer_artifact::MEDIA_TYPE_SYSTEMD_BOOT_EFI => {
+                Some(installer_artifact::SYSTEMD_BOOT_FILE)
+            }
+            installer_artifact::MEDIA_TYPE_UKI_STUB => Some(installer_artifact::UKI_STUB_FILE),
+            installer_artifact::MEDIA_TYPE_INSTALLER_MANIFEST => {
+                Some(installer_artifact::MANIFEST_FILE)
+            }
+            installer_artifact::MEDIA_TYPE_INSTALLER_SIGNATURE => {
+                Some(installer_artifact::SIGNATURE_FILE)
+            }
+            installer_artifact::MEDIA_TYPE_EXTENSION_CATALOG => None,
+            other => anyhow::bail!("unsupported installer OCI layer media type {other}"),
+        };
+        let Some(filename) = filename else {
+            continue;
+        };
+        let path = payload_dir.join(filename);
+        let file = tokio::fs::File::create(&path)
+            .await
+            .map_err(|e| anyhow::anyhow!("create installer layer {}: {e}", path.display()))?;
+        let mut writer = tokio::io::BufWriter::new(file);
+        client
+            .pull_blob(&reference, descriptor, &mut writer)
+            .await
+            .map_err(|e| anyhow::anyhow!("pull installer layer {filename}: {e}"))?;
+        writer
+            .flush()
+            .await
+            .map_err(|e| anyhow::anyhow!("flush installer layer {filename}: {e}"))?;
+    }
+    let verified = installer_artifact::verify_payload_dir(&payload_dir, public_key_hex)
+        .map_err(|e| anyhow::anyhow!("installer payload verification failed: {e}"))?;
+    info!(
+        image,
+        schematic_id = %verified.schematic_id,
+        version = %verified.version,
+        "installer: signed OCI payload verified"
+    );
+    Ok((payload_dir, verified))
+}
+
+/// Write a previously verified installer payload to a raw ROOT/VERITY slot.
+/// The caller must update that slot's UKI with the manifest root hash before
+/// selecting it for boot.
+pub fn write_verified_slot_payload(
+    payload_dir: &Path,
+    slot: &str,
+    root_dev: &str,
+    verity_dev: &str,
+    public_key_hex: &str,
+) -> anyhow::Result<installer_artifact::InstallerManifest> {
+    if slot != "a" && slot != "b" {
+        anyhow::bail!("upgrade slot must be a or b");
+    }
+    let manifest = installer_artifact::verify_payload_dir(payload_dir, public_key_hex)?;
+    copy_to_file(
+        &payload_file(payload_dir, installer_artifact::ROOTFS_FILE),
+        root_dev,
+        "upgrade rootfs squashfs",
+    )?;
+    copy_to_file(
+        &payload_file(payload_dir, installer_artifact::VERITY_FILE),
+        verity_dev,
+        "upgrade rootfs verity tree",
+    )?;
+
+    let esp_dev = "/dev/disk/by-partlabel/EFI";
+    let guard = MountGuard::mount(esp_dev, MNT_EFI, "vfat")?;
+    fs::create_dir_all(format!("{MNT_EFI}/EFI/Linux"))?;
+    let cmdline_path = "/run/katana-installer/upgrade-uki.cmdline";
+    let osrel_path = "/run/katana-installer/upgrade-uki.os-release";
+    let cmdline = format!(
+        "console=tty0 console=ttyS0,115200 katana.squashfs={root_dev} katana.verity={verity_dev} \
+         katana.verity_data_blocks={} katana.verity_hash_start={} katana.verity_root={} \
+         katana.verity_salt={} katana.state=/dev/disk/by-partlabel/KATANA_STATE \
+         katana.ephemeral=/dev/disk/by-partlabel/KATANA_EPHEMERAL \
+         KATANA_CGROUP_DIR=/sys/fs/cgroup/katana panic=10 loglevel=7 katana.slot={slot}",
+        manifest.verity_params.data_blocks,
+        manifest.verity_params.hash_start,
+        manifest.verity_params.root_hash,
+        manifest.verity_params.salt,
+    );
+    fs::write(cmdline_path, cmdline)?;
+    fs::write(
+        osrel_path,
+        b"NAME=\"Katana OS\"\nID=katana\nPRETTY_NAME=\"Katana OS\"\n",
+    )?;
+    let kernel = payload_file(payload_dir, installer_artifact::KERNEL_FILE);
+    let initrd = payload_file(payload_dir, installer_artifact::INITRD_FILE);
+    let stub = payload_file(payload_dir, installer_artifact::UKI_STUB_FILE);
+    let image_base = pe_image_base(&stub)?;
+    let kernel_len = fs::metadata(&kernel)?.len();
+    let initrd_rva = (0x40_000_u64 + kernel_len).max(0x300_0000).div_ceil(0x1000) * 0x1000;
+    let uki_path = format!("{MNT_EFI}/EFI/Linux/katana-{slot}.efi");
+    let output = Command::new(SRC_OBJCOPY)
+        .arg(format!("--add-section=.osrel={osrel_path}"))
+        .arg(format!(
+            "--change-section-vma=.osrel=0x{:x}",
+            image_base + 0x20_000
+        ))
+        .arg(format!("--add-section=.cmdline={cmdline_path}"))
+        .arg(format!(
+            "--change-section-vma=.cmdline=0x{:x}",
+            image_base + 0x30_000
+        ))
+        .arg(format!("--add-section=.linux={kernel}"))
+        .arg(format!(
+            "--change-section-vma=.linux=0x{:x}",
+            image_base + 0x40_000
+        ))
+        .arg(format!("--add-section=.initrd={initrd}"))
+        .arg(format!(
+            "--change-section-vma=.initrd=0x{:x}",
+            image_base + initrd_rva
+        ))
+        .arg(&stub)
+        .arg(&uki_path)
+        .output()?;
+    if !output.status.success() {
+        anyhow::bail!(
+            "upgrade UKI assembly failed for slot {slot}: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    guard.sync_and_release()?;
+    info!(slot, uki = %uki_path, "installer: verified upgrade UKI installed");
+    Ok(manifest)
+}
 
 /// Persist `/etc/katana/config.yaml` (currently on tmpfs) to the freshly
 /// formatted STATE partition so it survives the reboot into the installed OS.
@@ -1789,6 +2019,7 @@ pub fn run_full_install(
     disk: &str,
     config_yaml: &str,
     extra_kernel_args: &[String],
+    payload_dir: &Path,
 ) -> anyhow::Result<()> {
     let _printk = PrintkGuard::suppress();
 
@@ -1802,7 +2033,7 @@ pub fn run_full_install(
     // exists in the running squashfs BEFORE we touch the disk.  If any is
     // missing the previous code would wipe the disk and only fail at step 3,
     // leaving the operator's hardware with destroyed data and no working OS.
-    preflight_source_artifacts()?;
+    preflight_source_artifacts(payload_dir)?;
 
     if !Path::new(disk).exists() {
         error!(
@@ -1849,13 +2080,17 @@ pub fn run_full_install(
     // Compute partition device paths up front — used throughout the steps.
     let esp_dev = partition_dev(disk, 1);
     let root_dev = partition_dev(disk, 2);
-    let state_dev = partition_dev(disk, 3);
-    let ephemeral_dev = partition_dev(disk, 4);
+    let verity_dev = partition_dev(disk, 3);
+    let root_b_dev = partition_dev(disk, 4);
+    let verity_b_dev = partition_dev(disk, 5);
+    let state_dev = partition_dev(disk, 7);
+    let ephemeral_dev = partition_dev(disk, 8);
 
     info!(
         disk,
         esp = %esp_dev,
         root = %root_dev,
+        verity = %verity_dev,
         state = %state_dev,
         ephemeral = %ephemeral_dev,
         "installer: partition device paths"
@@ -1866,7 +2101,7 @@ pub fn run_full_install(
         "  Target : {} ({:.1} GiB, {}, {})",
         disk_info.dev, disk_info.size_gib, disk_info.kind, disk_info.model
     );
-    println!("  Layout : EFI(256M) + ROOT-A(1G) + STATE(256M) + EPHEMERAL(rest)");
+    println!("  Layout : EFI + ROOT/VERITY-A + ROOT/VERITY-B + META + STATE + EPHEMERAL");
     println!();
 
     // ── Step 1: GPT partitioning ──────────────────────────────────────────────
@@ -1939,11 +2174,24 @@ pub fn run_full_install(
         "{disk}: installer: STEP 3/5 starting — installing EFI bootloader esp={esp_dev}"
     ));
     info!(disk, esp = %esp_dev, "installer: STEP 3/5 — installing EFI bootloader");
+    let manifest = installer_artifact::verify_payload_dir(
+        payload_dir,
+        &katana_common::machine_config::parse_machine_config(config_yaml)?
+            .machine
+            .install
+            .and_then(|install| install.image_public_key)
+            .ok_or_else(|| anyhow::anyhow!("validated installer public key is absent"))?,
+    )?;
     install_efi(
+        payload_dir,
         &esp_dev,
         &root_dev,
+        &verity_dev,
+        &root_b_dev,
+        &verity_b_dev,
         &state_dev,
         &ephemeral_dev,
+        &manifest.verity_params,
         extra_kernel_args,
     )
     .map_err(|e| {
@@ -1958,7 +2206,7 @@ pub fn run_full_install(
         "{disk}: installer: STEP 4/5 starting — writing squashfs to ROOT-A root={root_dev}"
     ));
     info!(disk, root = %root_dev, "installer: STEP 4/5 — writing squashfs to ROOT-A");
-    install_squashfs(&root_dev).map_err(|e| {
+    install_squashfs(payload_dir, &root_dev, &verity_dev).map_err(|e| {
         error!(disk, root = %root_dev, error = %e, "installer: STEP 4 FAILED — squashfs write");
         install_debug_log(format!(
             "{disk}: installer: STEP 4 FAILED — squashfs write root={root_dev} error={e}"

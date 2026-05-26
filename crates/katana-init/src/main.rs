@@ -51,22 +51,38 @@ struct StagedUpgradeRecord {
     preserve: bool,
 }
 
-fn execute_staged_upgrade(record: &StagedUpgradeRecord) -> anyhow::Result<()> {
-    let slot = katana_bootloader::Slot::B;
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
-    rt.block_on(async {
-        let bl = katana_bootloader::detect().map_err(|e| {
-            anyhow::anyhow!("bootloader detection failed during staged upgrade: {e}")
+async fn execute_staged_upgrade(record: &StagedUpgradeRecord) -> anyhow::Result<()> {
+    let config = std::fs::read_to_string("/etc/katana/config.yaml")?;
+    let public_key = katana_common::machine_config::parse_machine_config(&config)?
+        .machine
+        .install
+        .ok_or_else(|| anyhow::anyhow!("machine.install is required for upgrade"))
+        .and_then(|install| {
+            if install.image.as_deref() != Some(record.image.as_str()) {
+                return Err(anyhow::anyhow!(
+                    "staged upgrade image does not match machine.install.image"
+                ));
+            }
+            install.image_public_key.ok_or_else(|| {
+                anyhow::anyhow!("machine.install.image_public_key is required for upgrade")
+            })
         })?;
-        bl.set_next_slot(slot).await.map_err(|e| {
+    let (payload_dir, _) =
+        katana_installer::pull_and_verify_installer(&record.image, &public_key).await?;
+    katana_installer::write_verified_slot_payload(
+        &payload_dir,
+        "b",
+        "/dev/disk/by-partlabel/KATANA-ROOT-B",
+        "/dev/disk/by-partlabel/KATANA-VERITY-B",
+        &public_key,
+    )?;
+    let bl = katana_bootloader::detect()
+        .map_err(|e| anyhow::anyhow!("bootloader detection failed during staged upgrade: {e}"))?;
+    bl.set_next_slot(katana_bootloader::Slot::B)
+        .await
+        .map_err(|e| {
             anyhow::anyhow!("bootloader set_next_slot failed during staged upgrade: {e}")
-        })
-    })?;
-    let slot_dir = std::path::Path::new("/boot/katana-b");
-    std::fs::create_dir_all(slot_dir)?;
-    std::fs::copy(&record.image, slot_dir.join("katana.squashfs"))?;
+        })?;
     info!(
         image = %record.image,
         preserve = record.preserve,
@@ -358,7 +374,7 @@ async fn run() -> anyhow::Result<()> {
             match std::fs::read_to_string(staged_path) {
                 Ok(json) => match serde_json::from_str::<StagedUpgradeRecord>(&json) {
                     Ok(record) => {
-                        if let Err(e) = execute_staged_upgrade(&record) {
+                        if let Err(e) = execute_staged_upgrade(&record).await {
                             warn!(error = %e, "staged upgrade failed — continuing boot");
                         }
                         let _ = std::fs::remove_file(staged_path);
@@ -677,6 +693,24 @@ async fn run() -> anyhow::Result<()> {
             info!(disk = %disk, "disk install triggered by config — stopping services");
             seq.transition(sequencer::Phase::Install);
 
+            // Fetch and cryptographically verify the configured installer OCI
+            // while networking is still running. ISO/PXE only hosts this
+            // maintenance environment; it is never the install payload.
+            let config_yaml = std::fs::read_to_string("/run/katana/install-config")
+                .or_else(|_| std::fs::read_to_string("/etc/katana/config.yaml"))
+                .unwrap_or_default();
+            let install = katana_common::machine_config::parse_machine_config(&config_yaml)
+                .ok()
+                .and_then(|c| c.machine.install)
+                .ok_or_else(|| anyhow::anyhow!("install trigger has no validated machine.install"))?;
+            let image = install.image.as_deref()
+                .ok_or_else(|| anyhow::anyhow!("machine.install.image is required"))?;
+            let public_key = install.image_public_key.as_deref()
+                .ok_or_else(|| anyhow::anyhow!("machine.install.image_public_key is required"))?;
+            let extra_args = install.extra_kernel_args.clone();
+            let (payload_dir, _manifest) =
+                katana_installer::pull_and_verify_installer(image, public_key).await?;
+
             // Stop services to free RAM — but do NOT call mounts::teardown*().
             // /proc, /sys, /dev, and the active squashfs mounts must remain
             // live while the installer partitions the disk and writes the image.
@@ -688,21 +722,7 @@ async fn run() -> anyhow::Result<()> {
             tokio::time::sleep(std::time::Duration::from_millis(500)).await;
             reconciler.poll_children();
 
-            // Read the operator config staged by ApplyConfig to /run/katana/install-config
-            // (/run is always tmpfs — writable on both live ISO and disk-booted nodes).
-            // Falls back to /etc/katana/config.yaml if the staged copy is absent.
-            let config_yaml = std::fs::read_to_string("/run/katana/install-config")
-                .or_else(|_| std::fs::read_to_string("/etc/katana/config.yaml"))
-                .unwrap_or_default();
-
-            let extra_args: Vec<String> = katana_common::machine_config::parse_machine_config(
-                &config_yaml,
-            )
-            .ok()
-            .map(|c| c.machine.install.map(|i| i.extra_kernel_args).unwrap_or_default())
-            .unwrap_or_default();
-
-            match katana_installer::run_full_install(&disk, &config_yaml, &extra_args) {
+            match katana_installer::run_full_install(&disk, &config_yaml, &extra_args, &payload_dir) {
                 Ok(()) => {
                     info!("disk install complete — syncing and rebooting");
                     do_reboot()

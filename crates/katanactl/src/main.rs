@@ -108,6 +108,8 @@ async fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
             ref endpoint,
             ref out_dir,
             ref install_disk,
+            ref installer_image,
+            ref installer_public_key,
             ref hostname,
         }) => {
             commands::machine::handle_gen_config(
@@ -115,6 +117,8 @@ async fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
                 endpoint,
                 out_dir.as_deref(),
                 install_disk.as_deref(),
+                installer_image.as_deref(),
+                installer_public_key.as_deref(),
                 hostname.as_deref(),
             )?;
             return Ok(());

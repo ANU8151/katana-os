@@ -473,6 +473,13 @@ impl MachineService for MachineServiceImpl {
 
         let params = req.into_inner();
         info!(image = %params.image, preserve = params.preserve, staged = params.staged, "upgrade requested");
+        let configured_image = crate::upgrade::configured_installer_image()
+            .map_err(|e| Status::failed_precondition(e.to_string()))?;
+        if params.image != configured_image {
+            return Err(Status::failed_precondition(
+                "upgrade image must match machine.install.image; apply config before upgrading",
+            ));
+        }
 
         if params.staged {
             let record = crate::upgrade::StagedUpgrade {

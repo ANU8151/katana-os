@@ -246,6 +246,8 @@ async fn wizard_finalize(
 
     let schematic = Schematic {
         base_version: version,
+        architecture: "amd64".into(),
+        platform: target.clone(),
         boot_model: BootModel::UkiV1,
         customization: Customization {
             system_extensions: extension_names,
@@ -427,14 +429,10 @@ async fn build_image(
         }
     };
 
-    if response.format == "iso" {
-        stream_iso(response).await
-    } else {
-        Ok((StatusCode::OK, Json(response)).into_response())
-    }
+    stream_artifact(response).await
 }
 
-async fn stream_iso(image: BuildImageResponse) -> Result<Response, FactoryError> {
+async fn stream_artifact(image: BuildImageResponse) -> Result<Response, FactoryError> {
     let file = tokio::fs::File::open(&image.artifact_path)
         .await
         .map_err(|e| {
@@ -442,32 +440,41 @@ async fn stream_iso(image: BuildImageResponse) -> Result<Response, FactoryError>
                 schematic_id = %image.id,
                 artifact_path = %image.artifact_path,
                 error = %e,
-                "failed to open generated ISO for streaming"
+                "failed to open generated artifact for streaming"
             );
-            FactoryError::internal(format!("open generated ISO for streaming: {e}"))
+            FactoryError::internal(format!("open generated artifact for streaming: {e}"))
         })?;
     let metadata = file.metadata().await.map_err(|e| {
         error!(
             schematic_id = %image.id,
             artifact_path = %image.artifact_path,
             error = %e,
-            "failed to stat generated ISO before streaming"
+            "failed to stat generated artifact before streaming"
         );
-        FactoryError::internal(format!("stat generated ISO: {e}"))
+        FactoryError::internal(format!("stat generated artifact: {e}"))
     })?;
     let stream = ReaderStream::new(file);
     let body = Body::from_stream(stream);
 
+    let (content_type, extension) = match image.format.as_str() {
+        "iso" => ("application/x-iso9660-image", "iso"),
+        "uki" => ("application/vnd.microsoft.portable-executable", "efi"),
+        "raw" | "raw-disk" => ("application/octet-stream", "img"),
+        "pxe" => ("application/x-tar", "tar"),
+        "installer" | "installer-oci" => ("application/vnd.oci.image.layer.v1.tar", "tar"),
+        _ => ("application/octet-stream", "bin"),
+    };
+    let filename = format!(
+        "attachment; filename=\"katana-custom-{}.{}\"",
+        image.id, extension
+    );
     Response::builder()
         .status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, "application/x-iso9660-image")
-        .header(
-            header::CONTENT_DISPOSITION,
-            "attachment; filename=\"katana-custom.iso\"",
-        )
+        .header(header::CONTENT_TYPE, content_type)
+        .header(header::CONTENT_DISPOSITION, filename)
         .header(header::CONTENT_LENGTH, metadata.len().to_string())
         .body(body)
-        .map_err(|e| FactoryError::internal(format!("build ISO stream response: {e}")))
+        .map_err(|e| FactoryError::internal(format!("build artifact stream response: {e}")))
 }
 
 fn hex_sha256(bytes: &[u8]) -> String {

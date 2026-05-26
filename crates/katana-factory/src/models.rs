@@ -16,6 +16,10 @@ impl BuildError {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Schematic {
     pub base_version: String,
+    #[serde(default = "default_architecture")]
+    pub architecture: String,
+    #[serde(default = "default_platform")]
+    pub platform: String,
     #[serde(default)]
     pub boot_model: BootModel,
     pub customization: Customization,
@@ -24,6 +28,14 @@ pub struct Schematic {
     /// When set the factory pulls vmlinuz / initrd / rootfs.squashfs directly from the
     /// registry instead of relying on the base-version OCI source or local fallback assets.
     pub oci_src: Option<String>,
+}
+
+fn default_architecture() -> String {
+    "amd64".into()
+}
+
+fn default_platform() -> String {
+    "metal".into()
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
@@ -40,7 +52,9 @@ impl Default for BootModel {
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Customization {
+    #[serde(default)]
     pub system_extensions: Vec<String>,
+    #[serde(default)]
     pub kernel_args: Vec<String>,
 }
 

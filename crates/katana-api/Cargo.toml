@@ -24,6 +24,7 @@ katana-secrets = { workspace = true }
 katana-controller = { workspace = true }
 katana-platform = { path = "../katana-platform" }
 katana-bootloader = { path = "../katana-bootloader" }
+katana-installer = { workspace = true }
 chrono = { workspace = true }
 hex = "0.4"
 zeroize = { workspace = true }

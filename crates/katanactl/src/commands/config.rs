@@ -32,6 +32,14 @@ pub enum ConfigCmd {
         #[arg(long)]
         install_disk: Option<String>,
 
+        /// Signed installer OCI image; required with --install-disk.
+        #[arg(long, requires = "install_disk")]
+        installer_image: Option<String>,
+
+        /// Trusted Ed25519 installer public key as 32-byte hex; required with --install-disk.
+        #[arg(long, requires = "install_disk")]
+        installer_public_key: Option<String>,
+
         /// Directory to write generated files into (default: current directory).
         #[arg(long, default_value = ".")]
         output_dir: String,
@@ -44,11 +52,15 @@ pub fn handle(cmd: ConfigCmd) -> Result<()> {
             cluster_name,
             endpoint,
             install_disk,
+            installer_image,
+            installer_public_key,
             output_dir,
         } => handle_generate(
             &cluster_name,
             &endpoint,
             install_disk.as_deref(),
+            installer_image.as_deref(),
+            installer_public_key.as_deref(),
             &output_dir,
         ),
     }
@@ -58,6 +70,8 @@ fn handle_generate(
     cluster_name: &str,
     endpoint: &str,
     install_disk: Option<&str>,
+    installer_image: Option<&str>,
+    installer_public_key: Option<&str>,
     output_dir: &str,
 ) -> Result<()> {
     use rcgen::{
@@ -150,8 +164,16 @@ fn handle_generate(
     mc.machine.cluster.endpoint = Some(endpoint.into());
 
     if let Some(disk) = install_disk {
+        let image = installer_image.ok_or_else(|| {
+            KatanaError::Other("--installer-image is required with --install-disk".into())
+        })?;
+        let image_public_key = installer_public_key.ok_or_else(|| {
+            KatanaError::Other("--installer-public-key is required with --install-disk".into())
+        })?;
         mc.machine.install = Some(InstallConfig {
             disk: disk.into(),
+            image: Some(image.into()),
+            image_public_key: Some(image_public_key.into()),
             ..Default::default()
         });
     }

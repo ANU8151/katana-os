@@ -2,6 +2,12 @@ use std::path::PathBuf;
 
 use anyhow::{bail, Context, Result};
 use clap::Parser;
+use katana_common::installer_artifact::{
+    self, ExtensionArtifact, InstallerManifest, MEDIA_TYPE_EXTENSION_CATALOG, MEDIA_TYPE_INITRD,
+    MEDIA_TYPE_INSTALLER_MANIFEST, MEDIA_TYPE_INSTALLER_SIGNATURE, MEDIA_TYPE_KERNEL,
+    MEDIA_TYPE_ROOTFS, MEDIA_TYPE_SYSTEMD_BOOT_EFI, MEDIA_TYPE_UKI_STUB, MEDIA_TYPE_VERITY,
+    MEDIA_TYPE_VERITY_PARAMS,
+};
 use oci_distribution::{
     client::{Client, Config, ImageLayer},
     secrets::RegistryAuth,
@@ -9,15 +15,6 @@ use oci_distribution::{
 };
 use sha2::{Digest, Sha256};
 use tracing::info;
-
-/// Media type for a raw vmlinuz kernel binary (must match katana-factory).
-const MEDIA_TYPE_KERNEL: &str = "application/vnd.katana.kernel.v1+bin";
-
-/// Media type for a raw initrd binary.
-const MEDIA_TYPE_INITRD: &str = "application/vnd.katana.initrd.v1+bin";
-
-/// Media type for a raw squashfs root filesystem image.
-const MEDIA_TYPE_ROOTFS: &str = "application/vnd.katana.rootfs.v1+squashfs";
 
 #[derive(Parser)]
 #[command(
@@ -42,6 +39,46 @@ struct Cli {
     #[arg(short = 'r', long)]
     rootfs: PathBuf,
 
+    /// Path to rootfs dm-verity hash tree
+    #[arg(long)]
+    verity: PathBuf,
+
+    /// Path to rootfs verity.params
+    #[arg(long)]
+    verity_params: PathBuf,
+
+    /// Path to the systemd-boot EFI executable
+    #[arg(long)]
+    systemd_boot: PathBuf,
+
+    /// Path to the UKI stub
+    #[arg(long)]
+    uki_stub: PathBuf,
+
+    /// Factory schematic identifier represented by this installer
+    #[arg(long)]
+    schematic_id: String,
+
+    /// Katana OS version represented by this installer
+    #[arg(long)]
+    version: String,
+
+    /// Installer target architecture
+    #[arg(long, default_value = "amd64")]
+    architecture: String,
+
+    /// Installer target platform
+    #[arg(long, default_value = "metal")]
+    platform: String,
+
+    /// JSON array of versioned extension artifact descriptors included in the schematic
+    #[arg(long)]
+    extension_catalog: Option<PathBuf>,
+
+    /// Ed25519 private signing key as 32 bytes encoded in hex
+    #[arg(long)]
+    signing_key: Option<String>,
+
     /// Push anonymously (no credentials required)
     #[arg(long)]
     anonymous: bool,
@@ -57,6 +94,13 @@ async fn main() -> Result<()> {
         .init();
 
     let cli = Cli::parse();
+    let signing_key = cli
+        .signing_key
+        .as_deref()
+        .map(str::to_string)
+        .or_else(|| std::env::var("KATANA_ARTIFACT_SIGNING_KEY_HEX").ok())
+        .filter(|key| !key.trim().is_empty())
+        .context("--signing-key or KATANA_ARTIFACT_SIGNING_KEY_HEX is required")?;
 
     let reference: Reference = cli
         .image
@@ -65,11 +109,69 @@ async fn main() -> Result<()> {
 
     let auth = resolve_auth(cli.anonymous)?;
 
-    let kernel_layer = read_layer(&cli.kernel, MEDIA_TYPE_KERNEL, "kernel").await?;
-    let initrd_layer = read_layer(&cli.initrd, MEDIA_TYPE_INITRD, "initrd").await?;
-    let rootfs_layer = read_layer(&cli.rootfs, MEDIA_TYPE_ROOTFS, "rootfs").await?;
+    let extensions: Vec<ExtensionArtifact> = match &cli.extension_catalog {
+        Some(path) => serde_json::from_slice(
+            &tokio::fs::read(path)
+                .await
+                .with_context(|| format!("read extension catalog {}", path.display()))?,
+        )
+        .context("parse extension catalog JSON")?,
+        None => Vec::new(),
+    };
+    let manifest = InstallerManifest {
+        schema_version: "katana.io/installer/v1alpha1".into(),
+        schematic_id: cli.schematic_id.clone(),
+        version: cli.version.clone(),
+        architecture: cli.architecture.clone(),
+        platform: cli.platform.clone(),
+        kernel: installer_artifact::digest_file(&cli.kernel)?,
+        initrd: installer_artifact::digest_file(&cli.initrd)?,
+        rootfs: installer_artifact::digest_file(&cli.rootfs)?,
+        verity: installer_artifact::digest_file(&cli.verity)?,
+        verity_params: installer_artifact::parse_verity_params(&cli.verity_params)?,
+        systemd_boot: installer_artifact::digest_file(&cli.systemd_boot)?,
+        uki_stub: installer_artifact::digest_file(&cli.uki_stub)?,
+        extensions,
+    };
+    let signature = installer_artifact::sign_manifest(&manifest, &signing_key)?;
+    info!(
+        public_key = %installer_artifact::public_key_hex(&signing_key)?,
+        schematic_id = %manifest.schematic_id,
+        "signed installer manifest"
+    );
 
-    let layers = [kernel_layer, initrd_layer, rootfs_layer];
+    let mut layers = vec![
+        read_layer(&cli.kernel, MEDIA_TYPE_KERNEL, "kernel").await?,
+        read_layer(&cli.initrd, MEDIA_TYPE_INITRD, "initrd").await?,
+        read_layer(&cli.rootfs, MEDIA_TYPE_ROOTFS, "rootfs").await?,
+        read_layer(&cli.verity, MEDIA_TYPE_VERITY, "verity").await?,
+        read_layer(
+            &cli.verity_params,
+            MEDIA_TYPE_VERITY_PARAMS,
+            "verity params",
+        )
+        .await?,
+        read_layer(
+            &cli.systemd_boot,
+            MEDIA_TYPE_SYSTEMD_BOOT_EFI,
+            "systemd-boot",
+        )
+        .await?,
+        read_layer(&cli.uki_stub, MEDIA_TYPE_UKI_STUB, "UKI stub").await?,
+        ImageLayer::new(
+            installer_artifact::manifest_bytes(&manifest)?,
+            MEDIA_TYPE_INSTALLER_MANIFEST.to_string(),
+            None,
+        ),
+        ImageLayer::new(
+            signature.into_bytes(),
+            MEDIA_TYPE_INSTALLER_SIGNATURE.to_string(),
+            None,
+        ),
+    ];
+    if let Some(path) = &cli.extension_catalog {
+        layers.push(read_layer(path, MEDIA_TYPE_EXTENSION_CATALOG, "extension catalog").await?);
+    }
     // OCI spec requires a non-empty config blob; push() uploads it as a separate blob
     // and a zero-length vec triggers PushNoDataError in the chunked-upload path.
     let config_json = br#"{"architecture":"amd64","os":"linux"}"#.to_vec();

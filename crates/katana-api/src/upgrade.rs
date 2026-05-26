@@ -41,6 +41,15 @@ pub fn clear_staged_upgrade() {
     let _ = std::fs::remove_file(STAGED_UPGRADE_PATH);
 }
 
+pub fn configured_installer_image() -> anyhow::Result<String> {
+    let config = std::fs::read_to_string("/etc/katana/config.yaml")?;
+    katana_common::machine_config::parse_machine_config(&config)?
+        .machine
+        .install
+        .and_then(|install| install.image)
+        .ok_or_else(|| anyhow::anyhow!("machine.install.image is required for upgrade"))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Slot {
     A,
@@ -95,35 +104,72 @@ impl MetaPartition {
 }
 
 pub async fn perform_upgrade(
-    image_path: &str,
+    image: &str,
     target_slot: Slot,
     progress_tx: tokio::sync::mpsc::Sender<(u32, String)>,
 ) -> anyhow::Result<()> {
-    info!(%target_slot, image = image_path, "starting upgrade");
+    info!(%target_slot, image, "starting upgrade");
 
     let _ = progress_tx
         .send((10, format!("Preparing slot {target_slot}")))
         .await;
 
-    let slot_path = PathBuf::from(format!("/boot/katana-{target_slot}"));
-    tokio::fs::create_dir_all(&slot_path).await?;
-
-    let _ = progress_tx.send((30, "Copying image".into())).await;
-
-    // Copy image to inactive slot
-    tokio::fs::copy(image_path, slot_path.join("katana.squashfs")).await?;
+    let config = tokio::fs::read_to_string("/etc/katana/config.yaml").await?;
+    let install = katana_common::machine_config::parse_machine_config(&config)?
+        .machine
+        .install
+        .ok_or_else(|| anyhow::anyhow!("machine.install is required for upgrade"))?;
+    let configured_image = install
+        .image
+        .ok_or_else(|| anyhow::anyhow!("machine.install.image is required for upgrade"))?;
+    if image != configured_image {
+        anyhow::bail!(
+            "requested upgrade image is not machine.install.image; apply the desired signed installer image in machine config first"
+        );
+    }
+    let public_key = install.image_public_key.ok_or_else(|| {
+        anyhow::anyhow!("machine.install.image_public_key is required for upgrade")
+    })?;
+    let _ = progress_tx
+        .send((20, "Pulling and verifying signed installer OCI".into()))
+        .await;
+    let (payload_dir, _manifest) =
+        katana_installer::pull_and_verify_installer(&configured_image, &public_key).await?;
+    let (root, verity) = match target_slot {
+        Slot::A => (
+            "/dev/disk/by-partlabel/KATANA-ROOT-A",
+            "/dev/disk/by-partlabel/KATANA-VERITY-A",
+        ),
+        Slot::B => (
+            "/dev/disk/by-partlabel/KATANA-ROOT-B",
+            "/dev/disk/by-partlabel/KATANA-VERITY-B",
+        ),
+    };
+    let _ = progress_tx
+        .send((40, "Writing verified rootfs and verity slot".into()))
+        .await;
+    katana_installer::write_verified_slot_payload(
+        &payload_dir,
+        &target_slot.to_string(),
+        root,
+        verity,
+        &public_key,
+    )?;
 
     let _ = progress_tx
         .send((70, "Updating boot metadata".into()))
         .await;
 
     // Update META partition
-    let meta = MetaPartition::new("/dev/disk/by-label/KATANA_META");
-    if let Ok(mut record) = meta.read() {
-        record.next_slot = target_slot.to_string();
-        record.sequence += 1;
-        let _ = meta.write(&record);
-    }
+    let meta = MetaPartition::new("/dev/disk/by-partlabel/KATANA-META");
+    let mut record = meta.read().unwrap_or(MetaRecord {
+        active_slot: "a".into(),
+        next_slot: "a".into(),
+        sequence: 0,
+    });
+    record.next_slot = target_slot.to_string();
+    record.sequence += 1;
+    meta.write(&record)?;
 
     let _ = progress_tx.send((90, "Updating bootloader".into())).await;
 

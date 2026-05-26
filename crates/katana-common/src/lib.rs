@@ -2,6 +2,7 @@
 
 pub mod config;
 pub mod error;
+pub mod installer_artifact;
 pub mod machine_config;
 pub mod types;
 

@@ -169,6 +169,10 @@ impl MaintenanceService for MaintenanceServiceImpl {
             warn!(peer, error = %e, "maintenance: ApplyConfig — YAML parse failed");
             Status::invalid_argument(format!("config validation failed: {e}"))
         })?;
+        katana_common::machine_config::validate(&cfg).map_err(|e| {
+            warn!(peer, error = %e, "maintenance: ApplyConfig validation failed");
+            Status::invalid_argument(format!("config validation failed: {e}"))
+        })?;
 
         // ── Dump everything we parsed — use Debug so None is unambiguous ──────
         let parsed_install_disk = cfg
@@ -275,9 +279,7 @@ impl MaintenanceService for MaintenanceServiceImpl {
         }
 
         // ── Determine what action to take ──────────────────────────────────────
-        // Parsed install.disk from the config struct.  If serde dropped the
-        // install block despite it being present in the raw YAML, fall back to
-        // /dev/vda so we can at least verify the installer path works end-to-end.
+        // A validated install block is the only trigger for destructive install.
         let parsed_disk = cfg
             .machine
             .install
@@ -291,18 +293,9 @@ impl MaintenanceService for MaintenanceServiceImpl {
             ));
             Some(d.clone())
         } else if install_block_in_yaml {
-            // Raw YAML had an install section but serde returned None — struct bug.
-            // Force /dev/vda as a fallback so the installer still fires.
-            let fallback = "/dev/vda".to_string();
-            kmsg_write(&format!(
-                "APPLY_CONFIG FALLBACK: serde dropped install block — forcing disk={fallback:?}"
+            return Err(Status::invalid_argument(
+                "install block was not parsed as a validated signed installer request",
             ));
-            warn!(
-                peer,
-                disk = fallback,
-                "maintenance: serde dropped install block — using fallback disk for installer"
-            );
-            Some(fallback)
         } else {
             kmsg_write("APPLY_CONFIG: no install block — config-only apply, will reboot");
             None

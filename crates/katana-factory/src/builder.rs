@@ -2,7 +2,9 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use flate2::read::GzDecoder;
-use tracing::{info, warn};
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+use tracing::info;
 
 use crate::models::{BootModel, BuildError, BuildImageResponse, Schematic};
 
@@ -84,12 +86,33 @@ pub async fn build_image(
                 })?;
             output_path
         }
+        "installer" | "installer-oci" => {
+            assemble_installer_bundle(id, schematic, &resolved_asset_dir, &artifact_dir).await?
+        }
+        "uki" => {
+            assemble_iso(id, schematic, &resolved_asset_dir, &work_dir, &artifact_dir).await?;
+            let source = workspace.join("build/katana.efi");
+            let output = artifact_dir.join(format!("katana-custom-{id}.efi"));
+            tokio::fs::copy(&source, &output)
+                .await
+                .map_err(|e| BuildError::new(format!("copy generated UKI: {e}")))?;
+            output
+        }
+        "pxe" => {
+            let output = artifact_dir.join(format!("katana-custom-{id}-pxe.tar"));
+            assemble_pxe_bundle(schematic, &resolved_asset_dir, &work_dir, &output).await?;
+            output
+        }
+        "raw" | "raw-disk" => {
+            assemble_raw_disk(id, &resolved_asset_dir, &work_dir, &artifact_dir).await?
+        }
         other => {
             return Err(BuildError::new(format!(
-                "unsupported image format {other}; supported formats: iso, kernel, initramfs"
+                "unsupported image format {other}; supported formats: iso, uki, pxe, raw, installer-oci, kernel, initramfs"
             )));
         }
     };
+    write_factory_attestation(id, format, &artifact_path).await?;
 
     Ok(BuildImageResponse {
         id: id.to_string(),
@@ -97,6 +120,48 @@ pub async fn build_image(
         artifact_path: artifact_path.display().to_string(),
         schematic_path: schematic_path.display().to_string(),
     })
+}
+
+#[derive(Serialize)]
+struct FactoryAttestation<'a> {
+    schema_version: &'static str,
+    schematic_id: &'a str,
+    format: &'a str,
+    artifact: katana_common::installer_artifact::PayloadDigest,
+}
+
+async fn write_factory_attestation(
+    id: &str,
+    format: &str,
+    artifact_path: &Path,
+) -> Result<(), BuildError> {
+    let key = std::env::var("KATANA_FACTORY_SIGNING_KEY_HEX").map_err(|_| {
+        BuildError::new("KATANA_FACTORY_SIGNING_KEY_HEX is required to sign factory output")
+    })?;
+    let attestation = FactoryAttestation {
+        schema_version: "katana.io/factory-attestation/v1alpha1",
+        schematic_id: id,
+        format,
+        artifact: katana_common::installer_artifact::digest_file(artifact_path)
+            .map_err(|e| BuildError::new(format!("digest factory output: {e}")))?,
+    };
+    let bytes = serde_json::to_vec(&attestation)
+        .map_err(|e| BuildError::new(format!("serialize factory attestation: {e}")))?;
+    let signature = katana_common::installer_artifact::sign_bytes(&bytes, &key)
+        .map_err(|e| BuildError::new(format!("sign factory output: {e}")))?;
+    tokio::fs::write(
+        format!("{}.attestation.json", artifact_path.display()),
+        &bytes,
+    )
+    .await
+    .map_err(|e| BuildError::new(format!("write factory attestation: {e}")))?;
+    tokio::fs::write(
+        format!("{}.attestation.ed25519", artifact_path.display()),
+        signature,
+    )
+    .await
+    .map_err(|e| BuildError::new(format!("write factory attestation signature: {e}")))?;
+    Ok(())
 }
 
 async fn resolve_asset_dir(
@@ -109,6 +174,7 @@ async fn resolve_asset_dir(
             asset_dir = %local_asset_dir.display(),
             "KATANA_FACTORY_LOCAL_MODE=1; using local factory assets"
         );
+        validate_asset_dir(local_asset_dir, schematic).await?;
         return Ok(local_asset_dir.to_path_buf());
     }
 
@@ -116,7 +182,7 @@ async fn resolve_asset_dir(
         let asset_dir = work_dir.join("oci-assets");
         reset_dir(&asset_dir).await?;
         crate::registry::pull_katana_oci_assets(oci_src, &asset_dir).await?;
-        validate_asset_dir(&asset_dir).await?;
+        validate_asset_dir(&asset_dir, schematic).await?;
         info!(
             oci_src = %oci_src,
             asset_dir = %asset_dir.display(),
@@ -125,17 +191,7 @@ async fn resolve_asset_dir(
         return Ok(asset_dir);
     }
 
-    match pull_oci_assets(schematic, work_dir).await {
-        Ok(asset_dir) => Ok(asset_dir),
-        Err(err) => {
-            warn!(
-                error = %err.message,
-                asset_dir = %local_asset_dir.display(),
-                "OCI base artifact pull failed; falling back to local factory assets"
-            );
-            Ok(local_asset_dir.to_path_buf())
-        }
-    }
+    pull_oci_assets(schematic, work_dir).await
 }
 
 async fn pull_oci_assets(schematic: &Schematic, work_dir: &Path) -> Result<PathBuf, BuildError> {
@@ -169,6 +225,10 @@ async fn pull_oci_assets(schematic: &Schematic, work_dir: &Path) -> Result<PathB
             crate::registry::MEDIA_TYPE_ROOTFS,
             crate::registry::MEDIA_TYPE_SYSTEMD_BOOT_EFI,
             crate::registry::MEDIA_TYPE_UKI_STUB,
+            crate::registry::MEDIA_TYPE_VERITY,
+            crate::registry::MEDIA_TYPE_VERITY_PARAMS,
+            crate::registry::MEDIA_TYPE_INSTALLER_MANIFEST,
+            crate::registry::MEDIA_TYPE_INSTALLER_SIGNATURE,
             "application/vnd.oci.image.layer.v1.tar",
             "application/vnd.oci.image.layer.v1.tar+gzip",
             "application/vnd.docker.image.rootfs.diff.tar.gzip",
@@ -205,7 +265,7 @@ async fn pull_oci_assets(schematic: &Schematic, work_dir: &Path) -> Result<PathB
         );
     }
 
-    validate_asset_dir(&asset_dir).await?;
+    validate_asset_dir(&asset_dir, schematic).await?;
     info!(
         image = %image_ref,
         asset_dir = %asset_dir.display(),
@@ -214,10 +274,44 @@ async fn pull_oci_assets(schematic: &Schematic, work_dir: &Path) -> Result<PathB
     Ok(asset_dir)
 }
 
-async fn validate_asset_dir(asset_dir: &Path) -> Result<(), BuildError> {
+async fn validate_asset_dir(asset_dir: &Path, schematic: &Schematic) -> Result<(), BuildError> {
     find_asset(asset_dir, &["vmlinuz", "kernel", "bzImage"]).await?;
     find_asset(asset_dir, &["rootfs.squashfs"]).await?;
     find_asset(asset_dir, &["initrd", "katana.initrd", "base.initrd"]).await?;
+    for filename in [
+        "rootfs.squashfs.verity",
+        "verity.params",
+        katana_common::installer_artifact::MANIFEST_FILE,
+        katana_common::installer_artifact::SIGNATURE_FILE,
+        "systemd-bootx64.efi",
+        "linuxx64.efi.stub",
+    ] {
+        find_asset(asset_dir, &[filename]).await?;
+    }
+    let public_key = std::env::var("KATANA_FACTORY_TRUSTED_PUBLIC_KEY_HEX").map_err(|_| {
+        BuildError::new(
+            "KATANA_FACTORY_TRUSTED_PUBLIC_KEY_HEX is required to verify factory OCI input",
+        )
+    })?;
+    let manifest = katana_common::installer_artifact::verify_payload_dir(asset_dir, &public_key)
+        .map_err(|e| BuildError::new(format!("verify signed factory OCI input: {e}")))?;
+    for requested in &schematic.customization.system_extensions {
+        let extension = manifest
+            .extensions
+            .iter()
+            .find(|extension| extension.name == *requested)
+            .ok_or_else(|| {
+                BuildError::new(format!(
+                    "system extension {requested} is not present in the signed installer catalog"
+                ))
+            })?;
+        if extension.compatible_version != schematic.base_version {
+            return Err(BuildError::new(format!(
+                "system extension {requested} is compatible with {}, not requested base version {}",
+                extension.compatible_version, schematic.base_version
+            )));
+        }
+    }
     Ok(())
 }
 
@@ -257,9 +351,255 @@ fn katana_layer_filename(media_type: &str) -> Option<&'static str> {
         crate::registry::MEDIA_TYPE_ROOTFS => Some("rootfs.squashfs"),
         crate::registry::MEDIA_TYPE_SYSTEMD_BOOT_EFI => Some("systemd-bootx64.efi"),
         crate::registry::MEDIA_TYPE_UKI_STUB => Some("linuxx64.efi.stub"),
+        crate::registry::MEDIA_TYPE_VERITY => Some("rootfs.squashfs.verity"),
+        crate::registry::MEDIA_TYPE_VERITY_PARAMS => Some("verity.params"),
+        crate::registry::MEDIA_TYPE_INSTALLER_MANIFEST => {
+            Some(katana_common::installer_artifact::MANIFEST_FILE)
+        }
+        crate::registry::MEDIA_TYPE_INSTALLER_SIGNATURE => {
+            Some(katana_common::installer_artifact::SIGNATURE_FILE)
+        }
         other if other.starts_with("application/vnd.katana.") => Some("katana-artifact.bin"),
         _ => None,
     }
+}
+
+async fn assemble_installer_bundle(
+    id: &str,
+    schematic: &Schematic,
+    asset_dir: &Path,
+    artifact_dir: &Path,
+) -> Result<PathBuf, BuildError> {
+    let output = artifact_dir.join(format!("katana-installer-{id}.tar"));
+    let image_tag = id.to_string();
+    let version = schematic.base_version.clone();
+    let architecture = schematic.architecture.clone();
+    let platform = schematic.platform.clone();
+    let requested_extensions = schematic.customization.system_extensions.clone();
+    let signing_key = std::env::var("KATANA_FACTORY_SIGNING_KEY_HEX").map_err(|_| {
+        BuildError::new("KATANA_FACTORY_SIGNING_KEY_HEX is required to sign installer OCI output")
+    })?;
+    let source = asset_dir.to_path_buf();
+    let destination = output.clone();
+    tokio::task::spawn_blocking(move || {
+        let source_manifest: katana_common::installer_artifact::InstallerManifest =
+            serde_json::from_slice(
+                &std::fs::read(source.join(katana_common::installer_artifact::MANIFEST_FILE))
+                    .map_err(|e| BuildError::new(format!("read source installer manifest: {e}")))?,
+            )
+            .map_err(|e| BuildError::new(format!("parse source installer manifest: {e}")))?;
+        let extensions = requested_extensions
+            .iter()
+            .map(|name| {
+                source_manifest
+                    .extensions
+                    .iter()
+                    .find(|extension| extension.name == *name)
+                    .cloned()
+                    .ok_or_else(|| BuildError::new(format!("missing signed extension {name}")))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let installer_manifest =
+            katana_common::installer_artifact::InstallerManifest::from_payload_dir(
+                &source,
+                image_tag.clone(),
+                version,
+                architecture,
+                platform,
+                extensions,
+            )
+            .map_err(|e| BuildError::new(format!("build installer OCI manifest: {e}")))?;
+        let signed_manifest =
+            katana_common::installer_artifact::manifest_bytes(&installer_manifest)
+                .map_err(|e| BuildError::new(format!("serialize installer OCI manifest: {e}")))?;
+        let signed_signature =
+            katana_common::installer_artifact::sign_manifest(&installer_manifest, &signing_key)
+                .map_err(|e| BuildError::new(format!("sign installer OCI manifest: {e}")))?
+                .into_bytes();
+        let layout = tempfile::tempdir()
+            .map_err(|e| BuildError::new(format!("create OCI layout directory: {e}")))?;
+        let blobs = layout.path().join("blobs/sha256");
+        std::fs::create_dir_all(&blobs)
+            .map_err(|e| BuildError::new(format!("create OCI blob directory: {e}")))?;
+        let write_blob = |bytes: &[u8]| -> Result<(String, usize), BuildError> {
+            let digest = format!("sha256:{:x}", Sha256::digest(bytes));
+            std::fs::write(blobs.join(digest.trim_start_matches("sha256:")), bytes)
+                .map_err(|e| BuildError::new(format!("write OCI blob: {e}")))?;
+            Ok((digest, bytes.len()))
+        };
+        let mut layers = Vec::new();
+        for (filename, media_type) in [
+            (
+                "vmlinuz",
+                katana_common::installer_artifact::MEDIA_TYPE_KERNEL,
+            ),
+            (
+                "initrd",
+                katana_common::installer_artifact::MEDIA_TYPE_INITRD,
+            ),
+            (
+                "rootfs.squashfs",
+                katana_common::installer_artifact::MEDIA_TYPE_ROOTFS,
+            ),
+            (
+                "rootfs.squashfs.verity",
+                katana_common::installer_artifact::MEDIA_TYPE_VERITY,
+            ),
+            (
+                "verity.params",
+                katana_common::installer_artifact::MEDIA_TYPE_VERITY_PARAMS,
+            ),
+            (
+                "systemd-bootx64.efi",
+                katana_common::installer_artifact::MEDIA_TYPE_SYSTEMD_BOOT_EFI,
+            ),
+            (
+                "linuxx64.efi.stub",
+                katana_common::installer_artifact::MEDIA_TYPE_UKI_STUB,
+            ),
+            (
+                katana_common::installer_artifact::MANIFEST_FILE,
+                katana_common::installer_artifact::MEDIA_TYPE_INSTALLER_MANIFEST,
+            ),
+            (
+                katana_common::installer_artifact::SIGNATURE_FILE,
+                katana_common::installer_artifact::MEDIA_TYPE_INSTALLER_SIGNATURE,
+            ),
+        ] {
+            let bytes = match filename {
+                katana_common::installer_artifact::MANIFEST_FILE => signed_manifest.clone(),
+                katana_common::installer_artifact::SIGNATURE_FILE => signed_signature.clone(),
+                _ => std::fs::read(source.join(filename)).map_err(|e| {
+                    BuildError::new(format!("read OCI installer layer {filename}: {e}"))
+                })?,
+            };
+            let (digest, size) = write_blob(&bytes)?;
+            layers.push(serde_json::json!({
+                "mediaType": media_type,
+                "digest": digest,
+                "size": size,
+            }));
+        }
+        let config = br#"{"architecture":"amd64","os":"linux"}"#;
+        let (config_digest, config_size) = write_blob(config)?;
+        let manifest = serde_json::to_vec(&serde_json::json!({
+            "schemaVersion": 2,
+            "mediaType": "application/vnd.oci.image.manifest.v1+json",
+            "config": {
+                "mediaType": "application/vnd.oci.image.config.v1+json",
+                "digest": config_digest,
+                "size": config_size,
+            },
+            "layers": layers,
+        }))
+        .map_err(|e| BuildError::new(format!("serialize OCI manifest: {e}")))?;
+        let (manifest_digest, manifest_size) = write_blob(&manifest)?;
+        std::fs::write(
+            layout.path().join("oci-layout"),
+            "{\"imageLayoutVersion\":\"1.0.0\"}\n",
+        )
+        .map_err(|e| BuildError::new(format!("write oci-layout: {e}")))?;
+        let index = serde_json::to_vec(&serde_json::json!({
+            "schemaVersion": 2,
+            "manifests": [{
+                "mediaType": "application/vnd.oci.image.manifest.v1+json",
+                "digest": manifest_digest,
+                "size": manifest_size,
+                "annotations": { "org.opencontainers.image.ref.name": image_tag }
+            }]
+        }))
+        .map_err(|e| BuildError::new(format!("serialize OCI index: {e}")))?;
+        std::fs::write(layout.path().join("index.json"), index)
+            .map_err(|e| BuildError::new(format!("write OCI index: {e}")))?;
+        let file = std::fs::File::create(&destination)
+            .map_err(|e| BuildError::new(format!("create installer OCI archive: {e}")))?;
+        let mut archive = tar::Builder::new(file);
+        archive
+            .append_dir_all(".", layout.path())
+            .map_err(|e| BuildError::new(format!("archive OCI image layout: {e}")))?;
+        archive
+            .finish()
+            .map_err(|e| BuildError::new(format!("finish installer OCI archive: {e}")))
+    })
+    .await
+    .map_err(|e| BuildError::new(format!("join installer bundle task: {e}")))??;
+    Ok(output)
+}
+
+async fn assemble_pxe_bundle(
+    schematic: &Schematic,
+    asset_dir: &Path,
+    work_dir: &Path,
+    output: &Path,
+) -> Result<(), BuildError> {
+    let initrd = work_dir.join("katana-pxe.initrd");
+    assemble_initrd(schematic, asset_dir, &initrd, work_dir).await?;
+    let kernel = find_asset(asset_dir, &["vmlinuz", "kernel", "bzImage"]).await?;
+    let output = output.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        let file = std::fs::File::create(&output)
+            .map_err(|e| BuildError::new(format!("create PXE bundle: {e}")))?;
+        let mut archive = tar::Builder::new(file);
+        archive
+            .append_path_with_name(kernel, "vmlinuz")
+            .map_err(|e| BuildError::new(format!("append PXE kernel: {e}")))?;
+        archive
+            .append_path_with_name(initrd, "initrd")
+            .map_err(|e| BuildError::new(format!("append PXE initrd: {e}")))?;
+        archive
+            .finish()
+            .map_err(|e| BuildError::new(format!("finish PXE bundle: {e}")))
+    })
+    .await
+    .map_err(|e| BuildError::new(format!("join PXE bundle task: {e}")))?
+}
+
+async fn assemble_raw_disk(
+    id: &str,
+    asset_dir: &Path,
+    work_dir: &Path,
+    artifact_dir: &Path,
+) -> Result<PathBuf, BuildError> {
+    for (source_names, filename) in [
+        (&["vmlinuz", "kernel", "bzImage"][..], "vmlinuz"),
+        (&["rootfs.squashfs"][..], "rootfs.squashfs"),
+        (&["rootfs.squashfs.verity"][..], "rootfs.squashfs.verity"),
+        (&["verity.params"][..], "verity.params"),
+        (
+            &["initrd", "katana.initrd", "base.initrd"][..],
+            "katana-disk.initrd",
+        ),
+    ] {
+        let source = find_asset(asset_dir, source_names).await?;
+        tokio::fs::copy(source, work_dir.join(filename))
+            .await
+            .map_err(|e| BuildError::new(format!("stage raw disk asset {filename}: {e}")))?;
+    }
+    let script = workspace_root().join("build/disk.sh");
+    let build = work_dir.to_path_buf();
+    let dist = artifact_dir.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        let output = std::process::Command::new("sh")
+            .arg(script)
+            .arg(build)
+            .arg(&dist)
+            .output()
+            .map_err(|e| BuildError::new(format!("execute raw disk builder: {e}")))?;
+        if !output.status.success() {
+            return Err(BuildError::new(format!(
+                "raw disk builder failed: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            )));
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| BuildError::new(format!("join raw disk builder task: {e}")))??;
+    let output = artifact_dir.join(format!("katana-custom-{id}.img"));
+    tokio::fs::rename(artifact_dir.join("katana-disk.img"), &output)
+        .await
+        .map_err(|e| BuildError::new(format!("name raw disk output: {e}")))?;
+    Ok(output)
 }
 
 async fn extract_oci_layer(

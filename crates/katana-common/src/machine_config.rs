@@ -237,8 +237,10 @@ pub struct InstallConfig {
     /// Block device to install to (e.g. "/dev/sda", "/dev/nvme0n1").
     /// Required when the install block is present.
     pub disk: String,
-    /// Installer image for OS upgrades (e.g. "ghcr.io/katana/installer:v2.0").
+    /// Signed installer OCI image used for both initial installation and upgrades.
     pub image: Option<String>,
+    /// Ed25519 public key (hex) trusted to sign installer image manifests.
+    pub image_public_key: Option<String>,
     /// Extra kernel arguments appended to the GRUB cmdline.
     pub extra_kernel_args: Vec<String>,
 }
@@ -455,6 +457,37 @@ pub fn validate(config: &MachineConfig) -> Result<Vec<String>, ConfigError> {
     }
 
     let spec = &config.machine;
+
+    if let Some(install) = &spec.install {
+        if install.disk.trim().is_empty() {
+            return Err(ConfigError::Validation(
+                "machine.install.disk must not be empty".into(),
+            ));
+        }
+        if install
+            .image
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or("")
+            .is_empty()
+        {
+            return Err(ConfigError::Validation(
+                "machine.install.image is required; installation uses a signed installer OCI image"
+                    .into(),
+            ));
+        }
+        let key = install
+            .image_public_key
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or("");
+        if key.len() != 64 || !key.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err(ConfigError::Validation(
+                "machine.install.image_public_key must be a 32-byte Ed25519 public key encoded as hex"
+                    .into(),
+            ));
+        }
+    }
 
     // Hostname
     if let Some(hostname) = &spec.hostname {

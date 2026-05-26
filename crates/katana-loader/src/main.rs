@@ -213,20 +213,52 @@ fn read_verity_params() -> std::io::Result<VerityParams> {
 
 /// Verify the cmdline root hash matches the embedded params (tamper detection).
 fn cmdline_verity_hash() -> Option<String> {
+    cmdline_value("katana.verity_root")
+}
+
+fn cmdline_value(name: &str) -> Option<String> {
     let cmdline = fs::read_to_string("/proc/cmdline").unwrap_or_default();
-    for param in cmdline.split_whitespace() {
-        if let Some(h) = param.strip_prefix("katana.verity_root=") {
-            return Some(h.to_string());
-        }
+    cmdline
+        .split_whitespace()
+        .find_map(|p| p.strip_prefix(&format!("{name}=")))
+        .map(str::to_string)
+}
+
+fn cmdline_disk_verity_params() -> std::io::Result<(String, VerityParams)> {
+    let missing = |name: &str| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("disk boot requires {name}"),
+        )
+    };
+    let hash_dev = cmdline_value("katana.verity").ok_or_else(|| missing("katana.verity"))?;
+    if !hash_dev.starts_with("/dev/") {
+        return Err(missing("a /dev/... katana.verity block device"));
     }
-    None
+    let parse_num = |name: &str| -> std::io::Result<u64> {
+        cmdline_value(name)
+            .ok_or_else(|| missing(name))?
+            .parse()
+            .map_err(|_| missing(name))
+    };
+    Ok((
+        hash_dev,
+        VerityParams {
+            data_blocks: parse_num("katana.verity_data_blocks")?,
+            hash_start: parse_num("katana.verity_hash_start")?,
+            root_hash: cmdline_value("katana.verity_root")
+                .ok_or_else(|| missing("katana.verity_root"))?,
+            salt: cmdline_value("katana.verity_salt")
+                .ok_or_else(|| missing("katana.verity_salt"))?,
+        },
+    ))
 }
 
 /// Return the block device path from `katana.squashfs=/dev/...` if present.
 ///
 /// When this returns `Some`, the loader is in disk-boot mode: the squashfs
-/// was written raw to a block partition by the installer, so we mount it
-/// directly — no embedded `/rootfs.squashfs` or verity params are needed.
+/// was written raw to a block partition by the installer and must be paired
+/// with its dm-verity hash partition and signed root hash from the UKI cmdline.
 fn cmdline_squashfs_dev() -> Option<String> {
     let cmdline = fs::read_to_string("/proc/cmdline").unwrap_or_default();
     cmdline
@@ -671,8 +703,8 @@ fn main() {
     // 2–6. Mount the squashfs rootfs — two modes depending on boot source:
     //
     //   Disk-boot  (katana.squashfs=/dev/sdaX in cmdline):
-    //     The installer wrote the squashfs raw to BOOT-A.  Mount the block
-    //     device directly as squashfs — no loop device, no verity needed.
+    //     The installer wrote rootfs and hash tree to slot partitions. Verify
+    //     them with dm-verity before mounting the mapped device.
     //
     //   ISO-boot (default, no katana.squashfs= block device):
     //     The squashfs is embedded in this initrd as /rootfs.squashfs.
@@ -680,13 +712,25 @@ fn main() {
 
     if let Some(squashfs_dev) = cmdline_squashfs_dev() {
         // ── Disk-boot path ────────────────────────────────────────────────────
+        let (hash_dev, params) = match cmdline_disk_verity_params() {
+            Ok(values) => values,
+            Err(e) => fatal(&format!(
+                "disk-boot: missing mandatory verity parameters: {e}"
+            )),
+        };
         log(&format!(
-            "disk-boot mode: mounting squashfs from {squashfs_dev}"
+            "disk-boot mode: verifying rootfs data={squashfs_dev} hash={hash_dev}"
         ));
-        if let Err(e) = mount_squashfs(&squashfs_dev, "/mnt/root") {
-            fatal(&format!("disk-boot: mount {squashfs_dev} as squashfs: {e}"));
+        match create_verity_device(&squashfs_dev, &hash_dev, &params) {
+            Ok(()) => {}
+            Err(e) => fatal(&format!("disk-boot: create dm-verity device: {e}")),
         }
-        log(&format!("rootfs mounted from {squashfs_dev} (disk-boot)"));
+        if let Err(e) = mount_squashfs("/dev/mapper/katana-rootfs", "/mnt/root") {
+            fatal(&format!(
+                "disk-boot: mount verified rootfs as squashfs: {e}"
+            ));
+        }
+        log("rootfs mounted from /dev/mapper/katana-rootfs (verified disk-boot)");
     } else {
         // ── ISO-boot path (dm-verity) ─────────────────────────────────────────
         // Parse verity params embedded in initrd.

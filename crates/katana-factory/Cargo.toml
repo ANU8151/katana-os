@@ -6,6 +6,7 @@ edition = "2021"
 [dependencies]
 anyhow = { workspace = true }
 axum = "0.7"
+katana-common = { workspace = true }
 cpio = "0.4.1"
 dotenvy = "0.15"
 flate2 = "1.0"

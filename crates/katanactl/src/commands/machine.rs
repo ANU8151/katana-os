@@ -301,6 +301,14 @@ pub enum MachineCmd {
         #[arg(long)]
         install_disk: Option<String>,
 
+        /// Signed installer OCI image; required with --install-disk.
+        #[arg(long, requires = "install_disk")]
+        installer_image: Option<String>,
+
+        /// Trusted Ed25519 installer public key as 32-byte hex; required with --install-disk.
+        #[arg(long, requires = "install_disk")]
+        installer_public_key: Option<String>,
+
         /// Override hostname in generated config
         #[arg(long)]
         hostname: Option<String>,
@@ -443,6 +451,8 @@ pub fn handle_gen_config(
     endpoint: &str,
     output_dir: Option<&str>,
     install_disk: Option<&str>,
+    installer_image: Option<&str>,
+    installer_public_key: Option<&str>,
     hostname: Option<&str>,
 ) -> Result<()> {
     use rcgen::{
@@ -523,7 +533,17 @@ pub fn handle_gen_config(
 
     // ── File 1: machineconfig.yaml (with embedded CA) ────────────────────────
     let install_section = match install_disk {
-        Some(disk) => format!("  install:\n    disk: {disk}\n"),
+        Some(disk) => {
+            let image = installer_image.ok_or_else(|| {
+                KatanaError::Other("--installer-image is required with --install-disk".into())
+            })?;
+            let public_key = installer_public_key.ok_or_else(|| {
+                KatanaError::Other("--installer-public-key is required with --install-disk".into())
+            })?;
+            format!(
+                "  install:\n    disk: {disk}\n    image: {image}\n    image_public_key: {public_key}\n"
+            )
+        }
         None => String::new(),
     };
 

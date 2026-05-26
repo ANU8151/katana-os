@@ -3,11 +3,13 @@
 #
 # Partition layout:
 #   Part 1 (EFI,  256 MiB, FAT32)  — systemd-boot + Type #2 UKIs (UEFI)
-#   Part 2 (slot-a, squashfs+pad)  — active rootfs squashfs (slot A)
-#   Part 3 (slot-b, same size)     — upgrade target (initially zeroed)
-#   Part 4 (META, 1 MiB, raw)      — active_slot env for GRUB
-#   Part 5 (STATE, 256 MiB ext4)   — identity, config and PKI
-#   Part 6 (EPHEMERAL, remaining)  — operational writable data
+#   Part 2 (ROOT-A, raw squashfs)  — active rootfs slot A
+#   Part 3 (VERITY-A, raw)         — dm-verity hash tree for slot A
+#   Part 4 (ROOT-B, raw squashfs)  — upgrade target rootfs
+#   Part 5 (VERITY-B, raw)         — upgrade target verity tree
+#   Part 6 (META, 1 MiB, raw)      — active_slot metadata
+#   Part 7 (STATE, 256 MiB ext4)   — identity, config and PKI
+#   Part 8 (EPHEMERAL, remaining)  — operational writable data
 #
 # Usage:
 #   ./disk.sh <build_dir> <output_dir>
@@ -29,6 +31,9 @@ BUILD_DIR="$(cd "${BUILD_DIR}" && pwd)"
 OUTPUT_DIR="$(cd "${OUTPUT_DIR}" && pwd)"
 
 SQUASHFS="${BUILD_DIR}/rootfs.squashfs"
+VERITY_TREE="${SQUASHFS}.verity"
+VERITY_INFO="${SQUASHFS}.verity.info"
+VERITY_PARAMS="${BUILD_DIR}/verity.params"
 DISK="${OUTPUT_DIR}/katana-disk.img"
 KERNEL="${BUILD_DIR}/vmlinuz"
 INITRD="${BUILD_DIR}/katana-disk.initrd"
@@ -47,6 +52,10 @@ if [ ! -f "${INITRD}" ]; then
     echo "ERROR: ${INITRD} not found" >&2
     exit 1
 fi
+if [ ! -f "${VERITY_TREE}" ] || { [ ! -f "${VERITY_INFO}" ] && [ ! -f "${VERITY_PARAMS}" ]; }; then
+    echo "ERROR: signed/verified rootfs requires ${VERITY_TREE} and verity metadata" >&2
+    exit 1
+fi
 
 echo "==> Building Katana GPT disk image..."
 
@@ -55,16 +64,19 @@ echo "==> Building Katana GPT disk image..."
 SQUASHFS_BYTES="$(stat -c%s "${SQUASHFS}")"
 SQUASHFS_MIB=$(( (SQUASHFS_BYTES + 1024*1024 - 1) / (1024*1024) ))
 SLOT_MIB=$(( SQUASHFS_MIB + 16 ))   # +16 MiB padding per slot
+VERITY_BYTES="$(stat -c%s "${VERITY_TREE}")"
+VERITY_MIB=$(( (VERITY_BYTES + 1024*1024 - 1) / (1024*1024) + 16 ))
 
 EFI_MIB=256
 META_MIB=1
 STATE_MIB=256
 EPHEMERAL_MIB=512
 # Extra 32 MiB for GPT headers + alignment.
-TOTAL_MIB=$(( EFI_MIB + SLOT_MIB * 2 + META_MIB + STATE_MIB + EPHEMERAL_MIB + 32 ))
+TOTAL_MIB=$(( EFI_MIB + SLOT_MIB * 2 + VERITY_MIB * 2 + META_MIB + STATE_MIB + EPHEMERAL_MIB + 32 ))
 
 echo "    Squashfs  : ${SQUASHFS_MIB} MiB"
 echo "    Slot size : ${SLOT_MIB} MiB (each)"
+echo "    Verity    : ${VERITY_MIB} MiB (each)"
 echo "    Total disk: ${TOTAL_MIB} MiB"
 
 # ── Create blank disk image ───────────────────────────────────────────────────
@@ -80,14 +92,16 @@ if ! command -v sgdisk >/dev/null 2>&1; then
 fi
 
 sgdisk \
-    -n 1:0:+${EFI_MIB}M   -t 1:ef00 -c 1:"EFI System" \
-    -n 2:0:+${SLOT_MIB}M  -t 2:8300 -c 2:"KATANA-A" \
-    -n 3:0:+${SLOT_MIB}M  -t 3:8300 -c 3:"KATANA-B" \
-    -n 4:0:+${META_MIB}M  -t 4:8300 -c 4:"KATANA-META" \
-    -n 5:0:+${STATE_MIB}M -t 5:8300 -c 5:"KATANA_STATE" \
-    -n 6:0:0              -t 6:8300 -c 6:"KATANA_EPHEMERAL" \
+    -n 1:0:+${EFI_MIB}M   -t 1:ef00 -c 1:"EFI" \
+    -n 2:0:+${SLOT_MIB}M  -t 2:8300 -c 2:"KATANA-ROOT-A" \
+    -n 3:0:+${VERITY_MIB}M -t 3:8300 -c 3:"KATANA-VERITY-A" \
+    -n 4:0:+${SLOT_MIB}M  -t 4:8300 -c 4:"KATANA-ROOT-B" \
+    -n 5:0:+${VERITY_MIB}M -t 5:8300 -c 5:"KATANA-VERITY-B" \
+    -n 6:0:+${META_MIB}M  -t 6:8300 -c 6:"KATANA-META" \
+    -n 7:0:+${STATE_MIB}M -t 7:8300 -c 7:"KATANA_STATE" \
+    -n 8:0:0              -t 8:8300 -c 8:"KATANA_EPHEMERAL" \
     "${DISK}"
-echo "  partitioned: GPT with 6 partitions"
+echo "  partitioned: GPT with 8 partitions"
 
 # ── Mount partitions via loop device ─────────────────────────────────────────
 # We use losetup --partscan to get sub-devices /dev/loopNp1 … /dev/loopNp5.
@@ -111,10 +125,12 @@ sleep 1
 
 EFI_DEV="${LOOP}p1"
 SLOT_A_DEV="${LOOP}p2"
-SLOT_B_DEV="${LOOP}p3"
-META_DEV="${LOOP}p4"
-STATE_DEV="${LOOP}p5"
-EPHEMERAL_DEV="${LOOP}p6"
+VERITY_A_DEV="${LOOP}p3"
+SLOT_B_DEV="${LOOP}p4"
+VERITY_B_DEV="${LOOP}p5"
+META_DEV="${LOOP}p6"
+STATE_DEV="${LOOP}p7"
+EPHEMERAL_DEV="${LOOP}p8"
 
 # ── Format partitions ─────────────────────────────────────────────────────────
 
@@ -128,19 +144,19 @@ echo "  formatted: STATE partition (ext4, label KATANA_STATE)"
 mkfs.ext4 -L "KATANA_EPHEMERAL" -F -q "${EPHEMERAL_DEV}"
 echo "  formatted: EPHEMERAL partition (ext4, label KATANA_EPHEMERAL)"
 
-# META — raw 1 MiB; write initial GRUB env (active_slot=a).
-# grub-editenv requires a real file then we dd it in.
+# META — raw 1 MiB; same IKMETA01 JSON record used by katana-api upgrades.
 GRUB_ENV_FILE="$(mktemp)"
-grub-editenv "${GRUB_ENV_FILE}" set active_slot=a 2>/dev/null || \
-    printf '# GRUB Environment Block\nactive_slot=a\n' > "${GRUB_ENV_FILE}"
+printf 'IKMETA01{"active_slot":"a","next_slot":"a","sequence":0}' > "${GRUB_ENV_FILE}"
 dd if="${GRUB_ENV_FILE}" of="${META_DEV}" bs=512 conv=notrunc status=none 2>/dev/null || true
 rm -f "${GRUB_ENV_FILE}"
-echo "  formatted: META partition (raw, active_slot=a)"
+echo "  formatted: META partition (IKMETA01, active_slot=a)"
 
 # ── Copy squashfs into slot-A ─────────────────────────────────────────────────
 
 dd if="${SQUASHFS}" of="${SLOT_A_DEV}" bs=4M status=none
 echo "  slot-A: squashfs written (${SQUASHFS_MIB} MiB)"
+dd if="${VERITY_TREE}" of="${VERITY_A_DEV}" bs=4M status=none
+echo "  slot-A: verity hash tree written (${VERITY_MIB} MiB partition)"
 # Slot-B intentionally left zeroed (upgrade target).
 
 # ── Install systemd-boot (EFI) + GRUB (BIOS MBR) ─────────────────────────────
@@ -158,21 +174,32 @@ trap cleanup_all EXIT
 GIT_SHA="$(git -C "$(dirname "${BUILD_DIR}")" rev-parse --short HEAD 2>/dev/null || echo "dev")"
 VERSION="$(grep '^version' "$(dirname "${BUILD_DIR}")/Cargo.toml" | head -1 | sed 's/.*"\(.*\)".*/\1/' 2>/dev/null || echo "0.1.0")"
 
-SQUASHFS_PARAM="katana.squashfs=PARTLABEL=KATANA-A"
-
-VERITY_PARAM=""
-VERITY_INFO="${SQUASHFS}.verity.info"
-if [ -f "${VERITY_INFO}" ]; then
-    ROOT_HASH="$(grep "Root hash:" "${VERITY_INFO}" | awk '{print $NF}')"
-    if [ -n "${ROOT_HASH}" ]; then
-        VERITY_PARAM=" katana.verity_root=${ROOT_HASH}"
+if [ -f "${VERITY_PARAMS}" ]; then
+    if grep -q '=' "${VERITY_PARAMS}"; then
+        ROOT_HASH="$(sed -n 's/^ROOT_HASH=//p' "${VERITY_PARAMS}")"
+        SALT="$(sed -n 's/^SALT=//p' "${VERITY_PARAMS}")"
+        DATA_BLOCKS="$(sed -n 's/^DATA_BLOCKS=//p' "${VERITY_PARAMS}")"
+        HASH_START="$(sed -n 's/^HASH_START=//p' "${VERITY_PARAMS}")"
+    else
+        read -r DATA_BLOCKS HASH_START ROOT_HASH SALT < "${VERITY_PARAMS}"
     fi
+else
+    ROOT_HASH="$(grep "Root hash:" "${VERITY_INFO}" | awk '{print $NF}')"
+    SALT="$(grep "Salt:" "${VERITY_INFO}" | awk '{print $NF}')"
+    DATA_BLOCKS="$(grep "Data blocks:" "${VERITY_INFO}" | awk '{print $NF}')"
+    HASH_START=1
+fi
+if [ -z "${ROOT_HASH}" ] || [ -z "${SALT}" ] || [ -z "${DATA_BLOCKS}" ]; then
+    echo "ERROR: invalid verity info ${VERITY_INFO}" >&2
+    exit 1
 fi
 
 # The portable raw image does not know whether it will appear as vda, sda or
 # nvme0n1. Enable PID-1 GPT discovery only for this transportable image; the
 # on-node installer bakes concrete partition paths into its UKI.
-BASE_OPTS="console=tty0 console=ttyS0,115200 ${SQUASHFS_PARAM} katana.storage.early-discovery=1${VERITY_PARAM} KATANA_CGROUP_DIR=/sys/fs/cgroup/katana panic=10 loglevel=7"
+BASE_OPTS="console=tty0 console=ttyS0,115200 katana.storage.early-discovery=1 katana.verity_data_blocks=${DATA_BLOCKS} katana.verity_hash_start=${HASH_START} katana.verity_root=${ROOT_HASH} katana.verity_salt=${SALT} KATANA_CGROUP_DIR=/sys/fs/cgroup/katana panic=10 loglevel=7"
+SLOT_A_OPTS="${BASE_OPTS} katana.squashfs=/dev/disk/by-partlabel/KATANA-ROOT-A katana.verity=/dev/disk/by-partlabel/KATANA-VERITY-A"
+SLOT_B_OPTS="${BASE_OPTS} katana.squashfs=/dev/disk/by-partlabel/KATANA-ROOT-B katana.verity=/dev/disk/by-partlabel/KATANA-VERITY-B"
 
 mkdir -p \
     "${MNT_EFI}/EFI/BOOT" \
@@ -222,9 +249,13 @@ if [ -n "${SDBOOT_EFI}" ]; then
     INITRD_VMA="$(printf '0x%x' "$((IMAGE_BASE + INITRD_RVA))")"
     make_disk_uki() {
         _slot="$1"
+        case "${_slot}" in
+            a) _root="/dev/disk/by-partlabel/KATANA-ROOT-A"; _verity="/dev/disk/by-partlabel/KATANA-VERITY-A" ;;
+            b) _root="/dev/disk/by-partlabel/KATANA-ROOT-B"; _verity="/dev/disk/by-partlabel/KATANA-VERITY-B" ;;
+        esac
         _cmdline="$(mktemp)"
         _osrel="$(mktemp)"
-        printf '%s katana.slot=%s' "${BASE_OPTS}" "${_slot}" > "${_cmdline}"
+        printf '%s katana.squashfs=%s katana.verity=%s katana.slot=%s' "${BASE_OPTS}" "${_root}" "${_verity}" "${_slot}" > "${_cmdline}"
         printf 'NAME="Katana OS"\nID=katana\nPRETTY_NAME="Katana OS"\n' > "${_osrel}"
         objcopy \
             --add-section .osrel="${_osrel}" --change-section-vma .osrel="${OSREL_VMA}" \
@@ -261,15 +292,15 @@ set default=0
 set timeout=3
 
 menuentry "Katana ${VERSION} [slot-a] (${GIT_SHA})" {
-    linux  /boot/vmlinuz ${BASE_OPTS} katana.slot=a
+    linux  /boot/vmlinuz ${SLOT_A_OPTS} katana.slot=a
     initrd /boot/katana.initrd
 }
 menuentry "Katana ${VERSION} [slot-b]" {
-    linux  /boot/vmlinuz ${BASE_OPTS} katana.slot=b
+    linux  /boot/vmlinuz ${SLOT_B_OPTS} katana.slot=b
     initrd /boot/katana.initrd
 }
 menuentry "Katana ${VERSION} — DEV MODE" {
-    linux  /boot/vmlinuz ${BASE_OPTS} katana.dev=1 panic=60
+    linux  /boot/vmlinuz ${SLOT_A_OPTS} katana.dev=1 panic=60
     initrd /boot/katana.initrd
 }
 GRUBCFG

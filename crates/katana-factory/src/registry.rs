@@ -10,21 +10,11 @@ use tokio::io::AsyncWriteExt;
 use tracing::info;
 
 use crate::models::BuildError;
-
-/// Layer media type for a raw vmlinuz kernel binary.
-pub const MEDIA_TYPE_KERNEL: &str = "application/vnd.katana.kernel.v1+bin";
-
-/// Layer media type for a raw initrd binary.
-pub const MEDIA_TYPE_INITRD: &str = "application/vnd.katana.initrd.v1+bin";
-
-/// Layer media type for a raw squashfs root filesystem image.
-pub const MEDIA_TYPE_ROOTFS: &str = "application/vnd.katana.rootfs.v1+squashfs";
-
-/// Layer media type for the systemd-boot x64 EFI executable.
-pub const MEDIA_TYPE_SYSTEMD_BOOT_EFI: &str = "application/vnd.katana.systemd-bootx64.v1+efi";
-
-/// Layer media type for the systemd UKI PE stub used to assemble `katana.efi`.
-pub const MEDIA_TYPE_UKI_STUB: &str = "application/vnd.katana.linuxx64-uki-stub.v1+efi";
+pub use katana_common::installer_artifact::{
+    MEDIA_TYPE_INITRD, MEDIA_TYPE_INSTALLER_MANIFEST, MEDIA_TYPE_INSTALLER_SIGNATURE,
+    MEDIA_TYPE_KERNEL, MEDIA_TYPE_ROOTFS, MEDIA_TYPE_SYSTEMD_BOOT_EFI, MEDIA_TYPE_UKI_STUB,
+    MEDIA_TYPE_VERITY, MEDIA_TYPE_VERITY_PARAMS,
+};
 
 pub(crate) struct PulledLayer {
     pub media_type: String,
@@ -176,6 +166,10 @@ pub async fn pull_katana_oci_assets(oci_src: &str, asset_dir: &Path) -> Result<(
             MEDIA_TYPE_ROOTFS,
             MEDIA_TYPE_SYSTEMD_BOOT_EFI,
             MEDIA_TYPE_UKI_STUB,
+            MEDIA_TYPE_VERITY,
+            MEDIA_TYPE_VERITY_PARAMS,
+            MEDIA_TYPE_INSTALLER_MANIFEST,
+            MEDIA_TYPE_INSTALLER_SIGNATURE,
             "application/vnd.oci.image.layer.v1.tar",
             "application/vnd.oci.image.layer.v1.tar+gzip",
             "application/vnd.docker.image.rootfs.diff.tar.gzip",
@@ -250,6 +244,30 @@ pub async fn pull_katana_oci_assets(oci_src: &str, asset_dir: &Path) -> Result<(
                     file = %dest.display(),
                     "successfully pulled layer into asset file"
                 );
+            }
+            MEDIA_TYPE_VERITY => {
+                let dest = asset_dir.join("rootfs.squashfs.verity");
+                tokio::fs::copy(&pulled.path, &dest)
+                    .await
+                    .map_err(|e| BuildError::new(format!("write rootfs.squashfs.verity: {e}")))?;
+            }
+            MEDIA_TYPE_VERITY_PARAMS => {
+                let dest = asset_dir.join("verity.params");
+                tokio::fs::copy(&pulled.path, &dest)
+                    .await
+                    .map_err(|e| BuildError::new(format!("write verity.params: {e}")))?;
+            }
+            MEDIA_TYPE_INSTALLER_MANIFEST => {
+                let dest = asset_dir.join(katana_common::installer_artifact::MANIFEST_FILE);
+                tokio::fs::copy(&pulled.path, &dest)
+                    .await
+                    .map_err(|e| BuildError::new(format!("write installer manifest: {e}")))?;
+            }
+            MEDIA_TYPE_INSTALLER_SIGNATURE => {
+                let dest = asset_dir.join(katana_common::installer_artifact::SIGNATURE_FILE);
+                tokio::fs::copy(&pulled.path, &dest)
+                    .await
+                    .map_err(|e| BuildError::new(format!("write installer signature: {e}")))?;
             }
             other if other.starts_with("application/vnd.katana.") => {
                 let dest = asset_dir.join("katana-artifact.bin");
