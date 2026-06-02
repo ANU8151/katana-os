@@ -557,7 +557,7 @@ fn switch_root(newroot: &str, init: &str) -> ! {
 
 /// Overlay /etc/kata-containers in the new root with a writable tmpfs copy
 /// so that katana-runtime can patch configuration.toml at runtime when it
-/// detects nested-hypervisor KVM constraints (EINVAL from KVM_GET_API_VERSION).
+/// detects nested-hypervisor KVM constraints during ioctl preflight.
 ///
 /// The squashfs rootfs is dm-verity protected and entirely read-only (EROFS).
 /// We resolve this before switch_root by:

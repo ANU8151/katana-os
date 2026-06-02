@@ -1,5 +1,6 @@
 use std::fs;
 use std::io::{Read, Seek, SeekFrom};
+use std::os::unix::fs::symlink;
 use std::path::Path;
 
 use nix::mount::{mount, MsFlags};
@@ -16,6 +17,12 @@ pub enum MountError {
     },
     #[error("failed to create mount point {path}: {source}")]
     MkdirFailed {
+        path: String,
+        source: std::io::Error,
+    },
+    #[error("failed to {operation} {path}: {source}")]
+    IoFailed {
+        operation: &'static str,
         path: String,
         source: std::io::Error,
     },
@@ -221,6 +228,132 @@ pub fn setup() -> Result<(), MountError> {
     }
 
     info!(target: "mounts", "all filesystems mounted");
+    Ok(())
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), MountError> {
+    fs::create_dir_all(dst).map_err(|source| MountError::IoFailed {
+        operation: "create directory",
+        path: dst.display().to_string(),
+        source,
+    })?;
+
+    for entry in fs::read_dir(src).map_err(|source| MountError::IoFailed {
+        operation: "read directory",
+        path: src.display().to_string(),
+        source,
+    })? {
+        let entry = entry.map_err(|source| MountError::IoFailed {
+            operation: "read directory entry in",
+            path: src.display().to_string(),
+            source,
+        })?;
+        let source_path = entry.path();
+        let destination_path = dst.join(entry.file_name());
+        let file_type = entry.file_type().map_err(|source| MountError::IoFailed {
+            operation: "inspect",
+            path: source_path.display().to_string(),
+            source,
+        })?;
+
+        if file_type.is_dir() {
+            copy_dir_recursive(&source_path, &destination_path)?;
+        } else if file_type.is_symlink() {
+            let target = fs::read_link(&source_path).map_err(|source| MountError::IoFailed {
+                operation: "read symlink",
+                path: source_path.display().to_string(),
+                source,
+            })?;
+            symlink(&target, &destination_path).map_err(|source| MountError::IoFailed {
+                operation: "create symlink",
+                path: destination_path.display().to_string(),
+                source,
+            })?;
+        } else if file_type.is_file() {
+            fs::copy(&source_path, &destination_path).map_err(|source| MountError::IoFailed {
+                operation: "copy file to",
+                path: destination_path.display().to_string(),
+                source,
+            })?;
+        }
+    }
+
+    Ok(())
+}
+
+/// Ensure Kata configuration is writable before any service can start.
+///
+/// The loader normally establishes this bind mount before switch_root. PID 1
+/// repeats the contract as an idempotent fallback for boot paths that bypass or
+/// lose the loader mount.
+pub fn setup_kata_config_overlay() -> Result<(), MountError> {
+    const SOURCE: &str = "/etc/kata-containers";
+    const STAGING: &str = "/run/katana/kata-containers";
+    const CONFIG: &str = "/etc/kata-containers/configuration.toml";
+
+    if is_mounted(SOURCE) {
+        fs::OpenOptions::new()
+            .write(true)
+            .open(CONFIG)
+            .map_err(|source| MountError::IoFailed {
+                operation: "open writable Kata configuration",
+                path: CONFIG.into(),
+                source,
+            })?;
+        info!(target: "mounts", mount = SOURCE, "Kata config overlay already mounted");
+        return Ok(());
+    }
+
+    let source = Path::new(SOURCE);
+    if !source.is_dir() {
+        return Err(MountError::IoFailed {
+            operation: "find Kata configuration directory",
+            path: SOURCE.into(),
+            source: std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "embedded Kata configuration directory is missing",
+            ),
+        });
+    }
+
+    let staging = Path::new(STAGING);
+    if staging.exists() {
+        fs::remove_dir_all(staging).map_err(|source| MountError::IoFailed {
+            operation: "clear transient Kata configuration directory",
+            path: STAGING.into(),
+            source,
+        })?;
+    }
+    copy_dir_recursive(source, staging)?;
+
+    mount(
+        Some(STAGING),
+        SOURCE,
+        None::<&str>,
+        MsFlags::MS_BIND,
+        None::<&str>,
+    )
+    .map_err(|source| MountError::MountFailed {
+        target: SOURCE.into(),
+        fstype: "bind".into(),
+        source,
+    })?;
+
+    fs::OpenOptions::new()
+        .write(true)
+        .open(CONFIG)
+        .map_err(|source| MountError::IoFailed {
+            operation: "open writable Kata configuration",
+            path: CONFIG.into(),
+            source,
+        })?;
+
+    info!(
+        target: "mounts",
+        source = STAGING,
+        mount = SOURCE,
+        "bind-mounted writable Kata configuration overlay"
+    );
     Ok(())
 }
 

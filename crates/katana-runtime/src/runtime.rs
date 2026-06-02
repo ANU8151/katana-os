@@ -32,10 +32,9 @@ const KVM_RECOVERY_INTERVAL: Duration = Duration::from_millis(500);
 pub enum VirtMode {
     /// Direct hardware KVM — bare-metal or full KVM passthrough.
     HardwareAccelerated,
-    /// KVM device present but `KVM_GET_API_VERSION` or `KVM_CREATE_VM` returns
-    /// EINVAL (errno 22), indicating strict nested-virtualization ioctl
-    /// constraints from a parent hypervisor.  Kata config is patched to
-    /// `disable_nested_virtualization = true` at startup.
+    /// KVM device present but an ioctl preflight indicates strict
+    /// nested-virtualization constraints from a parent hypervisor. Kata config
+    /// is patched to `disable_nested_virtualization = true` at startup.
     NestedCompatibility,
     /// `/dev/kvm` not accessible.  Workloads fall back to `io.containerd.runc.v2`.
     RuncFallback,
@@ -196,26 +195,22 @@ fn probe_kvm_mode_with_logging(log_unavailable: bool) -> VirtMode {
     if vm_fd < 0 {
         let err = std::io::Error::last_os_error();
         let errno = err.raw_os_error().unwrap_or(0);
-        if errno == libc::EINVAL {
-            warn!(
-                "KVM_CREATE_VM returned EINVAL (errno 22) — nested hypervisor disallows VM \
-                 creation; patching Kata config for NestedCompatibility mode"
+        warn!(
+            reason = %format!("KVM_CREATE_VM preflight failed: {err}"),
+            errno,
+            "KVM API v12 is available but VM creation is constrained; patching Kata config for NestedCompatibility mode"
+        );
+        if patch_kata_config_for_nested() {
+            write_virt_state(VirtMode::NestedCompatibility);
+            info!(
+                previous = "runc-fallback",
+                mode = "nested-compatibility",
+                runtime = "Dragonball",
+                "Dynamically promoted runtime capability from runc-fallback to Dragonball (Nested Compat) via virt-state rewrite."
             );
-            if patch_kata_config_for_nested() {
-                write_virt_state(VirtMode::NestedCompatibility);
-                return VirtMode::NestedCompatibility;
-            }
-            warn!("Kata config patch failed — falling back to native runc isolation");
-            write_virt_state(VirtMode::RuncFallback);
-            return VirtMode::RuncFallback;
+            return VirtMode::NestedCompatibility;
         }
-        if log_unavailable {
-            warn!(
-                reason = %format!("KVM_CREATE_VM failed: {err}"),
-                errno,
-                "KVM_CREATE_VM probe failed — falling back to native runc isolation"
-            );
-        }
+        warn!("Kata config patch failed — falling back to native runc isolation");
         write_virt_state(VirtMode::RuncFallback);
         return VirtMode::RuncFallback;
     }

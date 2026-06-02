@@ -414,6 +414,10 @@ async fn run() -> anyhow::Result<()> {
     }
     kmsg("step 3: mounts complete");
     ensure_kvm_device();
+    if let Err(e) = mounts::setup_kata_config_overlay() {
+        error!(error = %e, "failed to establish writable Kata configuration overlay");
+        return Err(e.into());
+    }
 
     // Show progress while persistent storage discovery continues.
     if let Err(e) = spawn_katana_dashboard() {
