@@ -6,6 +6,7 @@ edition = "2021"
 [dependencies]
 anyhow = { workspace = true }
 axum = "0.7"
+axum-server = { version = "0.7", features = ["tls-rustls"] }
 katana-common = { workspace = true }
 cpio = "0.4.1"
 dotenvy = "0.15"
@@ -14,9 +15,12 @@ oci-distribution = { version = "0.11.0", default-features = false, features = ["
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = "0.10"
+rustls = { workspace = true }
 tar = "0.4"
 tempfile = "3"
 tokio = { workspace = true }
 tokio-util = { version = "0.7", features = ["io"] }
+tower-http = { version = "0.6", features = ["trace"] }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
+uuid = { workspace = true }

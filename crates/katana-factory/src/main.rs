@@ -1,35 +1,52 @@
+mod artifact_store;
 mod builder;
 mod iso;
+mod jobs;
 mod models;
+mod policy;
 mod registry;
 
 use std::{collections::HashMap, net::SocketAddr, sync::Arc};
 
+use artifact_store::ArtifactStore;
 use axum::{
     body::Body,
     extract::{Form, Path, RawForm, State},
     http::{header, StatusCode},
+    middleware,
     response::{Html, IntoResponse, Response},
     routing::{get, post},
     Json, Router,
 };
-use models::{BootModel, BuildImageResponse, CreateSchematicResponse, Customization, Schematic};
-use serde::{Deserialize, Serialize};
+use jobs::{BuildJob, JobStore};
+use models::{
+    ArtifactMetadata, BootModel, BuildImageResponse, CreateSchematicResponse, Customization,
+    FactoryCatalog, Schematic, SchematicResponse,
+};
+use policy::SecurityPolicy;
+use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use tokio::sync::RwLock;
+use tokio::sync::{Mutex, RwLock};
 use tokio_util::io::ReaderStream;
+use tower_http::trace::TraceLayer;
 use tracing::{error, info, warn};
 
 type SchematicStore = Arc<RwLock<HashMap<String, Schematic>>>;
+type BuildLocks = Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>;
 
 #[derive(Clone)]
 struct AppState {
     schematics: SchematicStore,
+    build_locks: BuildLocks,
+    artifact_store: ArtifactStore,
+    jobs: JobStore,
+    policy: SecurityPolicy,
 }
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     dotenvy::dotenv().ok();
+    let _ = rustls::crypto::ring::default_provider().install_default();
 
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -67,27 +84,68 @@ async fn main() -> anyhow::Result<()> {
         return Ok(());
     }
 
+    let policy = SecurityPolicy::from_env()?;
     let state = AppState {
         schematics: Arc::new(RwLock::new(HashMap::new())),
+        build_locks: Arc::new(Mutex::new(HashMap::new())),
+        artifact_store: ArtifactStore::from_env(),
+        jobs: JobStore::new(),
+        policy: policy.clone(),
     };
 
     let app = Router::new()
         .route("/", get(index))
+        .route("/healthz", get(healthz))
+        .route("/readyz", get(readyz))
+        .route("/api/v1/catalog", get(catalog))
+        .route(
+            "/api/v1/schematics",
+            post(create_schematic).get(list_schematics),
+        )
+        .route("/api/v1/schematics/:id", get(get_schematic))
+        .route(
+            "/api/v1/artifacts/:id/:version/:format",
+            get(get_artifact_metadata),
+        )
+        .route(
+            "/api/v1/image/:id/:version/:format",
+            get(build_versioned_image),
+        )
+        .route("/api/v1/jobs", post(submit_build_job))
+        .route("/api/v1/jobs/:id", get(get_build_job))
         .route("/ui/wizard/step1", get(wizard_step1))
         .route("/ui/wizard/step2", post(wizard_step2))
         .route("/ui/wizard/step3", post(wizard_step3))
         .route("/ui/wizard/finalize", post(wizard_finalize))
-        .route("/schematics", post(create_schematic))
+        .route("/schematics", post(create_schematic).get(list_schematics))
+        .route("/schematics/:id", get(get_schematic))
         .route("/image/:id/:format", get(build_image))
+        .route("/image/:id/:version/:format", get(build_versioned_image))
         .route("/v2/", get(registry_ping))
         .route("/v2/*path", get(registry_pull).head(registry_head))
+        .layer(middleware::from_fn_with_state(
+            policy.clone(),
+            policy::enforce,
+        ))
+        .layer(TraceLayer::new_for_http())
         .with_state(state);
 
     let addr = SocketAddr::from(([0, 0, 0, 0], 8080));
-    let listener = tokio::net::TcpListener::bind(addr).await?;
-    info!(%addr, "katana image factory listening");
-
-    axum::serve(listener, app).await?;
+    if let Some((cert, key)) = policy.tls_paths() {
+        let config = axum_server::tls_rustls::RustlsConfig::from_pem_file(cert, key).await?;
+        info!(%addr, "katana image factory listening with TLS");
+        axum_server::bind_rustls(addr, config)
+            .serve(app.into_make_service_with_connect_info::<SocketAddr>())
+            .await?;
+    } else {
+        let listener = tokio::net::TcpListener::bind(addr).await?;
+        info!(%addr, "katana image factory listening");
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await?;
+    }
     Ok(())
 }
 
@@ -326,13 +384,6 @@ struct FinalizeForm {
     extensions: Vec<String>,
 }
 
-#[derive(Debug, Serialize)]
-struct SchematicChoices<'a> {
-    target: &'a str,
-    version: &'a str,
-    extensions: Vec<&'a str>,
-}
-
 async fn wizard_finalize(
     State(state): State<AppState>,
     RawForm(raw_form): RawForm,
@@ -342,21 +393,6 @@ async fn wizard_finalize(
     let version = required_finalize_field(form.version, "version")?;
     let mut extension_names = form.extensions;
     extension_names.sort_unstable();
-    let extensions = extension_names
-        .iter()
-        .map(String::as_str)
-        .collect::<Vec<_>>();
-
-    let choices = SchematicChoices {
-        target: &target,
-        version: &version,
-        extensions,
-    };
-    let json = serde_json::to_string(&choices)
-        .map_err(|e| FactoryError::internal(format!("serialize wizard choices: {e}")))?;
-    let schematic_id = hex_sha256(json.as_bytes());
-    drop(choices);
-
     let schematic = Schematic {
         base_version: version,
         architecture: "amd64".into(),
@@ -369,6 +405,7 @@ async fn wizard_finalize(
         machine_config: None,
         oci_src: None,
     };
+    let schematic_id = schematic_id(&schematic)?;
     persist_schematic(&schematic_id, &schematic).await?;
     state
         .schematics
@@ -484,13 +521,246 @@ fn decode_hex(byte: u8) -> Option<u8> {
     }
 }
 
+async fn healthz() -> Json<serde_json::Value> {
+    Json(serde_json::json!({
+        "status": "ok",
+        "service": "katana-factory",
+    }))
+}
+
+async fn readyz(State(state): State<AppState>) -> Result<Json<serde_json::Value>, FactoryError> {
+    let required = [
+        "KATANA_FACTORY_SIGNING_KEY_HEX",
+        "KATANA_FACTORY_TRUSTED_PUBLIC_KEY_HEX",
+    ];
+    let missing = required
+        .into_iter()
+        .filter(|name| {
+            std::env::var(name)
+                .map(|value| value.trim().is_empty())
+                .unwrap_or(true)
+        })
+        .collect::<Vec<_>>();
+    if !missing.is_empty() {
+        return Err(FactoryError::unavailable(format!(
+            "factory is not ready; missing required configuration: {}",
+            missing.join(", ")
+        )));
+    }
+
+    let directory = schematic_dir();
+    tokio::fs::create_dir_all(&directory)
+        .await
+        .map_err(|e| FactoryError::unavailable(format!("schematic store is not writable: {e}")))?;
+    let probe = directory.join(".readyz");
+    tokio::fs::write(&probe, b"ready")
+        .await
+        .map_err(|e| FactoryError::unavailable(format!("schematic store is not writable: {e}")))?;
+    tokio::fs::remove_file(&probe)
+        .await
+        .map_err(|e| FactoryError::unavailable(format!("remove readiness probe file: {e}")))?;
+    if !state.policy.https_policy_satisfied() {
+        return Err(FactoryError::unavailable(
+            "HTTPS is required but trusted ingress forwarding is not configured".into(),
+        ));
+    }
+    state
+        .artifact_store
+        .ensure_ready()
+        .await
+        .map_err(|e| FactoryError::unavailable(e.message))?;
+
+    Ok(Json(serde_json::json!({
+        "status": "ready",
+        "service": "katana-factory",
+        "api_version": "v1",
+        "auth_configured": state.policy.auth_configured(),
+        "rate_limit_per_minute": state.policy.rate_limit_per_minute(),
+        "shared_artifact_store": state.artifact_store.configured(),
+    })))
+}
+
+async fn catalog() -> Json<FactoryCatalog> {
+    Json(FactoryCatalog {
+        api_version: "v1",
+        boot_models: vec!["uki-v1"],
+        formats: vec![
+            "iso",
+            "uki",
+            "pxe",
+            "raw",
+            "installer-oci",
+            "kernel",
+            "initramfs",
+        ],
+        architectures: vec!["amd64"],
+        platforms: vec!["metal", "qemu"],
+    })
+}
+
+async fn list_schematics(
+    State(state): State<AppState>,
+) -> Result<Json<Vec<SchematicResponse>>, FactoryError> {
+    let mut schematics = state.schematics.read().await.clone();
+    match tokio::fs::read_dir(schematic_dir()).await {
+        Ok(mut entries) => {
+            while let Some(entry) = entries
+                .next_entry()
+                .await
+                .map_err(|e| FactoryError::internal(format!("read schematic store entry: {e}")))?
+            {
+                let Some(id) = entry
+                    .file_name()
+                    .to_str()
+                    .and_then(|name| name.strip_suffix(".json"))
+                    .filter(|id| is_sha256_hex(id))
+                    .map(str::to_string)
+                else {
+                    continue;
+                };
+                if schematics.contains_key(&id) {
+                    continue;
+                }
+                let bytes = tokio::fs::read(entry.path()).await.map_err(|e| {
+                    FactoryError::internal(format!("read persisted schematic: {e}"))
+                })?;
+                let schematic: Schematic = serde_json::from_slice(&bytes).map_err(|e| {
+                    FactoryError::internal(format!("parse persisted schematic {id}: {e}"))
+                })?;
+                validate_schematic(&schematic)?;
+                let actual_id = schematic_id(&schematic)?;
+                if actual_id != id {
+                    warn!(
+                        schematic_id = %id,
+                        actual_id = %actual_id,
+                        "skipping persisted schematic with stale or invalid hash"
+                    );
+                    continue;
+                }
+                schematics.insert(id, schematic);
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(FactoryError::internal(format!("read schematic store: {e}"))),
+    }
+
+    let mut response = schematics
+        .into_iter()
+        .map(|(id, schematic)| SchematicResponse {
+            installer_image: installer_image_ref(&id, &schematic.base_version),
+            id,
+            schematic,
+        })
+        .collect::<Vec<_>>();
+    response.sort_unstable_by(|left, right| left.id.cmp(&right.id));
+    Ok(Json(response))
+}
+
+async fn get_schematic(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<SchematicResponse>, FactoryError> {
+    validate_schematic_id(&id)?;
+    let schematic = lookup_schematic(&state, &id).await?;
+    Ok(Json(SchematicResponse {
+        installer_image: installer_image_ref(&id, &schematic.base_version),
+        id,
+        schematic,
+    }))
+}
+
+async fn get_artifact_metadata(
+    State(state): State<AppState>,
+    Path((id, version, format)): Path<(String, String, String)>,
+) -> Result<Json<ArtifactMetadata>, FactoryError> {
+    validate_schematic_id(&id)?;
+    validate_format(&format)?;
+    let schematic = lookup_schematic(&state, &id).await?;
+    if version != schematic.base_version {
+        return Err(FactoryError::not_found(format!(
+            "schematic {id} does not publish version {version}"
+        )));
+    }
+
+    let path = artifact_path(&id, &format);
+    let cache_path = if path.exists() {
+        Some(path)
+    } else {
+        state
+            .artifact_store
+            .resolve(&path)
+            .filter(|path| path.exists())
+    };
+    let cached = cache_path.is_some();
+    let verified = match cache_path {
+        Some(path) => builder::verify_factory_artifact(&path).await.is_ok(),
+        None => false,
+    };
+    let installer_image = installer_image_ref(&id, &schematic.base_version);
+    let download_url = format!("/api/v1/image/{id}/{}/{}", schematic.base_version, format);
+    Ok(Json(ArtifactMetadata {
+        schematic_id: id.clone(),
+        version,
+        architecture: schematic.architecture,
+        platform: schematic.platform,
+        format: format.clone(),
+        download_url,
+        installer_image,
+        cached,
+        verified,
+    }))
+}
+
+#[derive(Debug, Deserialize)]
+struct SubmitBuildJob {
+    schematic_id: String,
+    version: String,
+    format: String,
+}
+
+async fn submit_build_job(
+    State(state): State<AppState>,
+    Json(request): Json<SubmitBuildJob>,
+) -> Result<(StatusCode, Json<BuildJob>), FactoryError> {
+    validate_schematic_id(&request.schematic_id)?;
+    validate_format(&request.format)?;
+    let schematic = lookup_schematic(&state, &request.schematic_id).await?;
+    if request.version != schematic.base_version {
+        return Err(FactoryError::not_found(format!(
+            "schematic {} does not publish version {}",
+            request.schematic_id, request.version
+        )));
+    }
+    let job = state
+        .jobs
+        .submit(
+            state.clone(),
+            request.schematic_id,
+            request.version,
+            request.format,
+        )
+        .await;
+    Ok((StatusCode::ACCEPTED, Json(job)))
+}
+
+async fn get_build_job(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<BuildJob>, FactoryError> {
+    state
+        .jobs
+        .get(&id)
+        .await
+        .map(Json)
+        .ok_or_else(|| FactoryError::not_found(format!("build job {id} not found")))
+}
+
 async fn create_schematic(
     State(state): State<AppState>,
     Json(schematic): Json<Schematic>,
 ) -> Result<Json<CreateSchematicResponse>, FactoryError> {
-    let payload = serde_json::to_vec(&schematic)
-        .map_err(|e| FactoryError::internal(format!("serialize schematic: {e}")))?;
-    let id = hex_sha256(&payload);
+    validate_schematic(&schematic)?;
+    let id = schematic_id(&schematic)?;
     let installer_image = installer_image_ref(&id, &schematic.base_version);
 
     persist_schematic(&id, &schematic).await?;
@@ -507,13 +777,31 @@ async fn build_image(
     State(state): State<AppState>,
     Path((id, format)): Path<(String, String)>,
 ) -> Result<Response, FactoryError> {
-    if !is_sha256_hex(&id) {
-        return Err(FactoryError::bad_request(format!(
-            "schematic id must be a 64-character hex SHA-256 hash: {id}"
+    build_image_response(&state, &id, None, &format).await
+}
+
+async fn build_versioned_image(
+    State(state): State<AppState>,
+    Path((id, version, format)): Path<(String, String, String)>,
+) -> Result<Response, FactoryError> {
+    build_image_response(&state, &id, Some(&version), &format).await
+}
+
+async fn build_image_response(
+    state: &AppState,
+    id: &str,
+    requested_version: Option<&str>,
+    format: &str,
+) -> Result<Response, FactoryError> {
+    validate_schematic_id(id)?;
+    let schematic = lookup_schematic(&state, &id).await?;
+    if requested_version.is_some_and(|version| version != schematic.base_version) {
+        return Err(FactoryError::not_found(format!(
+            "schematic {id} does not publish version {}",
+            requested_version.unwrap_or_default()
         )));
     }
-
-    let schematic = lookup_schematic(&state, &id).await?;
+    validate_format(format)?;
 
     info!(
         schematic_id = %id,
@@ -521,7 +809,7 @@ async fn build_image(
         "Building image format {format} for schematic {id}"
     );
 
-    let response = match builder::build_image(&id, &format, &schematic).await {
+    let response = match build_artifact_cached(state, id, format).await {
         Ok(response) => response,
         Err(e) => {
             error!(
@@ -535,6 +823,47 @@ async fn build_image(
     };
 
     stream_artifact(response).await
+}
+
+async fn build_artifact_cached(
+    state: &AppState,
+    id: &str,
+    format: &str,
+) -> Result<BuildImageResponse, models::BuildError> {
+    let lock = build_lock(state, &format!("{id}:{format}")).await;
+    let _guard = lock.lock().await;
+    let artifact = artifact_path(id, format);
+    if artifact.exists() && builder::verify_factory_artifact(&artifact).await.is_ok() {
+        info!(schematic_id = %id, image_format = %format, "using verified local artifact cache");
+        return Ok(cached_build_response(id, format, &artifact));
+    }
+    if state.artifact_store.restore(&artifact).await? {
+        builder::verify_factory_artifact(&artifact).await?;
+        return Ok(cached_build_response(id, format, &artifact));
+    }
+
+    let schematic = lookup_schematic(state, id)
+        .await
+        .map_err(|e| models::BuildError::new(e.message))?;
+    let response = builder::build_image(id, format, &schematic).await?;
+    builder::verify_factory_artifact(std::path::Path::new(&response.artifact_path)).await?;
+    state
+        .artifact_store
+        .publish(std::path::Path::new(&response.artifact_path))
+        .await?;
+    Ok(response)
+}
+
+fn cached_build_response(id: &str, format: &str, artifact: &std::path::Path) -> BuildImageResponse {
+    BuildImageResponse {
+        id: id.to_string(),
+        format: format.to_string(),
+        artifact_path: artifact.display().to_string(),
+        schematic_path: schematic_dir()
+            .join(format!("{id}.json"))
+            .display()
+            .to_string(),
+    }
 }
 
 async fn stream_artifact(image: BuildImageResponse) -> Result<Response, FactoryError> {
@@ -618,6 +947,9 @@ async fn registry_response(
     }
     let id = components[1];
     let schematic = lookup_schematic(&state, id).await?;
+    build_artifact_cached(&state, id, "installer-oci")
+        .await
+        .map_err(|e| FactoryError::internal(format!("cache installer OCI: {}", e.message)))?;
     let layout = builder::publish_installer_layout(id, &schematic)
         .await
         .map_err(|e| FactoryError::internal(format!("publish installer OCI: {}", e.message)))?;
@@ -716,28 +1048,111 @@ fn is_sha256_hex(id: &str) -> bool {
     id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+fn validate_schematic_id(id: &str) -> Result<(), FactoryError> {
+    if is_sha256_hex(id) {
+        return Ok(());
+    }
+    Err(FactoryError::bad_request(format!(
+        "schematic id must be a 64-character hex SHA-256 hash: {id}"
+    )))
+}
+
+fn validate_format(format: &str) -> Result<(), FactoryError> {
+    match format {
+        "iso" | "uki" | "pxe" | "raw" | "raw-disk" | "installer" | "installer-oci" | "kernel"
+        | "initramfs" | "initrd" => Ok(()),
+        _ => Err(FactoryError::bad_request(format!(
+            "unsupported image format {format}"
+        ))),
+    }
+}
+
+fn validate_schematic(schematic: &Schematic) -> Result<(), FactoryError> {
+    if schematic.base_version.trim().is_empty() {
+        return Err(FactoryError::bad_request(
+            "schematic base_version must not be empty".into(),
+        ));
+    }
+    if schematic.architecture != "amd64" {
+        return Err(FactoryError::bad_request(format!(
+            "unsupported schematic architecture {}; supported architectures: amd64",
+            schematic.architecture
+        )));
+    }
+    if schematic.platform.trim().is_empty() {
+        return Err(FactoryError::bad_request(
+            "schematic platform must not be empty".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn schematic_id(schematic: &Schematic) -> Result<String, FactoryError> {
+    let payload = serde_json::to_vec(schematic)
+        .map_err(|e| FactoryError::internal(format!("serialize schematic: {e}")))?;
+    Ok(hex_sha256(&payload))
+}
+
+async fn build_lock(state: &AppState, key: &str) -> Arc<Mutex<()>> {
+    let mut locks = state.build_locks.lock().await;
+    Arc::clone(
+        locks
+            .entry(key.to_string())
+            .or_insert_with(|| Arc::new(Mutex::new(()))),
+    )
+}
+
 fn installer_image_ref(id: &str, version: &str) -> String {
     let host =
         std::env::var("KATANA_FACTORY_REGISTRY_HOST").unwrap_or_else(|_| "localhost:8080".into());
     format!("{host}/installer/{id}:{version}")
 }
 
-async fn lookup_schematic(state: &AppState, id: &str) -> Result<Schematic, FactoryError> {
-    if let Some(schematic) = state.schematics.read().await.get(id).cloned() {
-        return Ok(schematic);
-    }
-    let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+fn schematic_dir() -> std::path::PathBuf {
+    std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .ancestors()
         .nth(2)
         .expect("katana-factory lives under crates/")
         .join("build/_factory/schematics")
-        .join(format!("{id}.json"));
+}
+
+fn artifact_path(id: &str, format: &str) -> std::path::PathBuf {
+    let filename = match format {
+        "iso" => format!("katana-custom-{id}.iso"),
+        "uki" => format!("katana-custom-{id}.efi"),
+        "pxe" => format!("katana-custom-{id}-pxe.tar"),
+        "raw" | "raw-disk" => format!("katana-custom-{id}.img"),
+        "installer" | "installer-oci" => format!("katana-installer-{id}.tar"),
+        "kernel" => format!("katana-custom-{id}-vmlinuz"),
+        "initramfs" | "initrd" => format!("katana-custom-{id}.initrd"),
+        _ => format!("katana-custom-{id}.bin"),
+    };
+    std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(2)
+        .expect("katana-factory lives under crates/")
+        .join("build/dist")
+        .join(filename)
+}
+
+async fn lookup_schematic(state: &AppState, id: &str) -> Result<Schematic, FactoryError> {
+    if let Some(schematic) = state.schematics.read().await.get(id).cloned() {
+        return Ok(schematic);
+    }
+    let path = schematic_dir().join(format!("{id}.json"));
     let bytes = tokio::fs::read(&path).await.map_err(|_| {
         warn!(schematic_id = %id, "schematic not found");
         FactoryError::not_found(format!("schematic {id} not found"))
     })?;
     let schematic: Schematic = serde_json::from_slice(&bytes)
         .map_err(|e| FactoryError::internal(format!("parse persisted schematic: {e}")))?;
+    validate_schematic(&schematic)?;
+    let actual_id = schematic_id(&schematic)?;
+    if actual_id != id {
+        return Err(FactoryError::internal(format!(
+            "persisted schematic hash mismatch: requested {id}, actual {actual_id}"
+        )));
+    }
     state
         .schematics
         .write()
@@ -747,11 +1162,7 @@ async fn lookup_schematic(state: &AppState, id: &str) -> Result<Schematic, Facto
 }
 
 async fn persist_schematic(id: &str, schematic: &Schematic) -> Result<(), FactoryError> {
-    let directory = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .ancestors()
-        .nth(2)
-        .expect("katana-factory lives under crates/")
-        .join("build/_factory/schematics");
+    let directory = schematic_dir();
     tokio::fs::create_dir_all(&directory)
         .await
         .map_err(|e| FactoryError::internal(format!("create schematic store: {e}")))?;
@@ -805,10 +1216,91 @@ impl FactoryError {
             message,
         }
     }
+
+    fn unavailable(message: String) -> Self {
+        Self {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            message,
+        }
+    }
+
+    fn unauthorized(message: String) -> Self {
+        Self {
+            status: StatusCode::UNAUTHORIZED,
+            message,
+        }
+    }
+
+    fn too_many_requests(message: String) -> Self {
+        Self {
+            status: StatusCode::TOO_MANY_REQUESTS,
+            message,
+        }
+    }
+
+    fn upgrade_required(message: String) -> Self {
+        Self {
+            status: StatusCode::UPGRADE_REQUIRED,
+            message,
+        }
+    }
 }
 
 impl IntoResponse for FactoryError {
     fn into_response(self) -> Response {
-        (self.status, self.message).into_response()
+        (
+            self.status,
+            Json(serde_json::json!({
+                "error": self.message,
+                "status": self.status.as_u16(),
+            })),
+        )
+            .into_response()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn schematic() -> Schematic {
+        Schematic {
+            base_version: "v1.0.0".into(),
+            architecture: "amd64".into(),
+            platform: "metal".into(),
+            boot_model: BootModel::UkiV1,
+            customization: Customization {
+                system_extensions: vec!["katana/network-tools".into()],
+                kernel_args: vec!["console=ttyS0".into()],
+            },
+            machine_config: None,
+            oci_src: None,
+        }
+    }
+
+    #[test]
+    fn schematic_id_is_deterministic_and_sha256_shaped() {
+        let first = schematic_id(&schematic()).unwrap();
+        let second = schematic_id(&schematic()).unwrap();
+        assert_eq!(first, second);
+        assert!(is_sha256_hex(&first));
+    }
+
+    #[test]
+    fn schematic_validation_rejects_unknown_architecture() {
+        let mut value = schematic();
+        value.architecture = "arm64".into();
+        let error = validate_schematic(&value).unwrap_err();
+        assert_eq!(error.status, StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn image_format_validation_matches_catalog_surface() {
+        assert!(validate_format("installer-oci").is_ok());
+        assert!(artifact_path("abc", "installer-oci").ends_with("katana-installer-abc.tar"));
+        assert_eq!(
+            validate_format("qcow2").unwrap_err().status,
+            StatusCode::BAD_REQUEST
+        );
     }
 }

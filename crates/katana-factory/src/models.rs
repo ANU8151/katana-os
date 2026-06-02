@@ -65,6 +65,35 @@ pub struct CreateSchematicResponse {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct SchematicResponse {
+    pub id: String,
+    pub installer_image: String,
+    pub schematic: Schematic,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct FactoryCatalog {
+    pub api_version: &'static str,
+    pub boot_models: Vec<&'static str>,
+    pub formats: Vec<&'static str>,
+    pub architectures: Vec<&'static str>,
+    pub platforms: Vec<&'static str>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ArtifactMetadata {
+    pub schematic_id: String,
+    pub version: String,
+    pub architecture: String,
+    pub platform: String,
+    pub format: String,
+    pub download_url: String,
+    pub installer_image: String,
+    pub cached: bool,
+    pub verified: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct BuildImageResponse {
     pub id: String,
     pub format: String,

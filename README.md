@@ -193,15 +193,43 @@ export KATANA_FACTORY_SIGNING_KEY_HEX=<factory-ed25519-private-key>
 export KATANA_FACTORY_VERIFY_PUBLIC_KEY_HEX=<factory-ed25519-public-key>
 export KATANA_FACTORY_TRUSTED_PUBLIC_KEY_HEX=<base-installer-public-key>
 export KATANA_FACTORY_REGISTRY_HOST=factory.example.com
+# Direct TLS listener (omit behind a TLS-terminating ingress)
+export KATANA_FACTORY_TLS_CERT=/etc/katana-factory/tls.crt
+export KATANA_FACTORY_TLS_KEY=/etc/katana-factory/tls.key
+export KATANA_FACTORY_REQUIRE_HTTPS=1
+# Protect API, UI, downloads, and OCI pulls. Health/readiness remain probeable.
+export KATANA_FACTORY_AUTH_TOKEN=<long-random-bearer-token>
+export KATANA_FACTORY_RATE_LIMIT_PER_MINUTE=120
+# Optional shared volume for multi-replica verified artifact cache.
+export KATANA_FACTORY_OBJECT_STORE_DIR=/var/lib/katana-factory/artifacts
 cargo run -p katana-factory
 
-curl -sS -X POST https://factory.example.com/schematics \
+curl -fsS https://factory.example.com/healthz
+curl -fsS https://factory.example.com/readyz
+curl -fsS https://factory.example.com/api/v1/catalog \
+  -H "authorization: Bearer ${KATANA_FACTORY_AUTH_TOKEN}"
+
+curl -sS -X POST https://factory.example.com/api/v1/schematics \
+  -H "authorization: Bearer ${KATANA_FACTORY_AUTH_TOKEN}" \
   -H 'content-type: application/json' \
   -d '{"base_version":"v1.0.0","architecture":"amd64","platform":"metal","boot_model":"uki-v1","customization":{"system_extensions":[],"kernel_args":[]}}'
 # {"id":"<schematic-id>","installer_image":"factory.example.com/installer/<schematic-id>:v1.0.0"}
+
+curl -fLO https://factory.example.com/api/v1/image/<schematic-id>/v1.0.0/iso \
+  -H "authorization: Bearer ${KATANA_FACTORY_AUTH_TOKEN}"
+curl -fsS https://factory.example.com/api/v1/artifacts/<schematic-id>/v1.0.0/installer-oci \
+  -H "authorization: Bearer ${KATANA_FACTORY_AUTH_TOKEN}"
+
+curl -sS -X POST https://factory.example.com/api/v1/jobs \
+  -H "authorization: Bearer ${KATANA_FACTORY_AUTH_TOKEN}" \
+  -H 'content-type: application/json' \
+  -d '{"schematic_id":"<schematic-id>","version":"v1.0.0","format":"installer-oci"}'
+# Poll GET /api/v1/jobs/<job-id> until status is completed or failed.
 ```
 
 Set `KATANA_FACTORY_COSIGN_PUBLIC_KEY` to additionally require cosign signatures when the factory pulls base or extension images.
+The factory serializes concurrent builds for the same schematic and format, verifies persisted schematic hashes on lookup, and returns JSON errors for API and registry failures.
+Behind a TLS-terminating ingress, omit `KATANA_FACTORY_TLS_CERT`/`KATANA_FACTORY_TLS_KEY`, set `KATANA_FACTORY_TRUST_FORWARDED_PROTO=1`, and preserve `X-Forwarded-Proto: https`.
 
 ### Operator Installation and Upgrade
 
