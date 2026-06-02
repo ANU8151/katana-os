@@ -38,9 +38,8 @@ async fn main() -> anyhow::Result<()> {
         )
         .init();
 
-    if let Some(build_dir) = std::env::args()
-        .skip(1)
-        .collect::<Vec<_>>()
+    let args = std::env::args().skip(1).collect::<Vec<_>>();
+    if let Some(build_dir) = args
         .as_slice()
         .strip_prefix(&["package-uki-iso".to_string()])
         .and_then(|args| args.first())
@@ -49,6 +48,22 @@ async fn main() -> anyhow::Result<()> {
             .await
             .map_err(|e| anyhow::anyhow!(e.message))?;
         println!("{}", output.display());
+        return Ok(());
+    }
+    if let Some(arguments) = args.as_slice().strip_prefix(&["build-local".to_string()]) {
+        return build_local_dist(arguments).await;
+    }
+    if let Some(arguments) = args
+        .as_slice()
+        .strip_prefix(&["verify-artifact".to_string()])
+    {
+        let [artifact] = arguments else {
+            anyhow::bail!("usage: katana-factory verify-artifact <artifact-path>");
+        };
+        builder::verify_factory_artifact(std::path::Path::new(artifact))
+            .await
+            .map_err(|e| anyhow::anyhow!(e.message))?;
+        println!("verified: {artifact}");
         return Ok(());
     }
 
@@ -74,6 +89,102 @@ async fn main() -> anyhow::Result<()> {
 
     axum::serve(listener, app).await?;
     Ok(())
+}
+
+async fn build_local_dist(arguments: &[String]) -> anyhow::Result<()> {
+    let [schematic_path, alias, formats @ ..] = arguments else {
+        anyhow::bail!(
+            "usage: katana-factory build-local <schematic.json> <output-alias> <format>..."
+        );
+    };
+    if formats.is_empty() {
+        anyhow::bail!("build-local requires at least one output format");
+    }
+    if alias.is_empty()
+        || !alias
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+    {
+        anyhow::bail!("output alias must contain only letters, digits, '-' or '_'");
+    }
+
+    let bytes = tokio::fs::read(schematic_path).await?;
+    let schematic: Schematic = serde_json::from_slice(&bytes)?;
+    let id = hex_sha256(&serde_json::to_vec(&schematic)?);
+    persist_schematic(&id, &schematic)
+        .await
+        .map_err(|e| anyhow::anyhow!(e.message))?;
+    let dist = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(2)
+        .expect("katana-factory lives under crates/")
+        .join("build/dist");
+    tokio::fs::create_dir_all(&dist).await?;
+
+    for format in formats {
+        let image = builder::build_image(&id, format, &schematic)
+            .await
+            .map_err(|e| anyhow::anyhow!(e.message))?;
+        let source = std::path::Path::new(&image.artifact_path);
+        builder::verify_factory_artifact(source)
+            .await
+            .map_err(|e| anyhow::anyhow!("refuse unverified factory output: {}", e.message))?;
+        let extension = match format.as_str() {
+            "iso" => "iso",
+            "uki" => "efi",
+            "pxe" => "pxe.tar",
+            "raw" | "raw-disk" => "raw.img",
+            "installer" | "installer-oci" => "installer.oci.tar",
+            "kernel" => "vmlinuz",
+            "initramfs" | "initrd" => "initrd",
+            other => anyhow::bail!("unsupported build-local output format {other}"),
+        };
+        let named = dist.join(format!("katana-{alias}.{extension}"));
+        replace_with_link_or_copy(source, &named).await?;
+        replace_with_link_or_copy(
+            std::path::Path::new(&format!("{}.attestation.json", source.display())),
+            std::path::Path::new(&format!("{}.attestation.json", named.display())),
+        )
+        .await?;
+        replace_with_link_or_copy(
+            std::path::Path::new(&format!("{}.attestation.ed25519", source.display())),
+            std::path::Path::new(&format!("{}.attestation.ed25519", named.display())),
+        )
+        .await?;
+        println!("{}: {}", format, named.display());
+    }
+
+    let signing_key = std::env::var("KATANA_FACTORY_SIGNING_KEY_HEX")?;
+    let public_key = katana_common::installer_artifact::public_key_hex(&signing_key)?;
+    tokio::fs::write(
+        dist.join(format!("katana-{alias}-installer-public-key.hex")),
+        format!("{public_key}\n"),
+    )
+    .await?;
+    println!(
+        "installer-public-key: {}",
+        dist.join(format!("katana-{alias}-installer-public-key.hex"))
+            .display()
+    );
+    Ok(())
+}
+
+async fn replace_with_link_or_copy(
+    source: &std::path::Path,
+    destination: &std::path::Path,
+) -> anyhow::Result<()> {
+    match tokio::fs::remove_file(destination).await {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    match tokio::fs::hard_link(source, destination).await {
+        Ok(()) => Ok(()),
+        Err(_) => {
+            tokio::fs::copy(source, destination).await?;
+            Ok(())
+        }
+    }
 }
 
 async fn index() -> Html<&'static str> {

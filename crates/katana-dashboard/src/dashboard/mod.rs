@@ -15,6 +15,7 @@ use ratatui::Terminal;
 use tokio::sync::mpsc;
 
 use crate::connections::ConnWatch;
+use crate::metrics::MetricsWatch;
 use crate::service_status::read_all;
 use crate::system_info::SystemInfo;
 use app::{ActiveTab, App};
@@ -30,6 +31,7 @@ pub async fn run(
     sys_info: SystemInfo,
     mut kmsg_rx: mpsc::Receiver<LogEntry>,
     conn_rx: ConnWatch,
+    mut metrics_rx: MetricsWatch,
 ) -> anyhow::Result<bool> {
     let original_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
@@ -46,6 +48,7 @@ pub async fn run(
     terminal.clear()?;
 
     let mut app = App::new(read_all());
+    app.update_metrics(metrics_rx.borrow_and_update().clone());
     let mut tick = tokio::time::interval(Duration::from_secs(2));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
@@ -69,6 +72,11 @@ pub async fn run(
         let scroll = app.scroll_offset;
         let services = &app.services;
         let log_panel = &app.log_panel;
+        let search_query = &app.search_query;
+        let is_searching = app.is_searching;
+        let metrics = &app.metrics;
+        let insights = &app.insights;
+        let history_len = app.metrics_history.len();
 
         // ── Render (single draw pass) ──────────────────────────────────────────
         terminal.draw(|frame| {
@@ -79,18 +87,20 @@ pub async fn run(
             panels::info_panels::render_left(frame, layout.info_left, &info, services);
             panels::info_panels::render_middle(frame, layout.info_middle, &info, services);
             panels::info_panels::render_right(frame, layout.info_right, &info);
-            panels::resource_bar::render_cpu(frame, layout.cpu_gauge, &info);
-            panels::resource_bar::render_ram(frame, layout.ram_gauge, &info);
+            panels::resource_bar::render_cpu(frame, layout.cpu_gauge, metrics);
+            panels::resource_bar::render_ram(frame, layout.ram_gauge, metrics);
 
             // Tab selector bar
             panels::tab_bar::render(frame, layout.tab_bar, active_tab);
 
             // Dynamic tab content
             match active_tab {
-                ActiveTab::Logs => log_panel.render(frame, layout.tab_content),
+                ActiveTab::Logs => {
+                    log_panel.render(frame, layout.tab_content, search_query, is_searching)
+                }
                 ActiveTab::Network => {
                     if let Some(ref nd) = net_data {
-                        panels::network_panel::render(frame, layout.tab_content, nd);
+                        panels::network_panel::render(frame, layout.tab_content, nd, metrics);
                     }
                 }
                 ActiveTab::Storage => {
@@ -103,6 +113,15 @@ pub async fn run(
                 }
                 ActiveTab::Connections => {
                     panels::connections_panel::render(frame, layout.tab_content, &conn_snapshot);
+                }
+                ActiveTab::Insights => {
+                    panels::insights_panel::render(
+                        frame,
+                        layout.tab_content,
+                        metrics,
+                        insights,
+                        history_len,
+                    );
                 }
             }
 
@@ -118,6 +137,11 @@ pub async fn run(
             _ = tick.tick() => {
                 app.refresh_services();
             }
+            changed = metrics_rx.changed() => {
+                if changed.is_ok() {
+                    app.update_metrics(metrics_rx.borrow_and_update().clone());
+                }
+            }
 
             input = tokio::task::spawn_blocking(|| {
                 event::poll(Duration::from_millis(50))
@@ -127,16 +151,29 @@ pub async fn run(
                 if let Ok(Some(evt)) = input {
                     match evt {
                         Event::Key(key) if key.kind == KeyEventKind::Press => {
+                            if app.is_searching {
+                                match key.code {
+                                    KeyCode::Esc => app.clear_search(),
+                                    KeyCode::Backspace => app.pop_search_char(),
+                                    KeyCode::Char(c) => app.push_search_char(c),
+                                    _ => {}
+                                }
+                                continue;
+                            }
                             match key.code {
                                 KeyCode::Char('q') | KeyCode::Char('Q') => {
                                     app.quit_requested = true;
                                     break;
                                 }
-                                KeyCode::Char(c @ '1'..='5') => {
+                                KeyCode::Char(c @ '1'..='6') => {
                                     if let Some(tab) = ActiveTab::from_char(c) {
                                         app.switch_tab(tab);
                                     }
                                 }
+                                KeyCode::Char('/') if app.active_tab == ActiveTab::Logs => {
+                                    app.start_search();
+                                }
+                                KeyCode::Esc => app.clear_search(),
                                 KeyCode::Up => app.scroll_up(),
                                 KeyCode::Down => app.scroll_down(),
                                 _ => {}

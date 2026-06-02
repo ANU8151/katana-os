@@ -3,7 +3,7 @@ use ratatui::style::{Color, Style};
 use ratatui::widgets::{Block, Borders, Gauge};
 use ratatui::Frame;
 
-use crate::system_info::SystemInfoData;
+use crate::metrics::MetricsSnapshot;
 
 fn gauge_color(pct: f64) -> Color {
     if pct > 90.0 {
@@ -15,8 +15,8 @@ fn gauge_color(pct: f64) -> Color {
     }
 }
 
-pub fn render_cpu(frame: &mut Frame, area: Rect, info: &SystemInfoData) {
-    let pct = info.cpu_usage_pct as f64;
+pub fn render_cpu(frame: &mut Frame, area: Rect, metrics: &MetricsSnapshot) {
+    let pct = metrics.cpu.total_usage_pct as f64;
     let color = gauge_color(pct);
     let label = format!("CPU {:.1}%", pct);
 
@@ -34,16 +34,14 @@ pub fn render_cpu(frame: &mut Frame, area: Rect, info: &SystemInfoData) {
     frame.render_widget(gauge, area);
 }
 
-pub fn render_ram(frame: &mut Frame, area: Rect, info: &SystemInfoData) {
-    let pct = if info.total_ram_gib > 0.0 {
-        (info.used_ram_gib / info.total_ram_gib) * 100.0
-    } else {
-        0.0
-    };
+pub fn render_ram(frame: &mut Frame, area: Rect, metrics: &MetricsSnapshot) {
+    let pct = metrics.memory.used_pct() as f64;
+    let used_ram_gib = metrics.memory.used_kib as f64 / (1024.0 * 1024.0);
+    let total_ram_gib = metrics.memory.total_kib as f64 / (1024.0 * 1024.0);
     let color = gauge_color(pct);
     let label = format!(
         "RAM {:.1}% ({:.1}/{:.1} GiB)",
-        pct, info.used_ram_gib, info.total_ram_gib
+        pct, used_ram_gib, total_ram_gib
     );
 
     let gauge = Gauge::default()

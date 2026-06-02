@@ -25,7 +25,11 @@ use tracing::info;
 struct Cli {
     /// OCI image reference to push to (e.g. ghcr.io/owner/katana:v1.0.0)
     #[arg(short = 'i', long)]
-    image: String,
+    image: Option<String>,
+
+    /// Stage a signed installer payload directory for local factory builds
+    #[arg(long)]
+    output_dir: Option<PathBuf>,
 
     /// Path to the vmlinuz kernel binary
     #[arg(short = 'k', long)]
@@ -102,13 +106,6 @@ async fn main() -> Result<()> {
         .filter(|key| !key.trim().is_empty())
         .context("--signing-key or KATANA_ARTIFACT_SIGNING_KEY_HEX is required")?;
 
-    let reference: Reference = cli
-        .image
-        .parse()
-        .with_context(|| format!("parse OCI image reference '{}'", cli.image))?;
-
-    let auth = resolve_auth(cli.anonymous)?;
-
     let extensions: Vec<ExtensionArtifact> = match &cli.extension_catalog {
         Some(path) => serde_json::from_slice(
             &tokio::fs::read(path)
@@ -134,11 +131,29 @@ async fn main() -> Result<()> {
         extensions,
     };
     let signature = installer_artifact::sign_manifest(&manifest, &signing_key)?;
+    let public_key = installer_artifact::public_key_hex(&signing_key)?;
     info!(
-        public_key = %installer_artifact::public_key_hex(&signing_key)?,
+        public_key = %public_key,
         schematic_id = %manifest.schematic_id,
         "signed installer manifest"
     );
+
+    if let Some(output_dir) = &cli.output_dir {
+        stage_signed_payload(output_dir, &cli, &manifest, &signature, &public_key).await?;
+        println!("staged:    {}", output_dir.display());
+        println!("public-key: {public_key}");
+    }
+
+    let Some(image) = cli.image.as_deref() else {
+        if cli.output_dir.is_some() {
+            return Ok(());
+        }
+        bail!("one of --image or --output-dir is required");
+    };
+    let reference: Reference = image
+        .parse()
+        .with_context(|| format!("parse OCI image reference '{image}'"))?;
+    let auth = resolve_auth(cli.anonymous)?;
 
     let mut layers = vec![
         read_layer(&cli.kernel, MEDIA_TYPE_KERNEL, "kernel").await?,
@@ -177,16 +192,64 @@ async fn main() -> Result<()> {
     let config_json = br#"{"architecture":"amd64","os":"linux"}"#.to_vec();
     let config = Config::oci_v1(config_json, None);
 
-    info!(image = %cli.image, "pushing OCI image");
+    info!(image, "pushing OCI image");
 
     let client = Client::default();
     let response = client
         .push(&reference, &layers, config, &auth, None)
         .await
-        .with_context(|| format!("push OCI image '{}'", cli.image))?;
+        .with_context(|| format!("push OCI image '{image}'"))?;
 
     println!("config:   {}", response.config_url);
     println!("manifest: {}", response.manifest_url);
+
+    Ok(())
+}
+
+async fn stage_signed_payload(
+    output_dir: &PathBuf,
+    cli: &Cli,
+    manifest: &InstallerManifest,
+    signature: &str,
+    public_key: &str,
+) -> Result<()> {
+    if output_dir.exists() {
+        tokio::fs::remove_dir_all(output_dir)
+            .await
+            .with_context(|| format!("remove staged payload {}", output_dir.display()))?;
+    }
+    tokio::fs::create_dir_all(output_dir)
+        .await
+        .with_context(|| format!("create staged payload {}", output_dir.display()))?;
+
+    for (source, filename) in [
+        (&cli.kernel, installer_artifact::KERNEL_FILE),
+        (&cli.initrd, installer_artifact::INITRD_FILE),
+        (&cli.rootfs, installer_artifact::ROOTFS_FILE),
+        (&cli.verity, installer_artifact::VERITY_FILE),
+        (&cli.verity_params, installer_artifact::VERITY_PARAMS_FILE),
+        (&cli.systemd_boot, installer_artifact::SYSTEMD_BOOT_FILE),
+        (&cli.uki_stub, installer_artifact::UKI_STUB_FILE),
+    ] {
+        tokio::fs::copy(source, output_dir.join(filename))
+            .await
+            .with_context(|| format!("stage {} from {}", filename, source.display()))?;
+    }
+    tokio::fs::write(
+        output_dir.join(installer_artifact::MANIFEST_FILE),
+        installer_artifact::manifest_bytes(manifest)?,
+    )
+    .await
+    .context("stage installer manifest")?;
+    tokio::fs::write(
+        output_dir.join(installer_artifact::SIGNATURE_FILE),
+        signature,
+    )
+    .await
+    .context("stage installer signature")?;
+    tokio::fs::write(output_dir.join("installer-public-key.hex"), public_key)
+        .await
+        .context("stage installer verification public key")?;
 
     Ok(())
 }

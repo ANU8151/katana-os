@@ -75,6 +75,12 @@ make -C build iso
 # Build a raw A/B disk image (requires loop-device access)
 sudo make -C build disk
 
+# Build signed factory maintenance ISOs and installer OCI archives for QEMU and metal
+make -C build factory-dist
+
+# Additionally build preinstalled QEMU and metal raw A/B disks (requires loop devices)
+sudo make -C build factory-dist-raw
+
 # Run the image factory and installer OCI registry frontend
 cargo run -p katana-factory
 ```
@@ -132,6 +138,21 @@ sudo ./tests/kvm_testing_flow.sh [--keep-vm] [--mem MiB]
 ```
 
 Requires: `qemu-system-x86_64`, `qemu-img`, OVMF firmware (`/usr/share/OVMF/OVMF_CODE.fd`), `nc`. Logs written to `/tmp/katana-test-logs/`.
+
+For local factory artifact generation, `make -C build factory-dist` writes:
+
+```text
+build/dist/katana-qemu.iso
+build/dist/katana-qemu.installer.oci.tar
+build/dist/katana-metal.iso
+build/dist/katana-metal.installer.oci.tar
+build/dist/katana-{qemu,metal}-installer-public-key.hex
+```
+
+`sudo make -C build factory-dist-raw` additionally writes
+`build/dist/katana-qemu.raw.img` and `build/dist/katana-metal.raw.img`.
+The Make targets use deterministic development signing keys by default; override
+`FACTORY_SOURCE_SIGNING_KEY_HEX` and `FACTORY_OUTPUT_SIGNING_KEY_HEX` outside local testing.
 
 ## Architecture
 

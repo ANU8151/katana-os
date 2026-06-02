@@ -12,6 +12,7 @@ const TABS: &[ActiveTab] = &[
     ActiveTab::Storage,
     ActiveTab::Services,
     ActiveTab::Connections,
+    ActiveTab::Insights,
 ];
 
 pub fn render(frame: &mut Frame, area: Rect, active: ActiveTab) {

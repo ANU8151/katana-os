@@ -17,9 +17,10 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixListener;
 use tracing::{info, warn};
 
+use crate::runfs;
+
 const SOCK_PATH: &str = "/run/katana/init.sock";
 const STATUS_FILE: &str = "/run/katana/service-status.json";
-const CTL_DIR: &str = "/run/katana/service-ctl";
 
 /// Spawn the control socket listener in a background task.
 pub fn spawn() {
@@ -64,12 +65,7 @@ fn handle_command(line: &str) -> String {
                 Some(n) if !n.is_empty() => n,
                 _ => return r#"{"ok":false,"message":"missing service name"}"#.into(),
             };
-            let cmd_dir = format!("{CTL_DIR}/{cmd}");
-            if let Err(e) = std::fs::create_dir_all(&cmd_dir) {
-                return format!(r#"{{"ok":false,"message":"create ctl dir: {e}"}}"#);
-            }
-            let cmd_file = format!("{cmd_dir}/{name}");
-            if let Err(e) = std::fs::write(&cmd_file, "") {
+            if let Err(e) = runfs::write_service_command(cmd, name) {
                 return format!(r#"{{"ok":false,"message":"write ctl cmd: {e}"}}"#);
             }
             format!(r#"{{"ok":true,"message":"{cmd} queued for {name}"}}"#)

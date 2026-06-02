@@ -130,14 +130,14 @@ fn log_service_stderr(service: &'static str, line: &str) {
 ///
 /// # Controller Architecture
 ///
-/// The reconciler owns no private channels.  All shared state lives in the
+/// The reconciler owns no private channels. All shared state lives in the
 /// `Registry` (`registry.service_health`, `registry.health_gen`).
 ///
 /// The `reconcile_loop()` wakes on ANY system-state change:
 /// ```text
 /// tokio::select! {
 ///   _ = registry.health_gen.subscribe().changed()  => {}  // service health changed
-///   _ = tick (1s)                                   => {}  // handle restarts / reaping
+///   _ = tick (1s)                                   => {}  // reconcile pending / restart / reap
 /// }
 /// ```
 ///
@@ -315,10 +315,10 @@ impl ServiceReconciler {
         self.event_tx.clone()
     }
 
-    /// Launch all services (dep-ordered), then enter the reactive reconcile loop.
+    /// Launch every currently-ready service, then enter the reactive reconcile loop.
     pub async fn run(&mut self) -> anyhow::Result<()> {
-        info!("ServiceReconciler: initial launch (dependency-ordered)");
-        self.spawn_all_ordered().await;
+        info!("ServiceReconciler: initial concurrent ready-set launch");
+        self.spawn_ready_pending().await;
         info!(
             count = self.services.len(),
             "ServiceReconciler: initial launch complete — entering reconcile loop"
@@ -442,26 +442,27 @@ impl ServiceReconciler {
 
     // ── Internal ──────────────────────────────────────────────────────────────
 
-    /// Initial ordered launch: wait for each service's deps, then spawn.
-    async fn spawn_all_ordered(&mut self) {
+    /// Launch every pending service whose dependencies are currently healthy.
+    ///
+    /// A network-dependent service must never stall unrelated local services.
+    /// Remaining pending entries are reconsidered on every registry event/tick.
+    async fn spawn_ready_pending(&mut self) {
         for i in 0..self.services.len() {
-            let name = self.services[i].entry.name;
-            let service_deps = self.services[i].entry.depends_on;
-            let network_deps = self.services[i].entry.network_deps;
-
             if matches!(self.services[i].state, ServiceState::Running { .. }) {
                 self.ensure_health_watcher(i);
                 continue;
             }
-
-            if !service_deps.is_empty() || !network_deps.is_empty() {
+            if !matches!(self.services[i].state, ServiceState::Pending) {
+                continue;
+            }
+            if !self.check_service_deps(i).await {
                 info!(
-                    service = name,
-                    service_deps = ?service_deps,
-                    network_deps = ?network_deps,
-                    "waiting for dependencies"
+                    service = self.services[i].entry.name,
+                    service_deps = ?self.services[i].entry.depends_on,
+                    network_deps = ?self.services[i].entry.network_deps,
+                    "holding pending service until dependencies are healthy"
                 );
-                self.wait_for_deps(service_deps, network_deps).await;
+                continue;
             }
 
             self.spawn_service(i).await;
@@ -485,80 +486,6 @@ impl ServiceReconciler {
         let name = self.services[i].entry.name;
         let handle = self.spawn_health_watcher(name, hc, timeout);
         self.services[i].health_handle = Some(handle);
-    }
-
-    /// Block until ALL named dependencies are satisfied — indefinitely.
-    ///
-    /// Subscribes to `registry.health_gen` before the first check.  The `watch`
-    /// channel guarantees no missed wakeups even if health changes between check
-    /// and `.await`.  Zero CPU: the task is parked by the tokio scheduler until
-    /// `registry.notify()` is called by any controller.
-    async fn wait_for_deps(&self, service_deps: &[&'static str], network_deps: &[NetworkDep]) {
-        let registered: std::collections::HashSet<&str> =
-            self.services.iter().map(|s| s.entry.name).collect();
-
-        let effective_svc: Vec<&str> = service_deps
-            .iter()
-            .filter(|d| {
-                let present = registered.contains(*d);
-                if !present {
-                    info!(
-                        dep = *d,
-                        "skipping unregistered service dep (deferred/absent)"
-                    );
-                }
-                present
-            })
-            .copied()
-            .collect();
-
-        if effective_svc.is_empty() && network_deps.is_empty() {
-            return;
-        }
-
-        let mut gen_rx = self.registry.health_gen.subscribe();
-        let start = tokio::time::Instant::now();
-        let mut last_log_secs: u64 = 0;
-
-        loop {
-            // Snapshot-check all deps atomically.
-            let unmet_svc = {
-                let hs = self.registry.service_health.read().await;
-                effective_svc
-                    .iter()
-                    .filter(|d| !*hs.get(*d).unwrap_or(&false))
-                    .copied()
-                    .collect::<Vec<_>>()
-            };
-            let unmet_net = self.unmet_network_deps(network_deps);
-
-            if unmet_svc.is_empty() && unmet_net.is_empty() {
-                return;
-            }
-
-            let elapsed = start.elapsed().as_secs();
-            if elapsed >= last_log_secs + 30 {
-                warn!(
-                    waiting_secs = elapsed,
-                    unmet_services = ?unmet_svc,
-                    unmet_network = ?unmet_net,
-                    "holding in Pending state (Talos: no force-spawn)"
-                );
-                last_log_secs = elapsed;
-            }
-
-            if network_deps.is_empty() {
-                // Park until any controller calls registry.notify() — zero CPU.
-                let _ = gen_rx.changed().await;
-            } else {
-                // Network readiness is now owned by katana-network and exposed
-                // through /run markers, so wake periodically while waiting.
-                tokio::select! {
-                    _ = gen_rx.changed() => {}
-                    _ = tokio::time::sleep(Duration::from_secs(1)) => {}
-                }
-            }
-        }
     }
 
     /// Returns unmet network deps as debug strings, based on katana-network markers.
@@ -775,6 +702,7 @@ impl ServiceReconciler {
             self.reap_orphans();
             self.drain_control_cmds();
             self.check_maintenance_exit().await;
+            self.spawn_ready_pending().await;
             self.check_dep_violations().await;
             self.handle_restarts().await;
         }

@@ -96,6 +96,30 @@ pub fn write_secure(name: &str, contents: impl AsRef<[u8]>) {
     }
 }
 
+/// Atomically queue a service lifecycle command under `service-ctl`.
+pub fn write_service_command(command: &str, service: &str) -> std::io::Result<()> {
+    if !matches!(command, "restart" | "stop" | "start")
+        || service.is_empty()
+        || service.contains('/')
+        || service.contains('\0')
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "invalid service control command",
+        ));
+    }
+
+    let dir = format!("{RUN_KATANA_CTL}/{command}");
+    std::fs::create_dir_all(&dir)?;
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+
+    let final_path = format!("{dir}/{service}");
+    let tmp_path = format!("{dir}/.tmp.{}.{service}", std::process::id());
+    std::fs::write(&tmp_path, b"1")?;
+    std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600))?;
+    std::fs::rename(tmp_path, final_path)
+}
+
 /// Best-effort tighten an already-created file's permissions to `0600`.
 /// Useful when a third-party (e.g. a library) creates the file and we want
 /// to harden it after the fact.

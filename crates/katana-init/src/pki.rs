@@ -41,14 +41,31 @@ fn relay_child_output(line: &str) {
 /// `/run/katana/first-boot` marker.
 pub fn bootstrap() -> Result<bool, PkiError> {
     let _ = std::fs::remove_file(FIRST_BOOT_MARKER);
-
     let output = Command::new(KATANA_PKI)
         .output()
         .map_err(|source| PkiError::Exec {
             program: KATANA_PKI,
             source,
         })?;
+    handle_output(output)
+}
 
+/// Refresh leaf certificates after a late network address assignment.
+///
+/// Keep the first-boot marker intact: it controls maintenance mode for the
+/// current boot and a SAN refresh must not change that decision.
+pub async fn refresh() -> Result<(), PkiError> {
+    let output = tokio::process::Command::new(KATANA_PKI)
+        .output()
+        .await
+        .map_err(|source| PkiError::Exec {
+            program: KATANA_PKI,
+            source,
+        })?;
+    handle_output(output).map(|_| ())
+}
+
+fn handle_output(output: std::process::Output) -> Result<bool, PkiError> {
     let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
     for line in stdout.lines() {
         relay_child_output(line);

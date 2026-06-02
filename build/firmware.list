@@ -12,7 +12,8 @@
 # changes required.  Examples:
 #
 #   rtl_nic        — Realtek RTL8168/RTL8111 (r8169 driver, most consumer NICs)
-#                    Covers rtl8168g-2.fw, rtl8168h-2.fw, and all other RTL blobs.
+#                    Covers rtl8168g-2.fw and variants; Ubuntu may ship these
+#                    as .fw.zst, loaded via CONFIG_FW_LOADER_COMPRESS_ZSTD.
 #   intel          — Intel NIC firmware (e1000e, i40e, ice, ixgbe, igc, …)
 #   mellanox       — Mellanox / NVIDIA ConnectX NICs
 #   ath10k         — Qualcomm Atheros 802.11ac (WLAN)

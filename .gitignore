@@ -14,7 +14,8 @@ build/_factory/
 build/dist/
 build/dist-current/
 build/iso_root/
-build/kernel/
+build/kernel/*
+!build/kernel/Dockerfile
 build/squashfs-root/
 build/efiboot.img
 build/initrd

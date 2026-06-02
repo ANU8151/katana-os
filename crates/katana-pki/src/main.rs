@@ -77,6 +77,7 @@ pub fn bootstrap() -> Result<bool, PkiError> {
     } else {
         persistent_pki_dir
     };
+    let identity_exists = pki_dir.join(CA_MARKER).exists();
 
     ensure_dir(pki_dir)?;
     let run_dir = Path::new(RUN_DIR);
@@ -87,7 +88,7 @@ pub fn bootstrap() -> Result<bool, PkiError> {
         0o600,
     )?;
 
-    if first_boot {
+    if !identity_exists {
         // Check if the machine config provides an operator CA (Talos-style gen-config).
         // If so, use it instead of generating a new one — the client already has certs.
         let (ca_cert_pem_owned, ca_key_pem_owned);
@@ -126,8 +127,6 @@ pub fn bootstrap() -> Result<bool, PkiError> {
             transient = transient_maintenance_identity,
             "PKI bootstrap complete"
         );
-
-        write_file(&run_dir.join("first-boot"), b"1", 0o600)?;
 
         let fingerprint = sha256_fingerprint_pem(ca_cert_pem);
         let banner = format!(
@@ -194,6 +193,10 @@ pub fn bootstrap() -> Result<bool, PkiError> {
         write_cert(pki_dir.join("gateway.crt"), &gateway_cert_pem)?;
         write_key(pki_dir.join("gateway.key"), &gateway_key_pem)?;
         info!(target: "pki", "leaf certs refreshed — mTLS active with current IPs");
+    }
+
+    if first_boot {
+        write_file(&run_dir.join("first-boot"), b"1", 0o600)?;
     }
 
     Ok(first_boot)

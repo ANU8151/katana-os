@@ -4,19 +4,13 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Cell, Paragraph, Row, Table};
 use ratatui::Frame;
 
+use crate::metrics::{MetricsSnapshot, NetworkInterfaceMetrics};
+
 // ── data types ────────────────────────────────────────────────────────────────
 
 pub struct NetworkData {
-    pub interfaces: Vec<IfaceRow>,
     pub routes: Vec<RouteRow>,
     pub dns: Vec<String>,
-}
-
-pub struct IfaceRow {
-    pub name: String,
-    pub mac: String,
-    pub operstate: String,
-    pub mtu: String,
 }
 
 pub struct RouteRow {
@@ -31,39 +25,10 @@ pub struct RouteRow {
 impl NetworkData {
     pub fn read() -> Self {
         Self {
-            interfaces: read_interfaces(),
             routes: read_routes(),
             dns: read_dns(),
         }
     }
-}
-
-fn read_interfaces() -> Vec<IfaceRow> {
-    let mut ifaces: Vec<IfaceRow> = Vec::new();
-    let Ok(entries) = std::fs::read_dir("/sys/class/net") else {
-        return ifaces;
-    };
-    for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().to_string();
-        let mac = sysfs_read(&name, "address");
-        let operstate = sysfs_read(&name, "operstate");
-        let mtu = sysfs_read(&name, "mtu");
-        ifaces.push(IfaceRow {
-            name,
-            mac,
-            operstate,
-            mtu,
-        });
-    }
-    ifaces.sort_by(|a, b| a.name.cmp(&b.name));
-    ifaces
-}
-
-fn sysfs_read(iface: &str, attr: &str) -> String {
-    std::fs::read_to_string(format!("/sys/class/net/{iface}/{attr}"))
-        .unwrap_or_default()
-        .trim()
-        .to_string()
 }
 
 fn read_routes() -> Vec<RouteRow> {
@@ -128,13 +93,13 @@ fn read_dns() -> Vec<String> {
 
 // ── rendering ─────────────────────────────────────────────────────────────────
 
-pub fn render(frame: &mut Frame, area: Rect, data: &NetworkData) {
+pub fn render(frame: &mut Frame, area: Rect, data: &NetworkData, metrics: &MetricsSnapshot) {
     // Split area: interfaces on top (fixed height), routes + DNS below
-    let iface_height = (data.interfaces.len() as u16 + 3).min(area.height / 2);
+    let iface_height = (metrics.interfaces.len() as u16 + 3).min(area.height / 2);
     let chunks =
         Layout::vertical([Constraint::Length(iface_height), Constraint::Fill(1)]).split(area);
 
-    render_interfaces(frame, chunks[0], &data.interfaces);
+    render_interfaces(frame, chunks[0], &metrics.interfaces);
 
     let lower = Layout::horizontal([Constraint::Percentage(60), Constraint::Percentage(40)])
         .split(chunks[1]);
@@ -142,8 +107,8 @@ pub fn render(frame: &mut Frame, area: Rect, data: &NetworkData) {
     render_dns(frame, lower[1], &data.dns);
 }
 
-fn render_interfaces(frame: &mut Frame, area: Rect, ifaces: &[IfaceRow]) {
-    let header = Row::new(["INTERFACE", "MAC", "STATE", "MTU"]).style(
+fn render_interfaces(frame: &mut Frame, area: Rect, ifaces: &[NetworkInterfaceMetrics]) {
+    let header = Row::new(["INTERFACE", "MAC", "STATE", "MTU", "RX/s", "TX/s"]).style(
         Style::default()
             .fg(Color::DarkGray)
             .add_modifier(Modifier::BOLD),
@@ -161,9 +126,11 @@ fn render_interfaces(frame: &mut Frame, area: Rect, ifaces: &[IfaceRow]) {
             };
             Row::new(vec![
                 Cell::from(i.name.clone()).style(Style::default().fg(Color::Cyan)),
-                Cell::from(i.mac.clone()).style(Style::default().fg(Color::DarkGray)),
+                Cell::from(i.mac_address.clone()).style(Style::default().fg(Color::DarkGray)),
                 Cell::from(i.operstate.to_uppercase()).style(Style::default().fg(state_color)),
-                Cell::from(i.mtu.clone()),
+                Cell::from(i.mtu.to_string()),
+                Cell::from(format_rate(i.rx_bytes_per_sec)),
+                Cell::from(format_rate(i.tx_bytes_per_sec)),
             ])
         })
         .collect();
@@ -173,6 +140,8 @@ fn render_interfaces(frame: &mut Frame, area: Rect, ifaces: &[IfaceRow]) {
         Constraint::Min(18),
         Constraint::Length(6),
         Constraint::Length(6),
+        Constraint::Length(10),
+        Constraint::Length(10),
     ];
 
     let table = Table::new(rows, widths).header(header).block(
@@ -182,6 +151,16 @@ fn render_interfaces(frame: &mut Frame, area: Rect, ifaces: &[IfaceRow]) {
             .border_style(Style::default().fg(Color::DarkGray)),
     );
     frame.render_widget(table, area);
+}
+
+fn format_rate(bytes: u64) -> String {
+    if bytes >= 1024 * 1024 {
+        format!("{:.1} MiB", bytes as f64 / (1024.0 * 1024.0))
+    } else if bytes >= 1024 {
+        format!("{:.1} KiB", bytes as f64 / 1024.0)
+    } else {
+        format!("{bytes} B")
+    }
 }
 
 fn render_routes(frame: &mut Frame, area: Rect, routes: &[RouteRow]) {

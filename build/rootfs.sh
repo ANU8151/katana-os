@@ -625,8 +625,8 @@ chmod 0755 "${ROOTFS}/etc/udhcpc/default.script"
 #   1. _build/external/linux-firmware-extract/lib/firmware  (iso.sh cache — instant)
 #   2. /lib/firmware on the build host  (linux-firmware package — instant if installed)
 #
-# Silently skips if neither source is available; a warning is printed so CI
-# builders can diagnose the gap (apt-get install linux-firmware on the host fixes it).
+# Optional families warn if no source is available; the listed Realtek boot NIC
+# payload is checked below and fails the build if absent.
 
 _SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 _FIRMWARE_LIST="${_SCRIPT_DIR}/firmware.list"
@@ -644,11 +644,11 @@ if [ -f "${_FIRMWARE_LIST}" ] && [ -n "${_FW_SRC}" ]; then
     while IFS= read -r _fw_entry || [ -n "${_fw_entry}" ]; do
         _fw_entry="$(echo "${_fw_entry%%#*}" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
         [ -z "${_fw_entry}" ] && continue
-        if [ -d "${_FW_SRC}/${_fw_entry}" ]; then
+        if [ -e "${_FW_SRC}/${_fw_entry}" ]; then
             mkdir -p "${ROOTFS}/lib/firmware/$(dirname "${_fw_entry}")"
-            cp -r "${_FW_SRC}/${_fw_entry}" "${ROOTFS}/lib/firmware/$(dirname "${_fw_entry}")/"
-            _fw_n="$(ls "${_FW_SRC}/${_fw_entry}" | wc -l)"
-            echo "  bundled: ${_fw_entry}/ (${_fw_n} files)"
+            cp -a "${_FW_SRC}/${_fw_entry}" "${ROOTFS}/lib/firmware/$(dirname "${_fw_entry}")/"
+            _fw_n="$(find "${ROOTFS}/lib/firmware/${_fw_entry}" -type f 2>/dev/null | wc -l)"
+            echo "  bundled: ${_fw_entry} (${_fw_n} files)"
         else
             echo "  WARN: firmware ${_fw_entry} not found in source — skipping" >&2
         fi
@@ -657,6 +657,13 @@ elif [ ! -f "${_FIRMWARE_LIST}" ]; then
     echo "  INFO: no firmware.list found — skipping firmware bundle"
 else
     echo "  WARN: no firmware source found (install linux-firmware on host) — skipping" >&2
+fi
+
+if grep -Eq '^[[:space:]]*rtl_nic([[:space:]#]|$)' "${_FIRMWARE_LIST}" &&
+    [ ! -f "${ROOTFS}/lib/firmware/rtl_nic/rtl8168g-2.fw" ] &&
+    [ ! -f "${ROOTFS}/lib/firmware/rtl_nic/rtl8168g-2.fw.zst" ]; then
+    echo "FATAL: required Realtek firmware rtl_nic/rtl8168g-2.fw(.zst) is absent from rootfs" >&2
+    exit 1
 fi
 
 # ── Step D: Strip all binaries ───────────────────────────────────────────────

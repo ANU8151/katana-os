@@ -24,6 +24,8 @@ type IoctlRequest = libc::c_int;
 type IoctlRequest = libc::c_ulong;
 const KVM_GET_API_VERSION: IoctlRequest = 0xAE00 as IoctlRequest;
 const KVM_CREATE_VM: IoctlRequest = 0xAE01 as IoctlRequest;
+const KVM_RECOVERY_WINDOW: Duration = Duration::from_secs(10);
+const KVM_RECOVERY_INTERVAL: Duration = Duration::from_millis(500);
 
 /// Virtualization mode detected at runtime startup.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -130,13 +132,19 @@ fn write_virt_state(mode: VirtMode) {
 /// - If `NestedCompatibility`: patches `/etc/kata-containers/configuration.toml`.
 /// - Always writes `/run/katana/virt-state` with the mode string.
 pub fn probe_kvm_mode() -> VirtMode {
+    probe_kvm_mode_with_logging(true)
+}
+
+fn probe_kvm_mode_with_logging(log_unavailable: bool) -> VirtMode {
     let kvm = match OpenOptions::new().read(true).write(true).open("/dev/kvm") {
         Ok(f) => f,
         Err(e) => {
-            warn!(
-                reason = %format!("cannot open /dev/kvm: {e}"),
-                "KVM unavailable — workloads will use native runc isolation (io.containerd.runc.v2)"
-            );
+            if log_unavailable {
+                warn!(
+                    reason = %format!("cannot open /dev/kvm: {e}"),
+                    "KVM unavailable — workloads will use native runc isolation (io.containerd.runc.v2)"
+                );
+            }
             write_virt_state(VirtMode::RuncFallback);
             return VirtMode::RuncFallback;
         }
@@ -160,21 +168,25 @@ pub fn probe_kvm_mode() -> VirtMode {
             write_virt_state(VirtMode::RuncFallback);
             return VirtMode::RuncFallback;
         }
-        warn!(
-            reason = %format!("KVM_GET_API_VERSION failed: {err}"),
-            errno,
-            "KVM unavailable — falling back to native runc isolation"
-        );
+        if log_unavailable {
+            warn!(
+                reason = %format!("KVM_GET_API_VERSION failed: {err}"),
+                errno,
+                "KVM unavailable — falling back to native runc isolation"
+            );
+        }
         write_virt_state(VirtMode::RuncFallback);
         return VirtMode::RuncFallback;
     }
 
     if api_version != KVM_API_VERSION {
-        warn!(
-            api_version,
-            expected = KVM_API_VERSION,
-            "unexpected KVM API version — falling back to native runc isolation"
-        );
+        if log_unavailable {
+            warn!(
+                api_version,
+                expected = KVM_API_VERSION,
+                "unexpected KVM API version — falling back to native runc isolation"
+            );
+        }
         write_virt_state(VirtMode::RuncFallback);
         return VirtMode::RuncFallback;
     }
@@ -197,11 +209,13 @@ pub fn probe_kvm_mode() -> VirtMode {
             write_virt_state(VirtMode::RuncFallback);
             return VirtMode::RuncFallback;
         }
-        warn!(
-            reason = %format!("KVM_CREATE_VM failed: {err}"),
-            errno,
-            "KVM_CREATE_VM probe failed — falling back to native runc isolation"
-        );
+        if log_unavailable {
+            warn!(
+                reason = %format!("KVM_CREATE_VM failed: {err}"),
+                errno,
+                "KVM_CREATE_VM probe failed — falling back to native runc isolation"
+            );
+        }
         write_virt_state(VirtMode::RuncFallback);
         return VirtMode::RuncFallback;
     }
@@ -212,6 +226,47 @@ pub fn probe_kvm_mode() -> VirtMode {
     info!("KVM hardware acceleration available (HardwareAccelerated mode)");
     write_virt_state(VirtMode::HardwareAccelerated);
     VirtMode::HardwareAccelerated
+}
+
+async fn refresh_virt_mode_if_fallback(
+    virt_mode: &RwLock<VirtMode>,
+    log_unavailable: bool,
+) -> VirtMode {
+    let mut current = virt_mode.write().await;
+    if *current != VirtMode::RuncFallback {
+        return *current;
+    }
+
+    let observed = probe_kvm_mode_with_logging(log_unavailable);
+    if observed != VirtMode::RuncFallback {
+        info!(
+            previous = current.as_str(),
+            mode = observed.as_str(),
+            label = observed.display_label(),
+            "VIRTUALIZATION: KVM became available after startup; promoting runtime capability"
+        );
+        *current = observed;
+    }
+    observed
+}
+
+async fn watch_kvm_recovery(virt_mode: Arc<RwLock<VirtMode>>) {
+    let deadline = Instant::now() + KVM_RECOVERY_WINDOW;
+    let mut interval = tokio::time::interval(KVM_RECOVERY_INTERVAL);
+
+    loop {
+        interval.tick().await;
+        if refresh_virt_mode_if_fallback(&virt_mode, false).await != VirtMode::RuncFallback {
+            return;
+        }
+        if Instant::now() >= deadline {
+            warn!(
+                seconds = KVM_RECOVERY_WINDOW.as_secs(),
+                "KVM remained unavailable during startup recovery window; future workload launches will still re-probe lazily"
+            );
+            return;
+        }
+    }
 }
 
 // ── Events ─────────────────────────────────────────────────────────────────
@@ -282,26 +337,31 @@ pub struct RuntimeManager {
     cid_counter: AtomicU32,
     containerd: RwLock<Option<Arc<crate::containerd::ContainerdClient>>>,
     self_weak: std::sync::RwLock<Option<Weak<RuntimeManager>>>,
-    /// Virtualization mode probed once at startup.
-    pub virt_mode: VirtMode,
+    /// Virtualization mode promoted dynamically when KVM appears after startup.
+    pub virt_mode: Arc<RwLock<VirtMode>>,
 }
 
 impl RuntimeManager {
     /// Create a new RuntimeManager with the given configuration.
     ///
-    /// Probes KVM availability once at startup; patches the Kata config if a
-    /// nested-virtualization EINVAL is detected; writes `/run/katana/virt-state`.
+    /// Probes KVM availability at startup and keeps a bounded recovery watcher
+    /// alive for late misc-device registration. Workload launches also re-probe
+    /// lazily while the runtime remains in fallback mode.
     pub async fn new(cfg: DragonballConfig) -> Result<Self> {
         let (event_tx, _) = broadcast::channel(256);
         let cid_base = cfg.vsock_cid_base;
 
-        let virt_mode = probe_kvm_mode();
+        let initial_virt_mode = probe_kvm_mode();
         info!(
-            mode = virt_mode.as_str(),
-            label = virt_mode.display_label(),
+            mode = initial_virt_mode.as_str(),
+            label = initial_virt_mode.display_label(),
             "VIRTUALIZATION: {}",
-            virt_mode.display_label()
+            initial_virt_mode.display_label()
         );
+        let virt_mode = Arc::new(RwLock::new(initial_virt_mode));
+        if initial_virt_mode == VirtMode::RuncFallback {
+            tokio::spawn(watch_kvm_recovery(Arc::clone(&virt_mode)));
+        }
 
         let containerd = match crate::containerd::ContainerdClient::connect_with_retry(
             crate::containerd::CONTAINERD_ADDR,
@@ -330,6 +390,10 @@ impl RuntimeManager {
             self_weak: std::sync::RwLock::new(None),
             virt_mode,
         })
+    }
+
+    async fn current_virt_mode(&self) -> VirtMode {
+        refresh_virt_mode_if_fallback(&self.virt_mode, true).await
     }
 
     /// Return the containerd client, or an error if containerd is unavailable.
@@ -513,7 +577,8 @@ impl RuntimeManager {
         };
 
         // 3. Create container record — use runc when KVM is unavailable.
-        let runtime_name = if self.virt_mode == VirtMode::RuncFallback {
+        let virt_mode = self.current_virt_mode().await;
+        let runtime_name = if virt_mode == VirtMode::RuncFallback {
             crate::containerd::RUNC_RUNTIME
         } else {
             crate::containerd::KATA_RUNTIME
@@ -536,7 +601,6 @@ impl RuntimeManager {
         // 4. Create + start task.
         let task_launch_timeout =
             Duration::from_millis(self.config.boot_timeout_ms.max(MIN_TASK_LAUNCH_TIMEOUT_MS));
-        let virt_mode = self.virt_mode;
         let pid = match tokio::time::timeout(task_launch_timeout, async {
             log_virt_mode_for_workload(&vm_id, virt_mode);
             let pid = ctd.create_task(&vm_id, mounts).await?;
@@ -722,8 +786,10 @@ impl RuntimeManager {
         // Prepare snapshot.
         let mounts = ctd.prepare_snapshot(vm_id, &image).await?;
 
-        // Create container — preserve the same runtime class used at creation.
-        let runtime_name = if self.virt_mode == VirtMode::RuncFallback {
+        // Create container using the latest capability state so a supervised
+        // restart can promote a workload from runc fallback to Kata.
+        let virt_mode = self.current_virt_mode().await;
+        let runtime_name = if virt_mode == VirtMode::RuncFallback {
             crate::containerd::RUNC_RUNTIME
         } else {
             crate::containerd::KATA_RUNTIME

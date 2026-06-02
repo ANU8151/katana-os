@@ -1,4 +1,5 @@
 use std::fs;
+use std::io::Read;
 use std::path::Path;
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -96,10 +97,26 @@ impl InstallerManifest {
 }
 
 pub fn digest_file(path: &Path) -> Result<PayloadDigest> {
-    let bytes = fs::read(path).with_context(|| format!("read artifact {}", path.display()))?;
+    let mut file =
+        fs::File::open(path).with_context(|| format!("read artifact {}", path.display()))?;
+    let size = file
+        .metadata()
+        .with_context(|| format!("stat artifact {}", path.display()))?
+        .len();
+    let mut hasher = Sha256::new();
+    let mut buffer = [0_u8; 1024 * 1024];
+    loop {
+        let read = file
+            .read(&mut buffer)
+            .with_context(|| format!("digest artifact {}", path.display()))?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
     Ok(PayloadDigest {
-        sha256: hex::encode(Sha256::digest(&bytes)),
-        size: bytes.len() as u64,
+        sha256: hex::encode(hasher.finalize()),
+        size,
     })
 }
 

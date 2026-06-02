@@ -92,7 +92,7 @@ ensure_firmware_cache() {
     while IFS= read -r _e || [ -n "${_e}" ]; do
         _e="$(echo "${_e%%#*}" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
         [ -z "${_e}" ] && continue
-        [ -d "${FW_EXTRACT}/lib/firmware/${_e}" ] || { _all_present=0; break; }
+        [ -e "${FW_EXTRACT}/lib/firmware/${_e}" ] || { _all_present=0; break; }
     done < "${FIRMWARE_LIST}"
     [ "${_all_present}" = "1" ] && return 0
 
@@ -103,10 +103,10 @@ ensure_firmware_cache() {
     while IFS= read -r _e || [ -n "${_e}" ]; do
         _e="$(echo "${_e%%#*}" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
         [ -z "${_e}" ] && continue
-        [ -d "${FW_EXTRACT}/lib/firmware/${_e}" ] && continue
-        if [ -d "/lib/firmware/${_e}" ]; then
+        [ -e "${FW_EXTRACT}/lib/firmware/${_e}" ] && continue
+        if [ -e "/lib/firmware/${_e}" ]; then
             mkdir -p "${FW_EXTRACT}/lib/firmware/$(dirname "${_e}")"
-            cp -r "/lib/firmware/${_e}" "${FW_EXTRACT}/lib/firmware/$(dirname "${_e}")/"
+            cp -a "/lib/firmware/${_e}" "${FW_EXTRACT}/lib/firmware/$(dirname "${_e}")/"
             echo "  cached from host: ${_e}"
         fi
     done < "${FIRMWARE_LIST}"
@@ -116,7 +116,7 @@ ensure_firmware_cache() {
     while IFS= read -r _e || [ -n "${_e}" ]; do
         _e="$(echo "${_e%%#*}" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
         [ -z "${_e}" ] && continue
-        [ -d "${FW_EXTRACT}/lib/firmware/${_e}" ] || { _still_missing=1; break; }
+        [ -e "${FW_EXTRACT}/lib/firmware/${_e}" ] || { _still_missing=1; break; }
     done < "${FIRMWARE_LIST}"
 
     if [ "${_still_missing}" = "1" ]; then
@@ -143,15 +143,25 @@ install_firmware_to() {
     while IFS= read -r _e || [ -n "${_e}" ]; do
         _e="$(echo "${_e%%#*}" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
         [ -z "${_e}" ] && continue
-        if [ -d "${FW_EXTRACT}/lib/firmware/${_e}" ]; then
+        if [ -e "${FW_EXTRACT}/lib/firmware/${_e}" ]; then
             mkdir -p "${_dest}/$(dirname "${_e}")"
-            cp -r "${FW_EXTRACT}/lib/firmware/${_e}" "${_dest}/$(dirname "${_e}")/"
-            _fw_count="$(ls "${FW_EXTRACT}/lib/firmware/${_e}" 2>/dev/null | wc -l)"
-            echo "  bundled: ${_e}/ (${_fw_count} files) → ${_dest}"
+            cp -a "${FW_EXTRACT}/lib/firmware/${_e}" "${_dest}/$(dirname "${_e}")/"
+            _fw_count="$(find "${_dest}/${_e}" -type f 2>/dev/null | wc -l)"
+            echo "  bundled: ${_e} (${_fw_count} files) → ${_dest}"
         else
             echo "  WARN: firmware ${_e} not found in cache — skipping" >&2
         fi
     done < "${FIRMWARE_LIST}"
+}
+
+verify_realtek_firmware() {
+    local _dest="$1"
+    if grep -Eq '^[[:space:]]*rtl_nic([[:space:]#]|$)' "${FIRMWARE_LIST}" &&
+        [ ! -f "${_dest}/rtl_nic/rtl8168g-2.fw" ] &&
+        [ ! -f "${_dest}/rtl_nic/rtl8168g-2.fw.zst" ]; then
+        echo "FATAL: required Realtek firmware rtl_nic/rtl8168g-2.fw(.zst) is absent from ${_dest}" >&2
+        exit 1
+    fi
 }
 
 # ── Step A: Locate kernel ──────────────────────────────────────────────────────
@@ -703,6 +713,7 @@ fi
 # there to bundle firmware for additional hardware without editing this script.
 echo "==> Installing NIC firmware into rootfs..."
 install_firmware_to "${ROOTFS_DIR}/lib/firmware"
+verify_realtek_firmware "${ROOTFS_DIR}/lib/firmware"
 
 # ── Step C2: Production system tools ─────────────────────────────────────────
 #
@@ -1038,7 +1049,10 @@ DISK_INITRD_DIR="${BUILD_DIR}/disk-initrd"
 DISK_INITRD="${BUILD_DIR}/katana-disk.initrd"
 if [ -e "${DISK_INITRD_DIR}" ]; then
     chmod -R u+w "${DISK_INITRD_DIR}" 2>/dev/null || true
-    rm -rf "${DISK_INITRD_DIR}" 2>/dev/null || true
+    if ! rm -rf "${DISK_INITRD_DIR}" 2>/dev/null; then
+        sudo rm -rf "${DISK_INITRD_DIR}" 2>/dev/null ||
+            mv "${DISK_INITRD_DIR}" "${DISK_INITRD_DIR}.stale.$$"
+    fi
 fi
 mkdir -p \
     "${DISK_INITRD_DIR}/mnt/root" \
@@ -1294,6 +1308,7 @@ echo "  dm_mod, dm_bufio, dm_verity, loop, squashfs — built-in (=y), no .ko ne
 # so no udev/mdev daemon is required as long as the blobs are present.
 echo "==> Installing NIC firmware into mini-initrd..."
 install_firmware_to "${MINI_INITRD_DIR}/lib/firmware"
+verify_realtek_firmware "${MINI_INITRD_DIR}/lib/firmware"
 
 # Pre-pack sanity check.
 if [ ! -f "${MINI_INITRD_DIR}/usr/local/bin/katana-loader" ]; then
@@ -1430,7 +1445,13 @@ if [ "${UKI_BUILT}" = true ] && [ "${KATANA_LEGACY_ISO_RECIPE:-0}" != "1" ]; the
     done
     if [ -n "${_CANON_SDBOOT}" ]; then
         CANONICAL_STAGE="${BUILD_DIR}/canonical-iso"
-        rm -rf "${CANONICAL_STAGE}"
+        if [ -e "${CANONICAL_STAGE}" ]; then
+            chmod -R u+w "${CANONICAL_STAGE}" 2>/dev/null || true
+            if ! rm -rf "${CANONICAL_STAGE}" 2>/dev/null; then
+                sudo rm -rf "${CANONICAL_STAGE}" 2>/dev/null ||
+                    mv "${CANONICAL_STAGE}" "${CANONICAL_STAGE}.stale.$$"
+            fi
+        fi
         mkdir -p "${CANONICAL_STAGE}"
         cp "${KERNEL}" "${CANONICAL_STAGE}/vmlinuz"
         cp "${INITRD}" "${CANONICAL_STAGE}/initrd"
@@ -1440,10 +1461,13 @@ if [ "${UKI_BUILT}" = true ] && [ "${KATANA_LEGACY_ISO_RECIPE:-0}" != "1" ]; the
         echo "==> Delegating UEFI ISO packaging to katana-factory (uki-v1)..."
         ( cd "${WORKSPACE_ROOT}" && "${CARGO:-cargo}" run --quiet -p katana-factory -- \
             package-uki-iso "${CANONICAL_STAGE}" )
-        cp "${CANONICAL_STAGE}/katana-amd64.iso" "${ISO_OUT}"
-        cp "${CANONICAL_STAGE}/katana.efi" "${UKI_OUT}"
+        cp "${CANONICAL_STAGE}/katana-amd64.iso" "${ISO_OUT}.tmp.$$"
+        mv -f "${ISO_OUT}.tmp.$$" "${ISO_OUT}"
+        cp "${CANONICAL_STAGE}/katana.efi" "${UKI_OUT}.tmp.$$"
+        mv -f "${UKI_OUT}.tmp.$$" "${UKI_OUT}"
         ISO_SHA256="$(sha256sum "${ISO_OUT}" | awk '{print $1}')"
-        printf '%s\n' "${ISO_SHA256}" > "${ISO_OUT}.sha256"
+        printf '%s\n' "${ISO_SHA256}" > "${ISO_OUT}.sha256.tmp.$$"
+        mv -f "${ISO_OUT}.sha256.tmp.$$" "${ISO_OUT}.sha256"
         echo "==> ISO complete: ${ISO_OUT}"
         echo "    Boot model     : uki-v1 (katana-factory canonical packager)"
         echo "    Size           : $(du -sh "${ISO_OUT}" | awk '{print $1}')"

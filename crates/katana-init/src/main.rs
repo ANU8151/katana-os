@@ -42,7 +42,9 @@ use registry::Registry;
 /// Maximum seconds to wait for a DHCP address before unblocking boot.
 /// After this timeout the system continues with loopback-only maintenance API
 /// and no network-dependent PKI SAN — it never hard-blocks forever.
-const PKI_NETWORK_TIMEOUT_SECS: u64 = 45;
+const PKI_NETWORK_TIMEOUT_SECS: u64 = 4;
+const KVM_RECOVERY_WINDOW_SECS: u64 = 10;
+const KVM_RECOVERY_INTERVAL_MS: u64 = 500;
 
 /// Minimal staged-upgrade record (matches katana-api's StagedUpgrade struct).
 #[derive(Debug, Deserialize)]
@@ -157,6 +159,158 @@ fn spawn_katana_dashboard() -> anyhow::Result<()> {
     Ok(())
 }
 
+fn ensure_kvm_device() {
+    let path = std::path::Path::new("/dev/kvm");
+    if path.exists() {
+        return;
+    }
+
+    // CONFIG_KVM is built in, but devtmpfs can race misc-device publication
+    // during switch_root. Match the initrd fallback before probing KVM.
+    let result = unsafe {
+        libc::mknod(
+            c"/dev/kvm".as_ptr(),
+            libc::S_IFCHR | 0o666,
+            libc::makedev(10, 232),
+        )
+    };
+    if result == 0 || path.exists() {
+        info!("created missing /dev/kvm device node");
+    } else {
+        warn!(
+            error = %std::io::Error::last_os_error(),
+            "failed to create /dev/kvm device node"
+        );
+    }
+}
+
+async fn write_platform_info() {
+    let platform = katana_platform::detect();
+    info!(platform = platform.name(), "platform detected");
+    let Ok(mut info) = platform.platform_info().await else {
+        warn!("platform metadata unavailable");
+        return;
+    };
+
+    let deadline =
+        tokio::time::Instant::now() + std::time::Duration::from_secs(KVM_RECOVERY_WINDOW_SECS);
+    let mut interval =
+        tokio::time::interval(std::time::Duration::from_millis(KVM_RECOVERY_INTERVAL_MS));
+    let mut previous_kvm_available = None;
+
+    loop {
+        interval.tick().await;
+        ensure_kvm_device();
+        let kvm_probe = katana_platform::probe_kvm();
+        info.kvm_available = kvm_probe.available;
+
+        if previous_kvm_available != Some(kvm_probe.available) {
+            if kvm_probe.nested_compatibility {
+                info!(
+                    reason = %kvm_probe.reason.as_deref().unwrap_or("nested hypervisor constraint"),
+                    "KVM nested compatibility mode detected"
+                );
+            } else if kvm_probe.available {
+                info!("KVM hardware acceleration is ACTIVE");
+            } else {
+                warn!(
+                    reason = %kvm_probe.reason.as_deref().unwrap_or("unknown"),
+                    "KVM hardware acceleration UNAVAILABLE - runtime will continue probing during early boot"
+                );
+            }
+            previous_kvm_available = Some(kvm_probe.available);
+        }
+
+        match serde_json::to_vec(&info) {
+            Ok(bytes) => {
+                let _ = std::fs::create_dir_all("/run/katana");
+                if let Err(e) = std::fs::write("/run/katana/platform-info.json", bytes) {
+                    warn!(error = %e, "failed to write /run/katana/platform-info.json");
+                }
+            }
+            Err(e) => warn!(error = %e, "failed to serialize platform info"),
+        }
+
+        if kvm_probe.available {
+            info!(
+                platform = %info.platform,
+                kvm_available = info.kvm_available,
+                "platform info written to /run/katana/platform-info.json"
+            );
+            return;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            warn!(
+                seconds = KVM_RECOVERY_WINDOW_SECS,
+                "KVM remained unavailable during platform-info recovery window"
+            );
+            return;
+        }
+    }
+}
+
+fn request_service_restart(service: &str) -> std::io::Result<()> {
+    runfs::write_service_command("restart", service)
+}
+
+fn parse_assigned_ip(contents: &str) -> Option<String> {
+    contents
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("ip="))
+        .map(str::trim)
+        .filter(|ip| !ip.is_empty())
+        .map(str::to_string)
+}
+
+fn read_assigned_ip(path: &std::path::Path) -> Option<String> {
+    parse_assigned_ip(&std::fs::read_to_string(path).ok()?)
+}
+
+fn spawn_network_pki_watcher(registry: Arc<Registry>, dev_mode: bool) {
+    tokio::spawn(async move {
+        let marker = std::path::Path::new("/run/katana/network/address-assigned");
+        let degraded = std::path::Path::new("/run/katana/network-degraded");
+        let mut current_ip = String::new();
+        let mut interval = tokio::time::interval(std::time::Duration::from_millis(500));
+
+        loop {
+            interval.tick().await;
+            let Some(observed_ip) = read_assigned_ip(marker) else {
+                continue;
+            };
+            if observed_ip == current_ip {
+                continue;
+            }
+            current_ip = observed_ip;
+
+            info!(ip = %current_ip, "network address changed; refreshing PKI");
+            if dev_mode {
+                continue;
+            }
+
+            match pki::refresh().await {
+                Ok(()) => {
+                    let restart_result = ["katana-trustd", "katana-api"]
+                        .into_iter()
+                        .try_for_each(request_service_restart);
+                    if let Err(e) = restart_result {
+                        runfs::write_secure("network-degraded", "1");
+                        warn!(error = %e, "failed to queue PKI reload restarts");
+                        continue;
+                    }
+                    let _ = std::fs::remove_file(degraded);
+                    registry.notify();
+                    info!("PKI refreshed after network recovery; service restarts queued");
+                }
+                Err(e) => {
+                    runfs::write_secure("network-degraded", "1");
+                    warn!(error = %e, "PKI refresh after network recovery failed")
+                }
+            }
+        }
+    });
+}
+
 fn main() -> anyhow::Result<()> {
     std::panic::set_hook(Box::new(|info| {
         println!("\n\n========================================");
@@ -259,6 +413,12 @@ async fn run() -> anyhow::Result<()> {
         return Err(e.into());
     }
     kmsg("step 3: mounts complete");
+    ensure_kvm_device();
+
+    // Show progress while persistent storage discovery continues.
+    if let Err(e) = spawn_katana_dashboard() {
+        warn!(error = %e, "failed to spawn early-boot dashboard");
+    }
 
     // ── 4. Mount STATE partition (/var/lib/katana) ─────────────────────────
     kmsg("step 4: locating STATE partition");
@@ -340,13 +500,6 @@ async fn run() -> anyhow::Result<()> {
         }
     }
 
-    // ── 5a. Start early-boot dashboard ─────────────────────────────────────
-    // The dashboard must be visible while network and PKI are still pending,
-    // so keep it outside ServiceReconciler dependency management.
-    if let Err(e) = spawn_katana_dashboard() {
-        warn!(error = %e, "failed to spawn early-boot dashboard");
-    }
-
     // ── 5a. Apply staged machine config ────────────────────────────────────
     {
         let staged = "/run/katana/staged-config.yaml";
@@ -411,7 +564,7 @@ async fn run() -> anyhow::Result<()> {
     // Runs on a dedicated OS thread; evdev reads are blocking.
     controllers::power::spawn();
 
-    // ── 5e. Bootstrap PKI — wait for address assignment (45s escape hatch) ──
+    // ── 5e. Bootstrap PKI — briefly wait for an address, then degrade ───────
     //
     // PKI must run AFTER DHCP so the real node IP is included in the server
     // cert SAN.  katana-network writes /run/katana/network/address-assigned
@@ -450,10 +603,6 @@ async fn run() -> anyhow::Result<()> {
                     "network address timed out — entering loopback-only degraded boot mode"
                 );
                 runfs::write_secure("network-degraded", "1");
-                // Spawn dashboard immediately so the display is always active.
-                if let Err(e) = spawn_katana_dashboard() {
-                    warn!(error = %e, "escape hatch: failed to spawn dashboard after network timeout");
-                }
                 break false;
             }
             tokio::time::sleep(std::time::Duration::from_millis(250)).await;
@@ -494,43 +643,8 @@ async fn run() -> anyhow::Result<()> {
         }
     };
 
-    // ── 5f. Write platform info ─────────────────────────────────────────────
-    // Now that the address is assigned, detect the platform and write its metadata.
-    {
-        let platform = katana_platform::detect();
-        info!(platform = platform.name(), "platform detected");
-        if let Ok(mut info) = platform.platform_info().await {
-            let kvm_probe = katana_platform::probe_kvm();
-            info.kvm_available = kvm_probe.available;
-
-            if kvm_probe.nested_compatibility {
-                info!(
-                    reason = %kvm_probe.reason.as_deref().unwrap_or("nested hypervisor constraint"),
-                    "KVM nested compatibility mode detected"
-                );
-            } else if kvm_probe.available {
-                info!("KVM hardware acceleration is ACTIVE");
-            } else {
-                warn!(
-                    reason = %kvm_probe.reason.as_deref().unwrap_or("unknown"),
-                    "KVM hardware acceleration UNAVAILABLE - microVMs will use slow software emulation"
-                );
-            }
-
-            match serde_json::to_vec(&info) {
-                Ok(bytes) => {
-                    let _ = std::fs::create_dir_all("/run/katana");
-                    let _ = std::fs::write("/run/katana/platform-info.json", bytes);
-                    info!(
-                        platform = %info.platform,
-                        kvm_available = info.kvm_available,
-                        "platform info written to /run/katana/platform-info.json"
-                    );
-                }
-                Err(e) => warn!(error = %e, "failed to serialize platform info"),
-            }
-        }
-    }
+    // Cloud metadata discovery must not gate the local API.
+    tokio::spawn(write_platform_info());
 
     // ── 6. Install zombie reaper ────────────────────────────────────────────
     let reaper_rx = reaper::install().map_err(|e| {
@@ -595,6 +709,7 @@ async fn run() -> anyhow::Result<()> {
         reconciler.adopt_running_child("katana-network", child);
     }
     reconciler.add_extension_services(extension_specs);
+    spawn_network_pki_watcher(Arc::clone(&registry), dev_mode);
 
     // ── 8. Start control socket + sequencer ────────────────────────────────
     kmsg("step 8: ServiceReconciler created — starting control socket");
@@ -1001,4 +1116,22 @@ fn check_and_increment_boot_failures() -> u32 {
     let _ = std::fs::create_dir_all("/run/katana");
     let _ = std::fs::write(path, next.to_string());
     next
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_assigned_ip;
+
+    #[test]
+    fn parses_assigned_ip_from_network_marker() {
+        let marker = "iface=eth0\nip=192.168.100.6\ngateway=192.168.100.1\ndns=1.1.1.1\n";
+        assert_eq!(parse_assigned_ip(marker).as_deref(), Some("192.168.100.6"));
+    }
+
+    #[test]
+    fn ignores_non_ip_marker_changes() {
+        let old = "iface=eth0\nip=192.168.100.6\ngateway=192.168.100.1\ndns=1.1.1.1\n";
+        let rewritten = "iface=eth0\nip=192.168.100.6\ngateway=192.168.100.254\ndns=8.8.8.8\n";
+        assert_eq!(parse_assigned_ip(old), parse_assigned_ip(rewritten));
+    }
 }

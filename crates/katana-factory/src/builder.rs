@@ -1,3 +1,4 @@
+use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
@@ -43,14 +44,15 @@ pub async fn build_image(
     let schematic_dir = factory_dir.join("schematics");
     let artifact_dir = workspace.join("build/dist");
     let asset_dir = workspace.join(FACTORY_ASSET_DIR);
-    let _work_dir_guard = tempfile::Builder::new()
-        .prefix(&format!("katana-factory-{id}-"))
-        .tempdir()
-        .map_err(|e| BuildError::new(format!("create temporary build directory: {e}")))?;
-    let work_dir = _work_dir_guard.path().to_path_buf();
-
+    let work_root = factory_dir.join("work");
     ensure_dir(&schematic_dir).await?;
     ensure_dir(&artifact_dir).await?;
+    ensure_dir(&work_root).await?;
+    let _work_dir_guard = tempfile::Builder::new()
+        .prefix(&format!("katana-factory-{id}-"))
+        .tempdir_in(&work_root)
+        .map_err(|e| BuildError::new(format!("create temporary build directory: {e}")))?;
+    let work_dir = _work_dir_guard.path().to_path_buf();
 
     let schematic_path = schematic_dir.join(format!("{id}.json"));
     let schematic_json = serde_json::to_vec_pretty(schematic)
@@ -635,16 +637,51 @@ async fn assemble_installer_bundle(
             katana_common::installer_artifact::sign_manifest(&installer_manifest, &signing_key)
                 .map_err(|e| BuildError::new(format!("sign installer OCI manifest: {e}")))?
                 .into_bytes();
-        let layout = tempfile::tempdir()
+        let layout_root = destination
+            .parent()
+            .expect("installer output has an artifact directory")
+            .join(".factory-layout-work");
+        std::fs::create_dir_all(&layout_root)
+            .map_err(|e| BuildError::new(format!("create OCI layout work directory: {e}")))?;
+        let layout = tempfile::Builder::new()
+            .prefix("installer-layout-")
+            .tempdir_in(&layout_root)
             .map_err(|e| BuildError::new(format!("create OCI layout directory: {e}")))?;
         let blobs = layout.path().join("blobs/sha256");
         std::fs::create_dir_all(&blobs)
             .map_err(|e| BuildError::new(format!("create OCI blob directory: {e}")))?;
-        let write_blob = |bytes: &[u8]| -> Result<(String, usize), BuildError> {
+        let write_blob = |bytes: &[u8]| -> Result<(String, u64), BuildError> {
             let digest = format!("sha256:{:x}", Sha256::digest(bytes));
             std::fs::write(blobs.join(digest.trim_start_matches("sha256:")), bytes)
                 .map_err(|e| BuildError::new(format!("write OCI blob: {e}")))?;
-            Ok((digest, bytes.len()))
+            Ok((digest, bytes.len() as u64))
+        };
+        let write_file_blob = |path: &Path| -> Result<(String, u64), BuildError> {
+            let mut input = std::fs::File::open(path)
+                .map_err(|e| BuildError::new(format!("open OCI installer layer: {e}")))?;
+            let mut staged = tempfile::NamedTempFile::new_in(&blobs)
+                .map_err(|e| BuildError::new(format!("stage OCI file blob: {e}")))?;
+            let mut hasher = Sha256::new();
+            let mut size = 0_u64;
+            let mut buffer = [0_u8; 1024 * 1024];
+            loop {
+                let read = input
+                    .read(&mut buffer)
+                    .map_err(|e| BuildError::new(format!("read OCI installer layer: {e}")))?;
+                if read == 0 {
+                    break;
+                }
+                hasher.update(&buffer[..read]);
+                staged
+                    .write_all(&buffer[..read])
+                    .map_err(|e| BuildError::new(format!("write OCI installer layer: {e}")))?;
+                size += read as u64;
+            }
+            let digest = format!("sha256:{:x}", hasher.finalize());
+            staged
+                .persist(blobs.join(digest.trim_start_matches("sha256:")))
+                .map_err(|e| BuildError::new(format!("publish OCI file blob: {}", e.error)))?;
+            Ok((digest, size))
         };
         let mut layers = Vec::new();
         for (filename, media_type) in [
@@ -685,14 +722,11 @@ async fn assemble_installer_bundle(
                 katana_common::installer_artifact::MEDIA_TYPE_INSTALLER_SIGNATURE,
             ),
         ] {
-            let bytes = match filename {
-                katana_common::installer_artifact::MANIFEST_FILE => signed_manifest.clone(),
-                katana_common::installer_artifact::SIGNATURE_FILE => signed_signature.clone(),
-                _ => std::fs::read(source.join(filename)).map_err(|e| {
-                    BuildError::new(format!("read OCI installer layer {filename}: {e}"))
-                })?,
+            let (digest, size) = match filename {
+                katana_common::installer_artifact::MANIFEST_FILE => write_blob(&signed_manifest)?,
+                katana_common::installer_artifact::SIGNATURE_FILE => write_blob(&signed_signature)?,
+                _ => write_file_blob(&source.join(filename))?,
             };
-            let (digest, size) = write_blob(&bytes)?;
             layers.push(serde_json::json!({
                 "mediaType": media_type,
                 "digest": digest,
@@ -921,7 +955,7 @@ async fn assemble_iso(
     let rootfs_src = find_asset(asset_dir, &["rootfs.squashfs"]).await?;
     let bootloader_src = resolve_systemd_bootloader(asset_dir).await?;
     let uki_stub_src = resolve_uki_stub(asset_dir).await?;
-    let build_dir = workspace_root().join("build");
+    let build_dir = work_dir.join("iso-build");
     let initrd_path = build_dir.join("initrd");
 
     ensure_dir(&build_dir).await?;

@@ -94,21 +94,28 @@ impl LogPanel {
         self.scroll_offset = self.scroll_offset.saturating_sub(1);
     }
 
-    pub fn render(&self, frame: &mut Frame, area: Rect) {
+    pub fn render(&self, frame: &mut Frame, area: Rect, search_query: &str, is_searching: bool) {
         let block = Block::default()
             .title(" NODE LOGS ")
             .borders(Borders::ALL)
             .border_style(Style::default().fg(Color::DarkGray));
 
         let inner = block.inner(area);
-        let visible_lines = inner.height as usize;
+        frame.render_widget(block, area);
 
-        let total = self.entries.len();
-        let end = total.saturating_sub(self.scroll_offset);
+        let filtered: Vec<&LogEntry> = self
+            .entries
+            .iter()
+            .filter(|entry| entry_matches(entry, search_query))
+            .collect();
+        let prompt_lines = usize::from(is_searching);
+        let visible_lines = (inner.height as usize).saturating_sub(prompt_lines);
+        let total = filtered.len();
+        let scroll_offset = self.scroll_offset.min(total.saturating_sub(visible_lines));
+        let end = total.saturating_sub(scroll_offset);
         let start = end.saturating_sub(visible_lines);
 
-        let lines: Vec<Line<'_>> = self
-            .entries
+        let lines: Vec<Line<'_>> = filtered
             .iter()
             .skip(start)
             .take(end - start)
@@ -132,7 +139,86 @@ impl LogPanel {
             })
             .collect();
 
-        let widget = Paragraph::new(lines).block(block);
-        frame.render_widget(widget, area);
+        frame.render_widget(Paragraph::new(lines), log_area(inner, is_searching));
+        if is_searching {
+            let prompt = Line::from(vec![
+                Span::styled("/ ", Style::default().fg(Color::Cyan)),
+                Span::raw(search_query),
+                Span::styled(
+                    format!("  ({total} matches)"),
+                    Style::default().fg(Color::DarkGray),
+                ),
+            ]);
+            frame.render_widget(Paragraph::new(prompt), prompt_area(inner));
+        }
+    }
+}
+
+fn entry_matches(entry: &LogEntry, query: &str) -> bool {
+    let lowercase_query = query.to_ascii_lowercase();
+    lowercase_query.is_empty()
+        || entry
+            .service
+            .to_ascii_lowercase()
+            .contains(&lowercase_query)
+        || entry
+            .message
+            .to_ascii_lowercase()
+            .contains(&lowercase_query)
+        || entry
+            .level
+            .label()
+            .to_ascii_lowercase()
+            .contains(&lowercase_query)
+}
+
+fn log_area(area: Rect, is_searching: bool) -> Rect {
+    Rect {
+        height: area.height.saturating_sub(u16::from(is_searching)),
+        ..area
+    }
+}
+
+fn prompt_area(area: Rect) -> Rect {
+    Rect {
+        y: area.y + area.height.saturating_sub(1),
+        height: area.height.min(1),
+        ..area
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(service: &str, level: LogLevel, message: &str) -> LogEntry {
+        LogEntry {
+            timestamp: Utc::now(),
+            service: service.into(),
+            level,
+            message: message.into(),
+        }
+    }
+
+    #[test]
+    fn search_matches_service_message_and_level_case_insensitively() {
+        let item = entry("kernel", LogLevel::Warn, "KVM disabled by BIOS");
+        assert!(entry_matches(&item, "kvm"));
+        assert!(entry_matches(&item, "KERNEL"));
+        assert!(entry_matches(&item, "warn"));
+        assert!(!entry_matches(&item, "dhcp"));
+    }
+
+    #[test]
+    fn scroll_offset_is_clamped_when_filtered_results_shrink() {
+        let total = 1usize;
+        let visible_lines = 10usize;
+        let scroll_offset = 900usize.min(total.saturating_sub(visible_lines));
+        let end = total.saturating_sub(scroll_offset);
+        let start = end.saturating_sub(visible_lines);
+
+        assert_eq!(scroll_offset, 0);
+        assert_eq!(start, 0);
+        assert_eq!(end, 1);
     }
 }

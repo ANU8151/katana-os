@@ -98,9 +98,8 @@ pub struct ServiceEvent {
 
 /// The ordered list of services that the `ServiceReconciler` supervises.
 ///
-/// Order matters for `spawn_all_ordered()`: each entry waits for its `depends_on`
-/// and `network_deps` before spawning.  The ordering here is also the restart
-/// priority order — earlier entries restart first.
+/// Ready entries launch without waiting for unrelated pending entries. The
+/// ordering here is also the restart priority order — earlier entries restart first.
 pub const SERVICE_TABLE: &[ServiceEntry] = &[
     // katana-network: owns link monitoring, DHCP, DNS, and connectivity probes.
     // PID 1 supervises it like any other daemon and observes readiness via
@@ -179,15 +178,15 @@ pub const SERVICE_TABLE: &[ServiceEntry] = &[
         }),
         health_timeout: Duration::from_secs(5),
     },
-    // katana-api: gRPC control plane. Waits for katana-trustd (PKI / leaf certs)
-    // containerd, and katana-gateway so RuntimeManager initializes against a
-    // live workload runtime and tenant orchestration cannot race BPF map pinning.
+    // katana-api: local gRPC control plane. It starts with loopback-only PKI
+    // while the network is degraded. Network-backed tenant operations must
+    // tolerate the independently reconciled gateway still being pending.
     ServiceEntry {
         name: "katana-api",
         bin_path: "/usr/local/bin/katana-api",
         args: &[],
         restart_policy: RestartPolicy::Always,
-        depends_on: &["containerd", "katana-trustd", "katana-gateway"],
+        depends_on: &["containerd", "katana-trustd"],
         network_deps: &[],
         health_check: Some(HealthCheckKind::Tcp {
             addr: "[::1]:50051",
