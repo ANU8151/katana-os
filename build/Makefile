@@ -34,8 +34,8 @@ SQUASHFS        = $(BUILD_DIR)/rootfs.squashfs
 IMAGE           = $(OUTPUT_DIR)/katana.img
 
 # Binaries produced by the Rust workspace.
-KATANA_BINS = katana-init katana-pki katana-network katana-api katana-gateway katana-trustd \
-                katana-dashboard katanactl
+KATANA_BINS = katana-machine katana-pki katana-network katana-api katana-gateway katana-trustd \
+                katanactl
 
 CARGO_RELEASE = $(WORKSPACE_ROOT)/target/$(RUST_TARGET)/release
 
@@ -265,7 +265,7 @@ $(OUTPUT_DIR):
 #
 # Creates a 512 MiB raw ext4 image labeled KATANA_STATE.
 # Pass to QEMU with: -drive file=dist/state.img,if=virtio,format=raw
-# katana-init detects it as /dev/vdb and mounts it at /var/lib/katana.
+# katana-machine detects it as /dev/vdb and mounts it at /var/lib/katana.
 
 STATE_DISK ?= $(OUTPUT_DIR)/state.img
 STATE_SIZE_MB ?= 512

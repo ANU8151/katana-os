@@ -4,6 +4,7 @@ mod detect;
 mod digitalocean;
 mod gcp;
 mod hetzner;
+mod metadata_http;
 mod metal;
 mod nocloud;
 mod qemu;

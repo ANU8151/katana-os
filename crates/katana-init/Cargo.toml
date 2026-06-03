@@ -2,11 +2,17 @@
 name = "katana-init"
 version = "0.1.0"
 edition = "2021"
+autobins = false
+
+[[bin]]
+name = "katana-machine"
+path = "src/main.rs"
 
 [dependencies]
 katana-common = { workspace = true }
 katana-platform = { path = "../katana-platform", default-features = false }
 katana-bootloader = { path = "../katana-bootloader" }
+katana-dashboard = { path = "../katana-dashboard" }
 katana-installer = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

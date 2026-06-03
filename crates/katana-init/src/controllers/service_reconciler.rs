@@ -1052,32 +1052,58 @@ impl ServiceReconciler {
     }
 
     fn write_status_snapshot(&self) {
+        let mut resources = Vec::new();
         let entries: Vec<serde_json::Value> = self
             .services
             .iter()
             .map(|s| {
-                let (state_str, pid) = match &s.state {
-                    ServiceState::Pending => ("pending".into(), 0u32),
-                    ServiceState::Running { pid } => ("running".into(), *pid),
-                    ServiceState::Restarting { attempt, .. } => {
-                        (format!("restarting(attempt={attempt})"), 0)
-                    }
-                    ServiceState::Stopped { .. } => ("stopped".into(), 0),
-                    ServiceState::Failed { reason } => (format!("failed: {reason}"), 0),
+                let (state_str, phase, pid) = match &s.state {
+                    ServiceState::Pending => (
+                        "pending".into(),
+                        crate::resources::ResourcePhase::Pending,
+                        0u32,
+                    ),
+                    ServiceState::Running { pid } => (
+                        "running".into(),
+                        crate::resources::ResourcePhase::Running,
+                        *pid,
+                    ),
+                    ServiceState::Restarting { attempt, .. } => (
+                        format!("restarting(attempt={attempt})"),
+                        crate::resources::ResourcePhase::Reconciling,
+                        0,
+                    ),
+                    ServiceState::Stopped { .. } => (
+                        "stopped".into(),
+                        crate::resources::ResourcePhase::Stopped,
+                        0,
+                    ),
+                    ServiceState::Failed { reason } => (
+                        format!("failed: {reason}"),
+                        crate::resources::ResourcePhase::Failed,
+                        0,
+                    ),
                 };
-                serde_json::json!({
+                let details = serde_json::json!({
                     "name": s.entry.name,
                     "state": state_str,
                     "pid": pid,
                     "restart_count": s.restart_attempt,
                     "health": "unknown"
-                })
+                });
+                resources.push(crate::resources::MachineResource::service(
+                    s.entry.name,
+                    phase,
+                    details.clone(),
+                ));
+                details
             })
             .collect();
 
         if let Ok(json) = serde_json::to_string(&entries) {
             let _ = std::fs::write("/run/katana/service-status.json", json);
         }
+        crate::resources::write_snapshot(&resources);
     }
 
     pub(crate) fn drain_control_cmds(&mut self) {

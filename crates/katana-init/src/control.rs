@@ -1,4 +1,4 @@
-//! Unix socket control interface for katana-init.
+//! Unix socket control interface for katana-machine.
 //!
 //! Listens on `/run/katana/init.sock` and accepts line-based commands:
 //!
@@ -7,6 +7,9 @@
 //! start <name>       → {"ok":true,"message":"..."}
 //! stop <name>        → {"ok":true,"message":"..."}
 //! restart <name>     → {"ok":true,"message":"..."}
+//! reboot             → {"ok":true,"message":"..."}
+//! shutdown           → {"ok":true,"message":"..."}
+//! poweroff           → {"ok":true,"message":"..."}
 //! ```
 //!
 //! Communication with the ServiceManager supervision loop uses the filesystem:
@@ -69,6 +72,21 @@ fn handle_command(line: &str) -> String {
                 return format!(r#"{{"ok":false,"message":"write ctl cmd: {e}"}}"#);
             }
             format!(r#"{{"ok":true,"message":"{cmd} queued for {name}"}}"#)
+        }
+
+        "reboot" => {
+            runfs::write_secure("reboot-after-apply", "control-socket");
+            r#"{"ok":true,"message":"reboot queued"}"#.into()
+        }
+
+        "shutdown" => {
+            runfs::write_secure("shutdown-requested", "control-socket");
+            r#"{"ok":true,"message":"shutdown queued"}"#.into()
+        }
+
+        "poweroff" => {
+            runfs::write_secure("poweroff-requested", "control-socket");
+            r#"{"ok":true,"message":"poweroff queued"}"#.into()
         }
 
         _ => format!(r#"{{"ok":false,"message":"unknown command: {cmd}"}}"#),

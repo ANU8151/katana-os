@@ -21,7 +21,7 @@ fn syslog_priority(level: &Level) -> &'static str {
 
 /// A tracing Layer that writes structured log lines to /dev/kmsg.
 ///
-/// Format: `<PRIORITY>katana-init: [RFC3339] [TARGET] MESSAGE\n`
+/// Format: `<PRIORITY>katana-machine: [RFC3339] [TARGET] MESSAGE\n`
 pub struct KmsgLayer {
     writers: Mutex<Vec<Box<dyn Write + Send>>>,
 }
@@ -90,7 +90,7 @@ impl<S: Subscriber> Layer<S> for KmsgLayer {
         let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
 
         let line = format!(
-            "{priority}katana-init: [{now}] [{target}] {msg}\n",
+            "{priority}katana-machine: [{now}] [{target}] {msg}\n",
             msg = visitor.message,
         );
 

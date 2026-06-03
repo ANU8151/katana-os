@@ -2013,6 +2013,7 @@ dependencies = [
  "evdev",
  "katana-bootloader",
  "katana-common",
+ "katana-dashboard",
  "katana-installer",
  "katana-platform",
  "libc",

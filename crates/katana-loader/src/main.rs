@@ -7,7 +7,7 @@
 //!   3. Create dm-verity device /dev/mapper/katana-rootfs via DM ioctls
 //!   4. Create /dev/kvm node if missing
 //!   5. Bring loopback interface up
-//!   6. switch_root → /usr/local/bin/katana-init
+//!   6. switch_root → /usr/local/bin/katana-machine
 //!
 //! All drivers (loop, squashfs, dm-verity, virtio, KVM) are compiled directly
 //! into the monolithic kernel — no module loading (.ko) required.
@@ -782,9 +782,13 @@ fn main() {
     }
 
     // 7. Sanity check — both boot modes must land here with the rootfs mounted.
-    if !Path::new("/mnt/root/usr/local/bin/katana-init").exists() {
-        fatal("katana-init not found in squashfs");
-    }
+    let real_init = if Path::new("/mnt/root/usr/local/bin/katana-machine").exists() {
+        "/usr/local/bin/katana-machine"
+    } else if Path::new("/mnt/root/usr/local/bin/katana-init").exists() {
+        "/usr/local/bin/katana-init"
+    } else {
+        fatal("katana-machine not found in squashfs");
+    };
 
     // 8. /dev/kvm node + loopback.
     ensure_kvm_node();
@@ -795,7 +799,7 @@ fn main() {
     overlay_kata_config("/mnt/root");
 
     // 9. Zero-touch provisioning: no interactive installer prompt.
-    //     Boot directly into Live/Maintenance mode; katana-init enters maintenance
+    //     Boot directly into Live/Maintenance mode; katana-machine enters maintenance
     //     on first boot (no STATE disk / no config).  The operator drives
     //     installation exclusively via `katanactl machine apply-config` on port 50000.
     log("INFO [katana-loader]: Booting in Live/Maintenance mode. Awaiting cluster configuration via API.");
@@ -804,6 +808,6 @@ fn main() {
     unsafe { libc::setenv(env_key.as_ptr(), env_val.as_ptr(), 1) };
 
     // 10. switch_root — replaces this process; must be the final instruction.
-    log("switch_root -> /mnt/root /usr/local/bin/katana-init");
-    switch_root("/mnt/root", "/usr/local/bin/katana-init");
+    log(&format!("switch_root -> /mnt/root {real_init}"));
+    switch_root("/mnt/root", real_init);
 }

@@ -9,7 +9,7 @@ Katana OS is a Talos Linux-inspired immutable operating system designed for runn
 - **Multi-Tenancy**: Per-tenant network isolation (netns, VXLAN) and encrypted storage.
 - **Security**: mTLS mandatory in production (hard-fail if certs missing), client authorization via X.509 SAN (`DNS:katana-operator`), TPM2-based attestation, dm-crypt encrypted STATE disk, verified A/B rootfs slots, and zero-downtime 4-phase CA rotation. Installer OCI payloads require signed manifest verification and can additionally require `cosign verify`. `workload create` is gated behind an attestation policy check. Dev mode requires explicit `katana.dev=1` on the kernel cmdline.
 - **Networking**: eBPF-based networking (XDP/TC) and L7 proxying via `katana-gateway`. A dedicated `katana-network` daemon owns NIC link monitoring, DHCP, and connectivity probing — fully decoupled from PID 1. `NetworkService` gRPC API: interface listing (CIDR addresses), DNS configuration, and WireGuard peer management via the kernel UAPI socket.
-- **Init System**: Custom Rust PID 1 (`katana-init`) with declarative service supervision (event-driven, zero polling). Network stack, PKI bootstrap, and dashboard each run as independent processes. `katana-dashboard` renders a Ratatui TUI on the VGA console.
+- **Machine Runtime**: Custom Rust PID 1 (`katana-machine`) with declarative service supervision and a resource graph. Network, API, and trust services remain separate daemons; dashboard, shutdown, and poweroff are multicall hardlink entrypoints.
 - **A/B Upgrades**: `katana-bootloader` manages GRUB/sd-boot slot switching over a shared ROOT/VERITY A/B layout. Install and upgrade both pull a verified installer OCI payload; upgrades accept a new signed image reference.
 - **Image Factory**: `katana-factory` builds ISO, UKI, PXE, raw disk, and installer OCI artifacts from a schematic. Its pull-only OCI Distribution frontend publishes installer images on demand so `machine.install.image` can point directly at the factory.
 - **System Extensions**: Runtime service YAML remains supported under `/etc/katana/extensions.d/`. Factory system extensions are OCI overlays resolved by signed catalog digest, composed into generated rootfs/initrd, and reported through `machine sbom`.
@@ -22,7 +22,7 @@ Katana OS is a Talos Linux-inspired immutable operating system designed for runn
 |-------|------|
 | `katanactl` | CLI client — manages the OS via gRPC |
 | `katana-api` | Core gRPC server (10 services + maintenance endpoint) |
-| `katana-init` | PID 1: mounts, service supervision, graceful shutdown |
+| `katana-machine` | PID 1/controller runtime: mounts, resource reconciliation, service supervision, graceful shutdown |
 | `katana-network` | Network daemon: NIC link, DHCP, connectivity controllers |
 | `katana-pki` | PKI oneshot binary: CA + leaf cert generation on boot |
 | `katana-dashboard` | Standalone TUI daemon — 5-tab Ratatui UI on VGA console |
@@ -224,7 +224,7 @@ katanactl CLI ──gRPC/mTLS──► katana-api ──► manager crates ─�
 
 **Boot sequence:**
 1. GRUB → kernel + initrd → `katana-loader` (dm-verity verify, squashfs mount, switch_root)
-2. `katana-init` (PID 1): mounts proc/sys/dev/cgroup, STATE disk (LUKS2), scans PCI for NIC/storage drivers
+2. `katana-machine` (PID 1): mounts proc/sys/dev/cgroup, STATE disk (LUKS2), scans PCI for NIC/storage drivers
 3. Spawns `katana-dashboard` (TUI on VGA console) and `katana-network` daemon early
 4. `katana-network` acquires DHCP address, writes `/run/katana/network/address-assigned`
 5. `katana-pki` oneshot runs: generates CA (or uses operator CA from config) + leaf certs

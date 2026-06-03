@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 
+use crate::metadata_http;
 use crate::qemu::{configure_dhcp, hostname};
 use crate::{Platform, PlatformError, PlatformInfo};
 
@@ -67,14 +68,9 @@ struct HetznerMetadata {
 async fn fetch_hetzner_metadata() -> Result<HetznerMetadata, PlatformError> {
     // Hetzner Cloud metadata service at 169.254.169.254.
     let get = |path: &str| -> Option<String> {
-        let url = format!("http://169.254.169.254/hetzner/v1/metadata/{path}");
-        std::process::Command::new("/bin/busybox")
-            .args(["wget", "-q", "-O", "-", &url])
-            .output()
+        metadata_http::get(&format!("/hetzner/v1/metadata/{path}"), &[])
             .ok()
-            .filter(|o| o.status.success())
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-            .filter(|s| !s.is_empty())
+            .flatten()
     };
 
     Ok(HetznerMetadata {

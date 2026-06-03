@@ -318,7 +318,7 @@ impl MachineService for MachineServiceImpl {
             .publish_task("apply-config", "completed", "config applied");
 
         if mode == 0 {
-            let _ = tokio::fs::write("/run/katana/reboot-requested", "1").await;
+            let _ = init_ctl_send("reboot", None).await;
             info!("apply_config: reboot requested");
         }
 
@@ -345,7 +345,7 @@ impl MachineService for MachineServiceImpl {
         require_role(caller_role(&req), Role::Operator)?;
         let reason = &req.get_ref().reason;
         info!(reason, "reboot requested via API");
-        let _ = tokio::fs::write("/run/katana/reboot-requested", "1").await;
+        init_ctl_send("reboot", None).await?;
         self.event_bus
             .publish_status("Rebooting", &format!("reboot requested: {reason}"));
         Ok(Response::new(RebootResponse {}))
@@ -358,7 +358,7 @@ impl MachineService for MachineServiceImpl {
         require_role(caller_role(&req), Role::Operator)?;
         let reason = &req.get_ref().reason;
         info!(reason, "shutdown requested via API");
-        let _ = tokio::fs::write("/run/katana/shutdown-requested", "1").await;
+        init_ctl_send("shutdown", None).await?;
         self.event_bus
             .publish_status("ShuttingDown", &format!("shutdown requested: {reason}"));
         Ok(Response::new(ShutdownResponse {}))
@@ -855,8 +855,8 @@ impl MachineService for MachineServiceImpl {
         self.event_bus
             .publish_status("Resetting", &format!("factory reset: {reason}"));
 
-        // Trigger a reboot so katana-init performs the wipe during shutdown.
-        let _ = tokio::fs::write("/run/katana/reboot-requested", "1").await;
+        // Trigger a reboot so katana-machine performs the wipe during shutdown.
+        let _ = init_ctl_send("reboot", None).await;
 
         Ok(Response::new(ResetResponse {
             message: format!("reset initiated — rebooting (wipe_data={wipe_data})"),
@@ -1404,7 +1404,7 @@ fn statvfs_usage(path: &str) -> Option<(u64, u64, u64)> {
     Some((total, used, avail))
 }
 
-/// Send a command to the katana-init control socket at /run/katana/init.sock.
+/// Send a command to the katana-machine control socket at /run/katana/init.sock.
 /// Returns the response string on success.
 async fn init_ctl_send(cmd: &str, service: Option<&str>) -> Result<String, Status> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};

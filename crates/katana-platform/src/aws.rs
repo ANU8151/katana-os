@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 
+use crate::metadata_http;
 use crate::qemu::{configure_dhcp, hostname};
 use crate::{Platform, PlatformError, PlatformInfo};
 
@@ -62,52 +63,27 @@ struct ImdsInfo {
 }
 
 async fn fetch_imds_info() -> Result<ImdsInfo, PlatformError> {
-    let token_out = std::process::Command::new("/bin/busybox")
-        .args([
-            "wget",
-            "-q",
-            "-O",
-            "-",
-            "--header",
-            "X-aws-ec2-metadata-token-ttl-seconds: 21600",
-            "--method",
-            "PUT",
-            "http://169.254.169.254/latest/api/token",
-        ])
-        .output()
-        .map_err(|e| PlatformError::Metadata(format!("wget PUT token: {e}")))?;
-
-    let token = String::from_utf8_lossy(&token_out.stdout)
-        .trim()
-        .to_string();
-    if token.is_empty() {
+    let Some(token) = metadata_http::put(
+        "/latest/api/token",
+        &[("X-aws-ec2-metadata-token-ttl-seconds", "21600")],
+    )?
+    else {
         return Ok(ImdsInfo::default());
-    }
+    };
 
     let get = |path: &str| -> Option<String> {
-        let url = format!("http://169.254.169.254/latest/meta-data/{path}");
-        let header = format!("X-aws-ec2-metadata-token: {token}");
-        std::process::Command::new("/bin/busybox")
-            .args(["wget", "-q", "-O", "-", "--header", &header, &url])
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-            .filter(|s| !s.is_empty())
+        metadata_http::get(
+            &format!("/latest/meta-data/{path}"),
+            &[("X-aws-ec2-metadata-token", &token)],
+        )
+        .ok()
+        .flatten()
     };
 
     // Userdata is at a different path (not under meta-data/).
-    let userdata = {
-        let url = "http://169.254.169.254/latest/user-data";
-        let header = format!("X-aws-ec2-metadata-token: {token}");
-        std::process::Command::new("/bin/busybox")
-            .args(["wget", "-q", "-O", "-", "--header", &header, url])
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
-            .filter(|s| !s.is_empty())
-    };
+    let userdata = metadata_http::get("/latest/user-data", &[("X-aws-ec2-metadata-token", &token)])
+        .ok()
+        .flatten();
 
     Ok(ImdsInfo {
         hostname: get("local-hostname"),

@@ -114,11 +114,9 @@ pub const SERVICE_TABLE: &[ServiceEntry] = &[
         health_check: None,
         health_timeout: Duration::from_secs(5),
     },
-    // ntpd: NTP time sync via the rootfs-provided katana-ntpd wrapper. The
-    // wrapper selects busybox ntpd, chronyd, or full ntpd based on what was
-    // bundled at image build time.
-    // AddressAssigned: ntpd is useless without an IP — wait for DHCP before starting
-    // so it doesn't spin-fail trying to reach 0.pool.ntp.org with no route.
+    // ntpd: optional time sync hook. Production images no longer ship a
+    // shell-based katana-ntpd wrapper; if a native time daemon is absent, the
+    // reconciler skips this service at spawn time.
     ServiceEntry {
         name: "ntpd",
         bin_path: "/usr/local/bin/katana-ntpd",

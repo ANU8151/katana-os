@@ -23,37 +23,26 @@ impl TimeSyncController {
 
 /// Check if ntpd is running and read its sync status.
 fn read_ntp_status() -> (bool, String, f64) {
-    // Try busybox ntpd: check if process is alive.
-    let running = std::process::Command::new("pgrep")
-        .args(["-x", "ntpd"])
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false);
-
-    // Read NTP server from MachineConfig resource or default.
+    let running = process_named("ntpd") || process_named("chronyd");
     let server = "pool.ntp.org".to_string();
+    (running, server, 0.0)
+}
 
-    // Try to measure offset via ntpd -q (query only).
-    let offset = std::process::Command::new("/bin/busybox")
-        .args(["ntpd", "-d", "-n", "-q", "-p", &server])
-        .output()
-        .ok()
-        .and_then(|o| {
-            let stderr = String::from_utf8_lossy(&o.stderr);
-            // ntpd -d prints "offset:X.XXX" or similar.
-            stderr
-                .lines()
-                .find_map(|line| {
-                    line.find("offset:")
-                        .map(|pos| &line[pos + 7..])
-                        .and_then(|s| s.split_whitespace().next())
-                        .and_then(|s| s.parse::<f64>().ok())
-                })
-                .map(|secs| secs * 1000.0)
-        })
-        .unwrap_or(0.0);
+fn process_named(name: &str) -> bool {
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return false;
+    };
 
-    (running, server, offset)
+    entries.flatten().any(|entry| {
+        let file_name = entry.file_name();
+        let pid = file_name.to_string_lossy();
+        if !pid.as_bytes().iter().all(u8::is_ascii_digit) {
+            return false;
+        }
+        std::fs::read_to_string(entry.path().join("comm"))
+            .map(|comm| comm.trim() == name)
+            .unwrap_or(false)
+    })
 }
 
 /// Read adjtime mode from /etc/adjtime.

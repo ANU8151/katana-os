@@ -26,27 +26,17 @@ impl KmsgLogController {
 }
 
 fn read_dmesg() -> Vec<String> {
-    std::process::Command::new("dmesg")
-        .args(["--time-format", "iso"])
-        .output()
-        .or_else(|_| {
-            std::process::Command::new("/bin/busybox")
-                .args(["dmesg"])
-                .output()
-        })
-        .ok()
-        .map(|o| {
-            String::from_utf8_lossy(&o.stdout)
-                .lines()
-                .rev()
-                .take(MAX_LINES)
-                .map(String::from)
-                .collect::<Vec<_>>()
-                .into_iter()
-                .rev()
-                .collect()
-        })
+    std::fs::read_to_string("/dev/kmsg")
+        .or_else(|_| std::fs::read_to_string("/proc/kmsg"))
         .unwrap_or_default()
+        .lines()
+        .rev()
+        .take(MAX_LINES)
+        .map(String::from)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect()
 }
 
 #[async_trait]

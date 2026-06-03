@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 
+use crate::metadata_http;
 use crate::qemu::{configure_dhcp, hostname};
 use crate::{Platform, PlatformError, PlatformInfo};
 
@@ -80,22 +81,12 @@ struct GcpMetadata {
 
 async fn fetch_gcp_metadata() -> Result<GcpMetadata, PlatformError> {
     let get = |path: &str| -> Option<String> {
-        let url = format!("http://metadata.google.internal/computeMetadata/v1/{path}");
-        std::process::Command::new("/bin/busybox")
-            .args([
-                "wget",
-                "-q",
-                "-O",
-                "-",
-                "--header",
-                "Metadata-Flavor: Google",
-                &url,
-            ])
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-            .filter(|s| !s.is_empty())
+        metadata_http::get(
+            &format!("/computeMetadata/v1/{path}"),
+            &[("Metadata-Flavor", "Google")],
+        )
+        .ok()
+        .flatten()
     };
 
     Ok(GcpMetadata {

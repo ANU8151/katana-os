@@ -1,4 +1,4 @@
-//! Initrd phase — runs when katana-init is executed as /init inside the initrd.
+//! Initrd phase — runs when katana-machine is executed as /init inside the initrd.
 //!
 //! Talos-style: the same binary serves as both the initrd entry point and the
 //! real PID 1.  At startup, main() checks if /rootfs.squashfs exists; if yes,
@@ -16,7 +16,7 @@
 //!   7. Mount dm-verity device as squashfs on /mnt/root
 //!   8. Load KVM + networking modules from rootfs
 //!   9. Create /dev/kvm node, bring loopback up
-//!  10. switch_root → exec /usr/local/bin/katana-init (ourselves, from squashfs)
+//!  10. switch_root → exec /usr/local/bin/katana-machine (ourselves, from squashfs)
 
 use std::ffi::CString;
 use std::fs;
@@ -27,11 +27,11 @@ use std::path::Path;
 fn log(msg: &str) {
     // /dev/kmsg broadcasts to ALL consoles (tty1 AND ttyS0 simultaneously).
     // Falls back to /dev/console before devtmpfs is mounted.
-    let kmsg_line = format!("<6>katana-init[initrd]: {msg}\n");
+    let kmsg_line = format!("<6>katana-machine[initrd]: {msg}\n");
     if let Ok(mut f) = fs::OpenOptions::new().write(true).open("/dev/kmsg") {
         let _ = f.write_all(kmsg_line.as_bytes());
     } else if let Ok(mut f) = fs::OpenOptions::new().write(true).open("/dev/console") {
-        let _ = writeln!(f, "katana-init[initrd]: {msg}");
+        let _ = writeln!(f, "katana-machine[initrd]: {msg}");
     }
 }
 
@@ -435,9 +435,13 @@ pub fn run() -> ! {
     }
     log("rootfs mounted (dm-verity verified)");
 
-    if !Path::new("/mnt/root/usr/local/bin/katana-init").exists() {
-        fatal("katana-init not found in squashfs");
-    }
+    let real_init = if Path::new("/mnt/root/usr/local/bin/katana-machine").exists() {
+        "/usr/local/bin/katana-machine"
+    } else if Path::new("/mnt/root/usr/local/bin/katana-init").exists() {
+        "/usr/local/bin/katana-init"
+    } else {
+        fatal("katana-machine not found in squashfs");
+    };
 
     // 9. Load KVM + networking modules from rootfs.
     // Load virtio transport + NIC first (dependency order) so the guest NIC
@@ -538,6 +542,6 @@ pub fn run() -> ! {
     }
 
     // 13. switch_root → exec ourselves from squashfs (Talos-style).
-    log("switch_root -> /mnt/root /usr/local/bin/katana-init");
-    do_switch_root("/mnt/root", "/usr/local/bin/katana-init");
+    log(&format!("switch_root -> /mnt/root {real_init}"));
+    do_switch_root("/mnt/root", real_init);
 }

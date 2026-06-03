@@ -23,6 +23,7 @@ mod oom;
 mod pki;
 mod reaper;
 mod registry;
+mod resources;
 mod runfs;
 mod sequencer;
 mod services;
@@ -41,6 +42,7 @@ use registry::Registry;
 
 const KVM_RECOVERY_WINDOW_SECS: u64 = 10;
 const KVM_RECOVERY_INTERVAL_MS: u64 = 500;
+const MACHINE_CONTROL_SOCKET: &str = "/run/katana/init.sock";
 
 /// Minimal staged-upgrade record (matches katana-api's StagedUpgrade struct).
 #[derive(Debug, Deserialize)]
@@ -106,7 +108,7 @@ async fn execute_staged_upgrade(record: &StagedUpgradeRecord) -> anyhow::Result<
 /// at KERN_NOTICE priority (<5>) which is always visible in production.
 fn kmsg(msg: &str) {
     use std::io::Write as _;
-    let line = format!("<5>katana-init: {msg}\n");
+    let line = format!("<5>katana-machine: {msg}\n");
     if let Ok(mut f) = std::fs::OpenOptions::new().write(true).open("/dev/kmsg") {
         let _ = f.write_all(line.as_bytes());
     }
@@ -282,10 +284,34 @@ fn read_network_state(path: &std::path::Path) -> Option<(String, Option<String>)
     Some((ip, state.address.gateway))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Applet {
+    Machine,
+    Dashboard,
+    Shutdown,
+    Poweroff,
+}
+
+fn applet_from_argv0() -> Applet {
+    let argv0 = std::env::args().next().unwrap_or_default();
+    let name = std::path::Path::new(&argv0)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("katana-machine");
+
+    match name {
+        "katana-dashboard" => Applet::Dashboard,
+        "shutdown" => Applet::Shutdown,
+        "poweroff" => Applet::Poweroff,
+        "katana-machine" | "katana-init" | "init" => Applet::Machine,
+        _ => Applet::Machine,
+    }
+}
+
 fn main() -> anyhow::Result<()> {
     std::panic::set_hook(Box::new(|info| {
         println!("\n\n========================================");
-        println!("KATANA-INIT FATAL RUST PANIC!");
+        println!("KATANA-MACHINE FATAL RUST PANIC!");
         println!("========================================");
         println!("{info}");
         println!("Backtrace:");
@@ -303,7 +329,29 @@ fn main() -> anyhow::Result<()> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
-    runtime.block_on(run())
+    runtime.block_on(async {
+        match applet_from_argv0() {
+            Applet::Machine => run().await,
+            Applet::Dashboard => katana_dashboard::run_dashboard_standalone().await,
+            // Linux convention: `shutdown` stops the machine cleanly, while
+            // `poweroff` performs the same service drain and then powers off.
+            Applet::Shutdown => send_machine_control_command("shutdown").await,
+            Applet::Poweroff => send_machine_control_command("poweroff").await,
+        }
+    })
+}
+
+async fn send_machine_control_command(command: &str) -> anyhow::Result<()> {
+    use tokio::io::AsyncWriteExt;
+
+    let mut stream = tokio::net::UnixStream::connect(MACHINE_CONTROL_SOCKET)
+        .await
+        .map_err(|e| anyhow::anyhow!("connect {MACHINE_CONTROL_SOCKET}: {e}"))?;
+    stream
+        .write_all(format!("{command}\n").as_bytes())
+        .await
+        .map_err(|e| anyhow::anyhow!("write {command} command: {e}"))?;
+    Ok(())
 }
 
 async fn run() -> anyhow::Result<()> {
@@ -316,7 +364,7 @@ async fn run() -> anyhow::Result<()> {
     let pid = nix::unistd::getpid();
     if pid.as_raw() != 1 {
         eprintln!(
-            "WARNING: katana-init running as PID {} (expected PID 1)",
+            "WARNING: katana-machine running as PID {} (expected PID 1)",
             pid
         );
     }
@@ -337,10 +385,10 @@ async fn run() -> anyhow::Result<()> {
 
     // Direct kmsg write at KERN_NOTICE (5) — visible even if the printk reset
     // above or the tracing subscriber has not taken full effect yet.
-    kmsg("PID 1 started (controller architecture) — printk reset to 7");
+    kmsg("PID 1 started (katana-machine controller runtime) — printk reset to 7");
     info!(
         pid = pid.as_raw(),
-        "katana-init: PID 1 running (controller architecture)"
+        "katana-machine: PID 1 running (controller architecture)"
     );
 
     // ── 2a. Mount /run before creating PID-1 runtime state ─────────────────
@@ -527,7 +575,7 @@ async fn run() -> anyhow::Result<()> {
     // Hardware and module discovery belongs to platform reconcilers after the
     // control plane starts; PID 1 must not synchronously probe hardware here.
     kmsg("step 5c: creating service registry; hardware discovery delegated to reconcilers");
-    info!("katana-init: network stack delegated to katana-network service");
+    info!("katana-machine: network stack delegated to katana-network service");
     let registry = Registry::new();
 
     let mut katana_network_child = Some(spawn_katana_network().map_err(|e| {
@@ -1041,7 +1089,7 @@ fn do_reboot() -> ! {
     if rc < 0 {
         let errno = std::io::Error::last_os_error();
         // Write directly to kmsg so this is visible even if tracing is flushed.
-        let msg = format!("<3>katana-init: reboot(2) failed ({errno}) — trying sysrq-trigger\n");
+        let msg = format!("<3>katana-machine: reboot(2) failed ({errno}) - trying sysrq-trigger\n");
         if let Ok(mut f) = std::fs::OpenOptions::new().write(true).open("/dev/kmsg") {
             use std::io::Write as _;
             let _ = f.write_all(msg.as_bytes());

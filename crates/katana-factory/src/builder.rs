@@ -24,7 +24,10 @@ const UKI_STUB_SYSTEM_PATHS: &[&str] = &[
     "/usr/lib/gummiboot/linuxx64.efi.stub",
     "/usr/lib/efi/linuxx64.efi.stub",
 ];
+const KATANA_MACHINE_MUSL_BINARY: &str = "target/x86_64-unknown-linux-musl/release/katana-machine";
 const KATANA_INIT_MUSL_BINARY: &str = "target/x86_64-unknown-linux-musl/release/katana-init";
+const LEGACY_KATANA_MACHINE_MUSL_BINARY: &str =
+    "/tmp/iron-kata-target/x86_64-unknown-linux-musl/release/katana-machine";
 const LEGACY_KATANA_INIT_MUSL_BINARY: &str =
     "/tmp/iron-kata-target/x86_64-unknown-linux-musl/release/katana-init";
 const INITRD_INIT_PATHS: &[&str] = &["init", "utoy/utoy"];
@@ -1615,7 +1618,7 @@ fn install_static_init_entrypoints(staging_dir: &Path) -> Result<(), BuildError>
         remove_existing_init_entrypoint(&destination)?;
         std::fs::copy(&binary, &destination).map_err(|e| {
             BuildError::new(format!(
-                "copy static katana-init {} -> {}: {e}",
+                "copy static katana-machine {} -> {}: {e}",
                 binary.display(),
                 destination.display()
             ))
@@ -1627,7 +1630,7 @@ fn install_static_init_entrypoints(staging_dir: &Path) -> Result<(), BuildError>
     info!(
         source = %binary.display(),
         staging_dir = %staging_dir.display(),
-        "forcefully installed static katana-init into all initrd entrypoints"
+        "forcefully installed static katana-machine into all initrd entrypoints"
     );
 
     Ok(())
@@ -1638,18 +1641,20 @@ fn static_katana_init_binary() -> Result<PathBuf, BuildError> {
     if let Some(path) = env_path("KATANA_FACTORY_STATIC_INIT") {
         candidates.push(path);
     }
+    candidates.push(workspace_root().join(KATANA_MACHINE_MUSL_BINARY));
     candidates.push(workspace_root().join(KATANA_INIT_MUSL_BINARY));
+    candidates.push(PathBuf::from(LEGACY_KATANA_MACHINE_MUSL_BINARY));
     candidates.push(PathBuf::from(LEGACY_KATANA_INIT_MUSL_BINARY));
 
     for binary in &candidates {
         if binary.is_file() {
-            info!(binary = %binary.display(), "using prebuilt static katana-init binary");
+            info!(binary = %binary.display(), "using prebuilt static katana-machine binary");
             return Ok(binary.clone());
         }
     }
 
     Err(BuildError::new(format!(
-        "missing prebuilt static katana-init binary; expected KATANA_FACTORY_STATIC_INIT or one of {}. Build katana-init for x86_64-unknown-linux-musl before starting the factory.",
+        "missing prebuilt static katana-machine binary; expected KATANA_FACTORY_STATIC_INIT or one of {}. Build katana-machine for x86_64-unknown-linux-musl before starting the factory.",
         candidates
             .iter()
             .map(|path| path.display().to_string())
@@ -1663,7 +1668,7 @@ fn remove_existing_init_entrypoint(path: &Path) -> Result<(), BuildError> {
         Ok(metadata) if metadata.file_type().is_file() || metadata.file_type().is_symlink() => {
             std::fs::remove_file(path).map_err(|e| {
                 BuildError::new(format!(
-                    "remove existing initrd entrypoint {} before installing katana-init: {e}",
+                    "remove existing initrd entrypoint {} before installing katana-machine: {e}",
                     path.display()
                 ))
             })?;

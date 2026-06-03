@@ -19,7 +19,7 @@
 #   - grub-efi-amd64-bin   (grub-mkrescue fallback)
 #   - mtools               (mmd/mcopy for FAT ESP image — apt install mtools)
 #   - squashfs-tools       (mksquashfs)
-#   - busybox-static       (rootfs only — mini-initrd uses katana-loader Rust binary)
+#   - iproute2             (rootfs network controller helpers)
 #   - zstd                 (initrd compression — apt install zstd)
 #   - systemd-boot         (systemd-bootx64.efi — apt install systemd-boot)
 #   - veritysetup          (optional, from cryptsetup-bin)
@@ -190,7 +190,7 @@ echo "==> Kernel: ${KERNEL}"
 
 # ── Step B: Verify Katana binaries ─────────────────────────────────────────
 
-REQUIRED_BINS="katana-init katana-pki katana-network katana-api katana-gateway katana-trustd katana-dashboard"
+REQUIRED_BINS="katana-machine katana-pki katana-network katana-api katana-gateway katana-trustd"
 for bin in ${REQUIRED_BINS}; do
     if [ ! -f "${CARGO_RELEASE}/${bin}" ]; then
         echo "ERROR: Missing binary: ${CARGO_RELEASE}/${bin}" >&2
@@ -244,9 +244,17 @@ chmod 1777 "${ROOTFS_DIR}/tmp"
 ln -sfn /run "${ROOTFS_DIR}/var/run"
 
 # Katana service binaries.
-for bin in katana-init katana-pki katana-network katana-api katana-gateway katana-trustd katana-dashboard; do
+for bin in katana-machine katana-pki katana-network katana-api katana-gateway katana-trustd; do
     cp "${CARGO_RELEASE}/${bin}" "${ROOTFS_DIR}/usr/local/bin/${bin}"
 done
+(
+    cd "${ROOTFS_DIR}/usr/local/bin"
+    ln -f katana-machine katana-init
+    ln -f katana-machine katana-dashboard
+    ln -f katana-machine shutdown
+    ln -f katana-machine poweroff
+    ln -f katana-machine init
+)
 # Optional extras.
 for bin in katanactl; do
     if [ -f "${CARGO_RELEASE}/${bin}" ]; then
@@ -497,24 +505,12 @@ disabled_plugins = [
   ConfigPath = "/etc/kata-containers/runtime-rs/configuration.toml"
 CTDEOF
 
-# busybox (static).
-BUSYBOX=""
-for candidate in /usr/bin/busybox /bin/busybox; do
-    if [ -f "${candidate}" ] && file "${candidate}" | grep -q "statically linked"; then
-        BUSYBOX="${candidate}"
-        break
+for forbidden_shell in sh ash bash; do
+    if [ -e "${ROOTFS_DIR}/bin/${forbidden_shell}" ]; then
+        echo "ERROR: forbidden shell entrypoint present: /bin/${forbidden_shell}" >&2
+        exit 1
     fi
 done
-if [ -z "${BUSYBOX}" ]; then
-    echo "WARN: busybox-static not found — shell and network tools will be missing from rootfs" >&2
-else
-    cp "${BUSYBOX}" "${ROOTFS_DIR}/bin/busybox"
-    for tool in sh ip insmod modprobe blkid switch_root mount umount udhcpc; do
-        ln -sf busybox "${ROOTFS_DIR}/bin/${tool}"
-    done
-    # Time sync is handled by chronyd — no busybox ntpd symlink needed.
-    echo "  bundled: busybox (static) with symlinks"
-fi
 
 # TLS CA certificates.
 for ca_bundle in /etc/ssl/certs/ca-certificates.crt /etc/pki/tls/certs/ca-bundle.crt; do
@@ -525,36 +521,14 @@ for ca_bundle in /etc/ssl/certs/ca-certificates.crt /etc/pki/tls/certs/ca-bundle
     fi
 done
 
-# udhcpc default script — configures IP+route+DNS after DHCP lease.
-mkdir -p "${ROOTFS_DIR}/etc/udhcpc"
-cat > "${ROOTFS_DIR}/etc/udhcpc/default.script" << 'UDHCPCEOF'
-#!/bin/sh
-# Minimal udhcpc script for busybox udhcpc.
-[ -z "$1" ] && echo "Error: should be called from udhcpc" && exit 1
-
-case "$1" in
-    bound|renew)
-        /bin/ip addr flush dev "$interface" 2>/dev/null
-        /bin/ip addr add "${ip}/${subnet:-255.255.255.0}" dev "$interface"
-        [ -n "$router" ] && /bin/ip route add default via "$router" dev "$interface" 2>/dev/null || true
-        if [ -n "$dns" ]; then
-            printf '' > /etc/resolv.conf
-            for d in $dns; do printf 'nameserver %s\n' "$d" >> /etc/resolv.conf; done
-        fi
-        ;;
-    deconfig)
-        # no-op: IP must persist after udhcpc -q exits so services can bind.
-        ;;
-esac
-exit 0
-UDHCPCEOF
-chmod 0755 "${ROOTFS_DIR}/etc/udhcpc/default.script"
+# DHCP is handled by katana-network's native Rust client. No shell-based udhcpc
+# script is installed.
 
 # /etc/resolv.conf is a symlink into tmpfs so DhcpController can write it
-# from the read-only squashfs rootfs.  /run is a tmpfs mounted by katana-init
+# from the read-only squashfs rootfs.  /run is a tmpfs mounted by katana-machine
 # during early boot; DhcpController writes /run/resolv.conf on lease acquisition.
 ln -sf /run/resolv.conf "${ROOTFS_DIR}/etc/resolv.conf"
-# /etc/machine-id likewise lives on tmpfs; katana-init generates it from the
+# /etc/machine-id likewise lives on tmpfs; katana-machine generates it from the
 # DMI hardware UUID (or a random UUID) on first boot.
 ln -sf /run/katana/machine-id "${ROOTFS_DIR}/etc/machine-id"
 
@@ -578,7 +552,7 @@ echo "  /etc/os-release: Katana OS ${VERSION} (${GIT_SHA})"
 
 # /etc/passwd and /etc/group — required by containerd and glibc name resolution.
 cat > "${ROOTFS_DIR}/etc/passwd" << 'PWEOF'
-root:x:0:0:root:/root:/bin/sh
+root:x:0:0:root:/root:/sbin/nologin
 nobody:x:65534:65534:nobody:/:/sbin/nologin
 PWEOF
 
@@ -808,6 +782,13 @@ for ubin in losetup blockdev; do
         || true
 done
 
+# iproute2 — temporary helper for declarative network controllers not yet moved
+# to native netlink. The production DHCP path no longer depends on this.
+copy_elf /usr/sbin/ip 2>/dev/null \
+    || copy_elf /sbin/ip 2>/dev/null \
+    || copy_elf /usr/bin/ip 2>/dev/null \
+    || echo "  WARN: iproute2 'ip' not found — advanced network controllers unavailable" >&2
+
 # nftables — kernel firewall management for production deployments.
 for nft_candidate in /usr/sbin/nft /sbin/nft /usr/bin/nft; do
     if [ -f "${nft_candidate}" ]; then
@@ -913,15 +894,9 @@ spdx_pkg() {
 SPKG
 }
 
-# Detect busybox version from binary.
-_BB_VER="unknown"
-if [ -f "${ROOTFS_DIR}/bin/busybox" ]; then
-    _BB_VER="$("${ROOTFS_DIR}/bin/busybox" --help 2>&1 | head -1 | grep -oP 'v[\d.]+' || echo 'unknown')"
-fi
-
 # Collect all package entries (comma-separated).
 _SBOM_PKGS=""
-_SBOM_PKGS="${_SBOM_PKGS}$(spdx_pkg katana-init "${VERSION}" Apache-2.0 "${ROOTFS_DIR}/usr/local/bin/katana-init"),"
+_SBOM_PKGS="${_SBOM_PKGS}$(spdx_pkg katana-machine "${VERSION}" Apache-2.0 "${ROOTFS_DIR}/usr/local/bin/katana-machine"),"
 _SBOM_PKGS="${_SBOM_PKGS}$(spdx_pkg katana-pki "${VERSION}" Apache-2.0 "${ROOTFS_DIR}/usr/local/bin/katana-pki"),"
 _SBOM_PKGS="${_SBOM_PKGS}$(spdx_pkg katana-network "${VERSION}" Apache-2.0 "${ROOTFS_DIR}/usr/local/bin/katana-network"),"
 _SBOM_PKGS="${_SBOM_PKGS}$(spdx_pkg katana-api "${VERSION}" Apache-2.0 "${ROOTFS_DIR}/usr/local/bin/katana-api"),"
@@ -932,7 +907,6 @@ _SBOM_PKGS="${_SBOM_PKGS}$(spdx_pkg katanactl "${VERSION}" Apache-2.0 "${ROOTFS_
 _SBOM_PKGS="${_SBOM_PKGS}$(spdx_pkg containerd "${CONTAINERD_VERSION}" Apache-2.0 "${ROOTFS_DIR}/usr/local/bin/containerd"),"
 _SBOM_PKGS="${_SBOM_PKGS}$(spdx_pkg virtiofsd "${VIRTIOFSD_VERSION}" "Apache-2.0 OR BSD-3-Clause" "${ROOTFS_DIR}/usr/local/bin/virtiofsd"),"
 _SBOM_PKGS="${_SBOM_PKGS}$(spdx_pkg kata-runtime-rs "${KATA_VERSION}" Apache-2.0 "${ROOTFS_DIR}/usr/local/bin/containerd-shim-kata-v2"),"
-_SBOM_PKGS="${_SBOM_PKGS}$(spdx_pkg busybox "${_BB_VER}" GPL-2.0-only "${ROOTFS_DIR}/bin/busybox"),"
 _KVER_STR="$(file "${KERNEL}" 2>/dev/null | sed -n 's/.*version \([^ ,]*\).*/\1/p' | head -1 || true)"
 _SBOM_PKGS="${_SBOM_PKGS}$(spdx_pkg linux-kernel "${_KVER_STR:-custom}" GPL-2.0-only "${KERNEL}")"
 
@@ -956,7 +930,7 @@ echo "  SBOM: ${SBOM_DIR}/katana-os.spdx.json ($(grep -c '"SPDXID"' "${SBOM_DIR}
 
 # ── Installer artifacts: embed kernel + systemd-boot EFI in squashfs ─────────
 #
-# katana-init's disk installer reads these from the running squashfs so it
+# katana-machine's disk installer reads these from the running squashfs so it
 # can copy them to the target ESP without needing to access the ISO device
 # (which is no longer accessible after switch_root).
 echo "==> Embedding installer artifacts in rootfs..."

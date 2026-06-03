@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 
+use crate::metadata_http;
 use crate::qemu::{configure_dhcp, hostname};
 use crate::{Platform, PlatformError, PlatformInfo};
 
@@ -62,24 +63,14 @@ struct AzureImdsInfo {
 }
 
 async fn fetch_imds_info() -> Result<AzureImdsInfo, PlatformError> {
-    let out = std::process::Command::new("/bin/busybox")
-        .args([
-            "wget",
-            "-q",
-            "-O",
-            "-",
-            "--header",
-            "Metadata: true",
-            "http://169.254.169.254/metadata/instance?api-version=2021-02-01&format=json",
-        ])
-        .output()
-        .map_err(|e| PlatformError::Metadata(format!("wget Azure IMDS: {e}")))?;
-
-    if !out.status.success() || out.stdout.is_empty() {
+    let Some(body) = metadata_http::get(
+        "/metadata/instance?api-version=2021-02-01&format=json",
+        &[("Metadata", "true")],
+    )?
+    else {
         return Ok(AzureImdsInfo::default());
-    }
+    };
 
-    let body = String::from_utf8_lossy(&out.stdout);
     let extract = |key: &str| -> Option<String> {
         let needle = format!("\"{key}\":\"");
         let start = body.find(&needle)? + needle.len();
@@ -88,20 +79,12 @@ async fn fetch_imds_info() -> Result<AzureImdsInfo, PlatformError> {
     };
 
     // Fetch userdata from the separate custom-data endpoint.
-    let custom_data = {
-        let ud_out = std::process::Command::new("/bin/busybox")
-            .args([
-                "wget", "-q", "-O", "-",
-                "--header", "Metadata: true",
-                "http://169.254.169.254/metadata/instance/compute/userData?api-version=2021-02-01&format=text",
-            ])
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-            .filter(|s| !s.is_empty());
-        ud_out
-    };
+    let custom_data = metadata_http::get(
+        "/metadata/instance/compute/userData?api-version=2021-02-01&format=text",
+        &[("Metadata", "true")],
+    )
+    .ok()
+    .flatten();
 
     Ok(AzureImdsInfo {
         hostname: extract("computerName"),

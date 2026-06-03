@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use tracing::{info, warn};
+use tracing::{debug, warn};
 
 use katana_common::machine_config::MachineSpec;
 use katana_controller::{
@@ -28,29 +28,6 @@ impl AddressController {
                 s == "up" || s == "unknown"
             })
             .unwrap_or(false)
-    }
-
-    fn run_dhcp(iface: &str) {
-        let pidfile = format!("/run/udhcpc.{iface}.pid");
-        if let Ok(pid_str) = std::fs::read_to_string(&pidfile) {
-            let pid = pid_str.trim().to_string();
-            if std::path::Path::new(&format!("/proc/{pid}/cmdline")).exists() {
-                return; // already running
-            }
-        }
-        info!(iface, "starting udhcpc for DHCP");
-        let _ = std::process::Command::new("udhcpc")
-            .args([
-                "-i",
-                iface,
-                "-s",
-                "/etc/udhcpc/default.script",
-                "-p",
-                &pidfile,
-                "-b", // background after obtaining lease
-                "-q", // quit after lease obtained (one-shot; script handles renew)
-            ])
-            .spawn();
     }
 }
 
@@ -88,7 +65,7 @@ impl Controller for AddressController {
 
         for iface in &dhcp_ifaces {
             if Self::is_interface_up(iface) {
-                Self::run_dhcp(iface);
+                debug!(iface, "DHCP delegated to katana-network dynamic reconciler");
             } else {
                 warn!(iface, "interface not up — skipping DHCP");
             }

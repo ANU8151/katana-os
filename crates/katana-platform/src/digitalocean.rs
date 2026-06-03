@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 
+use crate::metadata_http;
 use crate::qemu::{configure_dhcp, hostname};
 use crate::{Platform, PlatformError, PlatformInfo};
 
@@ -61,14 +62,9 @@ struct DoMetadata {
 
 async fn fetch_do_metadata() -> Result<DoMetadata, PlatformError> {
     let get = |path: &str| -> Option<String> {
-        let url = format!("http://169.254.169.254/metadata/v1/{path}");
-        std::process::Command::new("/bin/busybox")
-            .args(["wget", "-q", "-O", "-", &url])
-            .output()
+        metadata_http::get(&format!("/metadata/v1/{path}"), &[])
             .ok()
-            .filter(|o| o.status.success())
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-            .filter(|s| !s.is_empty())
+            .flatten()
     };
 
     Ok(DoMetadata {
