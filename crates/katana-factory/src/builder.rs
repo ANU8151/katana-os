@@ -262,6 +262,10 @@ struct FactoryAttestation<'a> {
 }
 
 pub async fn verify_factory_artifact(artifact_path: &Path) -> Result<(), BuildError> {
+    info!(
+        artifact = %artifact_path.display(),
+        "verifying signed factory artifact"
+    );
     let bytes = tokio::fs::read(format!("{}.attestation.json", artifact_path.display()))
         .await
         .map_err(|e| BuildError::new(format!("read factory attestation: {e}")))?;
@@ -285,15 +289,37 @@ pub async fn verify_factory_artifact(artifact_path: &Path) -> Result<(), BuildEr
     };
     katana_common::installer_artifact::verify_bytes(&bytes, &signature, &public_key)
         .map_err(|e| BuildError::new(format!("verify factory attestation signature: {e}")))?;
-    let actual = katana_common::installer_artifact::digest_file(artifact_path)
-        .map_err(|e| BuildError::new(format!("digest served factory output: {e}")))?;
+    let actual = digest_factory_artifact(artifact_path, "digest served factory output").await?;
     if actual != attestation.artifact {
         return Err(BuildError::new(
             "factory cached artifact differs from its signed attestation",
         ));
     }
     verify_cosign_blob(artifact_path).await?;
+    info!(
+        artifact = %artifact_path.display(),
+        bytes = actual.size,
+        sha256 = %actual.sha256,
+        "verified signed factory artifact"
+    );
     Ok(())
+}
+
+async fn digest_factory_artifact(
+    artifact_path: &Path,
+    context: &'static str,
+) -> Result<katana_common::installer_artifact::PayloadDigest, BuildError> {
+    let artifact_path = artifact_path.to_path_buf();
+    info!(
+        artifact = %artifact_path.display(),
+        "digesting factory artifact"
+    );
+    tokio::task::spawn_blocking(move || {
+        katana_common::installer_artifact::digest_file(&artifact_path)
+            .map_err(|e| BuildError::new(format!("{context}: {e}")))
+    })
+    .await
+    .map_err(|e| BuildError::new(format!("join factory artifact digest task: {e}")))?
 }
 
 async fn write_factory_attestation(
@@ -314,8 +340,7 @@ async fn write_factory_attestation(
         architecture,
         platform,
         format,
-        artifact: katana_common::installer_artifact::digest_file(artifact_path)
-            .map_err(|e| BuildError::new(format!("digest factory output: {e}")))?,
+        artifact: digest_factory_artifact(artifact_path, "digest factory output").await?,
     };
     let bytes = serde_json::to_vec(&attestation)
         .map_err(|e| BuildError::new(format!("serialize factory attestation: {e}")))?;
@@ -334,6 +359,12 @@ async fn write_factory_attestation(
     .await
     .map_err(|e| BuildError::new(format!("write factory attestation signature: {e}")))?;
     sign_cosign_blob(artifact_path).await?;
+    info!(
+        artifact = %artifact_path.display(),
+        bytes = attestation.artifact.size,
+        sha256 = %attestation.artifact.sha256,
+        "wrote signed factory attestation"
+    );
     Ok(())
 }
 
@@ -1176,16 +1207,63 @@ async fn assemble_iso(
     let output_path =
         crate::iso::build_hybrid_iso_for_arch(&build_dir, &schematic.architecture).await?;
     let dist_path = artifact_dir.join(format!("katana-custom-{id}.iso"));
-    tokio::fs::copy(&output_path, &dist_path)
-        .await
-        .map_err(|e| {
-            BuildError::new(format!(
-                "copy generated ISO {} -> {}: {e}",
-                output_path.display(),
-                dist_path.display()
-            ))
-        })?;
+    publish_large_artifact(&output_path, &dist_path, "generated ISO").await?;
     Ok(dist_path)
+}
+
+async fn publish_large_artifact(
+    source: &Path,
+    destination: &Path,
+    label: &str,
+) -> Result<(), BuildError> {
+    let bytes = tokio::fs::metadata(source)
+        .await
+        .map_err(|e| BuildError::new(format!("stat {label} {}: {e}", source.display())))?
+        .len();
+    info!(
+        source = %source.display(),
+        destination = %destination.display(),
+        bytes,
+        "publishing factory artifact"
+    );
+    let _ = tokio::fs::remove_file(destination).await;
+    match tokio::fs::hard_link(source, destination).await {
+        Ok(()) => {
+            info!(
+                source = %source.display(),
+                destination = %destination.display(),
+                bytes,
+                method = "hard_link",
+                "published factory artifact"
+            );
+            Ok(())
+        }
+        Err(link_error) => {
+            info!(
+                source = %source.display(),
+                destination = %destination.display(),
+                error = %link_error,
+                "hard link unavailable; copying factory artifact"
+            );
+            tokio::fs::copy(source, destination)
+                .await
+                .map_err(|copy_error| {
+                    BuildError::new(format!(
+                        "copy {label} {} -> {}: {copy_error}",
+                        source.display(),
+                        destination.display()
+                    ))
+                })?;
+            info!(
+                source = %source.display(),
+                destination = %destination.display(),
+                bytes,
+                method = "copy",
+                "published factory artifact"
+            );
+            Ok(())
+        }
+    }
 }
 
 async fn resolve_systemd_bootloader(asset_dir: &Path) -> Result<PathBuf, BuildError> {

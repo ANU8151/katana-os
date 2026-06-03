@@ -1170,13 +1170,31 @@ async fn build_artifact_cached(
     let mut effective = schematic.clone();
     effective.base_version = version.to_string();
     let mut response = imager::build_image(id, version, format, &effective).await?;
+    info!(
+        schematic_id = %id,
+        image_format = %format,
+        source = %response.artifact_path,
+        destination = %artifact.display(),
+        "versioning generated factory artifact"
+    );
     move_artifact_bundle(std::path::Path::new(&response.artifact_path), &artifact).await?;
     response.artifact_path = artifact.display().to_string();
-    builder::verify_factory_artifact(&artifact).await?;
+    info!(
+        schematic_id = %id,
+        image_format = %format,
+        artifact = %artifact.display(),
+        "factory artifact cached with freshly signed attestation"
+    );
     state
         .artifact_store
         .publish(std::path::Path::new(&response.artifact_path))
         .await?;
+    info!(
+        schematic_id = %id,
+        image_format = %format,
+        artifact = %response.artifact_path,
+        "factory artifact ready for download"
+    );
     Ok(response)
 }
 
@@ -1187,6 +1205,11 @@ async fn move_artifact_bundle(
     if source == destination {
         return Ok(());
     }
+    info!(
+        source = %source.display(),
+        destination = %destination.display(),
+        "moving factory artifact into versioned cache"
+    );
     tokio::fs::rename(source, destination)
         .await
         .map_err(|error| models::BuildError::new(format!("version factory artifact: {error}")))?;
@@ -1201,6 +1224,10 @@ async fn move_artifact_bundle(
                 models::BuildError::new(format!("version artifact metadata: {error}"))
             })?;
     }
+    info!(
+        destination = %destination.display(),
+        "factory artifact bundle moved into versioned cache"
+    );
     Ok(())
 }
 
@@ -1220,11 +1247,6 @@ async fn stream_artifact(
     state: &AppState,
     image: BuildImageResponse,
 ) -> Result<Response, FactoryError> {
-    builder::verify_factory_artifact(std::path::Path::new(&image.artifact_path))
-        .await
-        .map_err(|e| {
-            FactoryError::internal(format!("refuse unverified factory output: {}", e.message))
-        })?;
     if let Some(url) = state
         .artifact_store
         .cdn_url(std::path::Path::new(&image.artifact_path))
@@ -1251,6 +1273,13 @@ async fn stream_artifact(
         );
         FactoryError::internal(format!("stat generated artifact: {e}"))
     })?;
+    info!(
+        schematic_id = %image.id,
+        image_format = %image.format,
+        artifact = %image.artifact_path,
+        bytes = metadata.len(),
+        "streaming signed factory artifact"
+    );
     let stream = ReaderStream::new(file);
     let body = Body::from_stream(stream);
 

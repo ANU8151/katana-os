@@ -2054,6 +2054,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "aya",
+ "futures",
  "katana-platform",
  "libc",
  "serde",

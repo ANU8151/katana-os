@@ -1,8 +1,10 @@
 #![allow(unsafe_code)] // raw netlink socket / sockaddr_nl + recv() / send()
 
 use std::os::fd::FromRawFd;
+use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 
+use futures::FutureExt;
 use tracing::{info, warn};
 
 use crate::registry::{LinkStatus, Registry};
@@ -42,33 +44,35 @@ pub async fn run(registry: Arc<Registry>) {
         registry.notify();
     }
 
-    // ── 2. Reopen-retry loop ──────────────────────────────────────────────────
-    // Backoff doubles on each failure, capped at 30 s.  Each iteration tries
-    // to open the AF_NETLINK socket and run the event loop until it errors.
-    // When the event loop returns we briefly poll sysfs (so we don't go blind
-    // entirely) and then try the netlink open again.
-    let mut backoff_secs: u64 = 1;
+    // ── 2. Netlink supervisor loop ────────────────────────────────────────────
+    // This loop is intentionally permanent. A clean socket close, a normal I/O
+    // error, or even a panic inside one session must only reset the netlink
+    // socket; it must never terminate the controller task.
     loop {
-        match run_netlink_session(&registry).await {
-            Ok(()) => {
-                // Event loop returned cleanly (registry channel closed) — exit.
-                return;
+        let session = AssertUnwindSafe(run_netlink_session(&registry)).catch_unwind();
+        match session.await {
+            Err(_) => {
+                warn!(
+                    "NetworkLinkController: netlink session panicked — \
+                     syncing sysfs state and reopening socket"
+                );
             }
-            Err(reason) => {
+            Ok(Ok(())) => {
+                warn!(
+                    "NetworkLinkController: netlink session ended cleanly — \
+                     syncing sysfs state and reopening socket"
+                );
+            }
+            Ok(Err(reason)) => {
                 warn!(
                     reason,
-                    backoff_secs,
                     "NetworkLinkController: netlink session ended — \
-                     sysfs-polling for backoff window then reopening socket"
+                     syncing sysfs state and reopening socket"
                 );
-                run_sysfs_poll_for(
-                    Arc::clone(&registry),
-                    std::time::Duration::from_secs(backoff_secs),
-                )
-                .await;
-                backoff_secs = (backoff_secs * 2).min(30);
             }
         }
+        run_sysfs_poll_for(Arc::clone(&registry), std::time::Duration::from_secs(1)).await;
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
     }
 }
 
@@ -131,6 +135,9 @@ async fn run_netlink_session(registry: &Arc<Registry>) -> Result<(), &'static st
                     }
                 });
                 match result {
+                    Ok(Ok(0)) => {
+                        return Err("netlink recv returned EOF");
+                    }
                     Ok(Ok(n)) => {
                         // Returns any newly-discovered admin-DOWN physical NICs.
                         let to_bring_up = process_netlink_messages(registry, &buf[..n]);
@@ -143,7 +150,10 @@ async fn run_netlink_session(registry: &Arc<Registry>) -> Result<(), &'static st
                         }
                     }
                     Ok(Err(e)) if e.kind() == std::io::ErrorKind::WouldBlock => {}
-                    Ok(Err(e)) => warn!(error = %e, "NetworkLinkController: recv error"),
+                    Ok(Err(e)) => {
+                        warn!(error = %e, "NetworkLinkController: recv error — reopening socket");
+                        return Err("netlink recv error");
+                    }
                     Err(_) => {} // try_io returned WouldBlock
                 }
             }
@@ -401,7 +411,11 @@ fn process_netlink_messages(registry: &Registry, buf: &[u8]) -> Vec<(String, u32
                 let carrier_up = operstate == IF_OPER_UP || lower_up;
 
                 if nlmsg_type == RTM_DELLINK || !carrier_up {
-                    if current_up {
+                    let current_down = matches!(
+                        *registry.link.borrow(),
+                        LinkStatus::Down { ref iface } if iface == &iface_name
+                    );
+                    if current_up || !current_down {
                         warn!(iface = %iface_name, "NetworkLinkController: physical NIC link DOWN");
                         let _ = registry.link.send(LinkStatus::Down {
                             iface: iface_name.clone(),
@@ -440,25 +454,37 @@ async fn run_sysfs_poll_for(registry: Arc<Registry>, duration: std::time::Durati
     let mut interval = tokio::time::interval(std::time::Duration::from_millis(500));
     loop {
         interval.tick().await;
+        sync_sysfs_link_state(&registry);
         if tokio::time::Instant::now() >= deadline {
             return;
         }
-        let up = sysfs_any_link_up();
-        let was_up = matches!(*registry.link.borrow(), LinkStatus::Up { .. });
-        match (was_up, up) {
-            (false, Some(iface)) => {
+    }
+}
+
+fn sync_sysfs_link_state(registry: &Registry) {
+    match sysfs_any_link_up() {
+        Some(iface) => {
+            let already_up = matches!(
+                *registry.link.borrow(),
+                LinkStatus::Up { iface: ref current } if current == &iface
+            );
+            if !already_up {
                 info!(iface = %iface, "NetworkLinkController: link UP (sysfs poll)");
                 let _ = registry.link.send(LinkStatus::Up { iface });
                 registry.notify();
             }
-            (true, None) => {
-                warn!("NetworkLinkController: link DOWN (sysfs poll)");
-                let _ = registry.link.send(LinkStatus::Down {
-                    iface: "unknown".into(),
-                });
-                registry.notify();
-            }
-            _ => {}
+        }
+        None => {
+            let current_iface = match &*registry.link.borrow() {
+                LinkStatus::Down { .. } => return,
+                LinkStatus::Up { iface } => iface.clone(),
+                LinkStatus::Unknown => "unknown".to_string(),
+            };
+            warn!(iface = %current_iface, "NetworkLinkController: link DOWN (sysfs poll)");
+            let _ = registry.link.send(LinkStatus::Down {
+                iface: current_iface,
+            });
+            registry.notify();
         }
     }
 }
