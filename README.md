@@ -41,7 +41,6 @@ Katana OS is a Talos Linux-inspired immutable operating system designed for runn
 | `katana-platform` | Platform controllers: hardware detection, network/cluster/runtime reconciliation |
 | `katana-scheduler` | Resource scheduling and cgroup management |
 | `katana-factory` | Image factory: artifact builder and pull-only installer OCI registry frontend |
-| `katana-uploader` | OCI installer publisher: pushes kernel/initrd/rootfs/verity/signature layers |
 | `katana-proto` | Generated gRPC stubs (12 proto files) |
 
 ## Getting Started
@@ -84,6 +83,55 @@ sudo make -C build factory-dist-raw
 # Run the image factory and installer OCI registry frontend
 cargo run -p katana-factory
 ```
+
+For local web-wizard development, use staged assets and the explicit in-process
+imager fallback. This does not require access to the Docker daemon:
+
+```bash
+export KATANA_FACTORY_VERSIONS=v0.1.0
+export KATANA_FACTORY_LOCAL_MODE=1
+export KATANA_FACTORY_IMAGER_LOCAL=1
+export KATANA_FACTORY_TRUSTED_PUBLIC_KEY_HEX="$(cat build/_factory/assets/installer-public-key.hex)"
+export KATANA_FACTORY_SIGNING_KEY_HEX="$(openssl rand -hex 32)"
+cargo run -p katana-factory
+```
+
+Production Factory workers execute `katana-imager:<version>` containers and
+must have permission to access their configured container runtime socket.
+
+Production model builds run in a release-specific
+`ghcr.io/anu8151/katana-imager:<version>` container. Publish it alongside the
+base boot-assets image for each Katana release. `katana-factory
+stage-base-assets` creates the signed kernel/initrd/rootfs/verity directory and
+`Dockerfile.base` packages it as a normal Docker image. This release path builds
+OS assets only; it skips UKI, ESP, and ISO packaging:
+
+```bash
+export CR_USER=anu8151
+export CR_PAT='<GitHub classic PAT with write:packages>'
+export FACTORY_SOURCE_SIGNING_KEY_HEX='<64 hex characters from release secret storage>'
+make -C build factory-publish-release FACTORY_BASE_VERSION=v1.0.0
+```
+
+Use `make -C build factory-publish-base` to publish only
+`ghcr.io/anu8151/katana:<version>`, or `make -C build factory-publish-imager`
+to publish only the imager. Both targets use regular `docker push`. If Docker is
+run through `sudo`, authenticate and publish through the same context:
+
+```bash
+printf '%s' "$CR_PAT" | sudo docker login ghcr.io -u "$CR_USER" --password-stdin
+sudo docker push ghcr.io/anu8151/katana-imager:v1.0.0
+```
+
+Tagged CI builds publish the imager with the workflow `GITHUB_TOKEN`.
+Override the image with
+`KATANA_FACTORY_IMAGER_IMAGE_TEMPLATE=registry.example.com/katana/imager:{version}`.
+The default base source is also versioned as `ghcr.io/anu8151/katana:{version}`;
+override it with a fixed reference or a `{version}` template in
+`KATANA_FACTORY_BASE_IMAGE`.
+Use `KATANA_FACTORY_IMAGER_RUNTIME=podman` when required. Raw disk builds need
+`KATANA_FACTORY_IMAGER_PRIVILEGED=1`. Local development and `make -C build
+factory-dist` explicitly use `KATANA_FACTORY_IMAGER_LOCAL=1`.
 
 ### Testing
 
@@ -202,6 +250,22 @@ export KATANA_FACTORY_AUTH_TOKEN=<long-random-bearer-token>
 export KATANA_FACTORY_RATE_LIMIT_PER_MINUTE=120
 # Optional shared volume for multi-replica verified artifact cache.
 export KATANA_FACTORY_OBJECT_STORE_DIR=/var/lib/katana-factory/artifacts
+# Share registered schematics between replicas.
+export KATANA_FACTORY_SCHEMATIC_STORE_DIR=/var/lib/katana-factory/schematics
+# Optional S3-compatible cache. Requires the `aws` CLI and standard AWS credentials.
+export KATANA_FACTORY_S3_BUCKET=katana-factory
+export KATANA_FACTORY_S3_PREFIX=artifacts
+export KATANA_FACTORY_S3_ENDPOINT=https://minio.example.com
+# Optional OCI-backed schematic and verified artifact repositories. Requires `oras`.
+export KATANA_FACTORY_OCI_SCHEMATIC_REPOSITORY=registry.example.com/katana/schematics
+export KATANA_FACTORY_OCI_CACHE_REPOSITORY=registry.example.com/katana/cache
+# Development registries only:
+# export KATANA_FACTORY_OCI_PLAIN_HTTP=1
+# Optional shared journal for build status across factory replicas.
+export KATANA_FACTORY_JOB_STORE_DIR=/var/lib/katana-factory/jobs
+export KATANA_FACTORY_JOB_LEASE_TTL_SECONDS=900
+# Optional CDN overlay. Artifacts are verified locally before a 307 redirect.
+export KATANA_FACTORY_CDN_BASE_URL=https://cdn.example.com/katana-factory
 cargo run -p katana-factory
 
 curl -fsS https://factory.example.com/healthz
@@ -212,7 +276,7 @@ curl -fsS https://factory.example.com/api/v1/catalog \
 curl -sS -X POST https://factory.example.com/api/v1/schematics \
   -H "authorization: Bearer ${KATANA_FACTORY_AUTH_TOKEN}" \
   -H 'content-type: application/json' \
-  -d '{"base_version":"v1.0.0","architecture":"amd64","platform":"metal","boot_model":"uki-v1","customization":{"system_extensions":[],"kernel_args":[]}}'
+  -d '{"architecture":"amd64","platform":"metal","boot_model":"uki-v1","customization":{"system_extensions":[],"kernel_args":[]}}'
 # {"id":"<schematic-id>","installer_image":"factory.example.com/installer/<schematic-id>:v1.0.0"}
 
 curl -fLO https://factory.example.com/api/v1/image/<schematic-id>/v1.0.0/iso \
@@ -230,6 +294,35 @@ curl -sS -X POST https://factory.example.com/api/v1/jobs \
 Set `KATANA_FACTORY_COSIGN_PUBLIC_KEY` to additionally require cosign signatures when the factory pulls base or extension images.
 The factory serializes concurrent builds for the same schematic and format, verifies persisted schematic hashes on lookup, and returns JSON errors for API and registry failures.
 Behind a TLS-terminating ingress, omit `KATANA_FACTORY_TLS_CERT`/`KATANA_FACTORY_TLS_KEY`, set `KATANA_FACTORY_TRUST_FORWARDED_PROTO=1`, and preserve `X-Forwarded-Proto: https`.
+
+Talos-compatible discovery and download routes are also available:
+
+```bash
+export KATANA_FACTORY_VERSIONS=v1.0.0,v1.1.0 # optional; otherwise registry tags are discovered
+curl -fsS https://factory.example.com/versions
+curl -fsS https://factory.example.com/version/v1.0.0/extensions/official
+curl -fLO https://factory.example.com/image/<schematic-id>/v1.0.0/metal-amd64.iso
+curl -fsS https://factory.example.com/pxe/<schematic-id>/v1.0.0/metal-amd64
+docker pull factory.example.com/metal-installer/<schematic-id>:v1.0.0
+```
+
+Schematics are version-independent: the schematic ID hashes customization,
+architecture, platform, and boot model but excludes the legacy `base_version`
+field. Select the release in image, PXE, OCI tag, and async-job requests.
+
+Versioned extension and overlay catalogs are JSON files under
+`build/_factory/catalog/<version>/extensions.json` and `overlays.json`. Override
+the root with `KATANA_FACTORY_CATALOG_DIR`. Configure
+`KATANA_FACTORY_SECUREBOOT_SIGNING_CERT` and
+`KATANA_FACTORY_COSIGN_SIGNING_PUBLIC_KEY_FILE` to expose the public enrollment
+and OCI verification endpoints. Set `KATANA_FACTORY_SECUREBOOT_SIGNING_KEY` to
+emit signed UKI, Secure Boot ISO, and enrollment ISO variants. Set
+`KATANA_FACTORY_COSIGN_SIGNING_KEY` as well
+to emit and verify detached cosign signatures for generated factory blobs.
+Mirror base OCI images and catalog extension/overlay references into an air-gapped
+registry with `hack/mirror-factory-artifacts.sh <source> <destination> <version>...`.
+Run `hack/test-factory-registry.sh` to validate OCI push/pull against a disposable
+local registry before deploying registry-backed persistence.
 
 ### Operator Installation and Upgrade
 

@@ -15,7 +15,8 @@ use crate::registry::{LinkStatus, Registry};
 ///      Runs in a blocking thread (synchronous netlink send/recv).
 ///   2. Fast-path sysfs check — link may already be operstate=up by the time the
 ///      kernel processes the flag change.
-///   3. `AF_NETLINK / NETLINK_ROUTE` event loop bound to `RTMGRP_LINK` (group 1).
+///   3. `AF_NETLINK / NETLINK_ROUTE` event loop bound to `RTMGRP_LINK` plus
+///      IPv4/IPv6 address groups.
 ///      Wrapped in `AsyncFd` — zero CPU while waiting for kernel push events.
 ///      Parses `RTM_NEWLINK` / `RTM_DELLINK` for `IFLA_OPERSTATE` changes.
 ///      Also detects newly-appearing admin-DOWN physical NICs (hotplug) and brings them UP.
@@ -88,7 +89,7 @@ async fn run_netlink_session(registry: &Arc<Registry>) -> Result<(), &'static st
     let mut nl_addr: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
     nl_addr.nl_family = libc::AF_NETLINK as libc::sa_family_t;
     nl_addr.nl_pid = 0;
-    nl_addr.nl_groups = 1; // RTMGRP_LINK
+    nl_addr.nl_groups = 1 | 0x10 | 0x100; // RTMGRP_LINK | RTMGRP_IPV4_IFADDR | RTMGRP_IPV6_IFADDR
     let bind_rc = unsafe {
         libc::bind(
             fd,
@@ -104,7 +105,7 @@ async fn run_netlink_session(registry: &Arc<Registry>) -> Result<(), &'static st
     let owned = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) };
     let async_fd = tokio::io::unix::AsyncFd::new(owned).map_err(|_| "AsyncFd::new failed")?;
 
-    info!("NetworkLinkController: monitoring RTMGRP_LINK (event-driven, zero CPU)");
+    info!("NetworkLinkController: monitoring RTMGRP_LINK/RTMGRP_*_IFADDR (event-driven, zero CPU)");
     let mut buf = vec![0u8; 8192];
 
     loop {
@@ -303,9 +304,12 @@ fn process_netlink_messages(registry: &Registry, buf: &[u8]) -> Vec<(String, u32
     //   [32..)   rtattr chain { len:u16, type:u16, data:[u8] } (4-byte aligned)
     const RTM_NEWLINK: u16 = 16;
     const RTM_DELLINK: u16 = 17;
+    const RTM_NEWADDR: u16 = 20;
+    const RTM_DELADDR: u16 = 21;
     const IFLA_IFNAME: u16 = 3;
     const IFLA_OPERSTATE: u16 = 16;
     const IF_OPER_UP: u8 = 6;
+    const IFF_LOWER_UP: u32 = 0x10000;
     const NLMSG_HDRLEN: usize = 16;
     const IFINFOMSG_LEN: usize = 16;
 
@@ -336,7 +340,9 @@ fn process_netlink_messages(registry: &Registry, buf: &[u8]) -> Vec<(String, u32
             break;
         }
 
-        if matches!(nlmsg_type, RTM_NEWLINK | RTM_DELLINK) {
+        if matches!(nlmsg_type, RTM_NEWADDR | RTM_DELADDR) {
+            registry.notify();
+        } else if matches!(nlmsg_type, RTM_NEWLINK | RTM_DELLINK) {
             // ifinfomsg.ifi_index at NLMSG_HDRLEN + 4
             let ifi_index = msg
                 .get(NLMSG_HDRLEN + 4..NLMSG_HDRLEN + 8)
@@ -351,6 +357,7 @@ fn process_netlink_messages(registry: &Registry, buf: &[u8]) -> Vec<(String, u32
                 .map(u32::from_ne_bytes)
                 .unwrap_or(0);
             let is_admin_up = (ifi_flags & 0x1) != 0; // IFF_UP
+            let lower_up = (ifi_flags & IFF_LOWER_UP) != 0;
 
             let (mut iface_name, mut operstate) = (String::new(), 0u8);
 
@@ -391,7 +398,9 @@ fn process_netlink_messages(registry: &Registry, buf: &[u8]) -> Vec<(String, u32
                     LinkStatus::Up { ref iface } if iface == &iface_name
                 );
 
-                if nlmsg_type == RTM_DELLINK || operstate != IF_OPER_UP {
+                let carrier_up = operstate == IF_OPER_UP || lower_up;
+
+                if nlmsg_type == RTM_DELLINK || !carrier_up {
                     if current_up {
                         warn!(iface = %iface_name, "NetworkLinkController: physical NIC link DOWN");
                         let _ = registry.link.send(LinkStatus::Down {
@@ -404,7 +413,7 @@ fn process_netlink_messages(registry: &Registry, buf: &[u8]) -> Vec<(String, u32
                     if nlmsg_type == RTM_NEWLINK && !is_admin_up && ifi_index > 0 {
                         to_bring_up.push((iface_name.clone(), ifi_index));
                     }
-                } else if operstate == IF_OPER_UP && !current_up {
+                } else if carrier_up && !current_up {
                     info!(iface = %iface_name, "NetworkLinkController: physical NIC operstate UP");
                     let _ = registry.link.send(LinkStatus::Up { iface: iface_name });
                     registry.notify();

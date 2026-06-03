@@ -1,3 +1,4 @@
+use serde::Serialize;
 use std::path::Path;
 use std::sync::Arc;
 use tokio::sync::watch;
@@ -6,6 +7,7 @@ const NETWORK_DIR: &str = "/run/katana/network";
 const LINK_MARKER: &str = "/run/katana/network/link-up";
 const ADDRESS_MARKER: &str = "/run/katana/network/address-assigned";
 const CONNECTIVITY_MARKER: &str = "/run/katana/network/connectivity-connected";
+const NETWORK_STATE: &str = "/run/katana/network-state.json";
 
 // ── Resource types ────────────────────────────────────────────────────────────
 
@@ -46,6 +48,35 @@ pub enum ConnectivityStatus {
     Degraded {
         reason: String,
     },
+}
+
+#[derive(Debug, Serialize)]
+struct NetworkState<'a> {
+    schema_version: &'static str,
+    link: LinkState<'a>,
+    address: AddressState<'a>,
+    connectivity: ConnectivityState<'a>,
+}
+
+#[derive(Debug, Serialize)]
+struct LinkState<'a> {
+    status: &'static str,
+    iface: Option<&'a str>,
+}
+
+#[derive(Debug, Serialize)]
+struct AddressState<'a> {
+    assigned: bool,
+    iface: Option<&'a str>,
+    ip: Option<&'a str>,
+    gateway: Option<&'a str>,
+    dns_servers: &'a [String],
+}
+
+#[derive(Debug, Serialize)]
+struct ConnectivityState<'a> {
+    status: &'static str,
+    reason: Option<&'a str>,
 }
 
 // ── Registry ──────────────────────────────────────────────────────────────────
@@ -95,6 +126,7 @@ impl Registry {
         let _ = std::fs::remove_file(LINK_MARKER);
         let _ = std::fs::remove_file(ADDRESS_MARKER);
         let _ = std::fs::remove_file(CONNECTIVITY_MARKER);
+        let _ = std::fs::remove_file(NETWORK_STATE);
     }
 
     fn sync_network_markers(&self) {
@@ -131,6 +163,61 @@ impl Registry {
             ConnectivityStatus::Unknown | ConnectivityStatus::Degraded { .. } => {
                 let _ = std::fs::remove_file(CONNECTIVITY_MARKER);
             }
+        }
+
+        self.write_network_state();
+    }
+
+    fn write_network_state(&self) {
+        let empty_dns = Vec::new();
+        let link_guard = self.link.borrow();
+        let (link_status, link_iface) = match &*link_guard {
+            LinkStatus::Unknown => ("unknown", None),
+            LinkStatus::Down { iface } => ("down", Some(iface.as_str())),
+            LinkStatus::Up { iface } => ("up", Some(iface.as_str())),
+        };
+        let address_guard = self.address.borrow();
+        let address = match &*address_guard {
+            AddressStatus::Assigned {
+                iface,
+                ip,
+                gateway,
+                dns_servers,
+            } => AddressState {
+                assigned: true,
+                iface: Some(iface.as_str()),
+                ip: Some(ip.as_str()),
+                gateway: gateway.as_deref(),
+                dns_servers,
+            },
+            AddressStatus::None => AddressState {
+                assigned: false,
+                iface: None,
+                ip: None,
+                gateway: None,
+                dns_servers: &empty_dns,
+            },
+        };
+        let connectivity_guard = self.connectivity.borrow();
+        let (connectivity_status, connectivity_reason) = match &*connectivity_guard {
+            ConnectivityStatus::Unknown => ("unknown", None),
+            ConnectivityStatus::Connected => ("connected", None),
+            ConnectivityStatus::Degraded { reason } => ("degraded", Some(reason.as_str())),
+        };
+        let state = NetworkState {
+            schema_version: "katana.io/network-state/v1alpha1",
+            link: LinkState {
+                status: link_status,
+                iface: link_iface,
+            },
+            address,
+            connectivity: ConnectivityState {
+                status: connectivity_status,
+                reason: connectivity_reason,
+            },
+        };
+        if let Ok(bytes) = serde_json::to_vec_pretty(&state) {
+            write_marker(NETWORK_STATE, std::str::from_utf8(&bytes).unwrap_or("{}"));
         }
     }
 }

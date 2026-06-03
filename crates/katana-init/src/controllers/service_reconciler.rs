@@ -16,6 +16,7 @@ use crate::health::HealthCheckKind;
 use crate::reaper;
 use crate::registry::Registry;
 use crate::services::{NetworkDep, RestartPolicy, ServiceEntry, ServiceEvent, ServiceState};
+use crate::{pki, runfs};
 
 // ── Extension services ────────────────────────────────────────────────────────
 
@@ -29,6 +30,18 @@ pub struct ExtensionServiceSpec {
     pub restart_policy: String,
     #[serde(default)]
     pub depends_on: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct NetworkRuntimeState {
+    address: NetworkAddressState,
+}
+
+#[derive(Debug, Deserialize)]
+struct NetworkAddressState {
+    assigned: bool,
+    ip: Option<String>,
+    gateway: Option<String>,
 }
 
 fn default_restart() -> String {
@@ -105,6 +118,19 @@ fn backoff_duration(attempt: u32) -> Duration {
     Duration::from_secs(secs)
 }
 
+fn read_assigned_network_state() -> Option<(String, Option<String>)> {
+    let state: NetworkRuntimeState =
+        serde_json::from_slice(&std::fs::read("/run/katana/network-state.json").ok()?).ok()?;
+    if !state.address.assigned {
+        return None;
+    }
+    let ip = state.address.ip?.trim().to_string();
+    if ip.is_empty() {
+        return None;
+    }
+    Some((ip, state.address.gateway))
+}
+
 fn log_service_stderr(service: &'static str, line: &str) {
     let lowercase = line.to_ascii_lowercase();
     if lowercase.contains("level=info")
@@ -164,6 +190,8 @@ pub struct ServiceReconciler {
     reaper_rx: reaper::Receiver,
     stop_requested: bool,
     registry: Arc<Registry>,
+    dev_mode: bool,
+    last_network_ip: String,
     /// Guard for `add_extension_services` — the call leaks strings to
     /// `'static`, so it must be one-shot.
     extensions_loaded: bool,
@@ -195,6 +223,7 @@ impl ServiceReconciler {
         reaper_rx: reaper::Receiver,
         registry: Arc<Registry>,
         maintenance_mode: bool,
+        dev_mode: bool,
     ) -> Self {
         use crate::services::SERVICE_TABLE;
 
@@ -229,6 +258,8 @@ impl ServiceReconciler {
             reaper_rx,
             stop_requested: false,
             registry,
+            dev_mode,
+            last_network_ip: String::new(),
             extensions_loaded: false,
         }
     }
@@ -701,10 +732,44 @@ impl ServiceReconciler {
             self.check_children();
             self.reap_orphans();
             self.drain_control_cmds();
+            self.check_network_state_promotion().await;
             self.check_maintenance_exit().await;
             self.spawn_ready_pending().await;
             self.check_dep_violations().await;
             self.handle_restarts().await;
+        }
+    }
+
+    async fn check_network_state_promotion(&mut self) {
+        let Some((ip, gateway)) = read_assigned_network_state() else {
+            return;
+        };
+        if ip == self.last_network_ip {
+            return;
+        }
+        self.last_network_ip = ip.clone();
+        info!(
+            ip = %ip,
+            gateway = ?gateway,
+            "ServiceReconciler: dynamic network address detected — refreshing PKI and promoting control plane"
+        );
+
+        if self.dev_mode {
+            return;
+        }
+
+        match pki::refresh().await {
+            Ok(()) => {
+                self.request_restart("katana-trustd");
+                self.request_restart("katana-api");
+                let _ = std::fs::remove_file("/run/katana/network-degraded");
+                self.registry.notify();
+                info!("ServiceReconciler: PKI refreshed; trustd/api hot-restart queued");
+            }
+            Err(error) => {
+                runfs::write_secure("network-degraded", "1");
+                warn!(%error, "ServiceReconciler: PKI refresh after network recovery failed");
+            }
         }
     }
 

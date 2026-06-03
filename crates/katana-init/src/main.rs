@@ -39,10 +39,6 @@ use tracing_subscriber::EnvFilter;
 
 use registry::Registry;
 
-/// Maximum seconds to wait for a DHCP address before unblocking boot.
-/// After this timeout the system continues with loopback-only maintenance API
-/// and no network-dependent PKI SAN — it never hard-blocks forever.
-const PKI_NETWORK_TIMEOUT_SECS: u64 = 4;
 const KVM_RECOVERY_WINDOW_SECS: u64 = 10;
 const KVM_RECOVERY_INTERVAL_MS: u64 = 500;
 
@@ -51,6 +47,18 @@ const KVM_RECOVERY_INTERVAL_MS: u64 = 500;
 struct StagedUpgradeRecord {
     image: String,
     preserve: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct NetworkRuntimeState {
+    address: NetworkAddressState,
+}
+
+#[derive(Debug, Deserialize)]
+struct NetworkAddressState {
+    assigned: bool,
+    ip: Option<String>,
+    gateway: Option<String>,
 }
 
 async fn execute_staged_upgrade(record: &StagedUpgradeRecord) -> anyhow::Result<()> {
@@ -249,11 +257,7 @@ async fn write_platform_info() {
     }
 }
 
-fn request_service_restart(service: &str) -> std::io::Result<()> {
-    runfs::write_service_command("restart", service)
-}
-
-fn parse_assigned_ip(contents: &str) -> Option<String> {
+fn parse_assigned_ip_marker(contents: &str) -> Option<String> {
     contents
         .lines()
         .find_map(|line| line.trim().strip_prefix("ip="))
@@ -262,53 +266,20 @@ fn parse_assigned_ip(contents: &str) -> Option<String> {
         .map(str::to_string)
 }
 
-fn read_assigned_ip(path: &std::path::Path) -> Option<String> {
-    parse_assigned_ip(&std::fs::read_to_string(path).ok()?)
+fn read_assigned_ip_marker(path: &std::path::Path) -> Option<String> {
+    parse_assigned_ip_marker(&std::fs::read_to_string(path).ok()?)
 }
 
-fn spawn_network_pki_watcher(registry: Arc<Registry>, dev_mode: bool) {
-    tokio::spawn(async move {
-        let marker = std::path::Path::new("/run/katana/network/address-assigned");
-        let degraded = std::path::Path::new("/run/katana/network-degraded");
-        let mut current_ip = String::new();
-        let mut interval = tokio::time::interval(std::time::Duration::from_millis(500));
-
-        loop {
-            interval.tick().await;
-            let Some(observed_ip) = read_assigned_ip(marker) else {
-                continue;
-            };
-            if observed_ip == current_ip {
-                continue;
-            }
-            current_ip = observed_ip;
-
-            info!(ip = %current_ip, "network address changed; refreshing PKI");
-            if dev_mode {
-                continue;
-            }
-
-            match pki::refresh().await {
-                Ok(()) => {
-                    let restart_result = ["katana-trustd", "katana-api"]
-                        .into_iter()
-                        .try_for_each(request_service_restart);
-                    if let Err(e) = restart_result {
-                        runfs::write_secure("network-degraded", "1");
-                        warn!(error = %e, "failed to queue PKI reload restarts");
-                        continue;
-                    }
-                    let _ = std::fs::remove_file(degraded);
-                    registry.notify();
-                    info!("PKI refreshed after network recovery; service restarts queued");
-                }
-                Err(e) => {
-                    runfs::write_secure("network-degraded", "1");
-                    warn!(error = %e, "PKI refresh after network recovery failed")
-                }
-            }
-        }
-    });
+fn read_network_state(path: &std::path::Path) -> Option<(String, Option<String>)> {
+    let state: NetworkRuntimeState = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+    if !state.address.assigned {
+        return None;
+    }
+    let ip = state.address.ip?.trim().to_string();
+    if ip.is_empty() {
+        return None;
+    }
+    Some((ip, state.address.gateway))
 }
 
 fn main() -> anyhow::Result<()> {
@@ -568,55 +539,32 @@ async fn run() -> anyhow::Result<()> {
     // Runs on a dedicated OS thread; evdev reads are blocking.
     controllers::power::spawn();
 
-    // ── 5e. Bootstrap PKI — briefly wait for an address, then degrade ───────
+    // ── 5e. Bootstrap PKI immediately; network reconciles in background ──────
     //
-    // PKI must run AFTER DHCP so the real node IP is included in the server
-    // cert SAN.  katana-network writes /run/katana/network/address-assigned
-    // once DHCP has configured an address.
-    //
-    // Escape hatch: if no address arrives within PKI_NETWORK_TIMEOUT_SECS the
-    // boot loop MUST NOT block forever.  We log a WARN, mark the node as
-    // network-degraded, and continue — PKI bootstrap runs without a network
-    // SAN (localhost only).  This keeps bare-metal boards with no cable and
-    // VMs without a valid DHCP scope usable via the loopback maintenance API.
-    //
-    // Skip in dev mode (no mTLS).
+    // PID 1 must never block boot on DHCP. katana-network owns continuous link
+    // and DHCP reconciliation. If no address is ready at this instant, bootstrap
+    // loopback/local maintenance PKI, start the local control plane, and let
+    // ServiceReconciler refresh PKI + restart trustd/api when a real address
+    // appears later.
     let first_boot_pki = if dev_mode {
         warn!("katana.dev=1 — skipping PKI bootstrap, services will run WITHOUT mTLS");
         false
     } else {
-        info!(
-            timeout_secs = PKI_NETWORK_TIMEOUT_SECS,
-            "katana-init: waiting for DHCP address before PKI bootstrap"
-        );
+        let network_state = std::path::Path::new("/run/katana/network-state.json");
         let address_marker = std::path::Path::new("/run/katana/network/address-assigned");
-        let deadline =
-            tokio::time::Instant::now() + std::time::Duration::from_secs(PKI_NETWORK_TIMEOUT_SECS);
-        let network_ready = loop {
-            if address_marker.exists() {
-                break true;
-            }
-            if tokio::time::Instant::now() >= deadline {
-                let msg = format!(
-                    "WARN: network address discovery timed out after {PKI_NETWORK_TIMEOUT_SECS}s \
-                     — maintenance API will bind loopback only; proceeding with localhost-only PKI"
-                );
-                kmsg(&msg);
-                warn!(
-                    timeout_secs = PKI_NETWORK_TIMEOUT_SECS,
-                    "network address timed out — entering loopback-only degraded boot mode"
-                );
-                runfs::write_secure("network-degraded", "1");
-                break false;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-        };
-
-        if network_ready {
-            let address = std::fs::read_to_string(address_marker).unwrap_or_default();
-            info!(address = %address.trim(), "DHCP address assigned — proceeding with PKI bootstrap");
+        if let Some((ip, gateway)) = read_network_state(network_state)
+            .or_else(|| read_assigned_ip_marker(address_marker).map(|ip| (ip, None)))
+        {
+            info!(
+                ip = %ip,
+                gateway = ?gateway,
+                "initial DHCP address already assigned — PKI bootstrap will include physical SAN"
+            );
         } else {
-            info!("no network address assigned — PKI bootstrap will use localhost SAN only");
+            let msg = "No initial link; starting in local maintenance mode. Dynamic network reconciler is active in the background.";
+            kmsg(msg);
+            info!("{msg}");
+            runfs::write_secure("network-degraded", "1");
         }
 
         match pki::bootstrap() {
@@ -708,12 +656,12 @@ async fn run() -> anyhow::Result<()> {
         reaper_rx,
         Arc::clone(&registry),
         effective_maintenance,
+        dev_mode,
     );
     if let Some(child) = katana_network_child.take() {
         reconciler.adopt_running_child("katana-network", child);
     }
     reconciler.add_extension_services(extension_specs);
-    spawn_network_pki_watcher(Arc::clone(&registry), dev_mode);
 
     // ── 8. Start control socket + sequencer ────────────────────────────────
     kmsg("step 8: ServiceReconciler created — starting control socket");
@@ -1124,18 +1072,24 @@ fn check_and_increment_boot_failures() -> u32 {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_assigned_ip;
+    use super::parse_assigned_ip_marker;
 
     #[test]
     fn parses_assigned_ip_from_network_marker() {
         let marker = "iface=eth0\nip=192.168.100.6\ngateway=192.168.100.1\ndns=1.1.1.1\n";
-        assert_eq!(parse_assigned_ip(marker).as_deref(), Some("192.168.100.6"));
+        assert_eq!(
+            parse_assigned_ip_marker(marker).as_deref(),
+            Some("192.168.100.6")
+        );
     }
 
     #[test]
     fn ignores_non_ip_marker_changes() {
         let old = "iface=eth0\nip=192.168.100.6\ngateway=192.168.100.1\ndns=1.1.1.1\n";
         let rewritten = "iface=eth0\nip=192.168.100.6\ngateway=192.168.100.254\ndns=8.8.8.8\n";
-        assert_eq!(parse_assigned_ip(old), parse_assigned_ip(rewritten));
+        assert_eq!(
+            parse_assigned_ip_marker(old),
+            parse_assigned_ip_marker(rewritten)
+        );
     }
 }

@@ -15,6 +15,9 @@ impl BuildError {
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Schematic {
+    /// Legacy default version for old clients. It is intentionally excluded
+    /// from the schematic ID so one customization can be reused across releases.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub base_version: String,
     #[serde(default = "default_architecture")]
     pub architecture: String,
@@ -62,6 +65,7 @@ pub struct Customization {
 pub struct CreateSchematicResponse {
     pub id: String,
     pub installer_image: String,
+    pub contract: SchematicContract,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -69,6 +73,27 @@ pub struct SchematicResponse {
     pub id: String,
     pub installer_image: String,
     pub schematic: Schematic,
+    pub contract: SchematicContract,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SchematicContract {
+    pub schema_version: &'static str,
+    pub id: String,
+    pub default_version: String,
+    pub architecture: String,
+    pub platform: String,
+    pub boot_model: BootModel,
+    pub installer_image: String,
+    pub pxe_script: String,
+    pub artifacts: Vec<ArtifactEndpoint>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ArtifactEndpoint {
+    pub format: &'static str,
+    pub path: String,
+    pub url: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -78,6 +103,23 @@ pub struct FactoryCatalog {
     pub formats: Vec<&'static str>,
     pub architectures: Vec<&'static str>,
     pub platforms: Vec<&'static str>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+pub struct OfficialExtension {
+    pub name: String,
+    #[serde(rename = "ref")]
+    pub reference: String,
+    pub digest: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+pub struct OfficialOverlay {
+    pub name: String,
+    pub image: String,
+    #[serde(rename = "ref")]
+    pub reference: String,
+    pub digest: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -93,7 +135,7 @@ pub struct ArtifactMetadata {
     pub verified: bool,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct BuildImageResponse {
     pub id: String,
     pub format: String,

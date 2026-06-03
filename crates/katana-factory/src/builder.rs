@@ -10,7 +10,7 @@ use tracing::info;
 use crate::models::{BootModel, BuildError, BuildImageResponse, Schematic};
 
 const FACTORY_ASSET_DIR: &str = "build/_factory/assets";
-const DEFAULT_BASE_IMAGE: &str = "ghcr.io/anu8151/katana:v0.1.0";
+const DEFAULT_BASE_IMAGE_TEMPLATE: &str = "ghcr.io/anu8151/katana:{version}";
 const SYSTEMD_BOOTLOADER_NAMES: &[&str] = &["systemd-bootx64.efi", "BOOTX64.EFI"];
 const SYSTEMD_BOOTLOADER_SYSTEM_PATHS: &[&str] = &[
     "/usr/lib/systemd/boot/efi/systemd-bootx64.efi",
@@ -67,6 +67,10 @@ pub async fn build_image(
 
     let artifact_path = match format {
         "iso" => assemble_iso(id, schematic, &resolved_asset_dir, &work_dir, &artifact_dir).await?,
+        "secureboot-iso" => {
+            assemble_secureboot_iso(id, schematic, &resolved_asset_dir, &work_dir, &artifact_dir)
+                .await?
+        }
         "kernel" => {
             copy_cached_asset(
                 &resolved_asset_dir,
@@ -90,16 +94,30 @@ pub async fn build_image(
                 })?;
             output_path
         }
+        "initramfs-xz" => {
+            let initrd_path = work_dir.join("katana-custom.initrd");
+            assemble_initrd(schematic, &resolved_asset_dir, &initrd_path, &work_dir).await?;
+            let output_path = artifact_dir.join(format!("katana-custom-{id}.initrd.xz"));
+            compress_xz(&initrd_path, &output_path).await?;
+            output_path
+        }
         "installer" | "installer-oci" => {
             assemble_installer_bundle(id, schematic, &resolved_asset_dir, &artifact_dir).await?
         }
         "uki" => {
             assemble_iso(id, schematic, &resolved_asset_dir, &work_dir, &artifact_dir).await?;
-            let source = workspace.join("build/katana.efi");
+            let source = work_dir.join("iso-build/katana.efi");
             let output = artifact_dir.join(format!("katana-custom-{id}.efi"));
             tokio::fs::copy(&source, &output)
                 .await
                 .map_err(|e| BuildError::new(format!("copy generated UKI: {e}")))?;
+            output
+        }
+        "secureboot-uki" => {
+            assemble_iso(id, schematic, &resolved_asset_dir, &work_dir, &artifact_dir).await?;
+            let source = work_dir.join("iso-build/katana.efi");
+            let output = artifact_dir.join(format!("katana-custom-{id}-secureboot.efi"));
+            sign_secureboot_efi(&source, &output).await?;
             output
         }
         "pxe" => {
@@ -110,13 +128,33 @@ pub async fn build_image(
         "raw" | "raw-disk" => {
             assemble_raw_disk(id, &resolved_asset_dir, &work_dir, &artifact_dir).await?
         }
+        "raw-xz" => {
+            let raw = assemble_raw_disk(id, &resolved_asset_dir, &work_dir, &artifact_dir).await?;
+            let output = artifact_dir.join(format!("katana-custom-{id}.raw.xz"));
+            compress_xz(&raw, &output).await?;
+            output
+        }
+        "raw-tar-gz" => {
+            let raw = assemble_raw_disk(id, &resolved_asset_dir, &work_dir, &artifact_dir).await?;
+            let output = artifact_dir.join(format!("katana-custom-{id}.raw.tar.gz"));
+            compress_tar_gz(&raw, &output).await?;
+            output
+        }
         other => {
             return Err(BuildError::new(format!(
                 "unsupported image format {other}; supported formats: iso, uki, pxe, raw, installer-oci, kernel, initramfs"
             )));
         }
     };
-    write_factory_attestation(id, format, &artifact_path).await?;
+    write_factory_attestation(
+        id,
+        &schematic.base_version,
+        &schematic.architecture,
+        &schematic.platform,
+        format,
+        &artifact_path,
+    )
+    .await?;
 
     Ok(BuildImageResponse {
         id: id.to_string(),
@@ -126,10 +164,99 @@ pub async fn build_image(
     })
 }
 
+async fn assemble_secureboot_iso(
+    id: &str,
+    schematic: &Schematic,
+    asset_dir: &Path,
+    work_dir: &Path,
+    artifact_dir: &Path,
+) -> Result<PathBuf, BuildError> {
+    let unsigned = assemble_iso(id, schematic, asset_dir, work_dir, artifact_dir).await?;
+    let build_dir = work_dir.join("iso-build");
+    let rebuilt = crate::iso::build_secureboot_iso(&build_dir, &schematic.architecture).await?;
+    tokio::fs::copy(&rebuilt, &unsigned)
+        .await
+        .map_err(|error| BuildError::new(format!("publish Secure Boot ISO: {error}")))?;
+    Ok(unsigned)
+}
+
+async fn sign_secureboot_efi(source: &Path, destination: &Path) -> Result<(), BuildError> {
+    let key = std::env::var("KATANA_FACTORY_SECUREBOOT_SIGNING_KEY")
+        .map_err(|_| BuildError::new("KATANA_FACTORY_SECUREBOOT_SIGNING_KEY is required"))?;
+    let certificate = std::env::var("KATANA_FACTORY_SECUREBOOT_SIGNING_CERT")
+        .map_err(|_| BuildError::new("KATANA_FACTORY_SECUREBOOT_SIGNING_CERT is required"))?;
+    let output = tokio::process::Command::new("sbsign")
+        .args(["--key", &key, "--cert", &certificate, "--output"])
+        .arg(destination)
+        .arg(source)
+        .output()
+        .await
+        .map_err(|error| BuildError::new(format!("execute sbsign: {error}")))?;
+    if !output.status.success() {
+        return Err(BuildError::new(format!(
+            "sbsign failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    info!(efi = %destination.display(), "signed Secure Boot EFI payload");
+    Ok(())
+}
+
+async fn compress_xz(source: &Path, destination: &Path) -> Result<(), BuildError> {
+    let source = source.to_path_buf();
+    let destination = destination.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        let output = std::fs::File::create(&destination)
+            .map_err(|e| BuildError::new(format!("create {}: {e}", destination.display())))?;
+        let status = std::process::Command::new("xz")
+            .args(["-c", "-T0"])
+            .arg(&source)
+            .stdout(output)
+            .status()
+            .map_err(|e| BuildError::new(format!("execute xz: {e}")))?;
+        if !status.success() {
+            return Err(BuildError::new(format!(
+                "xz compression failed with {status}"
+            )));
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| BuildError::new(format!("join xz compression task: {e}")))?
+}
+
+async fn compress_tar_gz(source: &Path, destination: &Path) -> Result<(), BuildError> {
+    let source = source.to_path_buf();
+    let destination = destination.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        let file = std::fs::File::create(&destination)
+            .map_err(|e| BuildError::new(format!("create {}: {e}", destination.display())))?;
+        let encoder = flate2::write::GzEncoder::new(file, flate2::Compression::default());
+        let mut archive = tar::Builder::new(encoder);
+        archive
+            .append_path_with_name(&source, "disk.raw")
+            .map_err(|e| BuildError::new(format!("archive {}: {e}", source.display())))?;
+        archive
+            .into_inner()
+            .map_err(|e| BuildError::new(format!("finish gzip archive: {e}")))?
+            .finish()
+            .map_err(|e| BuildError::new(format!("finish gzip stream: {e}")))?;
+        Ok(())
+    })
+    .await
+    .map_err(|e| BuildError::new(format!("join gzip archive task: {e}")))?
+}
+
 #[derive(Deserialize, Serialize)]
 struct FactoryAttestation<'a> {
     schema_version: String,
     schematic_id: &'a str,
+    #[serde(default)]
+    version: &'a str,
+    #[serde(default)]
+    architecture: &'a str,
+    #[serde(default)]
+    platform: &'a str,
     format: &'a str,
     artifact: katana_common::installer_artifact::PayloadDigest,
 }
@@ -165,11 +292,15 @@ pub async fn verify_factory_artifact(artifact_path: &Path) -> Result<(), BuildEr
             "factory cached artifact differs from its signed attestation",
         ));
     }
+    verify_cosign_blob(artifact_path).await?;
     Ok(())
 }
 
 async fn write_factory_attestation(
     id: &str,
+    version: &str,
+    architecture: &str,
+    platform: &str,
     format: &str,
     artifact_path: &Path,
 ) -> Result<(), BuildError> {
@@ -179,6 +310,9 @@ async fn write_factory_attestation(
     let attestation = FactoryAttestation {
         schema_version: "katana.io/factory-attestation/v1alpha1".into(),
         schematic_id: id,
+        version,
+        architecture,
+        platform,
         format,
         artifact: katana_common::installer_artifact::digest_file(artifact_path)
             .map_err(|e| BuildError::new(format!("digest factory output: {e}")))?,
@@ -199,6 +333,63 @@ async fn write_factory_attestation(
     )
     .await
     .map_err(|e| BuildError::new(format!("write factory attestation signature: {e}")))?;
+    sign_cosign_blob(artifact_path).await?;
+    Ok(())
+}
+
+async fn sign_cosign_blob(artifact_path: &Path) -> Result<(), BuildError> {
+    let Ok(key) = std::env::var("KATANA_FACTORY_COSIGN_SIGNING_KEY") else {
+        return Ok(());
+    };
+    if key.trim().is_empty() {
+        return Err(BuildError::new(
+            "KATANA_FACTORY_COSIGN_SIGNING_KEY must not be empty when configured",
+        ));
+    }
+    let signature = format!("{}.cosign.sig", artifact_path.display());
+    let output = tokio::process::Command::new("cosign")
+        .args(["sign-blob", "--yes", "--key"])
+        .arg(key)
+        .args(["--output-signature", &signature])
+        .arg(artifact_path)
+        .output()
+        .await
+        .map_err(|e| BuildError::new(format!("execute cosign sign-blob: {e}")))?;
+    if !output.status.success() {
+        return Err(BuildError::new(format!(
+            "cosign sign-blob failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    info!(artifact = %artifact_path.display(), "cosign signed factory output blob");
+    Ok(())
+}
+
+async fn verify_cosign_blob(artifact_path: &Path) -> Result<(), BuildError> {
+    let Ok(key) = std::env::var("KATANA_FACTORY_COSIGN_SIGNING_PUBLIC_KEY_FILE") else {
+        return Ok(());
+    };
+    if key.trim().is_empty() {
+        return Err(BuildError::new(
+            "KATANA_FACTORY_COSIGN_SIGNING_PUBLIC_KEY_FILE must not be empty when configured",
+        ));
+    }
+    let signature = format!("{}.cosign.sig", artifact_path.display());
+    let output = tokio::process::Command::new("cosign")
+        .args(["verify-blob", "--key"])
+        .arg(key)
+        .args(["--signature", &signature])
+        .arg(artifact_path)
+        .output()
+        .await
+        .map_err(|e| BuildError::new(format!("execute cosign verify-blob: {e}")))?;
+    if !output.status.success() {
+        return Err(BuildError::new(format!(
+            "cosign verify-blob failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    info!(artifact = %artifact_path.display(), "cosign verified factory output blob");
     Ok(())
 }
 
@@ -242,8 +433,9 @@ async fn pull_oci_assets(schematic: &Schematic, work_dir: &Path) -> Result<PathB
     };
     let (image_ref, image_source) = match std::env::var("KATANA_FACTORY_BASE_IMAGE") {
         Ok(image_ref) if !image_ref.trim().is_empty() => (image_ref, "KATANA_FACTORY_BASE_IMAGE"),
-        _ => (DEFAULT_BASE_IMAGE.to_string(), "default"),
+        _ => (DEFAULT_BASE_IMAGE_TEMPLATE.to_string(), "default"),
     };
+    let image_ref = image_ref.replace("{version}", base_version);
     let layer_dir = work_dir.join("oci-layers");
     let asset_dir = work_dir.join("oci-assets");
     reset_dir(&layer_dir).await?;
@@ -326,7 +518,8 @@ async fn validate_asset_dir(asset_dir: &Path, schematic: &Schematic) -> Result<(
         "systemd-bootx64.efi",
         "linuxx64.efi.stub",
     ] {
-        find_asset(asset_dir, &[filename]).await?;
+        let path = find_asset(asset_dir, &[filename]).await?;
+        ensure_asset_readable(&path).await?;
     }
     let public_key = std::env::var("KATANA_FACTORY_TRUSTED_PUBLIC_KEY_HEX").map_err(|_| {
         BuildError::new(
@@ -352,6 +545,16 @@ async fn validate_asset_dir(asset_dir: &Path, schematic: &Schematic) -> Result<(
             )));
         }
     }
+    Ok(())
+}
+
+async fn ensure_asset_readable(path: &Path) -> Result<(), BuildError> {
+    tokio::fs::File::open(path).await.map_err(|error| {
+        BuildError::new(format!(
+            "factory asset {} is not readable: {error}; regenerate local assets with `make -C build factory-assets`",
+            path.display()
+        ))
+    })?;
     Ok(())
 }
 
@@ -779,21 +982,8 @@ async fn assemble_installer_bundle(
     Ok(output)
 }
 
-pub async fn publish_installer_layout(
-    id: &str,
-    schematic: &Schematic,
-) -> Result<PathBuf, BuildError> {
-    let archive = workspace_root()
-        .join("build/dist")
-        .join(format!("katana-installer-{id}.tar"));
-    if archive.exists() {
-        verify_factory_artifact(&archive).await?;
-    } else {
-        let response = build_image(id, "installer-oci", schematic).await?;
-        let built_archive = PathBuf::from(response.artifact_path);
-        verify_factory_artifact(&built_archive).await?;
-    }
-    verify_factory_artifact(&archive).await?;
+pub async fn publish_installer_layout(id: &str, archive: &Path) -> Result<PathBuf, BuildError> {
+    verify_factory_artifact(archive).await?;
     let registry_tmp = workspace_root().join("build/_factory/registry/requests");
     ensure_dir(&registry_tmp).await?;
     let repository = tempfile::Builder::new()
@@ -801,7 +991,7 @@ pub async fn publish_installer_layout(
         .tempdir_in(&registry_tmp)
         .map_err(|e| BuildError::new(format!("create verified OCI serving layout: {e}")))?
         .keep();
-    let archive_path = archive.clone();
+    let archive_path = archive.to_path_buf();
     let target = repository.clone();
     tokio::task::spawn_blocking(move || {
         let file = std::fs::File::open(&archive_path)
@@ -983,7 +1173,8 @@ async fn assemble_iso(
         .await
         .map_err(|e| BuildError::new(format!("stage build/uki.cmdline for ISO: {e}")))?;
 
-    let output_path = crate::iso::build_hybrid_iso(&build_dir).await?;
+    let output_path =
+        crate::iso::build_hybrid_iso_for_arch(&build_dir, &schematic.architecture).await?;
     let dist_path = artifact_dir.join(format!("katana-custom-{id}.iso"));
     tokio::fs::copy(&output_path, &dist_path)
         .await
@@ -1747,6 +1938,11 @@ fn hex_sha256(bytes: &[u8]) -> String {
 }
 
 fn workspace_root() -> PathBuf {
+    if let Ok(path) = std::env::var("KATANA_FACTORY_WORKSPACE_ROOT") {
+        if !path.trim().is_empty() {
+            return PathBuf::from(path);
+        }
+    }
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .ancestors()
         .nth(2)

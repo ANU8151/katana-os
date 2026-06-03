@@ -63,7 +63,11 @@ if [ "${IK_DEV_ISO}" = "1" ]; then
     KATA_ENABLE_DEBUG="true"
 fi
 
-echo "==> Building Katana ISO (Talos-style squashfs+mini-initrd)..."
+if [ "${KATANA_ASSETS_ONLY:-0}" = "1" ]; then
+    echo "==> Building Katana OS assets (Talos-style squashfs+mini-initrd)..."
+else
+    echo "==> Building Katana ISO (Talos-style squashfs+mini-initrd)..."
+fi
 echo "    Version : ${VERSION} (${GIT_SHA})"
 
 # ── Firmware helpers ─────────────────────────────────────────────────────────
@@ -1332,6 +1336,16 @@ if ! zcat "${INITRD}" 2>/dev/null | cpio -t --quiet 2>/dev/null | grep -q "usr/l
 fi
 echo "  verified: usr/local/bin/katana-loader present in initrd ✓"
 echo "==> Mini-initrd size: $(du -sh "${INITRD}" | awk '{print $1}')"
+
+if [ "${KATANA_ASSETS_ONLY:-0}" = "1" ]; then
+    echo "==> OS asset assembly complete; skipping UKI, ESP, and ISO packaging."
+    echo "    Kernel         : ${KERNEL}"
+    echo "    Rootfs         : ${SQUASHFS}"
+    echo "    Verity tree    : ${VERITY_IMG}"
+    echo "    Verity params  : ${MINI_INITRD_DIR}/verity.params"
+    echo "    Mini-initrd    : ${INITRD}"
+    exit 0
+fi
 
 # BASE_OPTS — shared by UKI cmdlines, ESP loader entries, and GRUB config.
 VERITY_PARAM=""

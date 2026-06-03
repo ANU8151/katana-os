@@ -49,7 +49,7 @@ KATA_STATIC_URL    ?= https://github.com/kata-containers/kata-containers/release
 
 # ── Phony targets ────────────────────────────────────────────────────────────
 
-.PHONY: all kernel kernel-image kernel-clean rootfs image iso uki disk verity-info katanactl katanactl-dist katanactl-windows clean sign check qemu-uefi fetch-external factory-assets factory-dist factory-dist-raw factory-dist-all
+.PHONY: all kernel kernel-image kernel-clean rootfs image os-assets iso uki disk verity-info katanactl katanactl-dist katanactl-windows clean sign check qemu-uefi fetch-external factory-assets factory-dist factory-dist-raw factory-dist-all factory-registry-login factory-base-image factory-publish-base factory-imager factory-publish-imager factory-publish-release
 
 all: kernel rootfs iso disk katanactl-dist
 	@echo "==> Katana build complete. Image: $(IMAGE)"
@@ -64,6 +64,11 @@ FACTORY_SOURCE_SIGNING_KEY_HEX ?= 1111111111111111111111111111111111111111111111
 FACTORY_OUTPUT_SIGNING_KEY_HEX ?= 2222222222222222222222222222222222222222222222222222222222222222
 FACTORY_ASSET_DIR = $(BUILD_DIR)/../_factory/assets
 FACTORY_SCHEMATIC_DIR = $(BUILD_DIR)/../_factory/input
+FACTORY_REGISTRY_HOST ?= ghcr.io
+FACTORY_REGISTRY_NAMESPACE ?= anu8151
+FACTORY_REGISTRY ?= $(FACTORY_REGISTRY_HOST)/$(FACTORY_REGISTRY_NAMESPACE)
+FACTORY_BASE_IMAGE ?= $(FACTORY_REGISTRY)/katana:$(FACTORY_BASE_VERSION)
+FACTORY_IMAGER_IMAGE ?= $(FACTORY_REGISTRY)/katana-imager:$(FACTORY_BASE_VERSION)
 
 # ── Check (lint + test) ──────────────────────────────────────────────────────
 
@@ -384,6 +389,11 @@ fetch-external:
 
 # ── ISO (test image — hybrid BIOS+EFI) ───────────────────────────────────────
 
+os-assets: rust-binaries $(BUILD_DIR)/vmlinuz
+	chmod +x iso.sh
+	KATANA_ASSETS_ONLY=1 ./iso.sh $(WORKSPACE_ROOT) $(RUST_TARGET) $(BUILD_DIR) $(OUTPUT_DIR) $(BUILD_DIR)/vmlinuz
+	@echo "==> OS assets: $(BUILD_DIR)/{vmlinuz,katana.initrd,rootfs.squashfs,rootfs.squashfs.verity}"
+
 iso: rust-binaries $(BUILD_DIR)/vmlinuz
 	chmod +x iso.sh
 	./iso.sh $(WORKSPACE_ROOT) $(RUST_TARGET) $(BUILD_DIR) $(OUTPUT_DIR) $(BUILD_DIR)/vmlinuz
@@ -462,7 +472,7 @@ disk: iso
 # QEMU and bare-metal install flows. `factory-dist-raw` additionally emits
 # already-installed disk images and needs loop-device privileges.
 
-factory-assets: iso
+factory-assets: os-assets
 	@mkdir -p $(FACTORY_ASSET_DIR)
 	@SDBOOT="$$(find /usr/lib/systemd /usr/lib/sd-boot /usr/share/systemd -type f -name systemd-bootx64.efi 2>/dev/null | head -1)"; \
 	STUB="$$(find /usr/lib/systemd /usr/lib/gummiboot /usr/lib/efi -type f -name linuxx64.efi.stub 2>/dev/null | head -1)"; \
@@ -470,18 +480,16 @@ factory-assets: iso
 		echo "ERROR: systemd-bootx64.efi and linuxx64.efi.stub are required (install systemd-boot-efi)" >&2; \
 		exit 1; \
 	fi; \
-	cd $(WORKSPACE_ROOT) && KATANA_ARTIFACT_SIGNING_KEY_HEX="$(FACTORY_SOURCE_SIGNING_KEY_HEX)" $(CARGO) run --quiet -p katana-uploader -- \
-		--output-dir build/_factory/assets \
-		--kernel build/$(BUILD_DIR)/vmlinuz \
-		--initrd build/$(BUILD_DIR)/katana.initrd \
-		--rootfs build/$(BUILD_DIR)/rootfs.squashfs \
-		--verity build/$(BUILD_DIR)/rootfs.squashfs.verity \
-		--verity-params build/$(BUILD_DIR)/mini-initrd/verity.params \
-		--systemd-boot "$$SDBOOT" \
-		--uki-stub "$$STUB" \
-		--schematic-id local-base \
-		--version "$(FACTORY_BASE_VERSION)" \
-		--platform metal
+	cd $(WORKSPACE_ROOT) && KATANA_ARTIFACT_SIGNING_KEY_HEX="$(FACTORY_SOURCE_SIGNING_KEY_HEX)" $(CARGO) run --quiet -p katana-factory -- \
+		stage-base-assets build/_factory/assets \
+		build/$(BUILD_DIR)/vmlinuz \
+		build/$(BUILD_DIR)/katana.initrd \
+		build/$(BUILD_DIR)/rootfs.squashfs \
+		build/$(BUILD_DIR)/rootfs.squashfs.verity \
+		build/$(BUILD_DIR)/mini-initrd/verity.params \
+		"$$SDBOOT" \
+		"$$STUB" \
+		"$(FACTORY_BASE_VERSION)"
 	@echo "==> Signed local factory source: $(FACTORY_ASSET_DIR)"
 
 factory-dist: factory-assets
@@ -489,10 +497,12 @@ factory-dist: factory-assets
 	@printf '%s\n' '{"base_version":"$(FACTORY_BASE_VERSION)","architecture":"amd64","platform":"qemu","boot_model":"uki-v1","customization":{"system_extensions":[],"kernel_args":[]},"machine_config":null,"oci_src":null}' > $(FACTORY_SCHEMATIC_DIR)/qemu.json
 	@printf '%s\n' '{"base_version":"$(FACTORY_BASE_VERSION)","architecture":"amd64","platform":"metal","boot_model":"uki-v1","customization":{"system_extensions":[],"kernel_args":[]},"machine_config":null,"oci_src":null}' > $(FACTORY_SCHEMATIC_DIR)/metal.json
 	cd $(WORKSPACE_ROOT) && KATANA_FACTORY_LOCAL_MODE=1 \
+		KATANA_FACTORY_IMAGER_LOCAL=1 \
 		KATANA_FACTORY_TRUSTED_PUBLIC_KEY_HEX="$$(cat build/_factory/assets/installer-public-key.hex)" \
 		KATANA_FACTORY_SIGNING_KEY_HEX="$(FACTORY_OUTPUT_SIGNING_KEY_HEX)" \
 		$(CARGO) run --quiet -p katana-factory -- build-local build/_factory/input/qemu.json qemu iso installer-oci
 	cd $(WORKSPACE_ROOT) && KATANA_FACTORY_LOCAL_MODE=1 \
+		KATANA_FACTORY_IMAGER_LOCAL=1 \
 		KATANA_FACTORY_TRUSTED_PUBLIC_KEY_HEX="$$(cat build/_factory/assets/installer-public-key.hex)" \
 		KATANA_FACTORY_SIGNING_KEY_HEX="$(FACTORY_OUTPUT_SIGNING_KEY_HEX)" \
 		$(CARGO) run --quiet -p katana-factory -- build-local build/_factory/input/metal.json metal iso installer-oci
@@ -503,16 +513,48 @@ factory-dist-raw: factory-assets
 	@printf '%s\n' '{"base_version":"$(FACTORY_BASE_VERSION)","architecture":"amd64","platform":"qemu","boot_model":"uki-v1","customization":{"system_extensions":[],"kernel_args":[]},"machine_config":null,"oci_src":null}' > $(FACTORY_SCHEMATIC_DIR)/qemu.json
 	@printf '%s\n' '{"base_version":"$(FACTORY_BASE_VERSION)","architecture":"amd64","platform":"metal","boot_model":"uki-v1","customization":{"system_extensions":[],"kernel_args":[]},"machine_config":null,"oci_src":null}' > $(FACTORY_SCHEMATIC_DIR)/metal.json
 	cd $(WORKSPACE_ROOT) && KATANA_FACTORY_LOCAL_MODE=1 \
+		KATANA_FACTORY_IMAGER_LOCAL=1 \
 		KATANA_FACTORY_TRUSTED_PUBLIC_KEY_HEX="$$(cat build/_factory/assets/installer-public-key.hex)" \
 		KATANA_FACTORY_SIGNING_KEY_HEX="$(FACTORY_OUTPUT_SIGNING_KEY_HEX)" \
 		$(CARGO) run --quiet -p katana-factory -- build-local build/_factory/input/qemu.json qemu raw
 	cd $(WORKSPACE_ROOT) && KATANA_FACTORY_LOCAL_MODE=1 \
+		KATANA_FACTORY_IMAGER_LOCAL=1 \
 		KATANA_FACTORY_TRUSTED_PUBLIC_KEY_HEX="$$(cat build/_factory/assets/installer-public-key.hex)" \
 		KATANA_FACTORY_SIGNING_KEY_HEX="$(FACTORY_OUTPUT_SIGNING_KEY_HEX)" \
 		$(CARGO) run --quiet -p katana-factory -- build-local build/_factory/input/metal.json metal raw
 	@echo "==> Factory raw disks: $(OUTPUT_DIR)/katana-{qemu,metal}.raw.img"
 
 factory-dist-all: factory-dist factory-dist-raw
+
+factory-registry-login:
+	@test -n "$$CR_USER" || { echo "ERROR: CR_USER is required" >&2; exit 1; }
+	@test -n "$$CR_PAT" || { echo "ERROR: CR_PAT is required" >&2; exit 1; }
+	@printf '%s' "$$CR_PAT" | docker login $(FACTORY_REGISTRY_HOST) -u "$$CR_USER" --password-stdin
+
+factory-base-image: factory-assets
+	cd $(WORKSPACE_ROOT) && docker build \
+		-f build/Dockerfile.base \
+		-t $(FACTORY_BASE_IMAGE) \
+		.
+
+factory-publish-base:
+	@test -n "$$CR_USER" || { echo "ERROR: CR_USER is required" >&2; exit 1; }
+	@test -n "$$CR_PAT" || { echo "ERROR: CR_PAT is required" >&2; exit 1; }
+	@test "$(FACTORY_SOURCE_SIGNING_KEY_HEX)" != "1111111111111111111111111111111111111111111111111111111111111111" || { echo "ERROR: override FACTORY_SOURCE_SIGNING_KEY_HEX before publishing" >&2; exit 1; }
+	$(MAKE) factory-base-image
+	docker push $(FACTORY_BASE_IMAGE)
+
+factory-imager:
+	cd $(WORKSPACE_ROOT) && docker build \
+		-f build/Dockerfile.imager \
+		-t $(FACTORY_IMAGER_IMAGE) \
+		.
+
+factory-publish-imager: factory-registry-login factory-imager
+	docker push $(FACTORY_IMAGER_IMAGE)
+
+factory-publish-release: factory-registry-login factory-publish-base factory-publish-imager
+	@echo "==> Published Katana factory release: $(FACTORY_BASE_IMAGE) and $(FACTORY_IMAGER_IMAGE)"
 
 # ── Sign ─────────────────────────────────────────────────────────────────────
 

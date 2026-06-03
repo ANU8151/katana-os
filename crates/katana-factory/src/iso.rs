@@ -15,13 +15,51 @@ const DEFAULT_UKI_CMDLINE: &str = "console=tty0 console=ttyS0 init=/init RUST_BA
 const UKI_OS_RELEASE: &str = "NAME=\"Katana OS\"\nID=katana\nPRETTY_NAME=\"Katana OS\"\n";
 
 pub async fn build_hybrid_iso(build_dir: &Path) -> Result<PathBuf, BuildError> {
-    let build_dir = build_dir.to_path_buf();
-    tokio::task::spawn_blocking(move || build_hybrid_iso_blocking(&build_dir))
-        .await
-        .map_err(|e| BuildError::new(format!("join ISO generation task: {e}")))?
+    build_hybrid_iso_for_arch(build_dir, "amd64").await
 }
 
-fn build_hybrid_iso_blocking(build_dir: &Path) -> Result<PathBuf, BuildError> {
+pub async fn build_hybrid_iso_for_arch(
+    build_dir: &Path,
+    architecture: &str,
+) -> Result<PathBuf, BuildError> {
+    build_hybrid_iso_mode(build_dir, architecture, false).await
+}
+
+pub async fn build_secureboot_iso(
+    build_dir: &Path,
+    architecture: &str,
+) -> Result<PathBuf, BuildError> {
+    build_hybrid_iso_mode(build_dir, architecture, true).await
+}
+
+async fn build_hybrid_iso_mode(
+    build_dir: &Path,
+    architecture: &str,
+    secure_boot: bool,
+) -> Result<PathBuf, BuildError> {
+    let build_dir = build_dir.to_path_buf();
+    let architecture = architecture.to_string();
+    tokio::task::spawn_blocking(move || {
+        build_hybrid_iso_blocking(&build_dir, &architecture, secure_boot)
+    })
+    .await
+    .map_err(|e| BuildError::new(format!("join ISO generation task: {e}")))?
+}
+
+fn build_hybrid_iso_blocking(
+    build_dir: &Path,
+    architecture: &str,
+    secure_boot: bool,
+) -> Result<PathBuf, BuildError> {
+    let removable_boot_path = match architecture {
+        "amd64" => "BOOTX64.EFI",
+        "arm64" => "BOOTAA64.EFI",
+        other => {
+            return Err(BuildError::new(format!(
+                "unsupported ISO architecture {other}"
+            )))
+        }
+    };
     prepare_build_dir(build_dir)?;
 
     let iso_root = build_dir.join("iso_root");
@@ -30,10 +68,10 @@ fn build_hybrid_iso_blocking(build_dir: &Path) -> Result<PathBuf, BuildError> {
     let katana_dir = iso_root.join("katana");
     let efiboot_img = build_dir.join("efiboot.img");
     let staged_efiboot_img = efi_boot_dir.join("efiboot.img");
-    let output_path = build_dir.join("katana-amd64.iso");
+    let output_path = build_dir.join(format!("katana-{architecture}.iso"));
     let kernel_path = build_dir.join("vmlinuz");
     let initrd_path = build_dir.join("initrd");
-    let bootloader_path = build_dir.join("systemd-bootx64.efi");
+    let mut bootloader_path = build_dir.join("systemd-bootx64.efi");
     let stub_path = build_dir.join("linuxx64.efi.stub");
     let uki_path = build_dir.join("katana.efi");
     let cmdline = std::fs::read_to_string(build_dir.join("uki.cmdline"))
@@ -56,6 +94,15 @@ fn build_hybrid_iso_blocking(build_dir: &Path) -> Result<PathBuf, BuildError> {
         &uki_path,
         cmdline.trim(),
     )?;
+    if secure_boot {
+        sign_secureboot_efi(&uki_path)?;
+        let signed_bootloader = build_dir.join("systemd-boot-secureboot.efi");
+        sign_secureboot_efi_to(&bootloader_path, &signed_bootloader)?;
+        bootloader_path = signed_bootloader;
+        let certificate = std::env::var("KATANA_FACTORY_SECUREBOOT_SIGNING_CERT")
+            .map_err(|_| BuildError::new("KATANA_FACTORY_SECUREBOOT_SIGNING_CERT is required"))?;
+        copy_file(certificate, katana_dir.join("secureboot-signing-cert.pem"))?;
+    }
 
     if efiboot_img.exists() {
         std::fs::remove_file(&efiboot_img).map_err(|e| {
@@ -102,13 +149,13 @@ fn build_hybrid_iso_blocking(build_dir: &Path) -> Result<PathBuf, BuildError> {
         .arg("-i")
         .arg(&efiboot_img)
         .arg(&bootloader_path)
-        .arg("::/EFI/BOOT/BOOTX64.EFI"))?;
+        .arg(format!("::/EFI/BOOT/{removable_boot_path}")))?;
     run(Command::new("mcopy")
         .arg("-i")
         .arg(&efiboot_img)
         .arg(&uki_path)
         .arg("::/EFI/Linux/katana.efi"))?;
-    verify_efi_boot_path(&efiboot_img)?;
+    verify_efi_boot_path(&efiboot_img, removable_boot_path)?;
     copy_file(&efiboot_img, &staged_efiboot_img)?;
 
     run(Command::new("xorriso")
@@ -140,6 +187,26 @@ fn build_hybrid_iso_blocking(build_dir: &Path) -> Result<PathBuf, BuildError> {
     );
 
     Ok(output_path)
+}
+
+fn sign_secureboot_efi(uki_path: &Path) -> Result<(), BuildError> {
+    let signed = uki_path.with_extension("secureboot.efi");
+    sign_secureboot_efi_to(uki_path, &signed)?;
+    std::fs::rename(&signed, uki_path)
+        .map_err(|error| BuildError::new(format!("install signed UKI: {error}")))?;
+    info!(uki = %uki_path.display(), "signed Secure Boot UKI");
+    Ok(())
+}
+
+fn sign_secureboot_efi_to(source: &Path, destination: &Path) -> Result<(), BuildError> {
+    let key = std::env::var("KATANA_FACTORY_SECUREBOOT_SIGNING_KEY")
+        .map_err(|_| BuildError::new("KATANA_FACTORY_SECUREBOOT_SIGNING_KEY is required"))?;
+    let certificate = std::env::var("KATANA_FACTORY_SECUREBOOT_SIGNING_CERT")
+        .map_err(|_| BuildError::new("KATANA_FACTORY_SECUREBOOT_SIGNING_CERT is required"))?;
+    run(Command::new("sbsign")
+        .args(["--key", &key, "--cert", &certificate, "--output"])
+        .arg(destination)
+        .arg(source))
 }
 
 fn prepare_build_dir(build_dir: &Path) -> Result<(), BuildError> {
@@ -333,8 +400,8 @@ fn esp_image_size_mib(paths: &[&Path]) -> Result<u64, BuildError> {
     Ok(size_mib)
 }
 
-fn verify_efi_boot_path(efiboot_img: &Path) -> Result<(), BuildError> {
-    verify_mtools_path_exists(efiboot_img, "::/EFI/BOOT/BOOTX64.EFI")?;
+fn verify_efi_boot_path(efiboot_img: &Path, removable_boot_path: &str) -> Result<(), BuildError> {
+    verify_mtools_path_exists(efiboot_img, &format!("::/EFI/BOOT/{removable_boot_path}"))?;
     verify_mtools_path_exists(efiboot_img, "::/EFI/Linux/katana.efi")?;
     Ok(())
 }
