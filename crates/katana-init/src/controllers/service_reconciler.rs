@@ -1057,6 +1057,12 @@ impl ServiceReconciler {
         if let Some(resource) = boot_meta_resource() {
             resources.push(resource);
         }
+        resources.push(network_address_resource());
+        resources.push(network_link_resource());
+        resources.push(connectivity_resource());
+        resources.push(state_disk_resource());
+        resources.push(pki_identity_resource());
+        resources.push(runtime_status_resource());
         let entries: Vec<serde_json::Value> = self
             .services
             .iter()
@@ -1095,11 +1101,15 @@ impl ServiceReconciler {
                     "restart_count": s.restart_attempt,
                     "health": "unknown"
                 });
-                resources.push(crate::resources::MachineResource::service(
-                    s.entry.name,
-                    phase,
-                    details.clone(),
-                ));
+                resources.push(
+                    crate::resources::MachineResource::service(
+                        s.entry.name,
+                        phase,
+                        details.clone(),
+                    )
+                    .with_spec(service_spec(s.entry))
+                    .with_dependencies(service_dependencies(s.entry)),
+                );
                 details
             })
             .collect();
@@ -1134,6 +1144,85 @@ impl ServiceReconciler {
                 let _ = std::fs::remove_file(entry.path());
             }
         }
+    }
+}
+
+fn service_spec(entry: ServiceEntry) -> serde_json::Value {
+    serde_json::json!({
+        "binary": entry.bin_path,
+        "args": entry.args,
+        "restart_policy": restart_policy_label(entry.restart_policy),
+        "depends_on": entry.depends_on,
+        "network_deps": entry.network_deps.iter().map(|dep| network_dep_label(*dep)).collect::<Vec<_>>(),
+        "health_check": health_check_spec(entry.health_check),
+        "health_timeout_ms": entry.health_timeout.as_millis(),
+    })
+}
+
+fn service_dependencies(entry: ServiceEntry) -> Vec<crate::resources::ResourceDependency> {
+    let mut deps = entry
+        .depends_on
+        .iter()
+        .map(|service| {
+            crate::resources::dependency(
+                crate::resources::ResourceKind::Service,
+                *service,
+                crate::resources::ResourcePhase::Running,
+            )
+        })
+        .collect::<Vec<_>>();
+
+    for dep in entry.network_deps {
+        match dep {
+            NetworkDep::LinkUp => deps.push(crate::resources::dependency(
+                crate::resources::ResourceKind::RuntimeStatus,
+                "network-link",
+                crate::resources::ResourcePhase::Running,
+            )),
+            NetworkDep::AddressAssigned => deps.push(crate::resources::dependency(
+                crate::resources::ResourceKind::NetworkAddress,
+                "primary",
+                crate::resources::ResourcePhase::Running,
+            )),
+            NetworkDep::Connected => deps.push(crate::resources::dependency(
+                crate::resources::ResourceKind::RuntimeStatus,
+                "connectivity",
+                crate::resources::ResourcePhase::Running,
+            )),
+        }
+    }
+
+    deps
+}
+
+fn restart_policy_label(policy: RestartPolicy) -> &'static str {
+    match policy {
+        RestartPolicy::Always => "always",
+        RestartPolicy::OnFailure => "on_failure",
+        RestartPolicy::Never => "never",
+    }
+}
+
+fn network_dep_label(dep: NetworkDep) -> &'static str {
+    match dep {
+        NetworkDep::LinkUp => "link_up",
+        NetworkDep::AddressAssigned => "address_assigned",
+        NetworkDep::Connected => "connected",
+    }
+}
+
+fn health_check_spec(health_check: Option<HealthCheckKind>) -> serde_json::Value {
+    match health_check {
+        Some(HealthCheckKind::UnixSocket { path }) => {
+            serde_json::json!({ "kind": "unix_socket", "path": path })
+        }
+        Some(HealthCheckKind::Tcp { addr }) => {
+            serde_json::json!({ "kind": "tcp", "addr": addr })
+        }
+        Some(HealthCheckKind::Paths { paths }) => {
+            serde_json::json!({ "kind": "paths", "paths": paths })
+        }
+        None => serde_json::json!({ "kind": "none" }),
     }
 }
 
@@ -1196,6 +1285,243 @@ fn boot_meta_resource() -> Option<crate::resources::MachineResource> {
             ))
         }
         Err(_) => None,
+    }
+}
+
+fn network_address_resource() -> crate::resources::MachineResource {
+    let state: Option<NetworkRuntimeState> = std::fs::read("/run/katana/network-state.json")
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok());
+    let assigned = state.as_ref().is_some_and(|state| state.address.assigned);
+    let link_up = std::path::Path::new("/run/katana/network/link-up").exists();
+    let phase = if assigned {
+        crate::resources::ResourcePhase::Running
+    } else if link_up {
+        crate::resources::ResourcePhase::Reconciling
+    } else {
+        crate::resources::ResourcePhase::Pending
+    };
+    crate::resources::MachineResource::new(
+        crate::resources::ResourceKind::NetworkAddress,
+        "primary",
+        phase,
+        serde_json::json!({
+            "assigned": assigned,
+            "ip": state.as_ref().and_then(|state| state.address.ip.clone()),
+            "gateway": state.as_ref().and_then(|state| state.address.gateway.clone()),
+            "state_file": "/run/katana/network-state.json",
+        }),
+    )
+    .with_spec(serde_json::json!({
+        "source": "katana-network",
+        "mode": "dynamic_dhcp",
+    }))
+}
+
+fn network_link_resource() -> crate::resources::MachineResource {
+    let link_up = std::path::Path::new("/run/katana/network/link-up").exists();
+    crate::resources::MachineResource::new(
+        crate::resources::ResourceKind::RuntimeStatus,
+        "network-link",
+        if link_up {
+            crate::resources::ResourcePhase::Running
+        } else {
+            crate::resources::ResourcePhase::Pending
+        },
+        serde_json::json!({
+            "link_up": link_up,
+            "marker": "/run/katana/network/link-up",
+        }),
+    )
+}
+
+fn connectivity_resource() -> crate::resources::MachineResource {
+    let connected = std::path::Path::new("/run/katana/network/connectivity-connected").exists();
+    crate::resources::MachineResource::new(
+        crate::resources::ResourceKind::RuntimeStatus,
+        "connectivity",
+        if connected {
+            crate::resources::ResourcePhase::Running
+        } else {
+            crate::resources::ResourcePhase::Pending
+        },
+        serde_json::json!({
+            "connected": connected,
+            "marker": "/run/katana/network/connectivity-connected",
+        }),
+    )
+    .with_dependencies(vec![crate::resources::dependency(
+        crate::resources::ResourceKind::NetworkAddress,
+        "primary",
+        crate::resources::ResourcePhase::Running,
+    )])
+}
+
+fn state_disk_resource() -> crate::resources::MachineResource {
+    let mount = proc_mount_entry("/var/lib/katana");
+    let mounted = mount.is_some();
+    let persistent = mount
+        .as_ref()
+        .is_some_and(|mount| mount.is_persistent_state());
+    let ephemeral = !persistent;
+    crate::resources::MachineResource::new(
+        crate::resources::ResourceKind::StateDisk,
+        "state",
+        if persistent {
+            crate::resources::ResourcePhase::Running
+        } else {
+            crate::resources::ResourcePhase::Degraded
+        },
+        serde_json::json!({
+            "mount_point": "/var/lib/katana",
+            "mounted": mounted,
+            "persistent": persistent,
+            "ephemeral": ephemeral,
+            "source": mount.as_ref().map(|mount| mount.source.clone()),
+            "fs_type": mount.as_ref().map(|mount| mount.fs_type.clone()),
+            "options": mount.as_ref().map(|mount| mount.options.clone()),
+        }),
+    )
+    .with_spec(serde_json::json!({
+        "label": "KATANA_STATE",
+        "identity_state": true,
+    }))
+}
+
+fn pki_identity_resource() -> crate::resources::MachineResource {
+    let pki_dir = std::fs::read_to_string("/run/katana/pki-dir")
+        .ok()
+        .map(|dir| dir.trim().to_string())
+        .filter(|dir| !dir.is_empty())
+        .unwrap_or_else(|| "/var/lib/katana/pki".to_string());
+    let ca_exists = std::path::Path::new(&pki_dir).join("ca.crt").exists();
+    let transient = pki_dir.starts_with("/run/");
+    crate::resources::MachineResource::new(
+        crate::resources::ResourceKind::PkiIdentity,
+        "node",
+        if ca_exists {
+            crate::resources::ResourcePhase::Running
+        } else {
+            crate::resources::ResourcePhase::Pending
+        },
+        serde_json::json!({
+            "pki_dir": pki_dir,
+            "ca_present": ca_exists,
+            "transient": transient,
+            "maintenance": std::path::Path::new("/run/katana/maintenance").exists(),
+        }),
+    )
+    .with_dependencies(vec![crate::resources::dependency(
+        crate::resources::ResourceKind::MachineConfig,
+        "current",
+        crate::resources::ResourcePhase::Running,
+    )])
+}
+
+fn runtime_status_resource() -> crate::resources::MachineResource {
+    let degraded = std::path::Path::new("/run/katana/network-degraded").exists();
+    let maintenance = std::path::Path::new("/run/katana/maintenance").exists();
+    crate::resources::MachineResource::new(
+        crate::resources::ResourceKind::RuntimeStatus,
+        "machine",
+        if degraded {
+            crate::resources::ResourcePhase::Degraded
+        } else {
+            crate::resources::ResourcePhase::Running
+        },
+        serde_json::json!({
+            "maintenance": maintenance,
+            "network_degraded": degraded,
+            "first_boot": std::path::Path::new("/run/katana/first-boot").exists(),
+        }),
+    )
+    .with_dependencies(vec![
+        crate::resources::dependency(
+            crate::resources::ResourceKind::MachineConfig,
+            "current",
+            crate::resources::ResourcePhase::Running,
+        ),
+        crate::resources::dependency(
+            crate::resources::ResourceKind::PkiIdentity,
+            "node",
+            crate::resources::ResourcePhase::Running,
+        ),
+    ])
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ProcMountEntry {
+    source: String,
+    mount_point: String,
+    fs_type: String,
+    options: String,
+}
+
+impl ProcMountEntry {
+    fn is_persistent_state(&self) -> bool {
+        !matches!(
+            self.fs_type.as_str(),
+            "tmpfs" | "devtmpfs" | "ramfs" | "overlay"
+        ) && self.source != "tmpfs"
+            && !self.source.starts_with("/run/")
+    }
+}
+
+fn proc_mount_entry(mount_point: &str) -> Option<ProcMountEntry> {
+    let Ok(mounts) = std::fs::read_to_string("/proc/mounts") else {
+        return None;
+    };
+    parse_proc_mounts(&mounts, mount_point)
+}
+
+fn parse_proc_mounts(mounts: &str, mount_point: &str) -> Option<ProcMountEntry> {
+    mounts.lines().find_map(|line| {
+        let mut fields = line.split_whitespace();
+        let source = fields.next()?;
+        let mounted_at = fields.next()?;
+        let fs_type = fields.next()?;
+        let options = fields.next()?;
+        (mounted_at == mount_point).then(|| ProcMountEntry {
+            source: unescape_proc_mount_field(source),
+            mount_point: unescape_proc_mount_field(mounted_at),
+            fs_type: fs_type.to_string(),
+            options: options.to_string(),
+        })
+    })
+}
+
+fn unescape_proc_mount_field(field: &str) -> String {
+    field
+        .replace("\\040", " ")
+        .replace("\\011", "\t")
+        .replace("\\012", "\n")
+        .replace("\\134", "\\")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn proc_mount_parser_marks_real_block_state_as_persistent() {
+        let mounts = "\
+/dev/sda3 /var/lib/katana ext4 rw,relatime 0 0\n\
+tmpfs /run tmpfs rw,nosuid,nodev 0 0\n";
+        let entry = parse_proc_mounts(mounts, "/var/lib/katana").expect("state mount");
+
+        assert_eq!(entry.source, "/dev/sda3");
+        assert_eq!(entry.fs_type, "ext4");
+        assert!(entry.is_persistent_state());
+    }
+
+    #[test]
+    fn proc_mount_parser_marks_tmpfs_state_as_ephemeral() {
+        let mounts = "tmpfs /var/lib/katana tmpfs rw,nosuid,nodev,size=262144k 0 0\n";
+        let entry = parse_proc_mounts(mounts, "/var/lib/katana").expect("state mount");
+
+        assert_eq!(entry.source, "tmpfs");
+        assert_eq!(entry.fs_type, "tmpfs");
+        assert!(!entry.is_persistent_state());
     }
 }
 

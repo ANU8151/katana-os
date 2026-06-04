@@ -67,12 +67,15 @@ fn load_modules(modules: &[String]) {
     }
 }
 
-/// Spawn a reactive sysctl controller that watches MachineSpec changes.
+/// Spawn a reactive sysctl controller that watches canonical MachineConfig changes.
 pub fn spawn(store: std::sync::Arc<ResourceStore>) {
     tokio::spawn(async move {
-        let mut rx = store.watch("MachineSpec").await;
+        let mut rx = store.watch("MachineConfig").await;
         // Apply current state on startup.
-        if let Some(entry) = store.get(&ResourceKey::global("MachineSpec", "node")).await {
+        if let Some(entry) = store
+            .get(&ResourceKey::global("MachineConfig", "current"))
+            .await
+        {
             if let Ok(spec) = serde_json::from_value::<MachineSpec>(entry.spec_json) {
                 apply_sysctls(&spec.sysctls);
                 load_modules(&spec.kernel_modules);
@@ -86,7 +89,7 @@ pub fn spawn(store: std::sync::Arc<ResourceStore>) {
                 ResourceEvent::Deleted(_) => continue,
             };
             if let Ok(spec) = serde_json::from_value::<MachineSpec>(entry.spec_json) {
-                info!("sysctl controller: MachineSpec updated — reapplying sysctls");
+                info!("sysctl controller: MachineConfig updated — reapplying sysctls");
                 apply_sysctls(&spec.sysctls);
                 load_modules(&spec.kernel_modules);
             }

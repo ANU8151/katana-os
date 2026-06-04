@@ -245,13 +245,13 @@ pub enum MachineCmd {
     /// List managed services and their current state
     ServiceList,
 
-    /// Start a stopped/failed service
+    /// Start a stopped/failed service for this boot only
     ServiceStart { service: String },
 
-    /// Stop a running service (sends SIGTERM)
+    /// Stop a running service for this boot only (sends SIGTERM)
     ServiceStop { service: String },
 
-    /// Restart a running service
+    /// Restart a running service for this boot only
     ServiceRestart { service: String },
 
     /// Show node security state (SecureBoot, TPM, FIPS, PCR values)
@@ -1525,6 +1525,7 @@ pub async fn handle(cmd: MachineCmd, client: &mut KatanaClient, fmt: OutputForma
                 .map_err(KatanaError::from)?
                 .into_inner();
             println!("{}", resp.message);
+            print_runtime_only_note(resp.runtime_only, &resp.persistence_note);
         }
 
         MachineCmd::ServiceStop { service } => {
@@ -1535,6 +1536,7 @@ pub async fn handle(cmd: MachineCmd, client: &mut KatanaClient, fmt: OutputForma
                 .map_err(KatanaError::from)?
                 .into_inner();
             println!("{}", resp.message);
+            print_runtime_only_note(resp.runtime_only, &resp.persistence_note);
         }
 
         MachineCmd::ServiceRestart { service } => {
@@ -1545,6 +1547,7 @@ pub async fn handle(cmd: MachineCmd, client: &mut KatanaClient, fmt: OutputForma
                 .map_err(KatanaError::from)?
                 .into_inner();
             println!("{}", resp.message);
+            print_runtime_only_note(resp.runtime_only, &resp.persistence_note);
         }
 
         MachineCmd::Security => {
@@ -1656,11 +1659,23 @@ pub async fn handle(cmd: MachineCmd, client: &mut KatanaClient, fmt: OutputForma
                         "confirmed": resp.confirmed,
                         "attempt_count": resp.attempt_count,
                         "efi_available": resp.efi_available,
+                        "next_slot": resp.next_slot,
+                        "last_boot_slot": resp.last_boot_slot,
+                        "meta_available": resp.meta_available,
+                        "schematic_id": resp.schematic_id,
+                        "rootfs_sha256": resp.rootfs_sha256,
+                        "verity_root_hash": resp.verity_root_hash,
                     })
                 ),
                 _ => {
                     let mut table = output::styled_table(&["PROPERTY", "VALUE"]);
                     table.add_row(vec!["Active Slot", &resp.slot]);
+                    if !resp.next_slot.is_empty() {
+                        table.add_row(vec!["Next Slot", &resp.next_slot]);
+                    }
+                    if !resp.last_boot_slot.is_empty() {
+                        table.add_row(vec!["Last Boot Slot", &resp.last_boot_slot]);
+                    }
                     table.add_row(vec![
                         "Boot Confirmed",
                         if resp.confirmed { "yes" } else { "no" },
@@ -1670,6 +1685,19 @@ pub async fn handle(cmd: MachineCmd, client: &mut KatanaClient, fmt: OutputForma
                         "EFI Available",
                         if resp.efi_available { "yes" } else { "no" },
                     ]);
+                    table.add_row(vec![
+                        "META Available",
+                        if resp.meta_available { "yes" } else { "no" },
+                    ]);
+                    if !resp.schematic_id.is_empty() {
+                        table.add_row(vec!["Schematic ID", &resp.schematic_id]);
+                    }
+                    if !resp.rootfs_sha256.is_empty() {
+                        table.add_row(vec!["Rootfs SHA-256", &resp.rootfs_sha256]);
+                    }
+                    if !resp.verity_root_hash.is_empty() {
+                        table.add_row(vec!["Verity Root Hash", &resp.verity_root_hash]);
+                    }
                     println!("{table}");
                 }
             }
@@ -1978,6 +2006,12 @@ async fn collect_support_bundle(client: &mut KatanaClient) -> Result<serde_json:
                 "confirmed": resp.confirmed,
                 "attempt_count": resp.attempt_count,
                 "efi_available": resp.efi_available,
+                "next_slot": resp.next_slot,
+                "last_boot_slot": resp.last_boot_slot,
+                "meta_available": resp.meta_available,
+                "schematic_id": resp.schematic_id,
+                "rootfs_sha256": resp.rootfs_sha256,
+                "verity_root_hash": resp.verity_root_hash,
             })
         }
         Err(status) => rpc_error_json(status),
@@ -2007,6 +2041,27 @@ async fn collect_support_bundle(client: &mut KatanaClient) -> Result<serde_json:
         Err(status) => rpc_error_json(status),
     };
 
+    let resources = collect_resource_graph(client).await;
+    let dependencies = match client
+        .resource
+        .inspect_dependencies(katana_proto::resource::InspectDepsRequest {})
+        .await
+    {
+        Ok(resp) => {
+            let resp = resp.into_inner();
+            json!(resp
+                .edges
+                .into_iter()
+                .map(|edge| json!({
+                    "controller": edge.controller,
+                    "kind": edge.kind,
+                    "resource_type": edge.resource_type,
+                }))
+                .collect::<Vec<_>>())
+        }
+        Err(status) => rpc_error_json(status),
+    };
+
     Ok(json!({
         "kind": "KatanaSupportBundle",
         "api_version": "katana.io/v1alpha1",
@@ -2022,7 +2077,100 @@ async fn collect_support_bundle(client: &mut KatanaClient) -> Result<serde_json:
         "diagnostics": diagnostics,
         "boot_status": boot_status,
         "disks": disks,
+        "resources": resources,
+        "dependencies": dependencies,
     }))
+}
+
+async fn collect_resource_graph(client: &mut KatanaClient) -> serde_json::Value {
+    let mut out = serde_json::Map::new();
+    for kind in [
+        "MachineConfig",
+        "BootMetadata",
+        "Service",
+        "NetworkAddress",
+        "StateDisk",
+        "PkiIdentity",
+        "RuntimeStatus",
+        "ExtensionStatus",
+    ] {
+        let value = match client
+            .resource
+            .get_resource(katana_proto::resource::GetResourceRequest {
+                r#type: kind.to_string(),
+                id: String::new(),
+            })
+            .await
+        {
+            Ok(resp) => {
+                let resp = resp.into_inner();
+                json!(resp
+                    .resources
+                    .into_iter()
+                    .map(resource_to_support_json)
+                    .collect::<Vec<_>>())
+            }
+            Err(status) => rpc_error_json(status),
+        };
+        out.insert(kind.to_string(), value);
+    }
+    serde_json::Value::Object(out)
+}
+
+fn resource_to_support_json(resource: katana_proto::resource::Resource) -> serde_json::Value {
+    let parsed = parse_json_value(&resource.spec_json);
+    let mut out = serde_json::Map::from_iter([
+        ("type".to_string(), json!(resource.r#type)),
+        ("id".to_string(), json!(resource.id)),
+        ("name".to_string(), json!(resource.name)),
+        ("phase".to_string(), json!(resource.phase)),
+        ("namespace".to_string(), json!(resource.namespace)),
+        ("generation".to_string(), json!(resource.generation)),
+    ]);
+
+    if let Some(machine) = parsed.as_object() {
+        if machine.contains_key("spec")
+            || machine.contains_key("status")
+            || machine.contains_key("dependencies")
+        {
+            out.insert(
+                "spec".to_string(),
+                machine
+                    .get("spec")
+                    .cloned()
+                    .unwrap_or(serde_json::Value::Null),
+            );
+            out.insert(
+                "status".to_string(),
+                machine
+                    .get("status")
+                    .cloned()
+                    .unwrap_or(serde_json::Value::Null),
+            );
+            out.insert(
+                "dependencies".to_string(),
+                machine
+                    .get("dependencies")
+                    .cloned()
+                    .unwrap_or_else(|| json!([])),
+            );
+            if let Some(observed_at) = machine.get("observed_at") {
+                out.insert("observed_at".to_string(), observed_at.clone());
+            }
+            return serde_json::Value::Object(out);
+        }
+    }
+
+    out.insert("spec".to_string(), parsed);
+    serde_json::Value::Object(out)
+}
+
+fn parse_json_value(raw: &str) -> serde_json::Value {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return serde_json::Value::Null;
+    }
+    serde_json::from_str(trimmed).unwrap_or_else(|_| serde_json::Value::String(trimmed.to_string()))
 }
 
 fn rpc_error_json(status: tonic::Status) -> serde_json::Value {
@@ -2030,6 +2178,12 @@ fn rpc_error_json(status: tonic::Status) -> serde_json::Value {
         "error": status.message(),
         "code": format!("{:?}", status.code()),
     })
+}
+
+fn print_runtime_only_note(runtime_only: bool, note: &str) {
+    if runtime_only && !note.trim().is_empty() {
+        println!("note: {note}");
+    }
 }
 
 /// Build the non-mutating CA discovery channel. All configuration changes use

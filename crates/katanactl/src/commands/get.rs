@@ -1,5 +1,6 @@
 use clap::{Args, Subcommand};
 use serde::Serialize;
+use serde_json::Value;
 
 use crate::client::KatanaClient;
 use crate::error::{KatanaError, Result};
@@ -9,7 +10,7 @@ use katana_proto::resource::{GetResourceRequest, WatchResourcesRequest};
 
 #[derive(Args, Debug)]
 pub struct GetArgs {
-    /// Resource type (Workload, Tenant, Volume)
+    /// Resource type (Workload, Tenant, Volume, Service, MachineResource)
     pub resource_type: String,
     /// Optional resource ID or name
     pub id: Option<String>,
@@ -40,6 +41,8 @@ pub struct ResourceEntry {
     pub phase: String,
     pub namespace: String,
     pub generation: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub spec: Option<Value>,
 }
 
 #[derive(Debug, Serialize)]
@@ -93,12 +96,23 @@ pub async fn handle(args: GetArgs, client: &mut KatanaClient, fmt: OutputFormat)
             phase: r.phase,
             namespace: r.namespace,
             generation: r.generation,
+            spec: parse_resource_spec(&r.spec_json),
         })
         .collect();
 
     output::print(&ResourceList(entries), fmt);
 
     Ok(())
+}
+
+fn parse_resource_spec(spec_json: &str) -> Option<Value> {
+    let trimmed = spec_json.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    serde_json::from_str(trimmed)
+        .ok()
+        .or_else(|| Some(Value::String(trimmed.to_string())))
 }
 
 fn human_size(bytes: u64) -> String {

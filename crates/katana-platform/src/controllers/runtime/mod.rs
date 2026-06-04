@@ -89,6 +89,10 @@ pub struct ExtensionStatusSpec {
     pub running: bool,
     pub healthy: bool,
     pub version: String,
+    pub image: String,
+    pub digest: String,
+    pub compatible_version: String,
+    pub source: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

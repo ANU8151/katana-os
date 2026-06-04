@@ -427,6 +427,8 @@ message ServiceStartRequest {
 message ServiceStartResponse {
     bool ok = 1;
     string message = 2;
+    bool runtime_only = 3;
+    string persistence_note = 4;
 }
 
 message ServiceStopRequest {
@@ -436,6 +438,8 @@ message ServiceStopRequest {
 message ServiceStopResponse {
     bool ok = 1;
     string message = 2;
+    bool runtime_only = 3;
+    string persistence_note = 4;
 }
 
 message ServiceRestartRequest {
@@ -445,6 +449,8 @@ message ServiceRestartRequest {
 message ServiceRestartResponse {
     bool ok = 1;
     string message = 2;
+    bool runtime_only = 3;
+    string persistence_note = 4;
 }
 
 // ── Security state ────────────────────────────────────────────────────────────
@@ -498,6 +504,18 @@ message BootStatusResponse {
     uint32 attempt_count = 3;
     // Whether EFI variables are available on this platform.
     bool efi_available = 4;
+    // Next boot slot requested by META/bootloader policy.
+    string next_slot = 5;
+    // Last slot observed by PID1 during boot.
+    string last_boot_slot = 6;
+    // True when the KATANA-META partition was readable.
+    bool meta_available = 7;
+    // Factory schematic ID for the currently staged/active OS artifact.
+    string schematic_id = 8;
+    // Rootfs payload SHA-256 from the verified installer manifest.
+    string rootfs_sha256 = 9;
+    // dm-verity root hash from the verified installer manifest.
+    string verity_root_hash = 10;
 }
 
 // ── SBOM ─────────────────────────────────────────────────────────────────────

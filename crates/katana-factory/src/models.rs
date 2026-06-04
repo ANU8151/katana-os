@@ -90,6 +90,20 @@ pub struct SchematicContract {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct BootAssetsManifest {
+    pub schema_version: &'static str,
+    pub schematic_id: String,
+    pub version: String,
+    pub architecture: String,
+    pub platform: String,
+    pub boot_model: BootModel,
+    pub installer_image: String,
+    pub cmdline: String,
+    pub pxe_script: String,
+    pub artifacts: Vec<ArtifactEndpoint>,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct ArtifactEndpoint {
     pub format: &'static str,
     pub path: String,
@@ -130,7 +144,10 @@ pub struct ArtifactMetadata {
     pub platform: String,
     pub format: String,
     pub download_url: String,
+    pub boot_assets_url: String,
+    pub contract_url: String,
     pub installer_image: String,
+    pub artifacts: Vec<ArtifactEndpoint>,
     pub cached: bool,
     pub verified: bool,
 }

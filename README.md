@@ -11,8 +11,8 @@ Katana OS is a Talos Linux-inspired immutable operating system designed for runn
 - **Networking**: eBPF-based networking (XDP/TC) and L7 proxying via `katana-gateway`. A dedicated `katana-network` daemon owns NIC link monitoring, DHCP, and connectivity probing — fully decoupled from PID 1. `NetworkService` gRPC API: interface listing (CIDR addresses), DNS configuration, and WireGuard peer management via the kernel UAPI socket.
 - **Machine Runtime**: Custom Rust PID 1 (`katana-machine`) with declarative service supervision and a resource graph. Network, API, and trust services remain separate daemons; dashboard, shutdown, and poweroff are multicall hardlink entrypoints.
 - **A/B Upgrades**: `katana-bootloader` manages GRUB/sd-boot slot switching over a shared ROOT/VERITY A/B layout. Install and upgrade both pull a verified installer OCI payload; upgrades accept a new signed image reference.
-- **Image Factory**: `katana-factory` builds ISO, UKI, PXE, raw disk, and installer OCI artifacts from a schematic. Its pull-only OCI Distribution frontend publishes installer images on demand so `machine.install.image` can point directly at the factory.
-- **System Extensions**: Runtime service YAML remains supported under `/etc/katana/extensions.d/`. Factory system extensions are OCI overlays resolved by signed catalog digest, composed into generated rootfs/initrd, and reported through `machine sbom`.
+- **Image Factory**: `katana-factory` builds ISO, UKI, PXE, raw disk, and installer OCI artifacts from a content-addressed schematic. Factory metadata exposes a Talos-style boot-assets manifest, artifact matrix, and installer image reference for the same schematic/version contract.
+- **System Extensions**: Runtime service YAML remains supported under `/etc/katana/extensions.d/`. Factory system extensions are OCI overlays resolved by signed catalog digest, composed into generated rootfs/initrd, and reported through `machine sbom`, `ExtensionStatus`, and support bundles with image/digest provenance.
 - **VM Auto-Restart**: `RuntimeManager` supervises workloads and automatically restarts crashed VMs via containerd re-create flow.
 - **Exec Streaming**: `workload exec` streams stdout from kata-agent over AF_VSOCK using length-prefixed ttrpc framing.
 
@@ -226,10 +226,29 @@ katanactl CLI ──gRPC/mTLS──► katana-api ──► manager crates ─�
 1. GRUB → kernel + initrd → `katana-loader` (dm-verity verify, squashfs mount, switch_root)
 2. `katana-machine` (PID 1): mounts proc/sys/dev/cgroup, STATE disk (LUKS2), scans PCI for NIC/storage drivers
 3. Spawns `katana-dashboard` (TUI on VGA console) and `katana-network` daemon early
-4. `katana-network` acquires DHCP address, writes `/run/katana/network/address-assigned`
+4. `katana-network` continuously reconciles link/DHCP/connectivity state and writes `/run/katana/network-state.json` plus readiness markers
 5. `katana-pki` oneshot runs: generates CA (or uses operator CA from config) + leaf certs
 6. `ServiceReconciler` starts and supervises: `ntpd`, `containerd`, `katana-trustd`, `katana-gateway`, `katana-api`
 7. If first boot (no config): enters **maintenance mode** on port 50000 — waits for `apply-config`
+
+`katana-machine` also writes an atomic live resource snapshot to
+`/run/katana/machine-resources.json`. `katana-api` exposes that graph through
+`ResourceService`, so operators can inspect the PID1 view of `MachineConfig`,
+`BootMetadata`, `Service`, `NetworkAddress`, `StateDisk`, `PkiIdentity`,
+`RuntimeStatus`, and `ExtensionStatus`:
+
+```bash
+katanactl get MachineResource
+katanactl get Service
+katanactl get NetworkAddress
+katanactl watch RuntimeStatus
+katanactl inspect dependencies
+```
+
+Runtime service commands are deliberately ephemeral. `machine service-start`,
+`machine service-stop`, and `machine service-restart` affect the current boot's
+reconcile loop only; persistent desired state must be changed through
+MachineConfig.
 
 ### Installer OCI and Factory Flow
 
@@ -283,6 +302,8 @@ curl -fLO https://factory.example.com/api/v1/image/<schematic-id>/v1.0.0/iso \
   -H "authorization: Bearer ${KATANA_FACTORY_AUTH_TOKEN}"
 curl -fsS https://factory.example.com/api/v1/artifacts/<schematic-id>/v1.0.0/installer-oci \
   -H "authorization: Bearer ${KATANA_FACTORY_AUTH_TOKEN}"
+curl -fsS https://factory.example.com/api/v1/boot-assets/<schematic-id>/v1.0.0 \
+  -H "authorization: Bearer ${KATANA_FACTORY_AUTH_TOKEN}"
 
 curl -sS -X POST https://factory.example.com/api/v1/jobs \
   -H "authorization: Bearer ${KATANA_FACTORY_AUTH_TOKEN}" \
@@ -301,6 +322,7 @@ Talos-compatible discovery and download routes are also available:
 export KATANA_FACTORY_VERSIONS=v1.0.0,v1.1.0 # optional; otherwise registry tags are discovered
 curl -fsS https://factory.example.com/versions
 curl -fsS https://factory.example.com/version/v1.0.0/extensions/official
+curl -fsS https://factory.example.com/image/<schematic-id>/v1.0.0/manifest.json
 curl -fLO https://factory.example.com/image/<schematic-id>/v1.0.0/metal-amd64.iso
 curl -fsS https://factory.example.com/pxe/<schematic-id>/v1.0.0/metal-amd64
 docker pull factory.example.com/metal-installer/<schematic-id>:v1.0.0
@@ -367,9 +389,9 @@ All commands support `--output table|json|yaml` (`-o`) unless marked *local* (no
 | `machine df [--path P]` | Disk usage |
 | `machine net-stats` | Network interface statistics |
 | `machine service-list` | List supervised services and their state |
-| `machine service-start <svc>` | Start a supervised service |
-| `machine service-stop <svc>` | Stop a supervised service |
-| `machine service-restart <svc>` | Restart a supervised service |
+| `machine service-start <svc>` | Start a supervised service for this boot only |
+| `machine service-stop <svc>` | Stop a supervised service for this boot only |
+| `machine service-restart <svc>` | Restart a supervised service for this boot only |
 | `machine security` | Show security status (TPM, SecureBoot, mTLS) |
 | `machine diagnostics` | Run system diagnostics |
 | `machine boot-status` | Show A/B slot boot status |
@@ -513,11 +535,11 @@ All commands support `--output table|json|yaml` (`-o`) unless marked *local* (no
 |---|---|
 | `template stack [-o <file>]` | *local* — Generate a Stack manifest template |
 
-### `get` / `watch` — ResourceStore (COSI-style)
+### `get` / `watch` — ResourceStore and machine resource graph
 
 | Command | Description |
 |---|---|
-| `get <Kind>` | Get resources from the controller ResourceStore (Tenant, Workload, Volume, …) |
+| `get <Kind>` | Get resources from the controller ResourceStore or PID1 machine graph (`MachineResource`, `Service`, `NetworkAddress`, `StateDisk`, …) |
 | `watch <Kind>` | Watch live resource changes via streaming RPC |
 
 ### `inspect` — Internal structure

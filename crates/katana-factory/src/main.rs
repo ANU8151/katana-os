@@ -24,9 +24,9 @@ use axum::{
 };
 use jobs::{BuildJob, JobStore};
 use models::{
-    ArtifactEndpoint, ArtifactMetadata, BootModel, BuildImageResponse, CreateSchematicResponse,
-    Customization, FactoryCatalog, OfficialExtension, OfficialOverlay, Schematic,
-    SchematicContract, SchematicResponse,
+    ArtifactEndpoint, ArtifactMetadata, BootAssetsManifest, BootModel, BuildImageResponse,
+    CreateSchematicResponse, Customization, FactoryCatalog, OfficialExtension, OfficialOverlay,
+    Schematic, SchematicContract, SchematicResponse,
 };
 use policy::SecurityPolicy;
 use serde::Deserialize;
@@ -140,6 +140,10 @@ async fn main() -> anyhow::Result<()> {
         .route(
             "/api/v1/artifacts/:id/:version/:format",
             get(get_artifact_metadata),
+        )
+        .route(
+            "/api/v1/boot-assets/:id/:version",
+            get(get_boot_assets_manifest),
         )
         .route(
             "/api/v1/image/:id/:version/:format",
@@ -832,6 +836,16 @@ fn text_response(value: String, content_type: &str) -> Result<Response, FactoryE
         .map_err(|error| FactoryError::internal(format!("build text response: {error}")))
 }
 
+fn json_response<T: serde::Serialize>(value: &T) -> Result<Response, FactoryError> {
+    let bytes = serde_json::to_vec_pretty(value)
+        .map_err(|error| FactoryError::internal(format!("serialize JSON response: {error}")))?;
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(bytes))
+        .map_err(|error| FactoryError::internal(format!("build JSON response: {error}")))
+}
+
 async fn list_schematics(
     State(state): State<AppState>,
 ) -> Result<Json<Vec<SchematicResponse>>, FactoryError> {
@@ -932,6 +946,9 @@ async fn get_artifact_metadata(
         Some(path) => builder::verify_factory_artifact(&path).await.is_ok(),
         None => false,
     };
+    let mut versioned_schematic = schematic.clone();
+    versioned_schematic.base_version = version.clone();
+    let contract = schematic_contract(&id, &versioned_schematic);
     let installer_image = installer_image_ref(&id, &version, &schematic.platform);
     let download_url = format!("/api/v1/image/{id}/{version}/{format}");
     Ok(Json(ArtifactMetadata {
@@ -941,10 +958,24 @@ async fn get_artifact_metadata(
         platform: schematic.platform,
         format: format.clone(),
         download_url,
+        boot_assets_url: format!("/api/v1/boot-assets/{id}/{}", contract.default_version),
+        contract_url: format!("/schematics/{id}"),
         installer_image,
+        artifacts: contract.artifacts,
         cached,
         verified,
     }))
+}
+
+async fn get_boot_assets_manifest(
+    State(state): State<AppState>,
+    Path((id, version)): Path<(String, String)>,
+) -> Result<Json<BootAssetsManifest>, FactoryError> {
+    validate_schematic_id(&id)?;
+    catalog::validate_version(&version)
+        .map_err(|error| FactoryError::bad_request(error.message))?;
+    let schematic = lookup_schematic(&state, &id).await?;
+    Ok(Json(boot_assets_manifest(&id, &version, &schematic)))
 }
 
 #[derive(Debug, Deserialize)]
@@ -1042,6 +1073,10 @@ async fn build_talos_style_image(
             .map_err(|error| FactoryError::bad_request(error.message))?;
         ensure_asset_matches_schematic(&asset, &schematic)?;
         return text_response(kernel_cmdline(&schematic), "text/plain");
+    }
+    if matches!(path, "manifest" | "manifest.json" | "boot-assets.json") {
+        let manifest = boot_assets_manifest(id, version, &schematic);
+        return json_response(&manifest);
     }
     let asset = assets::ImageAsset::parse(path)
         .map_err(|error| FactoryError::bad_request(error.message))?;
@@ -1624,6 +1659,7 @@ fn schematic_contract(id: &str, schematic: &Schematic) -> SchematicContract {
     let image_base = format!("/image/{id}/{version}");
     let pxe_script = format!("/pxe/{id}/{version}/{platform}-{architecture}");
     let artifacts = [
+        ("manifest", "manifest.json".to_string()),
         ("iso", format!("{platform}-{architecture}.iso")),
         ("uki", format!("{platform}-{architecture}-uki.efi")),
         ("pxe", format!("{platform}-{architecture}-pxe.tar")),
@@ -1652,6 +1688,24 @@ fn schematic_contract(id: &str, schematic: &Schematic) -> SchematicContract {
         installer_image,
         pxe_script,
         artifacts,
+    }
+}
+
+fn boot_assets_manifest(id: &str, version: &str, schematic: &Schematic) -> BootAssetsManifest {
+    let mut contract_schematic = schematic.clone();
+    contract_schematic.base_version = version.to_string();
+    let contract = schematic_contract(id, &contract_schematic);
+    BootAssetsManifest {
+        schema_version: "katana.io/factory-boot-assets/v1alpha1",
+        schematic_id: id.to_string(),
+        version: version.to_string(),
+        architecture: contract.architecture,
+        platform: contract.platform,
+        boot_model: contract.boot_model,
+        installer_image: contract.installer_image,
+        cmdline: kernel_cmdline(schematic).trim().to_string(),
+        pxe_script: contract.pxe_script,
+        artifacts: contract.artifacts,
     }
 }
 
@@ -1951,7 +2005,42 @@ mod tests {
             .artifacts
             .iter()
             .any(|artifact| artifact.url == format!("/image/{id}/v1.0.0/metal-amd64.iso")));
+        assert!(contract
+            .artifacts
+            .iter()
+            .any(|artifact| artifact.url == format!("/image/{id}/v1.0.0/manifest.json")));
         assert_eq!(contract.pxe_script, format!("/pxe/{id}/v1.0.0/metal-amd64"));
+    }
+
+    #[test]
+    fn boot_assets_manifest_matches_schematic_contract() {
+        let mut value = schematic();
+        value.customization.kernel_args = vec!["katana.target=metal".into()];
+        let id = schematic_id(&value).unwrap();
+        let manifest = boot_assets_manifest(&id, "v1.2.3", &value);
+
+        assert_eq!(
+            manifest.schema_version,
+            "katana.io/factory-boot-assets/v1alpha1"
+        );
+        assert_eq!(manifest.schematic_id, id);
+        assert_eq!(manifest.version, "v1.2.3");
+        assert_eq!(
+            manifest.installer_image,
+            format!(
+                "localhost:8080/metal-installer/{}:v1.2.3",
+                manifest.schematic_id
+            )
+        );
+        assert!(manifest.cmdline.contains("katana.target=metal"));
+        assert!(manifest
+            .artifacts
+            .iter()
+            .any(|artifact| artifact.format == "manifest"));
+        assert!(manifest
+            .artifacts
+            .iter()
+            .any(|artifact| artifact.url.ends_with("/metal-amd64-uki.efi")));
     }
 
     #[test]

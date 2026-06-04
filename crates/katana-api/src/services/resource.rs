@@ -1,7 +1,10 @@
+use std::collections::HashMap;
 use std::pin::Pin;
 use std::sync::Arc;
 
 use futures::Stream;
+use serde::Deserialize;
+use serde_json::Value;
 use tonic::{Request, Response, Status};
 
 use katana_controller::DependencyEdge;
@@ -13,6 +16,8 @@ use katana_scheduler::error::SchedulerError;
 use katana_scheduler::ResourceScheduler;
 use katana_storage::StorageManager;
 use katana_tenant::TenantManager;
+
+const MACHINE_RESOURCES_PATH: &str = "/run/katana/machine-resources.json";
 
 pub struct ResourceServiceImpl {
     scheduler: Arc<ResourceScheduler>,
@@ -206,15 +211,27 @@ impl ResourceService for ResourceServiceImpl {
     ) -> Result<Response<GetResourceResponse>, Status> {
         let r = req.into_inner();
 
-        // First, try the COSI store for this kind.
+        // First, try the COSI store. For PID1 machine resource kinds, merge
+        // store entries with the richer PID1 snapshot so `MachineConfig/current`
+        // does not hide status/dependency metadata.
         let store_entries = self.store.list(&r.r#type).await;
-        if !store_entries.is_empty() {
-            let resources: Vec<Resource> = store_entries
-                .into_iter()
-                .filter(|e| r.id.is_empty() || e.key.name == r.id)
-                .map(entry_to_proto)
-                .collect();
-            return Ok(Response::new(GetResourceResponse { resources }));
+        let store_resources: Vec<Resource> = store_entries
+            .into_iter()
+            .filter(|e| r.id.is_empty() || e.key.name == r.id)
+            .map(entry_to_proto)
+            .collect();
+
+        if is_machine_resource_kind(normalize_resource_kind(&r.r#type)) {
+            let machine_resources = query_machine_resources(&r.r#type, &r.id).unwrap_or_default();
+            return Ok(Response::new(GetResourceResponse {
+                resources: merge_resources(store_resources, machine_resources),
+            }));
+        }
+
+        if !store_resources.is_empty() {
+            return Ok(Response::new(GetResourceResponse {
+                resources: store_resources,
+            }));
         }
 
         // Fallback: legacy manager queries for well-known types.
@@ -297,7 +314,7 @@ impl ResourceService for ResourceServiceImpl {
         &self,
         _req: Request<InspectDepsRequest>,
     ) -> Result<Response<InspectDepsResponse>, Status> {
-        let edges = self
+        let mut edges: Vec<_> = self
             .dep_graph
             .iter()
             .map(|e| katana_proto::resource::DependencyEdge {
@@ -306,6 +323,7 @@ impl ResourceService for ResourceServiceImpl {
                 resource_type: e.resource_type.clone(),
             })
             .collect();
+        edges.extend(machine_resource_dependency_edges());
         Ok(Response::new(InspectDepsResponse { edges }))
     }
 
@@ -328,6 +346,13 @@ impl ResourceService for ResourceServiceImpl {
             return Err(Status::unimplemented(
                 "watching all kinds is not yet supported; please specify a kind",
             ));
+        }
+
+        if is_machine_resource_kind(normalize_resource_kind(&kind)) {
+            return Ok(Response::new(machine_resource_watch_stream(
+                kind,
+                namespace_filter,
+            )));
         }
 
         let mut rx = self.store.watch(&kind).await;
@@ -382,6 +407,236 @@ impl ResourceService for ResourceServiceImpl {
     }
 }
 
+fn machine_resource_watch_stream(
+    kind: String,
+    namespace_filter: String,
+) -> Pin<Box<dyn Stream<Item = Result<ResourceEvent, Status>> + Send>> {
+    let stream = async_stream::stream! {
+        let mut previous: HashMap<String, Resource> = HashMap::new();
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
+
+        loop {
+            interval.tick().await;
+            let resources = query_machine_resources(&kind, "").unwrap_or_default();
+            let mut current = HashMap::new();
+
+            for resource in resources {
+                if !namespace_filter.is_empty() && resource.namespace != namespace_filter {
+                    continue;
+                }
+                let key = format!("{}/{}", resource.r#type, resource.id);
+                let event = match previous.get(&key) {
+                    None => Some(ResourceEvent {
+                        event_type: ResourceEventType::ResourceCreated as i32,
+                        resource: Some(resource.clone()),
+                        old_resource: None,
+                    }),
+                    Some(old)
+                        if old.phase != resource.phase
+                            || old.spec_json != resource.spec_json
+                            || old.generation != resource.generation =>
+                    {
+                        Some(ResourceEvent {
+                            event_type: ResourceEventType::ResourceUpdated as i32,
+                            resource: Some(resource.clone()),
+                            old_resource: Some(old.clone()),
+                        })
+                    }
+                    Some(_) => None,
+                };
+
+                current.insert(key, resource);
+                if let Some(event) = event {
+                    yield Ok(event);
+                }
+            }
+
+            for (key, old) in previous {
+                if !current.contains_key(&key) {
+                    yield Ok(ResourceEvent {
+                        event_type: ResourceEventType::ResourceDeleted as i32,
+                        resource: Some(old),
+                        old_resource: None,
+                    });
+                }
+            }
+
+            previous = current;
+        }
+    };
+
+    Box::pin(stream)
+}
+
+fn merge_resources(base: Vec<Resource>, overlay: Vec<Resource>) -> Vec<Resource> {
+    let mut by_key = HashMap::new();
+    let mut order = Vec::new();
+    for resource in base.into_iter().chain(overlay) {
+        let key = format!("{}/{}", resource.r#type, resource.id);
+        if !by_key.contains_key(&key) {
+            order.push(key.clone());
+        }
+        by_key.insert(key, resource);
+    }
+    order
+        .into_iter()
+        .filter_map(|key| by_key.remove(&key))
+        .collect()
+}
+
+#[derive(Debug, Deserialize)]
+struct MachineResourceSnapshot {
+    kind: String,
+    name: String,
+    phase: String,
+    observed_at: String,
+    #[serde(default)]
+    dependencies: Vec<MachineResourceDependency>,
+    spec: Option<Value>,
+    status: Option<Value>,
+    details: Option<Value>,
+}
+
+#[derive(Debug, Deserialize)]
+struct MachineResourceDependency {
+    resource: MachineResourceRef,
+    required_phase: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct MachineResourceRef {
+    kind: String,
+    name: String,
+}
+
+fn load_machine_resource_snapshot() -> Vec<MachineResourceSnapshot> {
+    let Ok(bytes) = std::fs::read(MACHINE_RESOURCES_PATH) else {
+        return Vec::new();
+    };
+    serde_json::from_slice(&bytes).unwrap_or_default()
+}
+
+fn query_machine_resources(kind: &str, id: &str) -> Option<Vec<Resource>> {
+    let requested = normalize_resource_kind(kind);
+    if requested.is_empty() || !is_machine_resource_kind(requested) {
+        return None;
+    }
+
+    let resources = load_machine_resource_snapshot()
+        .into_iter()
+        .filter(|resource| {
+            requested == "machineresource" || normalize_resource_kind(&resource.kind) == requested
+        })
+        .filter(|resource| id.is_empty() || resource.name == id)
+        .map(machine_resource_to_proto)
+        .collect();
+    Some(resources)
+}
+
+fn machine_resource_to_proto(resource: MachineResourceSnapshot) -> Resource {
+    let kind = resource_kind_label(&resource.kind).to_string();
+    let phase = phase_label(&resource.phase).to_string();
+    let status = resource.status.or(resource.details);
+    let spec_json = serde_json::json!({
+        "spec": resource.spec,
+        "status": status,
+        "dependencies": resource.dependencies.iter().map(|dep| serde_json::json!({
+            "kind": resource_kind_label(&dep.resource.kind),
+            "name": dep.resource.name,
+            "required_phase": phase_label(&dep.required_phase),
+        })).collect::<Vec<_>>(),
+        "observed_at": resource.observed_at,
+    })
+    .to_string();
+
+    Resource {
+        r#type: kind,
+        id: resource.name.clone(),
+        name: resource.name,
+        phase,
+        spec_json,
+        namespace: String::new(),
+        generation: 0,
+        labels: std::collections::HashMap::new(),
+    }
+}
+
+fn machine_resource_dependency_edges() -> Vec<katana_proto::resource::DependencyEdge> {
+    load_machine_resource_snapshot()
+        .into_iter()
+        .flat_map(|resource| {
+            let controller = format!("{}/{}", resource_kind_label(&resource.kind), resource.name);
+            resource.dependencies.into_iter().map(move |dep| {
+                katana_proto::resource::DependencyEdge {
+                    controller: controller.clone(),
+                    kind: "input".to_string(),
+                    resource_type: format!(
+                        "{}/{}:{}",
+                        resource_kind_label(&dep.resource.kind),
+                        dep.resource.name,
+                        phase_label(&dep.required_phase)
+                    ),
+                }
+            })
+        })
+        .collect()
+}
+
+fn is_machine_resource_kind(kind: &str) -> bool {
+    matches!(
+        normalize_resource_kind(kind),
+        "machineresource"
+            | "machineconfig"
+            | "bootmetadata"
+            | "service"
+            | "networkaddress"
+            | "statedisk"
+            | "pkiidentity"
+            | "runtimestatus"
+    )
+}
+
+fn normalize_resource_kind(kind: &str) -> &str {
+    match kind {
+        "MachineResource" | "MachineResources" | "machine_resource" | "machineresource"
+        | "machineresources" | "resources" => "machineresource",
+        "MachineConfig" | "machine_config" | "machineconfig" => "machineconfig",
+        "BootMetadata" | "boot_metadata" | "bootmetadata" => "bootmetadata",
+        "Service" | "service" => "service",
+        "NetworkAddress" | "network_address" | "networkaddress" => "networkaddress",
+        "StateDisk" | "state_disk" | "statedisk" => "statedisk",
+        "PkiIdentity" | "pki_identity" | "pkiidentity" | "PKIIdentity" => "pkiidentity",
+        "RuntimeStatus" | "runtime_status" | "runtimestatus" => "runtimestatus",
+        other => other,
+    }
+}
+
+fn resource_kind_label(kind: &str) -> &'static str {
+    match normalize_resource_kind(kind) {
+        "machineresource" => "MachineResource",
+        "machineconfig" => "MachineConfig",
+        "bootmetadata" => "BootMetadata",
+        "service" => "Service",
+        "networkaddress" => "NetworkAddress",
+        "statedisk" => "StateDisk",
+        "pkiidentity" => "PkiIdentity",
+        "runtimestatus" => "RuntimeStatus",
+        _ => "Unknown",
+    }
+}
+
+fn phase_label(phase: &str) -> &'static str {
+    match phase {
+        "pending" | "Pending" => "Pending",
+        "running" | "Running" => "Running",
+        "reconciling" | "Reconciling" => "Reconciling",
+        "degraded" | "Degraded" => "Degraded",
+        "failed" | "Failed" => "Failed",
+        "stopped" | "Stopped" => "Stopped",
+        _ => "Unknown",
+    }
+}
+
 /// Read IO PSI avg10 values from `/proc/pressure/io`.
 /// Returns `(some_avg10, full_avg10)`.  Graceful fallback to `(0.0, 0.0)` on
 /// pre-4.20 kernels or if the file doesn't exist.
@@ -421,5 +676,47 @@ fn pct_to_level(pct: f64) -> i32 {
         1 // LOW
     } else {
         0 // NONE
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalizes_machine_resource_aliases() {
+        assert_eq!(
+            normalize_resource_kind("MachineResource"),
+            "machineresource"
+        );
+        assert_eq!(normalize_resource_kind("resources"), "machineresource");
+        assert_eq!(normalize_resource_kind("NetworkAddress"), "networkaddress");
+        assert!(is_machine_resource_kind("MachineResource"));
+        assert!(is_machine_resource_kind("Service"));
+        assert!(!is_machine_resource_kind("Workload"));
+    }
+
+    #[test]
+    fn merge_resources_prefers_overlay_for_same_key() {
+        let base = Resource {
+            r#type: "MachineConfig".to_string(),
+            id: "current".to_string(),
+            name: "current".to_string(),
+            phase: "Ready".to_string(),
+            spec_json: "{}".to_string(),
+            namespace: String::new(),
+            generation: 1,
+            labels: Default::default(),
+        };
+        let overlay = Resource {
+            phase: "Running".to_string(),
+            spec_json: r#"{"status":{"configured":true}}"#.to_string(),
+            ..base.clone()
+        };
+
+        let merged = merge_resources(vec![base], vec![overlay]);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].phase, "Running");
+        assert!(merged[0].spec_json.contains("configured"));
     }
 }

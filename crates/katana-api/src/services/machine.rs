@@ -1124,6 +1124,8 @@ impl MachineService for MachineServiceImpl {
         Ok(Response::new(ServiceStartResponse {
             ok: true,
             message: resp,
+            runtime_only: true,
+            persistence_note: service_lifecycle_persistence_note().to_string(),
         }))
     }
 
@@ -1137,6 +1139,8 @@ impl MachineService for MachineServiceImpl {
         Ok(Response::new(ServiceStopResponse {
             ok: true,
             message: resp,
+            runtime_only: true,
+            persistence_note: service_lifecycle_persistence_note().to_string(),
         }))
     }
 
@@ -1150,6 +1154,8 @@ impl MachineService for MachineServiceImpl {
         Ok(Response::new(ServiceRestartResponse {
             ok: true,
             message: resp,
+            runtime_only: true,
+            persistence_note: service_lifecycle_persistence_note().to_string(),
         }))
     }
 
@@ -1712,7 +1718,10 @@ fn diag(
 
 fn read_boot_status() -> BootStatusResponse {
     let efi_available = std::path::Path::new("/sys/firmware/efi").exists();
-    let confirmed = if efi_available {
+    let meta = katana_common::boot_meta::BootMetaPartition::canonical()
+        .read()
+        .ok();
+    let marker_confirmed = if efi_available {
         // Check Katana EFI confirmation variable.
         std::path::Path::new(
             "/sys/firmware/efi/efivars/KatanaBootConfirmed-7c436110-ab2a-4bbb-a880-fe41995c9f82",
@@ -1721,18 +1730,62 @@ fn read_boot_status() -> BootStatusResponse {
     } else {
         std::path::Path::new("/run/katana/boot-confirmed").exists()
     };
-    let attempt_count = std::fs::read_to_string("/run/katana/boot-attempts")
-        .ok()
-        .and_then(|s| s.trim().parse().ok())
+    let attempt_count = meta
+        .as_ref()
+        .map(|record| record.boot_attempts)
+        .or_else(|| {
+            std::fs::read_to_string("/run/katana/boot-attempts")
+                .ok()
+                .and_then(|s| s.trim().parse().ok())
+        })
         .unwrap_or(0u32);
-    let slot = std::fs::read_to_string("/run/katana/active-slot")
-        .map(|s| s.trim().to_uppercase())
-        .unwrap_or_else(|_| "A".to_string());
+    let slot = meta
+        .as_ref()
+        .map(|record| record.active_slot.to_uppercase())
+        .or_else(|| {
+            std::fs::read_to_string("/run/katana/active-slot")
+                .ok()
+                .map(|s| s.trim().to_uppercase())
+        })
+        .unwrap_or_else(|| "A".to_string());
+    let meta_confirmed = meta.as_ref().is_some_and(|record| {
+        record.boot_attempts == 0
+            && record.last_boot_slot.as_deref() == Some(record.active_slot.as_str())
+    });
+    let confirmed = marker_confirmed || meta_confirmed;
+    let next_slot = meta
+        .as_ref()
+        .map(|record| record.next_slot.to_uppercase())
+        .unwrap_or_default();
+    let last_boot_slot = meta
+        .as_ref()
+        .and_then(|record| record.last_boot_slot.as_ref())
+        .map(|slot| slot.to_uppercase())
+        .unwrap_or_default();
+    let meta_available = meta.is_some();
+    let schematic_id = meta
+        .as_ref()
+        .and_then(|record| record.schematic_id.clone())
+        .unwrap_or_default();
+    let rootfs_sha256 = meta
+        .as_ref()
+        .and_then(|record| record.rootfs_sha256.clone())
+        .unwrap_or_default();
+    let verity_root_hash = meta
+        .as_ref()
+        .and_then(|record| record.verity_root_hash.clone())
+        .unwrap_or_default();
     BootStatusResponse {
         slot,
         confirmed,
         attempt_count,
         efi_available,
+        next_slot,
+        last_boot_slot,
+        meta_available,
+        schematic_id,
+        rootfs_sha256,
+        verity_root_hash,
     }
 }
 
@@ -1856,6 +1909,12 @@ fn read_cluster_members_from_disk() -> Vec<ClusterMember> {
             })
         })
         .collect()
+}
+
+// ── Service lifecycle helpers ───────────────────────────────────────────────
+
+fn service_lifecycle_persistence_note() -> &'static str {
+    "runtime-only service control; persistent desired state is managed by MachineConfig"
 }
 
 // ── Audit log helpers ─────────────────────────────────────────────────────────
