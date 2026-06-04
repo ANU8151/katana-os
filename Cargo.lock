@@ -2244,6 +2244,7 @@ dependencies = [
  "katana-proto",
  "ratatui",
  "rcgen",
+ "reqwest",
  "rpassword",
  "rustls",
  "serde",

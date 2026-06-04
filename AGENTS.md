@@ -26,11 +26,22 @@ Treat `MachineConfig/current` as the canonical persistent desired-state resource
 
 Factory changes should preserve the schematic contract: one content-addressed schematic plus version must resolve to the same ISO/UKI/PXE/raw/installer/manifest artifact matrix. Prefer extending `SchematicContract` or `BootAssetsManifest` over inventing one-off URLs or response shapes.
 
+When changing `katanactl factory`, keep the CLI aligned with the factory REST
+surface and README command reference. Factory CLI commands are local REST
+workflows, should honor `--factory`, `--token`, and `KATANA_FACTORY_AUTH_TOKEN`,
+and should support `--format table|json|yaml` where they print structured
+metadata.
+
 ## Testing Guidelines
 
 Place focused unit tests next to code in `#[cfg(test)]` modules; use crate-level `tests/` for integration behavior. Name tests by expected behavior, for example `signed_installer_manifest_detects_payload_tampering`. For boot, installer, factory, or partition changes, run workspace checks plus the relevant image/QEMU validation when host tooling is available.
 
 For machine-resource, boot metadata, or factory contract changes, include focused tests for parsing/serialization behavior and run at least `cargo check --workspace` plus the touched crate tests.
+
+For `katanactl factory` changes, run `cargo fmt --all -- --check`,
+`cargo check -p katanactl`, and `cargo test -p katanactl`. Add focused unit
+tests for local helpers such as schematic templates, artifact naming, terminal
+job status handling, and request/response shaping where practical.
 
 ## Commit & Pull Request Guidelines
 

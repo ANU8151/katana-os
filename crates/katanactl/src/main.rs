@@ -103,6 +103,10 @@ async fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
             commands::template::handle(cmd)?;
             return Ok(());
         }
+        Command::Factory(cmd) => {
+            commands::factory::handle(cmd, fmt).await?;
+            return Ok(());
+        }
         Command::Machine(commands::machine::MachineCmd::GenConfig {
             ref cluster_name,
             ref endpoint,
@@ -255,9 +259,11 @@ async fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
         Command::Compose(cmd) => commands::compose::handle(cmd, &mut ikc).await?,
         Command::Tui => tui::run(&mut ikc, endpoint_label).await?,
         // Already handled above.
-        Command::Ctx(_) | Command::Completion(_) | Command::Config(_) | Command::Template(_) => {
-            unreachable!()
-        }
+        Command::Ctx(_)
+        | Command::Factory(_)
+        | Command::Completion(_)
+        | Command::Config(_)
+        | Command::Template(_) => unreachable!(),
     }
 
     Ok(())

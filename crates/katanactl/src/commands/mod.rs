@@ -3,6 +3,7 @@ pub mod completion;
 pub mod compose;
 pub mod config;
 pub mod ctx;
+pub mod factory;
 pub mod gateway;
 pub mod get;
 pub mod inspect;
@@ -67,6 +68,10 @@ pub enum Command {
     /// Context management (local config, no gRPC)
     #[command(subcommand)]
     Ctx(ctx::CtxCmd),
+
+    /// Image Factory discovery and artifact metadata
+    #[command(subcommand)]
+    Factory(factory::FactoryCmd),
 
     /// Generate shell completions
     #[command(subcommand)]

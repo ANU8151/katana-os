@@ -305,6 +305,28 @@ curl -fsS https://factory.example.com/api/v1/artifacts/<schematic-id>/v1.0.0/ins
 curl -fsS https://factory.example.com/api/v1/boot-assets/<schematic-id>/v1.0.0 \
   -H "authorization: Bearer ${KATANA_FACTORY_AUTH_TOKEN}"
 
+katanactl factory boot-assets <schematic-id> v1.0.0 \
+  --factory https://factory.example.com \
+  --token "${KATANA_FACTORY_AUTH_TOKEN}"
+
+katanactl factory submit-job <schematic-id> v1.0.0 installer-oci \
+  --factory https://factory.example.com \
+  --token "${KATANA_FACTORY_AUTH_TOKEN}"
+
+katanactl factory wait-job <job-id> \
+  --factory https://factory.example.com \
+  --timeout-secs 600
+
+katanactl factory download <schematic-id> v1.0.0 iso \
+  --factory https://factory.example.com \
+  --output katana-metal.iso
+
+katanactl --format json factory schematic-template \
+  --version v1.0.0 \
+  --platform metal \
+  --extension katana/network-tools \
+  > schematic.json
+
 curl -sS -X POST https://factory.example.com/api/v1/jobs \
   -H "authorization: Bearer ${KATANA_FACTORY_AUTH_TOKEN}" \
   -H 'content-type: application/json' \
@@ -373,7 +395,7 @@ To require cosign verification on a node, set `machine.install.image_cosign_publ
 
 ## katanactl Command Reference
 
-All commands support `--output table|json|yaml` (`-o`) unless marked *local* (no gRPC connection required). Global flags: `--config <kataconfig>`, `--node <endpoint>`, `--insecure`, `--nodes n1,n2` (multi-node fan-out).
+All commands support `--format table|json|yaml` (`-f`) unless marked *local* (no gRPC connection required). Global flags: `--config <kataconfig>`, `--node <endpoint>`, `--insecure`, `--nodes n1,n2` (multi-node fan-out).
 
 ### `machine` — Node management
 
@@ -512,6 +534,25 @@ All commands support `--output table|json|yaml` (`-o`) unless marked *local* (no
 | Command | Description |
 |---|---|
 | `config generate [--file <f>]` | *local* — Generate a MachineConfig YAML skeleton |
+
+### `factory` — Image Factory discovery
+
+Factory commands are local REST calls and do not require a node gRPC
+connection. Pass `--factory <url>` or use the default `http://localhost:8080`.
+Bearer auth is accepted through `--token` or `KATANA_FACTORY_AUTH_TOKEN`.
+
+| Command | Description |
+|---|---|
+| `factory catalog` | Show supported formats, platforms, architectures, and boot models |
+| `factory versions` | List factory versions |
+| `factory boot-assets <schematic-id> <version>` | Show the Talos-style boot-assets manifest for one schematic/version |
+| `factory artifact <schematic-id> <version> <format>` | Show artifact metadata, cache verification state, and sibling artifact matrix |
+| `factory create-schematic --file <schematic.json>` | Register a schematic and print its content-addressed contract |
+| `factory submit-job <schematic-id> <version> <format>` | Submit an asynchronous factory build job |
+| `factory job <job-id>` | Show an asynchronous factory build job |
+| `factory wait-job <job-id> [--timeout-secs N] [--interval-secs N]` | Poll an asynchronous factory build job until it reaches a terminal state |
+| `factory download <schematic-id> <version> <format> [--output PATH]` | Download a generated artifact to disk |
+| `factory schematic-template [--version V --platform P --extension E --kernel-arg A]` | Generate a schematic document locally |
 
 ### `ctx` — Context management (local)
 

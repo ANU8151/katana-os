@@ -28,3 +28,4 @@ time = { workspace = true }
 katana-common = { workspace = true }
 ratatui = { workspace = true }
 crossterm = { workspace = true }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
