@@ -6,6 +6,8 @@ use serde_json::Value;
 #[serde(rename_all = "snake_case")]
 #[allow(dead_code)]
 pub enum ResourceKind {
+    MachineConfig,
+    BootMetadata,
     Service,
     NetworkAddress,
     StateDisk,
@@ -37,14 +39,23 @@ pub struct MachineResource {
 }
 
 impl MachineResource {
-    pub fn service(name: impl Into<String>, phase: ResourcePhase, details: Value) -> Self {
+    pub fn new(
+        kind: ResourceKind,
+        name: impl Into<String>,
+        phase: ResourcePhase,
+        details: Value,
+    ) -> Self {
         Self {
-            kind: ResourceKind::Service,
+            kind,
             name: name.into(),
             phase,
             observed_at: Utc::now(),
             details: Some(details),
         }
+    }
+
+    pub fn service(name: impl Into<String>, phase: ResourcePhase, details: Value) -> Self {
+        Self::new(ResourceKind::Service, name, phase, details)
     }
 }
 

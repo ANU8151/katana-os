@@ -241,7 +241,15 @@ async fn stage_base_assets(arguments: &[String]) -> anyhow::Result<()> {
         "amd64".into(),
         "metal".into(),
         Vec::new(),
-    )?;
+    )?
+    .with_provenance(katana_common::installer_artifact::InstallerProvenance {
+        schematic_sha256: "local-base".into(),
+        source: "local-build-assets".into(),
+        built_at: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_secs().to_string())
+            .unwrap_or_else(|_| "0".to_string()),
+    });
     tokio::fs::write(
         &manifest_path,
         katana_common::installer_artifact::manifest_bytes(&manifest)?,

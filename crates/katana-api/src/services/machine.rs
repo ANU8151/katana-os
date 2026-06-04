@@ -179,9 +179,10 @@ impl MachineService for MachineServiceImpl {
         _req: Request<GetConfigRequest>,
     ) -> Result<Response<GetConfigResponse>, Status> {
         let hostname = hostname_or_unknown();
-        let config_yaml = tokio::fs::read_to_string("/etc/katana/config.yaml")
-            .await
-            .unwrap_or_default();
+        let config_yaml =
+            tokio::fs::read_to_string(katana_common::machine_config::MACHINE_CONFIG_PATH)
+                .await
+                .unwrap_or_default();
 
         Ok(Response::new(GetConfigResponse {
             hostname,
@@ -237,11 +238,9 @@ impl MachineService for MachineServiceImpl {
         let new_gen = current_gen + 1;
 
         // Load current config for diff (best-effort; ignore if file missing).
-        let current_config_yaml = tokio::fs::read_to_string("/etc/katana/config.yaml")
-            .await
-            .unwrap_or_default();
         let current_config =
-            katana_common::machine_config::parse_machine_config(&current_config_yaml)
+            katana_common::machine_config::load_canonical_machine_config_or_default()
+                .map(|loaded| loaded.config)
                 .unwrap_or_default();
 
         // DRY_RUN = 3
@@ -260,7 +259,7 @@ impl MachineService for MachineServiceImpl {
 
         // STAGED = 2
         if mode == 2 {
-            let staged_path = "/run/katana/staged-config.yaml";
+            let staged_path = katana_common::machine_config::STAGED_CONFIG_PATH;
             tokio::fs::create_dir_all("/run/katana").await.ok();
             tokio::fs::write(staged_path, &params.config_yaml)
                 .await
@@ -285,7 +284,7 @@ impl MachineService for MachineServiceImpl {
         }
 
         // REBOOT (0) or NO_REBOOT (1) — write immediately.
-        let config_path = "/etc/katana/config.yaml";
+        let config_path = katana_common::machine_config::MACHINE_CONFIG_PATH;
         tokio::fs::create_dir_all("/etc/katana").await.ok();
         tokio::fs::write(config_path, &params.config_yaml)
             .await

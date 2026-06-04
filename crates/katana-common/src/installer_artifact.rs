@@ -51,6 +51,13 @@ pub struct ExtensionArtifact {
     pub compatible_version: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct InstallerProvenance {
+    pub schematic_sha256: String,
+    pub source: String,
+    pub built_at: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct InstallerManifest {
     pub schema_version: String,
@@ -67,6 +74,8 @@ pub struct InstallerManifest {
     pub uki_stub: PayloadDigest,
     #[serde(default)]
     pub extensions: Vec<ExtensionArtifact>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<InstallerProvenance>,
 }
 
 impl InstallerManifest {
@@ -92,7 +101,13 @@ impl InstallerManifest {
             systemd_boot: digest_file(&dir.join(SYSTEMD_BOOT_FILE))?,
             uki_stub: digest_file(&dir.join(UKI_STUB_FILE))?,
             extensions,
+            provenance: None,
         })
+    }
+
+    pub fn with_provenance(mut self, provenance: InstallerProvenance) -> Self {
+        self.provenance = Some(provenance);
+        self
     }
 }
 
@@ -224,6 +239,20 @@ pub fn verify_payload_dir(dir: &Path, public_key_hex: &str) -> Result<InstallerM
     if parse_verity_params(&dir.join(VERITY_PARAMS_FILE))? != manifest.verity_params {
         bail!("verified installer verity parameters do not match manifest");
     }
+    if let Some(provenance) = &manifest.provenance {
+        if provenance.schematic_sha256.trim().is_empty() {
+            bail!("verified installer provenance is missing schematic_sha256");
+        }
+        if provenance.schematic_sha256 != manifest.schematic_id {
+            bail!("verified installer provenance schematic_sha256 does not match schematic_id");
+        }
+        if provenance.source.trim().is_empty() {
+            bail!("verified installer provenance source must not be empty");
+        }
+        if provenance.built_at.trim().is_empty() {
+            bail!("verified installer provenance built_at must not be empty");
+        }
+    }
     Ok(manifest)
 }
 
@@ -263,7 +292,12 @@ mod tests {
             "metal".into(),
             Vec::new(),
         )
-        .unwrap();
+        .unwrap()
+        .with_provenance(InstallerProvenance {
+            schematic_sha256: "schematic".into(),
+            source: "test".into(),
+            built_at: "1".into(),
+        });
         let private_key = "11".repeat(32);
         fs::write(dir.join(MANIFEST_FILE), manifest_bytes(&manifest).unwrap()).unwrap();
         fs::write(
@@ -275,6 +309,52 @@ mod tests {
 
         verify_payload_dir(&dir, &public_key).unwrap();
         fs::write(dir.join(ROOTFS_FILE), "changed").unwrap();
+        assert!(verify_payload_dir(&dir, &public_key).is_err());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn installer_manifest_rejects_provenance_schematic_mismatch() {
+        let dir = std::env::temp_dir().join(format!(
+            "katana-installer-provenance-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        for file in [
+            KERNEL_FILE,
+            INITRD_FILE,
+            ROOTFS_FILE,
+            VERITY_FILE,
+            SYSTEMD_BOOT_FILE,
+            UKI_STUB_FILE,
+        ] {
+            fs::write(dir.join(file), format!("payload-{file}")).unwrap();
+        }
+        fs::write(dir.join(VERITY_PARAMS_FILE), "2 1 deadbeef cafebabe\n").unwrap();
+        let manifest = InstallerManifest::from_payload_dir(
+            &dir,
+            "schematic-a".into(),
+            "v1".into(),
+            "amd64".into(),
+            "metal".into(),
+            Vec::new(),
+        )
+        .unwrap()
+        .with_provenance(InstallerProvenance {
+            schematic_sha256: "schematic-b".into(),
+            source: "test".into(),
+            built_at: "1".into(),
+        });
+        let private_key = "11".repeat(32);
+        fs::write(dir.join(MANIFEST_FILE), manifest_bytes(&manifest).unwrap()).unwrap();
+        fs::write(
+            dir.join(SIGNATURE_FILE),
+            sign_manifest(&manifest, &private_key).unwrap(),
+        )
+        .unwrap();
+        let public_key = public_key_hex(&private_key).unwrap();
+
         assert!(verify_payload_dir(&dir, &public_key).is_err());
         fs::remove_dir_all(&dir).unwrap();
     }

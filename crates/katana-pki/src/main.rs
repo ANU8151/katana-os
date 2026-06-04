@@ -8,8 +8,6 @@ use thiserror::Error;
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
-const MACHINE_CONFIG_PATH: &str = "/etc/katana/config.yaml";
-
 /// Runtime dir (tmpfs, cleared on every boot).
 const RUN_DIR: &str = "/run/katana";
 
@@ -499,8 +497,9 @@ fn sha256_impl(msg: &[u8]) -> [u8; 32] {
 /// Returns `None` when the config file is absent, unparseable, or contains no
 /// `ca` block — in that case the node self-generates its own CA.
 fn read_operator_ca() -> Option<(String, String)> {
-    let yaml = fs::read_to_string(MACHINE_CONFIG_PATH).ok()?;
-    let config = katana_common::machine_config::parse_machine_config(&yaml).ok()?;
+    let config = katana_common::machine_config::load_canonical_machine_config()
+        .ok()?
+        .config;
     let ca_spec = config.machine.security.ca?;
 
     let crt_pem =

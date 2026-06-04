@@ -173,16 +173,18 @@ fn parse_qtype(packet: &[u8]) -> Option<u16> {
 /// the DHCP lease is acquired without any hardcoded fallback addresses.
 fn load_upstreams() -> Vec<SocketAddr> {
     // 1. Operator nameservers take priority over DHCP.
-    let yaml = std::fs::read_to_string("/etc/katana/config.yaml").unwrap_or_default();
-    let config = katana_common::machine_config::parse_machine_config(&yaml).unwrap_or_default();
-    if !config.machine.network.nameservers.is_empty() {
-        return config
-            .machine
-            .network
-            .nameservers
-            .iter()
-            .filter_map(|ns| format!("{ns}:53").parse().ok())
-            .collect();
+    let config = katana_common::machine_config::load_canonical_machine_config_or_default().ok();
+    if let Some(config) = config {
+        if !config.config.machine.network.nameservers.is_empty() {
+            return config
+                .config
+                .machine
+                .network
+                .nameservers
+                .iter()
+                .filter_map(|ns| format!("{ns}:53").parse().ok())
+                .collect();
+        }
     }
 
     // 2. DHCP-provided DNS from /etc/resolv.conf (written by DhcpController on every

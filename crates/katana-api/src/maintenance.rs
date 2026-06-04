@@ -216,9 +216,8 @@ impl MaintenanceService for MaintenanceServiceImpl {
         // Also attempt to write to the canonical path (/etc/katana/config.yaml)
         // so that a reboot-after-apply (non-install) path works on disk-booted
         // nodes where STATE is bind-mounted over /etc/katana.
-        const INSTALL_CONFIG: &str = "/run/katana/install-config";
         let _ = std::fs::create_dir_all("/run/katana");
-        tokio::fs::write(INSTALL_CONFIG, &data)
+        tokio::fs::write(katana_common::machine_config::INSTALL_CONFIG_PATH, &data)
             .await
             .map_err(|e| {
                 warn!(peer, error = %e, "maintenance: ApplyConfig — FAILED to stage config to /run/katana/install-config");
@@ -226,7 +225,7 @@ impl MaintenanceService for MaintenanceServiceImpl {
             })?;
         info!(
             peer,
-            path = INSTALL_CONFIG,
+            path = katana_common::machine_config::INSTALL_CONFIG_PATH,
             "maintenance: config staged to tmpfs"
         );
 
@@ -247,7 +246,7 @@ impl MaintenanceService for MaintenanceServiceImpl {
             info!(
                 peer,
                 "maintenance: canonical path read-only (live ISO) — install-config at {} is authoritative",
-                INSTALL_CONFIG
+                katana_common::machine_config::INSTALL_CONFIG_PATH
             );
         }
 

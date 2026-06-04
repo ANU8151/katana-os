@@ -834,6 +834,10 @@ async fn assemble_installer_bundle(
     let architecture = schematic.architecture.clone();
     let platform = schematic.platform.clone();
     let requested_extensions = schematic.customization.system_extensions.clone();
+    let provenance_source = schematic
+        .oci_src
+        .clone()
+        .unwrap_or_else(|| "local-factory-assets".to_string());
     let signing_key = std::env::var("KATANA_FACTORY_SIGNING_KEY_HEX").map_err(|_| {
         BuildError::new("KATANA_FACTORY_SIGNING_KEY_HEX is required to sign installer OCI output")
     })?;
@@ -866,7 +870,15 @@ async fn assemble_installer_bundle(
                 platform,
                 extensions,
             )
-            .map_err(|e| BuildError::new(format!("build installer OCI manifest: {e}")))?;
+            .map_err(|e| BuildError::new(format!("build installer OCI manifest: {e}")))?
+            .with_provenance(katana_common::installer_artifact::InstallerProvenance {
+                schematic_sha256: image_tag.clone(),
+                source: provenance_source,
+                built_at: std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|duration| duration.as_secs().to_string())
+                    .unwrap_or_else(|_| "0".to_string()),
+            });
         let signed_manifest =
             katana_common::installer_artifact::manifest_bytes(&installer_manifest)
                 .map_err(|e| BuildError::new(format!("serialize installer OCI manifest: {e}")))?;

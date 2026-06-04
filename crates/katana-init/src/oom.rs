@@ -89,11 +89,9 @@ fn kill_worst_cgroup() {
     };
 
     // Load optional CEL scoring expression from MachineConfig.
-    let cel_expr = katana_common::machine_config::parse_machine_config(
-        &std::fs::read_to_string("/etc/katana/config.yaml").unwrap_or_default(),
-    )
-    .ok()
-    .and_then(|c| c.machine.oom_score_expression);
+    let cel_expr = katana_common::machine_config::load_canonical_machine_config_or_default()
+        .ok()
+        .and_then(|loaded| loaded.config.machine.oom_score_expression);
 
     let mut best: Option<(u64, std::path::PathBuf)> = None;
 

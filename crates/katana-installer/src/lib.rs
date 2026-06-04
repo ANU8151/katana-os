@@ -1058,6 +1058,7 @@ fn wait_for_partition_device(
 fn format_partitions(disk: &str) -> anyhow::Result<()> {
     let esp = partition_dev(disk, 1);
     let root = partition_dev(disk, 2);
+    let meta = partition_dev(disk, 6);
     let state = partition_dev(disk, 7);
     let ephemeral = partition_dev(disk, 8);
 
@@ -1131,6 +1132,13 @@ fn format_partitions(disk: &str) -> anyhow::Result<()> {
     install_debug_log(format!(
         "{disk}: installer: ROOT-A intentionally not formatted root={root}; continuing after STEP 2"
     ));
+
+    let meta_record = katana_common::boot_meta::BootMetaRecord::default();
+    katana_common::boot_meta::write_boot_meta(&meta, &meta_record)?;
+    info!(
+        disk,
+        meta, "installer: META partition initialized with boot metadata"
+    );
 
     Ok(())
 }
@@ -2188,14 +2196,24 @@ pub fn run_full_install(
         "{disk}: installer: STEP 3/5 starting — installing EFI bootloader esp={esp_dev}"
     ));
     info!(disk, esp = %esp_dev, "installer: STEP 3/5 — installing EFI bootloader");
+    let install_config = katana_common::machine_config::parse_machine_config(config_yaml)?
+        .machine
+        .install
+        .ok_or_else(|| anyhow::anyhow!("machine.install is required"))?;
     let manifest = installer_artifact::verify_payload_dir(
         payload_dir,
-        &katana_common::machine_config::parse_machine_config(config_yaml)?
-            .machine
-            .install
-            .and_then(|install| install.image_public_key)
+        &install_config
+            .image_public_key
             .ok_or_else(|| anyhow::anyhow!("validated installer public key is absent"))?,
     )?;
+    if let Some(expected) = install_config.schematic_id.as_deref() {
+        if manifest.schematic_id != expected {
+            anyhow::bail!(
+                "installer schematic mismatch: config expected {expected}, payload is {}",
+                manifest.schematic_id
+            );
+        }
+    }
     install_efi(
         payload_dir,
         &esp_dev,

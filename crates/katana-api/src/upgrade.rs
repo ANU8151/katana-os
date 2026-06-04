@@ -2,6 +2,7 @@
 use std::path::PathBuf;
 
 use chrono::{DateTime, Utc};
+use katana_common::boot_meta::{BootMetaPartition, BootMetaRecord};
 use serde::{Deserialize, Serialize};
 use tracing::info;
 
@@ -56,44 +57,6 @@ impl std::fmt::Display for Slot {
     }
 }
 
-#[derive(Debug, Serialize, Deserialize)]
-pub struct MetaRecord {
-    pub active_slot: String,
-    pub next_slot: String,
-    pub sequence: u64,
-}
-
-pub struct MetaPartition {
-    path: PathBuf,
-}
-
-const META_MAGIC: &[u8; 8] = b"IKMETA01";
-
-impl MetaPartition {
-    pub fn new(path: impl Into<PathBuf>) -> Self {
-        Self { path: path.into() }
-    }
-
-    pub fn read(&self) -> anyhow::Result<MetaRecord> {
-        let data = std::fs::read(&self.path)?;
-        if data.len() < 8 || &data[..8] != META_MAGIC {
-            anyhow::bail!("invalid meta partition magic");
-        }
-        let json = std::str::from_utf8(&data[8..])?.trim_end_matches('\0');
-        Ok(serde_json::from_str(json)?)
-    }
-
-    pub fn write(&self, record: &MetaRecord) -> anyhow::Result<()> {
-        let json = serde_json::to_string(record)?;
-        let mut data = META_MAGIC.to_vec();
-        data.extend_from_slice(json.as_bytes());
-        // Pad to 1 MiB
-        data.resize(1024 * 1024, 0);
-        std::fs::write(&self.path, data)?;
-        Ok(())
-    }
-}
-
 pub async fn perform_upgrade(
     image: &str,
     target_slot: Slot,
@@ -105,8 +68,11 @@ pub async fn perform_upgrade(
         .send((10, format!("Preparing slot {target_slot}")))
         .await;
 
-    let config = tokio::fs::read_to_string("/etc/katana/config.yaml").await?;
-    let install = katana_common::machine_config::parse_machine_config(&config)?
+    let loaded =
+        tokio::task::spawn_blocking(katana_common::machine_config::load_canonical_machine_config)
+            .await??;
+    let install = loaded
+        .config
         .machine
         .install
         .ok_or_else(|| anyhow::anyhow!("machine.install is required for upgrade"))?;
@@ -114,15 +80,24 @@ pub async fn perform_upgrade(
         anyhow::anyhow!("machine.install.image_public_key is required for upgrade")
     })?;
     let cosign_public_key = install.image_cosign_public_key;
+    let expected_schematic_id = install.schematic_id;
     let _ = progress_tx
         .send((20, "Pulling and verifying signed installer OCI".into()))
         .await;
-    let (payload_dir, _manifest) = katana_installer::pull_and_verify_installer(
+    let (payload_dir, manifest) = katana_installer::pull_and_verify_installer(
         image,
         &public_key,
         cosign_public_key.as_deref(),
     )
     .await?;
+    if let Some(expected) = expected_schematic_id.as_deref() {
+        if manifest.schematic_id != expected {
+            anyhow::bail!(
+                "installer schematic mismatch: config expected {expected}, payload is {}",
+                manifest.schematic_id
+            );
+        }
+    }
     let (root, verity) = match target_slot {
         Slot::A => (
             "/dev/disk/by-partlabel/KATANA-ROOT-A",
@@ -136,7 +111,7 @@ pub async fn perform_upgrade(
     let _ = progress_tx
         .send((40, "Writing verified rootfs and verity slot".into()))
         .await;
-    katana_installer::write_verified_slot_payload(
+    let slot_manifest = katana_installer::write_verified_slot_payload(
         &payload_dir,
         &target_slot.to_string(),
         root,
@@ -148,15 +123,16 @@ pub async fn perform_upgrade(
         .send((70, "Updating boot metadata".into()))
         .await;
 
-    // Update META partition
-    let meta = MetaPartition::new("/dev/disk/by-partlabel/KATANA-META");
-    let mut record = meta.read().unwrap_or(MetaRecord {
-        active_slot: "a".into(),
-        next_slot: "a".into(),
-        sequence: 0,
-    });
+    // Update META partition.
+    let meta = BootMetaPartition::canonical();
+    let mut record = meta.read().unwrap_or_else(|_| BootMetaRecord::default());
     record.next_slot = target_slot.to_string();
+    record.boot_attempts = 0;
+    record.last_boot_slot = None;
     record.sequence += 1;
+    record.schematic_id = Some(slot_manifest.schematic_id.clone());
+    record.rootfs_sha256 = Some(slot_manifest.rootfs.sha256.clone());
+    record.verity_root_hash = Some(slot_manifest.verity_params.root_hash.clone());
     meta.write(&record)?;
 
     let _ = progress_tx.send((90, "Updating bootloader".into())).await;

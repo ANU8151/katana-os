@@ -1,7 +1,11 @@
-use std::path::PathBuf;
+use std::{
+    path::PathBuf,
+    time::{SystemTime, UNIX_EPOCH},
+};
 
 use clap::Subcommand;
 use serde::Serialize;
+use serde_json::json;
 
 use crate::client::KatanaClient;
 use crate::error::{KatanaError, Result};
@@ -270,6 +274,14 @@ pub enum MachineCmd {
         /// Number of most-recent lines to show (0 = all)
         #[arg(long, default_value = "50")]
         lines: u32,
+    },
+
+    /// Collect an API-only JSON support bundle
+    #[command(name = "support-bundle")]
+    SupportBundle {
+        /// Output file path (default: ./katana-support-bundle.json)
+        #[arg(long, short)]
+        output: Option<String>,
     },
 
     /// Generate node config locally (like talosctl gen config).
@@ -1734,6 +1746,21 @@ pub async fn handle(cmd: MachineCmd, client: &mut KatanaClient, fmt: OutputForma
             }
         }
 
+        MachineCmd::SupportBundle { output } => {
+            let bundle = collect_support_bundle(client).await?;
+            let path = output.unwrap_or_else(|| "katana-support-bundle.json".to_string());
+            let bytes =
+                serde_json::to_vec_pretty(&bundle).map_err(|e| KatanaError::InvalidFile {
+                    path: PathBuf::from(&path),
+                    reason: format!("serialize support bundle: {e}"),
+                })?;
+            std::fs::write(&path, bytes).map_err(|e| KatanaError::InvalidFile {
+                path: PathBuf::from(&path),
+                reason: format!("write support bundle: {e}"),
+            })?;
+            println!("Support bundle written: {path}");
+        }
+
         // Handled in main.rs before gRPC client is built.
         MachineCmd::GenConfig { .. } => unreachable!(),
     }
@@ -1754,6 +1781,255 @@ fn human_bytes(bytes: u64) -> String {
     } else {
         format!("{bytes}B")
     }
+}
+
+async fn collect_support_bundle(client: &mut KatanaClient) -> Result<serde_json::Value> {
+    let generated_at_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or_default();
+
+    let version = match client
+        .machine
+        .get_version(katana_proto::machine::VersionRequest {})
+        .await
+    {
+        Ok(resp) => {
+            let resp = resp.into_inner();
+            json!({
+                "version": resp.version,
+                "build_hash": resp.build_hash,
+                "kernel_version": resp.kernel_version,
+                "arch": resp.arch,
+            })
+        }
+        Err(status) => rpc_error_json(status),
+    };
+
+    let config = match client
+        .machine
+        .get_config(katana_proto::machine::GetConfigRequest {})
+        .await
+    {
+        Ok(resp) => {
+            let resp = resp.into_inner();
+            json!({
+                "hostname": resp.hostname,
+                "config_yaml": resp.config_yaml,
+            })
+        }
+        Err(status) => rpc_error_json(status),
+    };
+
+    let phase = match client
+        .machine
+        .get_boot_phase(katana_proto::machine::BootPhaseRequest {})
+        .await
+    {
+        Ok(resp) => {
+            let resp = resp.into_inner();
+            json!({ "phase": resp.phase })
+        }
+        Err(status) => rpc_error_json(status),
+    };
+
+    let platform = match client
+        .machine
+        .get_platform_info(katana_proto::machine::PlatformInfoRequest {})
+        .await
+    {
+        Ok(resp) => {
+            let resp = resp.into_inner();
+            json!({
+                "platform": resp.platform,
+                "hostname": resp.hostname,
+                "instance_id": resp.instance_id,
+                "region": resp.region,
+                "zone": resp.zone,
+                "instance_type": resp.instance_type,
+                "labels": resp.labels,
+                "kvm_available": resp.kvm_available,
+            })
+        }
+        Err(status) => rpc_error_json(status),
+    };
+
+    let mounts = match client
+        .machine
+        .mounts(katana_proto::machine::MountsRequest {})
+        .await
+    {
+        Ok(resp) => {
+            let resp = resp.into_inner();
+            json!(resp
+                .mounts
+                .into_iter()
+                .map(|mount| json!({
+                    "device": mount.device,
+                    "mount_point": mount.mount_point,
+                    "fs_type": mount.fs_type,
+                    "options": mount.options,
+                    "total_bytes": mount.total_bytes,
+                    "used_bytes": mount.used_bytes,
+                    "avail_bytes": mount.avail_bytes,
+                }))
+                .collect::<Vec<_>>())
+        }
+        Err(status) => rpc_error_json(status),
+    };
+
+    let network = match client
+        .machine
+        .network_stats(katana_proto::machine::NetworkStatsRequest {})
+        .await
+    {
+        Ok(resp) => {
+            let resp = resp.into_inner();
+            json!(resp
+                .interfaces
+                .into_iter()
+                .map(|iface| json!({
+                    "name": iface.name,
+                    "rx_bytes": iface.rx_bytes,
+                    "rx_packets": iface.rx_packets,
+                    "rx_errors": iface.rx_errors,
+                    "rx_dropped": iface.rx_dropped,
+                    "tx_bytes": iface.tx_bytes,
+                    "tx_packets": iface.tx_packets,
+                    "tx_errors": iface.tx_errors,
+                    "tx_dropped": iface.tx_dropped,
+                }))
+                .collect::<Vec<_>>())
+        }
+        Err(status) => rpc_error_json(status),
+    };
+
+    let services = match client
+        .machine
+        .service_list(katana_proto::machine::ServiceListRequest {})
+        .await
+    {
+        Ok(resp) => {
+            let resp = resp.into_inner();
+            json!(resp
+                .services
+                .into_iter()
+                .map(|service| json!({
+                    "name": service.name,
+                    "state": service.state,
+                    "pid": service.pid,
+                    "restart_count": service.restart_count,
+                    "health": service.health,
+                }))
+                .collect::<Vec<_>>())
+        }
+        Err(status) => rpc_error_json(status),
+    };
+
+    let security = match client
+        .machine
+        .get_security_state(katana_proto::machine::SecurityStateRequest {})
+        .await
+    {
+        Ok(resp) => {
+            let resp = resp.into_inner();
+            json!({
+                "secure_boot_enabled": resp.secure_boot_enabled,
+                "tpm_present": resp.tpm_present,
+                "fips_enabled": resp.fips_enabled,
+                "kernel_modules_signed": resp.kernel_modules_signed,
+                "secure_boot_state": resp.secure_boot_state,
+                "pcr_sha256_values": resp.pcr_sha256_values,
+            })
+        }
+        Err(status) => rpc_error_json(status),
+    };
+
+    let diagnostics = match client
+        .machine
+        .get_diagnostics(katana_proto::machine::DiagnosticsRequest {})
+        .await
+    {
+        Ok(resp) => {
+            let resp = resp.into_inner();
+            json!(resp
+                .checks
+                .into_iter()
+                .map(|check| json!({
+                    "name": check.name,
+                    "status": check.status,
+                    "message": check.message,
+                    "last_changed_unix": check.last_changed_unix,
+                }))
+                .collect::<Vec<_>>())
+        }
+        Err(status) => rpc_error_json(status),
+    };
+
+    let boot_status = match client
+        .machine
+        .get_boot_status(katana_proto::machine::BootStatusRequest {})
+        .await
+    {
+        Ok(resp) => {
+            let resp = resp.into_inner();
+            json!({
+                "slot": resp.slot,
+                "confirmed": resp.confirmed,
+                "attempt_count": resp.attempt_count,
+                "efi_available": resp.efi_available,
+            })
+        }
+        Err(status) => rpc_error_json(status),
+    };
+
+    let disks = match client
+        .machine
+        .get_disks(katana_proto::machine::GetDisksRequest {})
+        .await
+    {
+        Ok(resp) => {
+            let resp = resp.into_inner();
+            json!(resp
+                .disks
+                .into_iter()
+                .map(|disk| json!({
+                    "device": disk.device,
+                    "model": disk.model,
+                    "size_bytes": disk.size_bytes,
+                    "transport": disk.transport,
+                    "read_only": disk.read_only,
+                    "in_use": disk.in_use,
+                    "partition_table": disk.partition_table,
+                }))
+                .collect::<Vec<_>>())
+        }
+        Err(status) => rpc_error_json(status),
+    };
+
+    Ok(json!({
+        "kind": "KatanaSupportBundle",
+        "api_version": "katana.io/v1alpha1",
+        "generated_at_unix": generated_at_unix,
+        "version": version,
+        "config": config,
+        "phase": phase,
+        "platform": platform,
+        "mounts": mounts,
+        "network": network,
+        "services": services,
+        "security": security,
+        "diagnostics": diagnostics,
+        "boot_status": boot_status,
+        "disks": disks,
+    }))
+}
+
+fn rpc_error_json(status: tonic::Status) -> serde_json::Value {
+    json!({
+        "error": status.message(),
+        "code": format!("{:?}", status.code()),
+    })
 }
 
 /// Build the non-mutating CA discovery channel. All configuration changes use

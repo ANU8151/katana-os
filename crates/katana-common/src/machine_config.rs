@@ -1,6 +1,8 @@
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 // ── Error ─────────────────────────────────────────────────────────────────────
@@ -50,6 +52,25 @@ pub struct MachineConfig {
 pub struct ConfigMetadata {
     /// Optional document name for deduplication in multi-doc configs.
     pub name: Option<String>,
+}
+
+/// Canonical persistent machine configuration path.
+pub const MACHINE_CONFIG_PATH: &str = "/etc/katana/config.yaml";
+
+/// First-boot maintenance apply-config staging path.
+pub const INSTALL_CONFIG_PATH: &str = "/run/katana/install-config";
+
+/// Runtime staged config path applied on next boot.
+pub const STAGED_CONFIG_PATH: &str = "/run/katana/staged-config.yaml";
+
+/// A parsed and validated machine config document with provenance metadata.
+#[derive(Debug, Clone)]
+pub struct LoadedMachineConfig {
+    pub path: PathBuf,
+    pub raw_yaml: String,
+    pub sha256: String,
+    pub config: MachineConfig,
+    pub warnings: Vec<String>,
 }
 
 // ── Machine spec ───────────────────────────────────────────────────────────────
@@ -244,6 +265,11 @@ pub struct InstallConfig {
     /// Optional PEM public key used by `cosign verify` for standard OCI signatures.
     /// When configured, both cosign and the Katana manifest signature must verify.
     pub image_cosign_public_key: Option<String>,
+    /// Expected factory schematic ID for the installer payload.
+    ///
+    /// When set, install/upgrade verification rejects signed payloads whose
+    /// manifest schematic_id does not match this value.
+    pub schematic_id: Option<String>,
     /// Extra kernel arguments appended to the GRUB cmdline.
     pub extra_kernel_args: Vec<String>,
 }
@@ -413,6 +439,61 @@ pub fn parse_machine_config(yaml: &str) -> Result<MachineConfig, ConfigError> {
     Ok(serde_yaml::from_value(merged)?)
 }
 
+/// Load, parse, validate, and fingerprint a machine config document.
+pub fn load_machine_config(path: impl AsRef<Path>) -> Result<LoadedMachineConfig, ConfigError> {
+    let path = path.as_ref();
+    let raw_yaml = std::fs::read_to_string(path)?;
+    let config = parse_machine_config(&raw_yaml)?;
+    let warnings = validate(&config)?;
+    Ok(LoadedMachineConfig {
+        path: path.to_path_buf(),
+        sha256: machine_config_sha256(&raw_yaml),
+        raw_yaml,
+        config,
+        warnings,
+    })
+}
+
+/// Load the canonical machine config from `/etc/katana/config.yaml`.
+pub fn load_canonical_machine_config() -> Result<LoadedMachineConfig, ConfigError> {
+    load_machine_config(MACHINE_CONFIG_PATH)
+}
+
+/// Load a machine config if present; otherwise return a validated default.
+///
+/// This is intended for live/maintenance boot paths where the node may not have
+/// received operator configuration yet.
+pub fn load_machine_config_or_default(
+    path: impl AsRef<Path>,
+) -> Result<LoadedMachineConfig, ConfigError> {
+    let path = path.as_ref();
+    match load_machine_config(path) {
+        Ok(loaded) => Ok(loaded),
+        Err(ConfigError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+            let raw_yaml = String::new();
+            let config = MachineConfig::default();
+            let warnings = validate(&config)?;
+            Ok(LoadedMachineConfig {
+                path: path.to_path_buf(),
+                sha256: machine_config_sha256(&raw_yaml),
+                raw_yaml,
+                config,
+                warnings,
+            })
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Load the canonical machine config if present, otherwise return defaults.
+pub fn load_canonical_machine_config_or_default() -> Result<LoadedMachineConfig, ConfigError> {
+    load_machine_config_or_default(MACHINE_CONFIG_PATH)
+}
+
+pub fn machine_config_sha256(yaml: &str) -> String {
+    hex::encode(Sha256::digest(yaml.as_bytes()))
+}
+
 /// Recursively merge `overlay` into `base`.
 /// Mappings are merged key-by-key; all other types (scalars, sequences)
 /// are replaced by the overlay value.
@@ -489,6 +570,14 @@ pub fn validate(config: &MachineConfig) -> Result<Vec<String>, ConfigError> {
                 "machine.install.image_public_key must be a 32-byte Ed25519 public key encoded as hex"
                     .into(),
             ));
+        }
+        if let Some(expected) = install.schematic_id.as_deref().map(str::trim) {
+            if expected.len() != 64 || !expected.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                return Err(ConfigError::Validation(
+                    "machine.install.schematic_id must be a 64-character SHA-256 hex schematic ID"
+                        .into(),
+                ));
+            }
         }
     }
 
@@ -747,5 +836,39 @@ machine:
     fn defaults_are_valid() {
         let cfg = MachineConfig::default();
         assert!(validate(&cfg).is_ok());
+    }
+
+    #[test]
+    fn load_missing_config_returns_validated_default() {
+        let path = std::env::temp_dir().join(format!(
+            "katana-missing-machineconfig-{}.yaml",
+            uuid::Uuid::new_v4()
+        ));
+
+        let loaded = load_machine_config_or_default(&path).unwrap();
+        assert_eq!(loaded.path, path);
+        assert!(loaded.raw_yaml.is_empty());
+        assert_eq!(loaded.sha256, machine_config_sha256(""));
+        assert_eq!(loaded.config.machine.api.listen, "[::]:50051");
+        assert!(loaded.warnings.is_empty());
+    }
+
+    #[test]
+    fn load_config_records_source_and_digest() {
+        let path = std::env::temp_dir().join(format!(
+            "katana-machineconfig-{}.yaml",
+            uuid::Uuid::new_v4()
+        ));
+        let yaml = "kind: MachineConfig\nmachine:\n  hostname: node-a\n";
+        std::fs::write(&path, yaml).unwrap();
+
+        let loaded = load_machine_config(&path).unwrap();
+        assert_eq!(loaded.path, path);
+        assert_eq!(loaded.raw_yaml, yaml);
+        assert_eq!(loaded.sha256, machine_config_sha256(yaml));
+        assert_eq!(loaded.config.machine.hostname.as_deref(), Some("node-a"));
+        assert!(loaded.warnings.is_empty());
+
+        let _ = std::fs::remove_file(&loaded.path);
     }
 }

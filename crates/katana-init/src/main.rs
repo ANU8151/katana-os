@@ -43,6 +43,7 @@ use registry::Registry;
 const KVM_RECOVERY_WINDOW_SECS: u64 = 10;
 const KVM_RECOVERY_INTERVAL_MS: u64 = 500;
 const MACHINE_CONTROL_SOCKET: &str = "/run/katana/init.sock";
+const MAX_BOOT_ATTEMPTS: u32 = 3;
 
 /// Minimal staged-upgrade record (matches katana-api's StagedUpgrade struct).
 #[derive(Debug, Deserialize)]
@@ -64,20 +65,30 @@ struct NetworkAddressState {
 }
 
 async fn execute_staged_upgrade(record: &StagedUpgradeRecord) -> anyhow::Result<()> {
-    let config = std::fs::read_to_string("/etc/katana/config.yaml")?;
-    let install = katana_common::machine_config::parse_machine_config(&config)?
+    let loaded = katana_common::machine_config::load_canonical_machine_config()?;
+    let install = loaded
+        .config
         .machine
         .install
         .ok_or_else(|| anyhow::anyhow!("machine.install is required for upgrade"))?;
     let public_key = install.image_public_key.ok_or_else(|| {
         anyhow::anyhow!("machine.install.image_public_key is required for upgrade")
     })?;
-    let (payload_dir, _) = katana_installer::pull_and_verify_installer(
+    let expected_schematic_id = install.schematic_id;
+    let (payload_dir, manifest) = katana_installer::pull_and_verify_installer(
         &record.image,
         &public_key,
         install.image_cosign_public_key.as_deref(),
     )
     .await?;
+    if let Some(expected) = expected_schematic_id.as_deref() {
+        if manifest.schematic_id != expected {
+            anyhow::bail!(
+                "installer schematic mismatch: config expected {expected}, payload is {}",
+                manifest.schematic_id
+            );
+        }
+    }
     katana_installer::write_verified_slot_payload(
         &payload_dir,
         "b",
@@ -408,21 +419,12 @@ async fn run() -> anyhow::Result<()> {
     let seq = Arc::new(sequencer::Sequencer::new());
     seq.transition(sequencer::Phase::Initialize);
 
-    // ── A/B rollback: check boot failure counter ──────────────────────────
-    let boot_failures = check_and_increment_boot_failures();
-    if boot_failures >= 3 {
+    // ── A/B rollback: persist pending-slot boot attempts in META ───────────
+    if let Some(rollback_slot) = record_meta_boot_attempt().await {
         warn!(
-            boot_failures,
-            "boot failure limit reached — requesting slot swap"
+            rollback_slot = %rollback_slot,
+            "boot failure limit reached — requesting rollback slot"
         );
-        match katana_bootloader::detect() {
-            Ok(bl) => {
-                if let Err(e) = bl.set_next_slot(katana_bootloader::Slot::B).await {
-                    warn!(error = %e, "bootloader: failed to set next slot");
-                }
-            }
-            Err(e) => warn!(error = %e, "bootloader: cannot request slot swap"),
-        }
     }
 
     // ── 3. Mount essential filesystems ─────────────────────────────────────
@@ -525,9 +527,9 @@ async fn run() -> anyhow::Result<()> {
 
     // ── 5a. Apply staged machine config ────────────────────────────────────
     {
-        let staged = "/run/katana/staged-config.yaml";
+        let staged = katana_common::machine_config::STAGED_CONFIG_PATH;
         if std::path::Path::new(staged).exists() {
-            let target = "/etc/katana/config.yaml";
+            let target = katana_common::machine_config::MACHINE_CONFIG_PATH;
             match std::fs::copy(staged, target) {
                 Ok(_) => {
                     info!(src = staged, dst = target, "applied staged machine config");
@@ -683,20 +685,16 @@ async fn run() -> anyhow::Result<()> {
     dns_cache::spawn();
 
     let _watchdog_stop = {
-        let timeout = katana_common::machine_config::parse_machine_config(
-            &std::fs::read_to_string("/etc/katana/config.yaml").unwrap_or_default(),
-        )
-        .ok()
-        .and_then(|c| c.machine.watchdog_timeout_secs);
+        let timeout = katana_common::machine_config::load_canonical_machine_config_or_default()
+            .ok()
+            .and_then(|loaded| loaded.config.machine.watchdog_timeout_secs);
         timeout.map(watchdog::spawn)
     };
 
-    let extensions_dir = katana_common::machine_config::parse_machine_config(
-        &std::fs::read_to_string("/etc/katana/config.yaml").unwrap_or_default(),
-    )
-    .ok()
-    .and_then(|c| c.machine.extensions_dir)
-    .unwrap_or_else(|| "/etc/katana/extensions.d".to_string());
+    let extensions_dir = katana_common::machine_config::load_canonical_machine_config_or_default()
+        .ok()
+        .and_then(|loaded| loaded.config.machine.extensions_dir)
+        .unwrap_or_else(|| "/etc/katana/extensions.d".to_string());
 
     let extension_specs = controllers::service_reconciler::load_extension_services(&extensions_dir);
 
@@ -741,6 +739,7 @@ async fn run() -> anyhow::Result<()> {
                 } else {
                     info!(slot = %current_slot, "bootloader: slot confirmed and committed");
                 }
+                commit_meta_boot_success(&current_slot);
                 let _ = std::fs::write("/run/katana/boot-attempts", "0");
             }
             Err(e) => {
@@ -808,8 +807,12 @@ async fn run() -> anyhow::Result<()> {
             // Fetch and cryptographically verify the configured installer OCI
             // while networking is still running. ISO/PXE only hosts this
             // maintenance environment; it is never the install payload.
-            let config_yaml = std::fs::read_to_string("/run/katana/install-config")
-                .or_else(|_| std::fs::read_to_string("/etc/katana/config.yaml"))
+            let config_yaml = std::fs::read_to_string(
+                katana_common::machine_config::INSTALL_CONFIG_PATH,
+            )
+            .or_else(|_| {
+                std::fs::read_to_string(katana_common::machine_config::MACHINE_CONFIG_PATH)
+            })
                 .unwrap_or_default();
             let install = katana_common::machine_config::parse_machine_config(&config_yaml)
                 .ok()
@@ -1106,16 +1109,89 @@ fn do_reboot() -> ! {
     }
 }
 
-fn check_and_increment_boot_failures() -> u32 {
-    let path = "/run/katana/boot-attempts";
-    let current: u32 = std::fs::read_to_string(path)
-        .ok()
-        .and_then(|s| s.trim().parse().ok())
-        .unwrap_or(0);
-    let next = current + 1;
+async fn record_meta_boot_attempt() -> Option<String> {
+    let current_slot = current_boot_slot().await?;
+    let meta = katana_common::boot_meta::BootMetaPartition::canonical();
+    let mut record = match meta.read() {
+        Ok(record) => record,
+        Err(e) => {
+            if std::path::Path::new(katana_common::boot_meta::META_PARTITION_PATH).exists() {
+                warn!(error = %e, "boot META read failed; rollback tracking disabled for this boot");
+            }
+            return None;
+        }
+    };
+
+    let rollback_slot = record.record_boot_attempt(&current_slot, MAX_BOOT_ATTEMPTS);
+    if let Err(e) = meta.write(&record) {
+        warn!(error = %e, "boot META write failed after boot-attempt update");
+        return None;
+    }
+
     let _ = std::fs::create_dir_all("/run/katana");
-    let _ = std::fs::write(path, next.to_string());
-    next
+    let _ = std::fs::write(
+        "/run/katana/boot-attempts",
+        record.boot_attempts.to_string(),
+    );
+
+    if let Some(slot) = rollback_slot.as_deref() {
+        if let Some(boot_slot) = bootloader_slot(slot) {
+            match katana_bootloader::detect() {
+                Ok(bl) => {
+                    if let Err(e) = bl.set_next_slot(boot_slot).await {
+                        warn!(error = %e, slot, "bootloader: failed to set rollback slot");
+                    }
+                }
+                Err(e) => warn!(error = %e, slot, "bootloader: cannot request rollback slot"),
+            }
+        }
+    }
+
+    rollback_slot
+}
+
+fn commit_meta_boot_success(current_slot: &katana_bootloader::Slot) {
+    let meta = katana_common::boot_meta::BootMetaPartition::canonical();
+    let mut record = match meta.read() {
+        Ok(record) => record,
+        Err(e) => {
+            if std::path::Path::new(katana_common::boot_meta::META_PARTITION_PATH).exists() {
+                warn!(error = %e, "boot META read failed; cannot commit healthy boot metadata");
+            }
+            return;
+        }
+    };
+    record.record_boot_success(&current_slot.to_string());
+    if let Err(e) = meta.write(&record) {
+        warn!(error = %e, "boot META write failed while committing healthy boot");
+    }
+}
+
+async fn current_boot_slot() -> Option<String> {
+    if let Some(slot) = current_boot_slot_from_cmdline() {
+        return Some(slot);
+    }
+
+    match katana_bootloader::detect() {
+        Ok(bl) => bl.get_active_slot().await.ok().map(|slot| slot.to_string()),
+        Err(_) => None,
+    }
+}
+
+fn current_boot_slot_from_cmdline() -> Option<String> {
+    let cmdline = std::fs::read_to_string("/proc/cmdline").ok()?;
+    cmdline
+        .split_whitespace()
+        .find_map(|arg| arg.strip_prefix("katana.slot="))
+        .and_then(katana_common::boot_meta::normalize_slot)
+}
+
+fn bootloader_slot(slot: &str) -> Option<katana_bootloader::Slot> {
+    match katana_common::boot_meta::normalize_slot(slot)?.as_str() {
+        "a" => Some(katana_bootloader::Slot::A),
+        "b" => Some(katana_bootloader::Slot::B),
+        _ => None,
+    }
 }
 
 #[cfg(test)]

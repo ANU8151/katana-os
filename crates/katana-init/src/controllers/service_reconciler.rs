@@ -1053,6 +1053,10 @@ impl ServiceReconciler {
 
     fn write_status_snapshot(&self) {
         let mut resources = Vec::new();
+        resources.push(machine_config_resource());
+        if let Some(resource) = boot_meta_resource() {
+            resources.push(resource);
+        }
         let entries: Vec<serde_json::Value> = self
             .services
             .iter()
@@ -1130,6 +1134,68 @@ impl ServiceReconciler {
                 let _ = std::fs::remove_file(entry.path());
             }
         }
+    }
+}
+
+fn machine_config_resource() -> crate::resources::MachineResource {
+    match katana_common::machine_config::load_canonical_machine_config_or_default() {
+        Ok(loaded) => crate::resources::MachineResource::new(
+            crate::resources::ResourceKind::MachineConfig,
+            "current",
+            crate::resources::ResourcePhase::Running,
+            serde_json::json!({
+                "path": loaded.path,
+                "sha256": loaded.sha256,
+                "configured": !loaded.raw_yaml.is_empty(),
+                "warnings": loaded.warnings,
+                "hostname": loaded.config.machine.hostname,
+                "api_listen": loaded.config.machine.api.listen,
+                "install_configured": loaded.config.machine.install.is_some(),
+            }),
+        ),
+        Err(e) => crate::resources::MachineResource::new(
+            crate::resources::ResourceKind::MachineConfig,
+            "current",
+            crate::resources::ResourcePhase::Failed,
+            serde_json::json!({
+                "path": katana_common::machine_config::MACHINE_CONFIG_PATH,
+                "error": e.to_string(),
+            }),
+        ),
+    }
+}
+
+fn boot_meta_resource() -> Option<crate::resources::MachineResource> {
+    let meta = katana_common::boot_meta::BootMetaPartition::canonical();
+    match meta.read() {
+        Ok(record) => Some(crate::resources::MachineResource::new(
+            crate::resources::ResourceKind::BootMetadata,
+            "current",
+            crate::resources::ResourcePhase::Running,
+            serde_json::json!({
+                "path": katana_common::boot_meta::META_PARTITION_PATH,
+                "active_slot": record.active_slot,
+                "next_slot": record.next_slot,
+                "sequence": record.sequence,
+                "boot_attempts": record.boot_attempts,
+                "last_boot_slot": record.last_boot_slot,
+                "schematic_id": record.schematic_id,
+                "rootfs_sha256": record.rootfs_sha256,
+                "verity_root_hash": record.verity_root_hash,
+            }),
+        )),
+        Err(e) if std::path::Path::new(katana_common::boot_meta::META_PARTITION_PATH).exists() => {
+            Some(crate::resources::MachineResource::new(
+                crate::resources::ResourceKind::BootMetadata,
+                "current",
+                crate::resources::ResourcePhase::Failed,
+                serde_json::json!({
+                    "path": katana_common::boot_meta::META_PARTITION_PATH,
+                    "error": e.to_string(),
+                }),
+            ))
+        }
+        Err(_) => None,
     }
 }
 

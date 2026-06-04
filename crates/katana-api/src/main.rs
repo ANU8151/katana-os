@@ -166,13 +166,9 @@ async fn main() -> anyhow::Result<()> {
 
         // Load current machine config and push into the store so controllers
         // have config available on their first reconcile.
-        if let Some(machine_spec) = std::fs::read_to_string("/etc/katana/config.yaml")
+        if let Some(machine_spec) = katana_common::machine_config::load_canonical_machine_config()
             .ok()
-            .and_then(|yaml| {
-                katana_common::machine_config::parse_machine_config(&yaml)
-                    .ok()
-                    .map(|c| c.machine)
-            })
+            .map(|loaded| loaded.config.machine)
         {
             if let Ok(spec_json) = serde_json::to_value(&machine_spec) {
                 store
@@ -322,10 +318,9 @@ async fn main() -> anyhow::Result<()> {
 
     // ── Events sink forwarder ─────────────────────────────────────────────────
     {
-        let mc = katana_common::machine_config::parse_machine_config(
-            &std::fs::read_to_string("/etc/katana/config.yaml").unwrap_or_default(),
-        )
-        .unwrap_or_default();
+        let mc = katana_common::machine_config::load_canonical_machine_config_or_default()
+            .map(|loaded| loaded.config)
+            .unwrap_or_default();
         if let Some(sink_cfg) = mc.machine.events_sink {
             let (_, bus_rx) = event_bus.subscribe();
             events_sink::spawn(bus_rx, sink_cfg, shutdown_rx);
@@ -507,7 +502,7 @@ async fn spawn_maintenance_server(
         .unwrap_or_else(|_| data_root.join("pki"));
     let ca_path = pki_dir.join("ca.crt");
     let ca_key_path = pki_dir.join("ca.key");
-    let config_path = PathBuf::from("/etc/katana/config.yaml");
+    let config_path = PathBuf::from(katana_common::machine_config::MACHINE_CONFIG_PATH);
     let discovery_impl = maintenance::MaintenanceServiceImpl::new(
         ca_path.clone(),
         ca_key_path.clone(),
