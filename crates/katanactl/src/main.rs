@@ -114,6 +114,11 @@ async fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
             ref install_disk,
             ref installer_image,
             ref installer_public_key,
+            ref schematic_id,
+            ref factory_version,
+            ref factory_url,
+            ref factory_variant,
+            ref extensions,
             ref hostname,
         }) => {
             commands::machine::handle_gen_config(
@@ -123,6 +128,11 @@ async fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
                 install_disk.as_deref(),
                 installer_image.as_deref(),
                 installer_public_key.as_deref(),
+                schematic_id.as_deref(),
+                factory_version,
+                factory_url.as_deref(),
+                factory_variant,
+                extensions.clone(),
                 hostname.as_deref(),
             )?;
             return Ok(());

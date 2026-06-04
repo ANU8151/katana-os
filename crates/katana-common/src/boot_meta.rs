@@ -16,8 +16,14 @@ pub struct BootMetaRecord {
     pub boot_attempts: u32,
     pub last_boot_slot: Option<String>,
     pub schematic_id: Option<String>,
+    pub installed_version: Option<String>,
+    pub architecture: Option<String>,
+    pub platform: Option<String>,
+    pub installer_image: Option<String>,
     pub rootfs_sha256: Option<String>,
     pub verity_root_hash: Option<String>,
+    pub last_successful_boot_unix: Option<u64>,
+    pub boot_confirmed_at_unix: Option<u64>,
 }
 
 impl Default for BootMetaRecord {
@@ -29,8 +35,14 @@ impl Default for BootMetaRecord {
             boot_attempts: 0,
             last_boot_slot: None,
             schematic_id: None,
+            installed_version: None,
+            architecture: None,
+            platform: None,
+            installer_image: None,
             rootfs_sha256: None,
             verity_root_hash: None,
+            last_successful_boot_unix: None,
+            boot_confirmed_at_unix: None,
         }
     }
 }
@@ -91,12 +103,22 @@ impl BootMetaRecord {
     /// Mark `current_slot` as healthy and committed.
     pub fn record_boot_success(&mut self, current_slot: &str) {
         if let Some(current_slot) = normalize_slot(current_slot) {
+            let now = unix_now();
             self.active_slot = current_slot.clone();
             self.next_slot = current_slot.clone();
             self.last_boot_slot = Some(current_slot);
             self.boot_attempts = 0;
+            self.last_successful_boot_unix = Some(now);
+            self.boot_confirmed_at_unix = Some(now);
         }
     }
+}
+
+pub fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or_default()
 }
 
 pub fn normalize_slot(slot: &str) -> Option<String> {
@@ -162,8 +184,14 @@ mod tests {
             boot_attempts: 2,
             last_boot_slot: Some("b".into()),
             schematic_id: Some("ab".repeat(32)),
+            installed_version: Some("v1.0.0".into()),
+            architecture: Some("amd64".into()),
+            platform: Some("metal".into()),
+            installer_image: Some("factory.example.com/installer/ab:v1.0.0".into()),
             rootfs_sha256: Some("cd".repeat(32)),
             verity_root_hash: Some("ef".repeat(32)),
+            last_successful_boot_unix: Some(1),
+            boot_confirmed_at_unix: Some(2),
         };
 
         let encoded = record.encode().unwrap();
@@ -207,5 +235,7 @@ mod tests {
         assert_eq!(record.active_slot, "b");
         assert_eq!(record.next_slot, "b");
         assert_eq!(record.boot_attempts, 0);
+        assert!(record.last_successful_boot_unix.is_some());
+        assert!(record.boot_confirmed_at_unix.is_some());
     }
 }

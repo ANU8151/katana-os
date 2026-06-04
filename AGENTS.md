@@ -2,7 +2,7 @@
 
 ## Project Structure & Module Organization
 
-This repository is a Rust workspace for Katana OS. Workspace crates live under `crates/`: core configuration and shared contracts are in `katana-common`, node services in `katana-api` and `katana-init`, installation/boot code in `katana-installer`, `katana-loader`, and `katana-bootloader`, and image production in `katana-factory` and `katana-uploader`. CLI functionality lives in `crates/katanactl`.
+This repository is a Rust workspace for Katana OS. Workspace crates live under `crates/`: core configuration and shared contracts are in `katana-common`; PID1/controller-runtime code is the `katana-init` crate, whose production binary is `katana-machine`; node services live in `katana-api`, `katana-network`, `katana-trustd`, `katana-pki`, `katana-gateway`, and `katana-dashboard`; installation/boot code lives in `katana-installer`, `katana-loader`, and `katana-bootloader`; image production lives in `katana-factory`. CLI functionality lives in `crates/katanactl`.
 
 Protocol definitions are in `proto/*.proto`; update generated consumers by rebuilding the workspace. OS image tooling, kernel configuration, rootfs assembly, and disk-image scripts are in `build/`. Integration tests currently live in paths such as `crates/katana-storage/tests/`.
 
@@ -14,9 +14,21 @@ Protocol definitions are in `proto/*.proto`; update generated consumers by rebui
 - `cargo fmt --all -- --check`: enforce Rust formatting before submission.
 - `make -C build iso`: assemble a bootable ISO.
 - `sudo make -C build disk`: create a raw disk image; requires loop/device tooling.
+- `make -C build factory-dist`: build OS runtime binaries, signed local factory ISO/installer OCI artifacts, and a standalone local `katanactl`; does not embed `katanactl`.
+- `make -C build katanactl-dist`: build full standalone operator CLI distribution binaries.
 - `make -C build qemu-uefi`: boot the image under QEMU/OVMF for manual validation.
 
 Image builds may require `mksquashfs`, `veritysetup`, `systemd-boot`, OVMF, and registry credentials.
+
+## Talos-Style Architecture Contract
+
+Katana is intentionally close to Talos in operating model: immutable production rootfs, API-only management, maintenance-first bootstrap, a single MachineConfig desired-state document, content-addressed factory artifacts, signed installer payloads, A/B boot metadata, and a PID1-published resource graph. Keep changes aligned with that direction.
+
+The main architectural difference is runtime focus: Talos centers Kubernetes, while Katana centers Kata/Dragonball microVM workloads, tenant isolation, attestation/secrets, and encrypted storage. Do not copy Kubernetes-specific Talos patterns unless they map cleanly to Katana's workload model.
+
+`katana-machine` should remain the PID1/machine controller surface. Keep daemon split explicit: `katana-network`, `katana-api`, `katana-trustd`, `katana-gateway`, and `containerd` stay separate supervised services. Multicall/hardlink behavior is appropriate for lightweight local entrypoints such as `init`, `katana-dashboard`, `poweroff`, and `shutdown`, not for collapsing every daemon into PID1.
+
+Prefer resource/controller semantics over one-shot boot logic. Long-running concerns such as networking, block discovery, PKI identity state, runtime readiness, extension status, upgrade health, and factory artifact status should be represented as resources and reconciled continuously or periodically. Avoid blocking PID1 on DHCP, hardware late-arrival, external registry access, or network availability.
 
 ## Coding Style & Naming Conventions
 
@@ -24,7 +36,50 @@ Use Rust 2021 conventions and `rustfmt` defaults: four-space indentation, `snake
 
 Treat `MachineConfig/current` as the canonical persistent desired-state resource. Service start/stop/restart APIs are runtime-only controls for the current boot and must not silently become persistence mechanisms. When adding PID1-observed state, publish it through the machine resource graph (`/run/katana/machine-resources.json`) with explicit `spec`, `status`, and dependency metadata so `katanactl get/watch` and support bundles stay useful.
 
+MachineConfig v1 is the single node desired-state contract for install disk,
+network, PKI, factory schematic, extensions, and runtime policy. Keep schema
+types in `katana-common::machine_config`, and make generators serialize the
+shared structs instead of constructing YAML with string templates. Keep
+`machine.factory.lock`, `machine.factory.variant`, and
+`machine.upgrade.health_policy` backward-compatible; old configs must parse to
+safe defaults and new strict checks should only reject explicitly invalid pins
+or policies.
+
+`machine.install.disk` by itself is valid for Talos-style maintenance bootstrap.
+Do not require `machine.install.image` merely because an install disk is
+selected. If `machine.install.image` is set, then
+`machine.install.image_public_key` is required and install/upgrade verification
+must enforce the signed installer manifest contract before any disk write.
+
 Factory changes should preserve the schematic contract: one content-addressed schematic plus version must resolve to the same ISO/UKI/PXE/raw/installer/manifest artifact matrix. Prefer extending `SchematicContract` or `BootAssetsManifest` over inventing one-off URLs or response shapes.
+
+Install and upgrade code must verify signed installer manifests against the
+MachineConfig factory/install contract before writing disks: schematic ID,
+version, architecture, platform, and installer image reference should remain in
+lockstep. When `machine.factory.lock.installer_manifest_digest` is present, the
+signed manifest digest must also match before any disk write.
+
+Production rootfs changes must preserve no-shell discipline. Do not add
+`/bin/sh`, `/bin/ash`, `/bin/bash`, BusyBox shell entrypoints, or shell-script
+runtime dependencies to production images; use Rust services, control sockets,
+or authenticated APIs for mutations. Debug images must be represented as an
+explicit `machine.factory.variant=debug` contract and must not be signed or
+published as production media.
+
+`katanactl` is an operator utility, not an OS runtime binary. `factory-dist`
+should rebuild it as a standalone `build/dist/katanactl` artifact for local
+operator convenience, but ISO/rootfs builders must not copy it into production
+media or list it in the OS SBOM.
+
+Canonical build scripts are `build/iso.sh`, `build/disk.sh`, `build/rootfs.sh`,
+`build/sign.sh`, and `build/Makefile`. Do not reintroduce legacy shell
+provisioning paths such as split image wrappers or first-boot shell scripts;
+first-boot behavior belongs in Rust services, MachineConfig application,
+factory/install contracts, or authenticated control APIs.
+
+Support and recovery output must be safe to attach to issues. Redact tokens,
+private keys, CA keys, client keys, passwords, credentials, and embedded
+MachineConfig secrets before writing support bundles or recovery reports.
 
 When changing `katanactl factory`, keep the CLI aligned with the factory REST
 surface and README command reference. Factory CLI commands are local REST
@@ -37,6 +92,10 @@ metadata.
 Place focused unit tests next to code in `#[cfg(test)]` modules; use crate-level `tests/` for integration behavior. Name tests by expected behavior, for example `signed_installer_manifest_detects_payload_tampering`. For boot, installer, factory, or partition changes, run workspace checks plus the relevant image/QEMU validation when host tooling is available.
 
 For machine-resource, boot metadata, or factory contract changes, include focused tests for parsing/serialization behavior and run at least `cargo check --workspace` plus the touched crate tests.
+
+For MachineConfig schema or generator changes, include parsing/validation tests
+in `katana-common` and run `cargo test -p katana-common` plus
+`cargo check -p katanactl`.
 
 For `katanactl factory` changes, run `cargo fmt --all -- --check`,
 `cargo check -p katanactl`, and `cargo test -p katanactl`. Add focused unit

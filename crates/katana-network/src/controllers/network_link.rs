@@ -491,7 +491,7 @@ fn sync_sysfs_link_state(registry: &Registry) {
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
-/// Return the name of the first physical NIC with `operstate == "up"`, or `None`.
+/// Return the name of the first physical NIC with carrier, or `None`.
 pub(crate) fn sysfs_any_link_up() -> Option<String> {
     let entries = std::fs::read_dir("/sys/class/net").ok()?;
     for entry in entries.flatten() {
@@ -499,10 +499,13 @@ pub(crate) fn sysfs_any_link_up() -> Option<String> {
         if is_virtual_iface(&name) {
             continue;
         }
-        let up = std::fs::read_to_string(entry.path().join("operstate"))
+        let oper_up = std::fs::read_to_string(entry.path().join("operstate"))
             .map(|s| s.trim() == "up")
             .unwrap_or(false);
-        if up {
+        let carrier_up = std::fs::read_to_string(entry.path().join("carrier"))
+            .map(|s| s.trim() == "1")
+            .unwrap_or(false);
+        if oper_up || carrier_up {
             return Some(name);
         }
     }

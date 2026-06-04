@@ -7,6 +7,8 @@ use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::machine_config::MachineConfig;
+
 pub const MANIFEST_FILE: &str = "installer-manifest.json";
 pub const SIGNATURE_FILE: &str = "installer-manifest.ed25519";
 pub const KERNEL_FILE: &str = "vmlinuz";
@@ -256,6 +258,101 @@ pub fn verify_payload_dir(dir: &Path, public_key_hex: &str) -> Result<InstallerM
     Ok(manifest)
 }
 
+/// Enforce that a verified installer payload matches the node's canonical
+/// MachineConfig factory/install contract.
+///
+/// This is intentionally separate from signature verification: first prove the
+/// payload is authentic, then prove it is the payload this node was configured
+/// to install or upgrade.
+pub fn verify_manifest_matches_machine_config(
+    manifest: &InstallerManifest,
+    config: &MachineConfig,
+    image_ref: Option<&str>,
+) -> Result<()> {
+    let machine = &config.machine;
+    if let Some(install) = &machine.install {
+        if let Some(expected) = install.schematic_id.as_deref().map(str::trim) {
+            if manifest.schematic_id != expected {
+                bail!(
+                    "installer schematic mismatch: machine.install.schematic_id expected {expected}, payload is {}",
+                    manifest.schematic_id
+                );
+            }
+        }
+        if let Some(expected_image) = install.image.as_deref().map(str::trim) {
+            if let Some(image_ref) = image_ref.map(str::trim) {
+                if !expected_image.is_empty() && expected_image != image_ref {
+                    bail!(
+                        "installer image mismatch: machine.install.image expected {expected_image}, requested {image_ref}"
+                    );
+                }
+            }
+        }
+    }
+
+    if let Some(factory_schematic) = &machine.factory.schematic {
+        if let Some(expected) = factory_schematic.id.as_deref().map(str::trim) {
+            if manifest.schematic_id != expected {
+                bail!(
+                    "installer schematic mismatch: machine.factory.schematic.id expected {expected}, payload is {}",
+                    manifest.schematic_id
+                );
+            }
+        }
+        if let Some(expected) = factory_schematic.architecture.as_deref().map(str::trim) {
+            if !expected.is_empty() && manifest.architecture != expected {
+                bail!(
+                    "installer architecture mismatch: machine.factory.schematic.architecture expected {expected}, payload is {}",
+                    manifest.architecture
+                );
+            }
+        }
+        if let Some(expected) = factory_schematic.platform.as_deref().map(str::trim) {
+            if !expected.is_empty() && manifest.platform != expected {
+                bail!(
+                    "installer platform mismatch: machine.factory.schematic.platform expected {expected}, payload is {}",
+                    manifest.platform
+                );
+            }
+        }
+    }
+
+    if let Some(expected) = machine.factory.version.as_deref().map(str::trim) {
+        if !expected.is_empty() && manifest.version != expected {
+            bail!(
+                "installer version mismatch: machine.factory.version expected {expected}, payload is {}",
+                manifest.version
+            );
+        }
+    }
+    if let Some(expected_image) = machine.factory.installer_image.as_deref().map(str::trim) {
+        if let Some(image_ref) = image_ref.map(str::trim) {
+            if !expected_image.is_empty() && expected_image != image_ref {
+                bail!(
+                    "installer image mismatch: machine.factory.installer_image expected {expected_image}, requested {image_ref}"
+                );
+            }
+        }
+    }
+    if let Some(lock) = &machine.factory.lock {
+        if let Some(expected_digest) = lock.installer_manifest_digest.as_deref().map(str::trim) {
+            if !expected_digest.is_empty() {
+                let actual_digest = format!(
+                    "sha256:{}",
+                    hex::encode(Sha256::digest(manifest_bytes(manifest)?))
+                );
+                if actual_digest != expected_digest {
+                    bail!(
+                        "installer manifest digest mismatch: machine.factory.lock.installer_manifest_digest expected {expected_digest}, payload is {actual_digest}"
+                    );
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
 fn decode_fixed<const N: usize>(hex_value: &str, label: &str) -> Result<[u8; N]> {
     let bytes = hex::decode(hex_value.trim()).with_context(|| format!("decode {label} hex"))?;
     bytes
@@ -266,6 +363,9 @@ fn decode_fixed<const N: usize>(hex_value: &str, label: &str) -> Result<[u8; N]>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::machine_config::{
+        FactorySchematicSpec, FactorySpec, InstallConfig, MachineConfig, MachineSpec,
+    };
 
     #[test]
     fn signed_installer_manifest_detects_payload_tampering() {
@@ -357,5 +457,128 @@ mod tests {
 
         assert!(verify_payload_dir(&dir, &public_key).is_err());
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn installer_manifest_matches_machineconfig_factory_contract() {
+        let schematic_id = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let image = format!("factory.example.com/installer/{schematic_id}:v1.0.0");
+        let manifest = InstallerManifest {
+            schema_version: "katana.io/installer/v1alpha1".into(),
+            schematic_id: schematic_id.into(),
+            version: "v1.0.0".into(),
+            architecture: "amd64".into(),
+            platform: "metal".into(),
+            kernel: PayloadDigest {
+                sha256: "a".into(),
+                size: 1,
+            },
+            initrd: PayloadDigest {
+                sha256: "b".into(),
+                size: 1,
+            },
+            rootfs: PayloadDigest {
+                sha256: "c".into(),
+                size: 1,
+            },
+            verity: PayloadDigest {
+                sha256: "d".into(),
+                size: 1,
+            },
+            verity_params: VerityDescriptor {
+                root_hash: "root".into(),
+                salt: "salt".into(),
+                data_blocks: 1,
+                hash_start: 2,
+            },
+            systemd_boot: PayloadDigest {
+                sha256: "e".into(),
+                size: 1,
+            },
+            uki_stub: PayloadDigest {
+                sha256: "f".into(),
+                size: 1,
+            },
+            extensions: Vec::new(),
+            provenance: None,
+        };
+        let config = MachineConfig {
+            machine: MachineSpec {
+                install: Some(InstallConfig {
+                    disk: "/dev/sda".into(),
+                    image: Some(image.clone()),
+                    image_public_key: Some("11".repeat(32)),
+                    schematic_id: Some(schematic_id.into()),
+                    ..Default::default()
+                }),
+                factory: FactorySpec {
+                    schematic: Some(FactorySchematicSpec {
+                        id: Some(schematic_id.into()),
+                        architecture: Some("amd64".into()),
+                        platform: Some("metal".into()),
+                        boot_model: Some("uki-v1".into()),
+                    }),
+                    version: Some("v1.0.0".into()),
+                    installer_image: Some(image.clone()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        verify_manifest_matches_machine_config(&manifest, &config, Some(&image)).unwrap();
+    }
+
+    #[test]
+    fn installer_manifest_rejects_machineconfig_factory_mismatch() {
+        let mut config = MachineConfig::default();
+        config.machine.factory.version = Some("v2.0.0".into());
+        let manifest = InstallerManifest {
+            schema_version: "katana.io/installer/v1alpha1".into(),
+            schematic_id: "a".repeat(64),
+            version: "v1.0.0".into(),
+            architecture: "amd64".into(),
+            platform: "metal".into(),
+            kernel: PayloadDigest {
+                sha256: "a".into(),
+                size: 1,
+            },
+            initrd: PayloadDigest {
+                sha256: "b".into(),
+                size: 1,
+            },
+            rootfs: PayloadDigest {
+                sha256: "c".into(),
+                size: 1,
+            },
+            verity: PayloadDigest {
+                sha256: "d".into(),
+                size: 1,
+            },
+            verity_params: VerityDescriptor {
+                root_hash: "root".into(),
+                salt: "salt".into(),
+                data_blocks: 1,
+                hash_start: 2,
+            },
+            systemd_boot: PayloadDigest {
+                sha256: "e".into(),
+                size: 1,
+            },
+            uki_stub: PayloadDigest {
+                sha256: "f".into(),
+                size: 1,
+            },
+            extensions: Vec::new(),
+            provenance: None,
+        };
+
+        assert!(
+            verify_manifest_matches_machine_config(&manifest, &config, None)
+                .unwrap_err()
+                .to_string()
+                .contains("installer version mismatch")
+        );
     }
 }

@@ -9,10 +9,16 @@ pub enum ResourceKind {
     MachineConfig,
     BootMetadata,
     Service,
+    NetworkLink,
     NetworkAddress,
+    NetworkLease,
     StateDisk,
     PkiIdentity,
     RuntimeStatus,
+    RuntimeClass,
+    FactoryArtifact,
+    UpgradeHealthPolicy,
+    ExtensionStatus,
 }
 
 #[derive(Debug, Clone, Serialize)]

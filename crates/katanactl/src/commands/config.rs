@@ -1,5 +1,8 @@
 use clap::Subcommand;
-use katana_common::machine_config::{CaSpec, InstallConfig, MachineConfig};
+use katana_common::machine_config::{
+    CaSpec, ExtensionsSpec, FactorySchematicSpec, FactorySpec, InstallConfig, MachineConfig,
+    RuntimePolicySpec, SystemExtensionSpec, UpgradePolicySpec,
+};
 
 use crate::config::{base64_encode, KatanaConfig, NodeContext};
 use crate::error::{KatanaError, Result};
@@ -32,13 +35,33 @@ pub enum ConfigCmd {
         #[arg(long)]
         install_disk: Option<String>,
 
-        /// Signed installer OCI image; required with --install-disk.
+        /// Signed installer OCI image for immediate OCI-backed install.
         #[arg(long, requires = "install_disk")]
         installer_image: Option<String>,
 
-        /// Trusted Ed25519 installer public key as 32-byte hex; required with --install-disk.
-        #[arg(long, requires = "install_disk")]
+        /// Trusted Ed25519 installer public key as 32-byte hex; required when --installer-image is set.
+        #[arg(long, requires = "installer_image")]
         installer_public_key: Option<String>,
+
+        /// Factory schematic ID shared by live boot, installer, and upgrades.
+        #[arg(long)]
+        schematic_id: Option<String>,
+
+        /// Factory version used to resolve ISO/PXE/UKI/raw/installer artifacts.
+        #[arg(long, default_value = "v0.1.0")]
+        factory_version: String,
+
+        /// Factory base URL for artifact discovery.
+        #[arg(long)]
+        factory_url: Option<String>,
+
+        /// Factory image variant: production | debug.
+        #[arg(long, default_value = "production", value_parser = ["production", "debug"])]
+        factory_variant: String,
+
+        /// Desired system extension name, optionally name=image@digest.
+        #[arg(long = "extension")]
+        extensions: Vec<String>,
 
         /// Directory to write generated files into (default: current directory).
         #[arg(long, default_value = ".")]
@@ -54,6 +77,11 @@ pub fn handle(cmd: ConfigCmd) -> Result<()> {
             install_disk,
             installer_image,
             installer_public_key,
+            schematic_id,
+            factory_version,
+            factory_url,
+            factory_variant,
+            extensions,
             output_dir,
         } => handle_generate(
             &cluster_name,
@@ -61,6 +89,11 @@ pub fn handle(cmd: ConfigCmd) -> Result<()> {
             install_disk.as_deref(),
             installer_image.as_deref(),
             installer_public_key.as_deref(),
+            schematic_id.as_deref(),
+            &factory_version,
+            factory_url.as_deref(),
+            &factory_variant,
+            extensions,
             &output_dir,
         ),
     }
@@ -72,6 +105,11 @@ fn handle_generate(
     install_disk: Option<&str>,
     installer_image: Option<&str>,
     installer_public_key: Option<&str>,
+    schematic_id: Option<&str>,
+    factory_version: &str,
+    factory_url: Option<&str>,
+    factory_variant: &str,
+    extensions: Vec<String>,
     output_dir: &str,
 ) -> Result<()> {
     use rcgen::{
@@ -162,21 +200,63 @@ fn handle_generate(
 
     mc.machine.cluster.name = Some(cluster_name.into());
     mc.machine.cluster.endpoint = Some(endpoint.into());
+    mc.machine.factory = FactorySpec {
+        schematic: Some(FactorySchematicSpec {
+            id: schematic_id.map(str::to_string),
+            architecture: Some("amd64".into()),
+            platform: Some("metal".into()),
+            boot_model: Some("uki-v1".into()),
+        }),
+        version: Some(factory_version.trim().to_string()),
+        base_url: factory_url.map(str::to_string),
+        boot_assets_url: schematic_id
+            .zip(factory_url)
+            .map(|(schematic_id, factory_url)| {
+                format!(
+                    "{}/api/v1/boot-assets/{}/{}",
+                    factory_url.trim_end_matches('/'),
+                    schematic_id,
+                    factory_version
+                )
+            }),
+        installer_image: installer_image.map(str::to_string),
+        variant: Some(factory_variant.trim().to_string()),
+        ..Default::default()
+    };
+    mc.machine.extensions = ExtensionsSpec {
+        catalog: factory_url.map(|factory_url| {
+            format!(
+                "{}/version/{}/extensions/official",
+                factory_url.trim_end_matches('/'),
+                factory_version
+            )
+        }),
+        items: extensions
+            .into_iter()
+            .map(parse_extension_spec)
+            .collect::<Result<Vec<_>>>()?,
+        ..Default::default()
+    };
+    mc.machine.runtime = RuntimePolicySpec::default();
+    mc.machine.upgrade = UpgradePolicySpec::default();
 
     if let Some(disk) = install_disk {
-        let image = installer_image.ok_or_else(|| {
-            KatanaError::Other("--installer-image is required with --install-disk".into())
-        })?;
-        let image_public_key = installer_public_key.ok_or_else(|| {
-            KatanaError::Other("--installer-public-key is required with --install-disk".into())
-        })?;
+        if installer_image.is_some() && installer_public_key.is_none() {
+            return Err(KatanaError::Other(
+                "--installer-public-key is required with --installer-image".into(),
+            ));
+        }
         mc.machine.install = Some(InstallConfig {
             disk: disk.into(),
-            image: Some(image.into()),
-            image_public_key: Some(image_public_key.into()),
+            image: installer_image.map(str::to_string),
+            image_public_key: installer_public_key.map(str::to_string),
+            schematic_id: schematic_id.map(str::to_string),
             ..Default::default()
         });
     }
+
+    katana_common::machine_config::validate(&mc)
+        .map_err(|error| KatanaError::Other(format!("generated MachineConfig invalid: {error}")))?;
 
     let mc_val = serde_yaml::to_value(&mc)
         .map_err(|e| KatanaError::Other(format!("serialize machineconfig: {e}")))?;
@@ -247,6 +327,30 @@ fn handle_generate(
     );
 
     Ok(())
+}
+
+fn parse_extension_spec(raw: String) -> Result<SystemExtensionSpec> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Err(KatanaError::Other(
+            "--extension must not contain empty values".into(),
+        ));
+    }
+    let (name, image, digest) = if let Some((name, artifact)) = raw.split_once('=') {
+        let (image, digest) = artifact
+            .split_once('@')
+            .map(|(image, digest)| (Some(image.to_string()), Some(digest.to_string())))
+            .unwrap_or_else(|| (Some(artifact.to_string()), None));
+        (name.to_string(), image, digest)
+    } else {
+        (raw.to_string(), None, None)
+    };
+    Ok(SystemExtensionSpec {
+        name,
+        image,
+        digest,
+        version: None,
+    })
 }
 
 /// Recursively remove null values from a serde_yaml::Value so the serialised

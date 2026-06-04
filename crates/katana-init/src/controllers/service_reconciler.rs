@@ -1058,10 +1058,14 @@ impl ServiceReconciler {
             resources.push(resource);
         }
         resources.push(network_address_resource());
+        resources.push(network_lease_resource());
         resources.push(network_link_resource());
         resources.push(connectivity_resource());
         resources.push(state_disk_resource());
+        resources.push(factory_artifact_resource());
         resources.push(pki_identity_resource());
+        resources.push(runtime_class_resource());
+        resources.push(upgrade_health_policy_resource());
         resources.push(runtime_status_resource());
         let entries: Vec<serde_json::Value> = self
             .services
@@ -1269,8 +1273,14 @@ fn boot_meta_resource() -> Option<crate::resources::MachineResource> {
                 "boot_attempts": record.boot_attempts,
                 "last_boot_slot": record.last_boot_slot,
                 "schematic_id": record.schematic_id,
+                "installed_version": record.installed_version,
+                "architecture": record.architecture,
+                "platform": record.platform,
+                "installer_image": record.installer_image,
                 "rootfs_sha256": record.rootfs_sha256,
                 "verity_root_hash": record.verity_root_hash,
+                "last_successful_boot_unix": record.last_successful_boot_unix,
+                "boot_confirmed_at_unix": record.boot_confirmed_at_unix,
             }),
         )),
         Err(e) if std::path::Path::new(katana_common::boot_meta::META_PARTITION_PATH).exists() => {
@@ -1321,8 +1331,8 @@ fn network_address_resource() -> crate::resources::MachineResource {
 fn network_link_resource() -> crate::resources::MachineResource {
     let link_up = std::path::Path::new("/run/katana/network/link-up").exists();
     crate::resources::MachineResource::new(
-        crate::resources::ResourceKind::RuntimeStatus,
-        "network-link",
+        crate::resources::ResourceKind::NetworkLink,
+        "primary",
         if link_up {
             crate::resources::ResourcePhase::Running
         } else {
@@ -1333,6 +1343,37 @@ fn network_link_resource() -> crate::resources::MachineResource {
             "marker": "/run/katana/network/link-up",
         }),
     )
+}
+
+fn network_lease_resource() -> crate::resources::MachineResource {
+    let state: Option<NetworkRuntimeState> = std::fs::read("/run/katana/network-state.json")
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok());
+    let assigned = state.as_ref().is_some_and(|state| state.address.assigned);
+    crate::resources::MachineResource::new(
+        crate::resources::ResourceKind::NetworkLease,
+        "primary",
+        if assigned {
+            crate::resources::ResourcePhase::Running
+        } else {
+            crate::resources::ResourcePhase::Pending
+        },
+        serde_json::json!({
+            "assigned": assigned,
+            "ip": state.as_ref().and_then(|state| state.address.ip.clone()),
+            "gateway": state.as_ref().and_then(|state| state.address.gateway.clone()),
+            "state_file": "/run/katana/network-state.json",
+        }),
+    )
+    .with_spec(serde_json::json!({
+        "source": "dhcp",
+        "owner": "katana-network",
+    }))
+    .with_dependencies(vec![crate::resources::dependency(
+        crate::resources::ResourceKind::NetworkLink,
+        "primary",
+        crate::resources::ResourcePhase::Running,
+    )])
 }
 
 fn connectivity_resource() -> crate::resources::MachineResource {
@@ -1416,6 +1457,107 @@ fn pki_identity_resource() -> crate::resources::MachineResource {
         "current",
         crate::resources::ResourcePhase::Running,
     )])
+}
+
+fn factory_artifact_resource() -> crate::resources::MachineResource {
+    let loaded = katana_common::machine_config::load_canonical_machine_config_or_default().ok();
+    let config = loaded.as_ref().map(|loaded| &loaded.config.machine.factory);
+    let meta = katana_common::boot_meta::BootMetaPartition::canonical()
+        .read()
+        .ok();
+    let schematic_id = config
+        .and_then(|factory| factory.schematic.as_ref())
+        .and_then(|schematic| schematic.id.clone())
+        .or_else(|| meta.as_ref().and_then(|record| record.schematic_id.clone()));
+    let installed_version = config
+        .and_then(|factory| factory.version.clone())
+        .or_else(|| {
+            meta.as_ref()
+                .and_then(|record| record.installed_version.clone())
+        });
+    crate::resources::MachineResource::new(
+        crate::resources::ResourceKind::FactoryArtifact,
+        "current",
+        if schematic_id.is_some() {
+            crate::resources::ResourcePhase::Running
+        } else {
+            crate::resources::ResourcePhase::Pending
+        },
+        serde_json::json!({
+            "schematic_id": schematic_id,
+            "version": installed_version,
+            "architecture": meta.as_ref().and_then(|record| record.architecture.clone()),
+            "platform": meta.as_ref().and_then(|record| record.platform.clone()),
+            "installer_image": config
+                .and_then(|factory| factory.installer_image.clone())
+                .or_else(|| meta.as_ref().and_then(|record| record.installer_image.clone())),
+            "variant": config
+                .and_then(|factory| factory.variant.clone())
+                .unwrap_or_else(|| "production".to_string()),
+            "boot_assets_url": config.and_then(|factory| factory.boot_assets_url.clone()),
+            "lock": config.and_then(|factory| factory.lock.clone()),
+            "rootfs_sha256": meta.as_ref().and_then(|record| record.rootfs_sha256.clone()),
+            "verity_root_hash": meta.as_ref().and_then(|record| record.verity_root_hash.clone()),
+        }),
+    )
+    .with_spec(serde_json::json!({
+        "contract": "same schematic must produce live boot and installer OCI artifacts",
+    }))
+    .with_dependencies(vec![crate::resources::dependency(
+        crate::resources::ResourceKind::MachineConfig,
+        "current",
+        crate::resources::ResourcePhase::Running,
+    )])
+}
+
+fn upgrade_health_policy_resource() -> crate::resources::MachineResource {
+    let policy = katana_common::machine_config::load_canonical_machine_config_or_default()
+        .ok()
+        .map(|loaded| loaded.config.machine.upgrade.health_policy)
+        .unwrap_or_default();
+    crate::resources::MachineResource::new(
+        crate::resources::ResourceKind::UpgradeHealthPolicy,
+        "current",
+        crate::resources::ResourcePhase::Running,
+        serde_json::json!({
+            "require_api": policy.require_api,
+            "require_runtime": policy.require_runtime,
+            "require_network": policy.require_network,
+            "min_uptime_secs": policy.min_uptime_secs,
+            "timeout_secs": policy.timeout_secs,
+        }),
+    )
+    .with_spec(serde_json::json!({
+        "purpose": "A/B boot confirmation gates",
+    }))
+    .with_dependencies(vec![crate::resources::dependency(
+        crate::resources::ResourceKind::MachineConfig,
+        "current",
+        crate::resources::ResourcePhase::Running,
+    )])
+}
+
+fn runtime_class_resource() -> crate::resources::MachineResource {
+    let runtime = katana_common::machine_config::load_canonical_machine_config_or_default()
+        .ok()
+        .map(|loaded| loaded.config.machine.runtime)
+        .unwrap_or_default();
+    crate::resources::MachineResource::new(
+        crate::resources::ResourceKind::RuntimeClass,
+        runtime.default_runtime.clone(),
+        crate::resources::ResourcePhase::Running,
+        serde_json::json!({
+            "default_runtime": runtime.default_runtime,
+            "nested_compatibility": runtime.nested_compatibility,
+            "reserved_cpu": runtime.reserved_cpu,
+            "reserved_memory_mib": runtime.reserved_memory_mib,
+            "overcommit": runtime.overcommit,
+            "allow_privileged_workloads": runtime.allow_privileged_workloads,
+        }),
+    )
+    .with_spec(serde_json::json!({
+        "isolation": "kata/microvm",
+    }))
 }
 
 fn runtime_status_resource() -> crate::resources::MachineResource {

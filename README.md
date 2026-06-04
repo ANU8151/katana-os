@@ -74,8 +74,11 @@ make -C build iso
 # Build a raw A/B disk image (requires loop-device access)
 sudo make -C build disk
 
-# Build signed factory maintenance ISOs and installer OCI archives for QEMU and metal
+# Build signed factory maintenance ISOs, installer OCI archives, and local katanactl
 make -C build factory-dist
+
+# Build full standalone operator CLI distribution binaries
+make -C build katanactl-dist
 
 # Additionally build preinstalled QEMU and metal raw A/B disks (requires loop devices)
 sudo make -C build factory-dist-raw
@@ -187,7 +190,10 @@ sudo ./tests/kvm_testing_flow.sh [--keep-vm] [--mem MiB]
 
 Requires: `qemu-system-x86_64`, `qemu-img`, OVMF firmware (`/usr/share/OVMF/OVMF_CODE.fd`), `nc`. Logs written to `/tmp/katana-test-logs/`.
 
-For local factory artifact generation, `make -C build factory-dist` writes:
+For local factory artifact generation, `make -C build factory-dist` first builds
+the OS runtime binaries (`katana-machine`, `katana-network`, `katana-api`,
+`katana-trustd`, and related boot services) plus a standalone local
+`dist/katanactl`, then writes:
 
 ```text
 build/dist/katana-qemu.iso
@@ -195,12 +201,16 @@ build/dist/katana-qemu.installer.oci.tar
 build/dist/katana-metal.iso
 build/dist/katana-metal.installer.oci.tar
 build/dist/katana-{qemu,metal}-installer-public-key.hex
+build/dist/katanactl
 ```
 
 `sudo make -C build factory-dist-raw` additionally writes
 `build/dist/katana-qemu.raw.img` and `build/dist/katana-metal.raw.img`.
 The Make targets use deterministic development signing keys by default; override
 `FACTORY_SOURCE_SIGNING_KEY_HEX` and `FACTORY_OUTPUT_SIGNING_KEY_HEX` outside local testing.
+`katanactl` is rebuilt by `factory-dist` as a standalone local artifact and can
+be distributed fully through `make -C build katanactl-dist`; it is not part of
+production ISO/rootfs media.
 
 ## Architecture
 
@@ -235,7 +245,7 @@ katanactl CLI ──gRPC/mTLS──► katana-api ──► manager crates ─�
 `/run/katana/machine-resources.json`. `katana-api` exposes that graph through
 `ResourceService`, so operators can inspect the PID1 view of `MachineConfig`,
 `BootMetadata`, `Service`, `NetworkAddress`, `StateDisk`, `PkiIdentity`,
-`RuntimeStatus`, and `ExtensionStatus`:
+`RuntimeStatus`, `UpgradeHealthPolicy`, and `ExtensionStatus`:
 
 ```bash
 katanactl get MachineResource
@@ -249,6 +259,102 @@ Runtime service commands are deliberately ephemeral. `machine service-start`,
 `machine service-stop`, and `machine service-restart` affect the current boot's
 reconcile loop only; persistent desired state must be changed through
 MachineConfig.
+
+### MachineConfig v1 Contract
+
+`MachineConfig` is the canonical persistent desired-state document for a node.
+The v1 contract keeps install, network, PKI, factory schematic, system
+extensions, and runtime policy in one YAML so the live boot, installed OS, and
+upgrade path can be reasoned about from the same object:
+
+```yaml
+apiVersion: katana.io/v1alpha1
+kind: MachineConfig
+machine:
+  install:
+    disk: /dev/sda
+    image: factory.example.com/installer/<schematic-id>:v1.0.0
+    image_public_key: <factory-ed25519-public-key>
+    schematic_id: <schematic-id>
+  factory:
+    variant: production
+    version: v1.0.0
+    base_url: https://factory.example.com
+    installer_image: factory.example.com/installer/<schematic-id>:v1.0.0
+    schematic:
+      id: <schematic-id>
+      architecture: amd64
+      platform: metal
+      boot_model: uki-v1
+    lock:
+      boot_assets_digest: sha256:<boot-assets-manifest-digest>
+      installer_manifest_digest: sha256:<installer-manifest-digest>
+      extension_catalog_digest: sha256:<extension-catalog-digest>
+      artifacts:
+        iso:
+          reference: https://factory.example.com/image/<schematic-id>/v1.0.0/metal-amd64.iso
+          digest: sha256:<iso-digest>
+  extensions:
+    catalog: https://factory.example.com/version/v1.0.0/extensions/official
+    items:
+      - name: katana/network-tools
+        image: ghcr.io/example/network-tools:v1.0.0
+        digest: sha256:<digest>
+  runtime:
+    default_runtime: kata
+    nested_compatibility: true
+    reserved_cpu: 0.5
+    reserved_memory_mib: 512
+    overcommit: 1.5
+  upgrade:
+    health_policy:
+      require_api: true
+      require_runtime: true
+      require_network: false
+      min_uptime_secs: 10
+      timeout_secs: 300
+```
+
+`katanactl machine gen-config` and `katanactl config generate` build this YAML
+from the shared `katana-common` schema rather than hand-written templates.
+`machine.install.schematic_id` and `machine.factory.schematic.id` should match
+to preserve the Talos-like guarantee that the live boot artifacts and installer
+OCI came from the same schematic.
+
+### Talos-style Operating Model
+
+Katana follows the same immutable-OS invariants for production nodes:
+
+- **Installer parity:** install and upgrade payloads are rejected unless the
+  signed installer manifest matches the MachineConfig factory/install contract:
+  schematic ID, version, architecture, platform, and installer image reference.
+- **META partition:** `KATANA-META` stores active/next slot, boot attempts,
+  last successful boot timestamp, schematic ID, installed version, platform,
+  architecture, rootfs digest, dm-verity root hash, and installer image.
+- **Factory lock:** `machine.factory.lock` pins boot-assets, installer manifest,
+  extension catalog, and per-artifact digests. Installer verification rejects a
+  payload when the signed manifest digest diverges from the lock.
+- **A/B boot confirmation:** PID 1 records pending-slot boot attempts in META,
+  asks the bootloader to roll back after repeated failed attempts, and commits
+  the active slot only after `machine.upgrade.health_policy` gates are satisfied.
+- **Resource graph first:** PID 1 publishes `MachineConfig`, `BootMetadata`,
+  `FactoryArtifact`, `NetworkLink`, `NetworkLease`, `NetworkAddress`,
+  `StateDisk`, `PkiIdentity`, `RuntimeClass`, `UpgradeHealthPolicy`,
+  `RuntimeStatus`, and `Service` resources through
+  `/run/katana/machine-resources.json` and `ResourceService`.
+- **No-shell production rootfs:** build scripts reject `/bin/sh`, `/bin/ash`,
+  and `/bin/bash` in production images. `machine.factory.variant=debug` is a
+  distinct contract and must not be signed or published as production.
+- **API-only support:** `katanactl machine support-bundle` collects machine
+  resources, dependency graph, boot status, diagnostics, security, logs, mounts,
+  network state, disks, and service state without requiring local shell access.
+  The bundle is redacted by default before it is written.
+- **Disaster recovery report:** `katanactl machine recover` produces a redacted
+  maintenance-safe JSON report with META, boot status, diagnostics, factory
+  artifact state, and health-policy resources.
+- **Extension provenance:** factory extensions come from versioned catalogs and
+  are reported with image/digest/version provenance through resources, SBOM, and
+  support bundles.
 
 ### Installer OCI and Factory Flow
 
@@ -372,10 +478,20 @@ local registry before deploying registry-backed persistence.
 
 ```bash
 katanactl machine gen-config katana-prod https://<IP>:50051 \
+  --install-disk /dev/vda
+# → Talos-style local MachineConfig + kataconfig; installer source can be
+#   resolved by the live/factory boot flow instead of being pinned in config.
+
+katanactl machine gen-config katana-prod https://<IP>:50051 \
   --install-disk /dev/vda \
   --installer-image factory.example.com/installer/<schematic-id>:v1.0.0 \
-  --installer-public-key <factory-ed25519-public-key>
-# → machineconfig.yaml and kataconfig with offline-generated operator PKI
+  --installer-public-key <factory-ed25519-public-key> \
+  --schematic-id <schematic-id> \
+  --factory-version v1.0.0 \
+  --factory-url https://factory.example.com \
+  --factory-variant production \
+  --extension katana/network-tools=ghcr.io/example/network-tools:v1.0.0@sha256:<digest>
+# → pinned factory/OCI install contract with offline-generated operator PKI
 
 katanactl machine apply-config --node <IP> --file machineconfig.yaml
 # → node verifies installer OCI, writes ROOT/VERITY-A, and boots with mTLS
@@ -427,11 +543,13 @@ All commands support `--format table|json|yaml` (`-f`) unless marked *local* (no
 | `machine rotate-ca` | 4-phase zero-downtime CA rotation |
 | `machine reset [--wipe-data]` | Factory reset |
 | `machine maintenance [--enter\|--exit]` | Enter/exit maintenance mode |
-| `machine gen-config <cluster> <endpoint> [--install-disk D --installer-image REF --installer-public-key HEX] [--out DIR]` | *local* — generate `machineconfig.yaml` + `kataconfig` |
+| `machine gen-config <cluster> <endpoint> [--install-disk D] [--installer-image REF --installer-public-key HEX --schematic-id ID --factory-version V --factory-url URL --factory-variant production\|debug --extension EXT] [--out DIR]` | *local* — generate canonical MachineConfig v1 YAML + `kataconfig`; installer image pinning is optional |
 | `machine apply-config --node <IP> --file <f>` | Push config via maintenance port 50000; node auto-reboots |
 | `machine config-apply --file <f>` | Apply MachineConfig via authenticated mTLS API |
 | `machine bootstrap --node <IP>` | Fetch CA cert from maintenance endpoint |
 | `machine issue-cert --node <IP> --client-id <id> --role <r>` | Issue leaf cert via maintenance endpoint |
+| `machine support-bundle [-o file]` | Write a redacted API-only support bundle |
+| `machine recover [-o file]` | Write a redacted disaster recovery report from META/resources |
 
 ### `tenant` — Tenant lifecycle
 

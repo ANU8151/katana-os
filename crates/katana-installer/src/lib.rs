@@ -2196,24 +2196,24 @@ pub fn run_full_install(
         "{disk}: installer: STEP 3/5 starting — installing EFI bootloader esp={esp_dev}"
     ));
     info!(disk, esp = %esp_dev, "installer: STEP 3/5 — installing EFI bootloader");
-    let install_config = katana_common::machine_config::parse_machine_config(config_yaml)?
+    let machine_config = katana_common::machine_config::parse_machine_config(config_yaml)?;
+    let install_config = machine_config
         .machine
         .install
+        .as_ref()
         .ok_or_else(|| anyhow::anyhow!("machine.install is required"))?;
     let manifest = installer_artifact::verify_payload_dir(
         payload_dir,
-        &install_config
+        install_config
             .image_public_key
+            .as_deref()
             .ok_or_else(|| anyhow::anyhow!("validated installer public key is absent"))?,
     )?;
-    if let Some(expected) = install_config.schematic_id.as_deref() {
-        if manifest.schematic_id != expected {
-            anyhow::bail!(
-                "installer schematic mismatch: config expected {expected}, payload is {}",
-                manifest.schematic_id
-            );
-        }
-    }
+    katana_common::installer_artifact::verify_manifest_matches_machine_config(
+        &manifest,
+        &machine_config,
+        install_config.image.as_deref(),
+    )?;
     install_efi(
         payload_dir,
         &esp_dev,

@@ -62,7 +62,7 @@ fi
 IMAGE="${OUTPUT_DIR}/katana.img"
 
 if [ -f "${IMAGE}" ]; then
-    # SHA256 checksum (already computed by image.sh, but regenerate for safety).
+    # SHA256 checksum (already computed by disk.sh, but regenerate for safety).
     sha256sum "${IMAGE}" | awk '{print $1}' > "${IMAGE}.sha256"
     echo "==> SHA256: $(cat "${IMAGE}.sha256")"
 

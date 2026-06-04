@@ -26,6 +26,7 @@ CARGO          ?= $(REAL_HOME)/.cargo/bin/cargo
 export CARGO
 export RUSTUP_HOME ?= $(REAL_HOME)/.rustup
 export CARGO_HOME  ?= $(REAL_HOME)/.cargo
+export CARGO_TARGET_DIR ?= $(WORKSPACE_ROOT)/target
 KERNEL_TARBALL  = linux-$(KERNEL_VERSION).tar.xz
 KERNEL_URL      = https://cdn.kernel.org/pub/linux/kernel/v$(KERNEL_MAJOR).x/$(KERNEL_TARBALL)
 KERNEL_DIR      = $(BUILD_DIR)/linux-$(KERNEL_VERSION)
@@ -33,11 +34,12 @@ ROOTFS_DIR      = $(BUILD_DIR)/rootfs
 SQUASHFS        = $(BUILD_DIR)/rootfs.squashfs
 IMAGE           = $(OUTPUT_DIR)/katana.img
 
-# Binaries produced by the Rust workspace.
-KATANA_BINS = katana-machine katana-pki katana-network katana-api katana-gateway katana-trustd \
-                katanactl
+# Binaries embedded in Katana OS images. katanactl is a separate operator CLI
+# and is built by the `katanactl` / `katanactl-dist` targets, not by ISO builds.
+KATANA_BINS = katana-machine katana-pki katana-network katana-api katana-gateway katana-trustd katana-loader
+KATANA_OS_PACKAGES = katana-init katana-pki katana-network katana-api katana-gateway katana-trustd katana-loader
 
-CARGO_RELEASE = $(WORKSPACE_ROOT)/target/$(RUST_TARGET)/release
+CARGO_RELEASE = $(CARGO_TARGET_DIR)/$(RUST_TARGET)/release
 
 # ── External runtime binary versions (pinned for reproducible builds) ─────────
 
@@ -81,16 +83,17 @@ check:
 # ── Rust binaries ────────────────────────────────────────────────────────────
 
 $(CARGO_RELEASE)/%: FORCE
-	cd $(WORKSPACE_ROOT) && $(CARGO) build --release --target $(RUST_TARGET) --workspace
+	cd $(WORKSPACE_ROOT) && $(CARGO) build --release --target $(RUST_TARGET) $(foreach pkg,$(KATANA_OS_PACKAGES),-p $(pkg))
 
 FORCE:
 
 .PHONY: rust-binaries
 rust-binaries:
-	cd $(WORKSPACE_ROOT) && $(CARGO) build --release --target $(RUST_TARGET) --workspace
+	cd $(WORKSPACE_ROOT) && $(CARGO) build --release --target $(RUST_TARGET) $(foreach pkg,$(KATANA_OS_PACKAGES),-p $(pkg))
 
-katanactl: rust-binaries
+katanactl:
 	@mkdir -p $(OUTPUT_DIR)
+	cd $(WORKSPACE_ROOT) && $(CARGO) build -p katanactl --release --target $(RUST_TARGET)
 	cp $(CARGO_RELEASE)/katanactl $(OUTPUT_DIR)/katanactl
 	llvm-strip --strip-all $(OUTPUT_DIR)/katanactl 2>/dev/null || strip $(OUTPUT_DIR)/katanactl
 	@echo "==> CLI binary: $(OUTPUT_DIR)/katanactl"
@@ -468,9 +471,11 @@ disk: iso
 
 # ── Local image-factory artifacts ────────────────────────────────────────────
 #
-# `factory-dist` produces maintenance media and installer OCI archives for
-# QEMU and bare-metal install flows. `factory-dist-raw` additionally emits
-# already-installed disk images and needs loop-device privileges.
+# `factory-dist` produces maintenance media, installer OCI archives, and the
+# standalone operator CLI for QEMU and bare-metal install flows. katanactl is
+# built as a dist artifact only; it is never embedded in ISO/rootfs media.
+# `factory-dist-raw` additionally emits already-installed disk images and needs
+# loop-device privileges.
 
 factory-assets: os-assets
 	@mkdir -p $(FACTORY_ASSET_DIR)
@@ -492,7 +497,7 @@ factory-assets: os-assets
 		"$(FACTORY_BASE_VERSION)"
 	@echo "==> Signed local factory source: $(FACTORY_ASSET_DIR)"
 
-factory-dist: factory-assets
+factory-dist: factory-assets katanactl
 	@mkdir -p $(FACTORY_SCHEMATIC_DIR) $(OUTPUT_DIR)
 	@printf '%s\n' '{"base_version":"$(FACTORY_BASE_VERSION)","architecture":"amd64","platform":"qemu","boot_model":"uki-v1","customization":{"system_extensions":[],"kernel_args":[]},"machine_config":null,"oci_src":null}' > $(FACTORY_SCHEMATIC_DIR)/qemu.json
 	@printf '%s\n' '{"base_version":"$(FACTORY_BASE_VERSION)","architecture":"amd64","platform":"metal","boot_model":"uki-v1","customization":{"system_extensions":[],"kernel_args":[]},"machine_config":null,"oci_src":null}' > $(FACTORY_SCHEMATIC_DIR)/metal.json

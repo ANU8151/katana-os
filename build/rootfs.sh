@@ -16,8 +16,7 @@ echo "==> Building rootfs..."
 
 # ── Step A: Verify Rust binaries exist ───────────────────────────────────────
 
-KATANA_BINS="katana-machine katana-pki katana-network katana-api katana-gateway katana-trustd \
-               katanactl"
+KATANA_BINS="katana-machine katana-pki katana-network katana-api katana-gateway katana-trustd"
 
 for bin in ${KATANA_BINS}; do
     if [ ! -f "${CARGO_RELEASE}/${bin}" ]; then

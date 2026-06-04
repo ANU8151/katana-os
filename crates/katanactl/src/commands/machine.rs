@@ -7,6 +7,11 @@ use clap::Subcommand;
 use serde::Serialize;
 use serde_json::json;
 
+use katana_common::machine_config::{
+    CaSpec, ExtensionsSpec, FactorySchematicSpec, FactorySpec, InstallConfig, MachineConfig,
+    RuntimePolicySpec, SystemExtensionSpec, UpgradePolicySpec,
+};
+
 use crate::client::KatanaClient;
 use crate::error::{KatanaError, Result};
 use crate::multi_node::MultiNodeClient;
@@ -284,18 +289,25 @@ pub enum MachineCmd {
         output: Option<String>,
     },
 
+    /// Produce an API-only disaster recovery report from META and machine resources
+    Recover {
+        /// Output file path (default: ./katana-recovery-report.json)
+        #[arg(long, short)]
+        output: Option<String>,
+    },
+
     /// Generate node config locally (like talosctl gen config).
     ///
-    /// Creates machineconfig.yaml + kataconfig. No certificates are generated —
-    /// the node creates its own PKI on first boot. Use `--insecure` to talk to
-    /// the node before mTLS is established.
+    /// Creates canonical MachineConfig v1 YAML + kataconfig with offline
+    /// operator PKI. The node uses temporary maintenance TLS for apply-config,
+    /// then boots with the operator-provided persistent mTLS identity.
     ///
     /// Flow:
     ///   1. katanactl get disks --insecure --nodes $IP
     ///   2. katanactl machine gen-config my-cluster https://$IP:50051 --install-disk /dev/sda
-    ///   3. katanactl machine config -f machineconfig.yaml --node http://$IP:50051
-    ///   4. katanactl machine bootstrap --node $IP
-    ///   5. katanactl machine issue-cert --internal --client-id admin --role os:admin
+    ///   3. katanactl machine bootstrap --node $IP
+    ///   4. katanactl --ca node-ca.crt machine apply-config --node $IP -f machineconfig.yaml
+    ///   5. katanactl --config ./my-cluster/kataconfig machine version
     #[command(name = "gen-config")]
     GenConfig {
         /// Cluster name (used in config and kataconfig context)
@@ -313,13 +325,33 @@ pub enum MachineCmd {
         #[arg(long)]
         install_disk: Option<String>,
 
-        /// Signed installer OCI image; required with --install-disk.
+        /// Signed installer OCI image for immediate OCI-backed install.
         #[arg(long, requires = "install_disk")]
         installer_image: Option<String>,
 
-        /// Trusted Ed25519 installer public key as 32-byte hex; required with --install-disk.
-        #[arg(long, requires = "install_disk")]
+        /// Trusted Ed25519 installer public key as 32-byte hex; required when --installer-image is set.
+        #[arg(long, requires = "installer_image")]
         installer_public_key: Option<String>,
+
+        /// Factory schematic ID shared by live boot, installer, and upgrades.
+        #[arg(long)]
+        schematic_id: Option<String>,
+
+        /// Factory version used to resolve ISO/PXE/UKI/raw/installer artifacts.
+        #[arg(long, default_value = "v0.1.0")]
+        factory_version: String,
+
+        /// Factory base URL for artifact discovery.
+        #[arg(long)]
+        factory_url: Option<String>,
+
+        /// Factory image variant: production | debug.
+        #[arg(long, default_value = "production", value_parser = ["production", "debug"])]
+        factory_variant: String,
+
+        /// Desired system extension name, optionally name=image@digest.
+        #[arg(long = "extension")]
+        extensions: Vec<String>,
 
         /// Override hostname in generated config
         #[arg(long)]
@@ -465,6 +497,11 @@ pub fn handle_gen_config(
     install_disk: Option<&str>,
     installer_image: Option<&str>,
     installer_public_key: Option<&str>,
+    schematic_id: Option<&str>,
+    factory_version: &str,
+    factory_url: Option<&str>,
+    factory_variant: &str,
+    extensions: Vec<String>,
     hostname: Option<&str>,
 ) -> Result<()> {
     use rcgen::{
@@ -544,71 +581,93 @@ pub fn handle_gen_config(
     let client_key_b64 = crate::config::base64_encode(client_key_pem.as_bytes());
 
     // ── File 1: machineconfig.yaml (with embedded CA) ────────────────────────
-    let install_section = match install_disk {
-        Some(disk) => {
-            let image = installer_image.ok_or_else(|| {
-                KatanaError::Other("--installer-image is required with --install-disk".into())
-            })?;
-            let public_key = installer_public_key.ok_or_else(|| {
-                KatanaError::Other("--installer-public-key is required with --install-disk".into())
-            })?;
-            format!(
-                "  install:\n    disk: {disk}\n    image: {image}\n    image_public_key: {public_key}\n"
-            )
-        }
-        None => String::new(),
-    };
-
-    // Build cert_sans — always include loopback SANs so the maintenance API is
-    // reachable via loopback regardless of DHCP state.  Remote management hosts
-    // need the real node IP; include ep_host when it adds a distinct entry.
-    let mut san_list: Vec<String> = vec!["\"127.0.0.1\"".to_string(), "\"localhost\"".to_string()];
+    let mut san_list: Vec<String> = vec!["127.0.0.1".to_string(), "localhost".to_string()];
     if !ep_host.is_empty() && ep_host != "127.0.0.1" && ep_host != "localhost" {
-        san_list.push(format!("\"{ep_host}\""));
+        san_list.push(ep_host.to_string());
     }
-    let cert_sans_yaml = san_list.join(", ");
 
-    let machine_config = format!(
-        "apiVersion: katana.io/v1alpha1\n\
-         kind: MachineConfig\n\
-         machine:\n\
-         \x20\x20hostname: {hostname}\n\
-         \x20\x20network:\n\
-         \x20\x20\x20\x20nameservers: [1.1.1.1, 8.8.8.8]\n\
-         \x20\x20\x20\x20search_domains: []\n\
-         \x20\x20time:\n\
-         \x20\x20\x20\x20servers: [0.pool.ntp.org, 1.pool.ntp.org, 2.pool.ntp.org, 3.pool.ntp.org]\n\
-         \x20\x20\x20\x20disabled: false\n\
-         \x20\x20firewall:\n\
-         \x20\x20\x20\x20enabled: true\n\
-         \x20\x20\x20\x20allowed_management_cidrs: []\n\
-         \x20\x20security:\n\
-         \x20\x20\x20\x20tpm_enabled: false\n\
-         \x20\x20\x20\x20cert_sans: [{cert_sans}]\n\
-         \x20\x20\x20\x20ca:\n\
-         \x20\x20\x20\x20\x20\x20crt: \"{ca_crt}\"\n\
-         \x20\x20\x20\x20\x20\x20key: \"{ca_key}\"\n\
-         \x20\x20logging:\n\
-         \x20\x20\x20\x20level: info\n\
-         \x20\x20\x20\x20format: text\n\
-         \x20\x20features:\n\
-         \x20\x20\x20\x20dev_mode: false\n\
-         \x20\x20\x20\x20disable_tui: false\n\
-         {install}\
-         \x20\x20api:\n\
-         \x20\x20\x20\x20listen: \"[::]:50051\"\n\
-         \x20\x20\x20\x20internal_socket: /run/katana/internal.sock\n\
-         \x20\x20cluster:\n\
-         \x20\x20\x20\x20name: {cluster}\n\
-         \x20\x20\x20\x20endpoint: {endpoint}\n",
-        hostname = node_hostname,
-        cert_sans = cert_sans_yaml,
-        ca_crt = ca_crt_b64,
-        ca_key = ca_key_b64,
-        install = install_section,
-        cluster = cluster_name,
-        endpoint = endpoint,
-    );
+    let mut mc = MachineConfig {
+        api_version: Some("katana.io/v1alpha1".into()),
+        kind: Some("MachineConfig".into()),
+        ..Default::default()
+    };
+    mc.machine.hostname = Some(node_hostname.into());
+    mc.machine.network.nameservers = vec!["1.1.1.1".into(), "8.8.8.8".into()];
+    mc.machine.time.servers = vec![
+        "0.pool.ntp.org".into(),
+        "1.pool.ntp.org".into(),
+        "2.pool.ntp.org".into(),
+        "3.pool.ntp.org".into(),
+    ];
+    mc.machine.firewall.enabled = true;
+    mc.machine.security.cert_sans = san_list;
+    mc.machine.security.ca = Some(CaSpec {
+        crt: ca_crt_b64.clone(),
+        key: ca_key_b64,
+    });
+    mc.machine.cluster.name = Some(cluster_name.into());
+    mc.machine.cluster.endpoint = Some(endpoint.into());
+    mc.machine.factory = FactorySpec {
+        schematic: Some(FactorySchematicSpec {
+            id: schematic_id.map(str::to_string),
+            architecture: Some("amd64".into()),
+            platform: Some("metal".into()),
+            boot_model: Some("uki-v1".into()),
+        }),
+        version: Some(factory_version.trim().to_string()),
+        base_url: factory_url.map(str::to_string),
+        boot_assets_url: schematic_id
+            .zip(factory_url)
+            .map(|(schematic_id, factory_url)| {
+                format!(
+                    "{}/api/v1/boot-assets/{}/{}",
+                    factory_url.trim_end_matches('/'),
+                    schematic_id,
+                    factory_version
+                )
+            }),
+        installer_image: installer_image.map(str::to_string),
+        variant: Some(factory_variant.trim().to_string()),
+        ..Default::default()
+    };
+    mc.machine.extensions = ExtensionsSpec {
+        catalog: factory_url.map(|factory_url| {
+            format!(
+                "{}/version/{}/extensions/official",
+                factory_url.trim_end_matches('/'),
+                factory_version
+            )
+        }),
+        items: extensions
+            .into_iter()
+            .map(parse_extension_spec)
+            .collect::<Result<Vec<_>>>()?,
+        ..Default::default()
+    };
+    mc.machine.runtime = RuntimePolicySpec::default();
+    mc.machine.upgrade = UpgradePolicySpec::default();
+
+    if let Some(disk) = install_disk {
+        if installer_image.is_some() && installer_public_key.is_none() {
+            return Err(KatanaError::Other(
+                "--installer-public-key is required with --installer-image".into(),
+            ));
+        }
+        mc.machine.install = Some(InstallConfig {
+            disk: disk.into(),
+            image: installer_image.map(str::to_string),
+            image_public_key: installer_public_key.map(str::to_string),
+            schematic_id: schematic_id.map(str::to_string),
+            ..Default::default()
+        });
+    }
+
+    katana_common::machine_config::validate(&mc)
+        .map_err(|error| KatanaError::Other(format!("generated MachineConfig invalid: {error}")))?;
+    let mc_val = serde_yaml::to_value(&mc)
+        .map_err(|error| KatanaError::Other(format!("serialize machineconfig: {error}")))?;
+    let machine_config = serde_yaml::to_string(&prune_nulls(mc_val))
+        .map_err(|error| KatanaError::Other(format!("serialize machineconfig YAML: {error}")))?;
 
     let mc_path = out.join("machineconfig.yaml");
     std::fs::write(&mc_path, &machine_config).map_err(|e| KatanaError::InvalidFile {
@@ -683,6 +742,47 @@ pub fn handle_gen_config(
     );
 
     Ok(())
+}
+
+fn parse_extension_spec(raw: String) -> Result<SystemExtensionSpec> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Err(KatanaError::Other(
+            "--extension must not contain empty values".into(),
+        ));
+    }
+    let (name, image, digest) = if let Some((name, artifact)) = raw.split_once('=') {
+        let (image, digest) = artifact
+            .split_once('@')
+            .map(|(image, digest)| (Some(image.to_string()), Some(digest.to_string())))
+            .unwrap_or_else(|| (Some(artifact.to_string()), None));
+        (name.to_string(), image, digest)
+    } else {
+        (raw.to_string(), None, None)
+    };
+    Ok(SystemExtensionSpec {
+        name,
+        image,
+        digest,
+        version: None,
+    })
+}
+
+fn prune_nulls(v: serde_yaml::Value) -> serde_yaml::Value {
+    match v {
+        serde_yaml::Value::Mapping(m) => {
+            let pruned: serde_yaml::Mapping = m
+                .into_iter()
+                .filter(|(_, v)| !v.is_null())
+                .map(|(k, v)| (k, prune_nulls(v)))
+                .collect();
+            serde_yaml::Value::Mapping(pruned)
+        }
+        serde_yaml::Value::Sequence(seq) => {
+            serde_yaml::Value::Sequence(seq.into_iter().map(prune_nulls).collect())
+        }
+        other => other,
+    }
 }
 
 /// Bootstrap trust with a new node: fetch its temporary CA and print its
@@ -1775,7 +1875,8 @@ pub async fn handle(cmd: MachineCmd, client: &mut KatanaClient, fmt: OutputForma
         }
 
         MachineCmd::SupportBundle { output } => {
-            let bundle = collect_support_bundle(client).await?;
+            let mut bundle = collect_support_bundle(client).await?;
+            redact_support_bundle(&mut bundle);
             let path = output.unwrap_or_else(|| "katana-support-bundle.json".to_string());
             let bytes =
                 serde_json::to_vec_pretty(&bundle).map_err(|e| KatanaError::InvalidFile {
@@ -1787,6 +1888,23 @@ pub async fn handle(cmd: MachineCmd, client: &mut KatanaClient, fmt: OutputForma
                 reason: format!("write support bundle: {e}"),
             })?;
             println!("Support bundle written: {path}");
+        }
+
+        MachineCmd::Recover { output } => {
+            let mut report = collect_recovery_report(client).await?;
+            redact_support_bundle(&mut report);
+            let path = output.unwrap_or_else(|| "katana-recovery-report.json".to_string());
+            let bytes =
+                serde_json::to_vec_pretty(&report).map_err(|e| KatanaError::InvalidFile {
+                    path: PathBuf::from(&path),
+                    reason: format!("serialize recovery report: {e}"),
+                })?;
+            std::fs::write(&path, bytes).map_err(|e| KatanaError::InvalidFile {
+                path: PathBuf::from(&path),
+                reason: format!("write recovery report: {e}"),
+            })?;
+            println!("Recovery report written: {path}");
+            println!("Recovery mutations are intentionally API-only; use this report to decide slot/reset/upgrade actions from maintenance mode.");
         }
 
         // Handled in main.rs before gRPC client is built.
@@ -2082,22 +2200,130 @@ async fn collect_support_bundle(client: &mut KatanaClient) -> Result<serde_json:
     }))
 }
 
+async fn collect_recovery_report(client: &mut KatanaClient) -> Result<serde_json::Value> {
+    let generated_at_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or_default();
+
+    let boot_status = match client
+        .machine
+        .get_boot_status(katana_proto::machine::BootStatusRequest {})
+        .await
+    {
+        Ok(resp) => {
+            let resp = resp.into_inner();
+            json!({
+                "slot": resp.slot,
+                "confirmed": resp.confirmed,
+                "attempt_count": resp.attempt_count,
+                "efi_available": resp.efi_available,
+                "next_slot": resp.next_slot,
+                "last_boot_slot": resp.last_boot_slot,
+                "meta_available": resp.meta_available,
+                "schematic_id": resp.schematic_id,
+                "rootfs_sha256": resp.rootfs_sha256,
+                "verity_root_hash": resp.verity_root_hash,
+            })
+        }
+        Err(status) => rpc_error_json(status),
+    };
+
+    let maintenance = match client
+        .machine
+        .get_maintenance_status(katana_proto::machine::MaintenanceStatusRequest {})
+        .await
+    {
+        Ok(resp) => {
+            let resp = resp.into_inner();
+            json!({
+                "active": resp.active,
+                "reason": resp.reason,
+            })
+        }
+        Err(status) => rpc_error_json(status),
+    };
+
+    let diagnostics = match client
+        .machine
+        .get_diagnostics(katana_proto::machine::DiagnosticsRequest {})
+        .await
+    {
+        Ok(resp) => {
+            let resp = resp.into_inner();
+            json!(resp
+                .checks
+                .into_iter()
+                .map(|check| json!({
+                    "name": check.name,
+                    "status": check.status,
+                    "message": check.message,
+                    "last_changed_unix": check.last_changed_unix,
+                }))
+                .collect::<Vec<_>>())
+        }
+        Err(status) => rpc_error_json(status),
+    };
+
+    let resources = collect_named_resources(
+        client,
+        &[
+            "BootMetadata",
+            "FactoryArtifact",
+            "UpgradeHealthPolicy",
+            "MachineConfig",
+            "NetworkLease",
+            "RuntimeStatus",
+            "StateDisk",
+        ],
+    )
+    .await;
+
+    Ok(json!({
+        "kind": "KatanaRecoveryReport",
+        "api_version": "katana.io/v1alpha1",
+        "generated_at_unix": generated_at_unix,
+        "maintenance": maintenance,
+        "boot_status": boot_status,
+        "diagnostics": diagnostics,
+        "resources": resources,
+        "recommended_api_only_actions": [
+            "If the pending slot is unhealthy, leave META attempts intact and reboot to let rollback policy continue.",
+            "If STATE is corrupt, enter maintenance mode and apply a known-good MachineConfig.",
+            "If artifact parity is suspect, regenerate from the factory schematic and restage upgrade through the API."
+        ],
+    }))
+}
+
 async fn collect_resource_graph(client: &mut KatanaClient) -> serde_json::Value {
+    collect_named_resources(
+        client,
+        &[
+            "MachineConfig",
+            "BootMetadata",
+            "Service",
+            "NetworkLink",
+            "NetworkAddress",
+            "NetworkLease",
+            "StateDisk",
+            "PkiIdentity",
+            "RuntimeStatus",
+            "RuntimeClass",
+            "FactoryArtifact",
+            "UpgradeHealthPolicy",
+            "ExtensionStatus",
+        ],
+    )
+    .await
+}
+
+async fn collect_named_resources(client: &mut KatanaClient, kinds: &[&str]) -> serde_json::Value {
     let mut out = serde_json::Map::new();
-    for kind in [
-        "MachineConfig",
-        "BootMetadata",
-        "Service",
-        "NetworkAddress",
-        "StateDisk",
-        "PkiIdentity",
-        "RuntimeStatus",
-        "ExtensionStatus",
-    ] {
+    for kind in kinds {
         let value = match client
             .resource
             .get_resource(katana_proto::resource::GetResourceRequest {
-                r#type: kind.to_string(),
+                r#type: (*kind).to_string(),
                 id: String::new(),
             })
             .await
@@ -2112,7 +2338,7 @@ async fn collect_resource_graph(client: &mut KatanaClient) -> serde_json::Value 
             }
             Err(status) => rpc_error_json(status),
         };
-        out.insert(kind.to_string(), value);
+        out.insert((*kind).to_string(), value);
     }
     serde_json::Value::Object(out)
 }
@@ -2171,6 +2397,97 @@ fn parse_json_value(raw: &str) -> serde_json::Value {
         return serde_json::Value::Null;
     }
     serde_json::from_str(trimmed).unwrap_or_else(|_| serde_json::Value::String(trimmed.to_string()))
+}
+
+fn redact_support_bundle(value: &mut serde_json::Value) {
+    redact_json_value(value, None);
+}
+
+fn redact_json_value(value: &mut serde_json::Value, key: Option<&str>) {
+    if let Some(key) = key {
+        if is_sensitive_key(key) {
+            *value = serde_json::Value::String("<redacted>".into());
+            return;
+        }
+        if key == "config_yaml" {
+            if let Some(yaml) = value.as_str() {
+                *value = serde_json::Value::String(redact_config_yaml(yaml));
+            }
+            return;
+        }
+    }
+
+    match value {
+        serde_json::Value::Object(map) => {
+            for (key, value) in map.iter_mut() {
+                redact_json_value(value, Some(key));
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                redact_json_value(item, None);
+            }
+        }
+        serde_json::Value::String(text) if looks_like_pem_private_key(text) => {
+            *value = serde_json::Value::String("<redacted>".into());
+        }
+        _ => {}
+    }
+}
+
+fn redact_config_yaml(yaml: &str) -> String {
+    let parsed: std::result::Result<serde_yaml::Value, _> = serde_yaml::from_str(yaml);
+    let Ok(mut value) = parsed else {
+        return "<redacted: invalid or unavailable machine config YAML>".into();
+    };
+    redact_yaml_value(&mut value, None);
+    serde_yaml::to_string(&value).unwrap_or_else(|_| "<redacted: machine config YAML>".into())
+}
+
+fn redact_yaml_value(value: &mut serde_yaml::Value, key: Option<&str>) {
+    if let Some(key) = key {
+        if is_sensitive_key(key) {
+            *value = serde_yaml::Value::String("<redacted>".into());
+            return;
+        }
+    }
+
+    match value {
+        serde_yaml::Value::Mapping(map) => {
+            for (key, value) in map.iter_mut() {
+                let key = key.as_str();
+                redact_yaml_value(value, key);
+            }
+        }
+        serde_yaml::Value::Sequence(items) => {
+            for item in items {
+                redact_yaml_value(item, None);
+            }
+        }
+        serde_yaml::Value::String(text) if looks_like_pem_private_key(text) => {
+            *value = serde_yaml::Value::String("<redacted>".into());
+        }
+        _ => {}
+    }
+}
+
+fn is_sensitive_key(key: &str) -> bool {
+    let key = key.to_ascii_lowercase();
+    key == "key"
+        || key.ends_with("_key")
+        || key.ends_with("-key")
+        || key.contains("private_key")
+        || key.contains("bootstrap_token")
+        || key.contains("join_token")
+        || key.contains("password")
+        || key.contains("secret")
+        || key.contains("credential")
+        || key.contains("client_key")
+        || key.contains("ca_key")
+}
+
+fn looks_like_pem_private_key(value: &str) -> bool {
+    value.contains("-----BEGIN") && value.contains("PRIVATE KEY-----")
 }
 
 fn rpc_error_json(status: tonic::Status) -> serde_json::Value {
@@ -2520,5 +2837,37 @@ fn print_machine_event(event: &katana_proto::machine::MachineEvent) {
             );
         }
         None => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn support_bundle_redacts_nested_tokens_and_keys() {
+        let mut bundle = json!({
+            "bootstrap_token": "abc",
+            "config": {
+                "config_yaml": "machine:\n  security:\n    ca:\n      crt: public\n      key: private\n  cluster:\n    join_token: secret\n"
+            },
+            "resources": {
+                "MachineConfig": [{
+                    "spec": {
+                        "machine": {
+                            "security": { "ca": { "crt": "public", "key": "private" } }
+                        }
+                    }
+                }]
+            }
+        });
+
+        redact_support_bundle(&mut bundle);
+        let rendered = serde_json::to_string(&bundle).unwrap();
+        assert!(!rendered.contains("private"));
+        assert!(!rendered.contains("secret"));
+        assert!(!rendered.contains("abc"));
+        assert!(rendered.contains("public"));
+        assert!(rendered.contains("<redacted>"));
     }
 }

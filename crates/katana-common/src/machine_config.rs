@@ -117,6 +117,14 @@ pub struct MachineSpec {
     pub discovery: Option<DiscoveryConfig>,
     /// Remote events sink configuration.
     pub events_sink: Option<EventsSinkConfig>,
+    /// Image Factory contract used to produce this node's boot and installer artifacts.
+    pub factory: FactorySpec,
+    /// Upgrade policy used to decide when an A/B boot is healthy enough to confirm.
+    pub upgrade: UpgradePolicySpec,
+    /// Versioned system extension desired state.
+    pub extensions: ExtensionsSpec,
+    /// Runtime policy for Kata/microVM scheduling and compatibility.
+    pub runtime: RuntimePolicySpec,
 }
 
 // ── Network ────────────────────────────────────────────────────────────────────
@@ -272,6 +280,164 @@ pub struct InstallConfig {
     pub schematic_id: Option<String>,
     /// Extra kernel arguments appended to the GRUB cmdline.
     pub extra_kernel_args: Vec<String>,
+}
+
+// ── Factory contract ─────────────────────────────────────────────────────────
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct FactorySpec {
+    /// Content-addressed schematic identity. This should match install.schematic_id
+    /// when the node is installed from a factory-generated installer image.
+    pub schematic: Option<FactorySchematicSpec>,
+    /// Katana release/version selected for ISO/PXE/UKI/raw/installer artifacts.
+    pub version: Option<String>,
+    /// Base factory URL used by tooling to resolve boot-assets and artifact metadata.
+    pub base_url: Option<String>,
+    /// Explicit boot-assets manifest URL, if the operator wants to pin discovery.
+    pub boot_assets_url: Option<String>,
+    /// Installer image reference expected for install/upgrade parity.
+    pub installer_image: Option<String>,
+    /// Optional lock file pinning the exact artifact digest matrix resolved by the factory.
+    pub lock: Option<FactoryLockSpec>,
+    /// Image variant. Production images are no-shell/API-only; debug images may include tools.
+    pub variant: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct FactorySchematicSpec {
+    /// SHA-256 content-addressed schematic ID.
+    pub id: Option<String>,
+    /// Target architecture, for example `amd64`.
+    pub architecture: Option<String>,
+    /// Target platform, for example `metal`.
+    pub platform: Option<String>,
+    /// Boot model, for example `uki-v1`.
+    pub boot_model: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct FactoryLockSpec {
+    /// Digest of the complete boot-assets manifest used to generate this node.
+    pub boot_assets_digest: Option<String>,
+    /// Digest of the signed installer manifest used for install/upgrade parity.
+    pub installer_manifest_digest: Option<String>,
+    /// Digest of the extension catalog used to resolve system extensions.
+    pub extension_catalog_digest: Option<String>,
+    /// Artifact digest matrix, keyed by artifact name (`iso`, `uki`, `kernel`, `initrd`, etc.).
+    pub artifacts: HashMap<String, ArtifactDigestSpec>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct ArtifactDigestSpec {
+    /// OCI reference, URL, or local artifact path.
+    pub reference: Option<String>,
+    /// SHA-256 digest, usually `sha256:<hex>`.
+    pub digest: Option<String>,
+    /// Artifact size in bytes.
+    pub size: Option<u64>,
+}
+
+// ── Upgrade policy ──────────────────────────────────────────────────────────
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UpgradePolicySpec {
+    /// Health policy for confirming a pending A/B boot.
+    #[serde(alias = "healthPolicy")]
+    pub health_policy: UpgradeHealthPolicySpec,
+}
+
+impl Default for UpgradePolicySpec {
+    fn default() -> Self {
+        Self {
+            health_policy: UpgradeHealthPolicySpec::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UpgradeHealthPolicySpec {
+    /// Require katana-api and katana-trustd to be healthy before confirming boot.
+    pub require_api: bool,
+    /// Require containerd and Kata runtime to be healthy before confirming boot.
+    pub require_runtime: bool,
+    /// Require network connectivity before confirming boot. Defaults false for air-gapped nodes.
+    pub require_network: bool,
+    /// Optional grace period before boot confirmation.
+    pub min_uptime_secs: Option<u64>,
+    /// Overall timeout for health confirmation before rollback logic keeps counting attempts.
+    pub timeout_secs: Option<u64>,
+}
+
+impl Default for UpgradeHealthPolicySpec {
+    fn default() -> Self {
+        Self {
+            require_api: true,
+            require_runtime: true,
+            require_network: false,
+            min_uptime_secs: Some(10),
+            timeout_secs: Some(300),
+        }
+    }
+}
+
+// ── System extensions ────────────────────────────────────────────────────────
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct ExtensionsSpec {
+    /// Versioned catalog reference or URL used to resolve extension compatibility.
+    pub catalog: Option<String>,
+    /// Allow unsigned extensions. This should stay false for production images.
+    pub allow_unsigned: bool,
+    /// Desired system extensions.
+    pub items: Vec<SystemExtensionSpec>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct SystemExtensionSpec {
+    pub name: String,
+    pub image: Option<String>,
+    pub digest: Option<String>,
+    pub version: Option<String>,
+}
+
+// ── Runtime policy ───────────────────────────────────────────────────────────
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RuntimePolicySpec {
+    /// Default workload runtime class.
+    pub default_runtime: String,
+    /// Force nested-virtualization compatibility mode when parent KVM is constrained.
+    pub nested_compatibility: Option<bool>,
+    /// CPU cores reserved for the OS/control plane.
+    pub reserved_cpu: Option<f64>,
+    /// Memory reserved for the OS/control plane in MiB.
+    pub reserved_memory_mib: Option<u64>,
+    /// Scheduler overcommit multiplier.
+    pub overcommit: Option<f64>,
+    /// Permit privileged workload specs.
+    pub allow_privileged_workloads: bool,
+}
+
+impl Default for RuntimePolicySpec {
+    fn default() -> Self {
+        Self {
+            default_runtime: "kata".into(),
+            nested_compatibility: None,
+            reserved_cpu: None,
+            reserved_memory_mib: None,
+            overcommit: Some(1.5),
+            allow_privileged_workloads: false,
+        }
+    }
 }
 
 // ── Logging ───────────────────────────────────────────────────────────────────
@@ -548,28 +714,24 @@ pub fn validate(config: &MachineConfig) -> Result<Vec<String>, ConfigError> {
                 "machine.install.disk must not be empty".into(),
             ));
         }
-        if install
-            .image
-            .as_deref()
-            .map(str::trim)
-            .unwrap_or("")
-            .is_empty()
-        {
-            return Err(ConfigError::Validation(
-                "machine.install.image is required; installation uses a signed installer OCI image"
+        let image = install.image.as_deref().map(str::trim).unwrap_or("");
+        if !image.is_empty() {
+            let key = install
+                .image_public_key
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or("");
+            if key.len() != 64 || !key.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                return Err(ConfigError::Validation(
+                    "machine.install.image_public_key must be a 32-byte Ed25519 public key encoded as hex when machine.install.image is set"
+                        .into(),
+                ));
+            }
+        } else if install.image_public_key.is_some() {
+            warnings.push(
+                "machine.install.image_public_key is set without machine.install.image — key will be ignored until an installer image is selected"
                     .into(),
-            ));
-        }
-        let key = install
-            .image_public_key
-            .as_deref()
-            .map(str::trim)
-            .unwrap_or("");
-        if key.len() != 64 || !key.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-            return Err(ConfigError::Validation(
-                "machine.install.image_public_key must be a 32-byte Ed25519 public key encoded as hex"
-                    .into(),
-            ));
+            );
         }
         if let Some(expected) = install.schematic_id.as_deref().map(str::trim) {
             if expected.len() != 64 || !expected.bytes().all(|byte| byte.is_ascii_hexdigit()) {
@@ -577,6 +739,120 @@ pub fn validate(config: &MachineConfig) -> Result<Vec<String>, ConfigError> {
                     "machine.install.schematic_id must be a 64-character SHA-256 hex schematic ID"
                         .into(),
                 ));
+            }
+        }
+        if let Some(factory_image) = spec.factory.installer_image.as_deref().map(str::trim) {
+            if !factory_image.is_empty()
+                && install
+                    .image
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(|image| image != factory_image)
+            {
+                warnings.push(
+                    "machine.install.image differs from machine.factory.installer_image — installer parity is not guaranteed"
+                        .into(),
+                );
+            }
+        }
+    }
+
+    if let Some(schematic) = &spec.factory.schematic {
+        if let Some(id) = schematic.id.as_deref().map(str::trim) {
+            if id.len() != 64 || !id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                return Err(ConfigError::Validation(
+                    "machine.factory.schematic.id must be a 64-character SHA-256 hex schematic ID"
+                        .into(),
+                ));
+            }
+            if let Some(install) = &spec.install {
+                if let Some(install_id) = install.schematic_id.as_deref().map(str::trim) {
+                    if install_id != id {
+                        warnings.push(
+                            "machine.install.schematic_id differs from machine.factory.schematic.id — live/install artifacts may not share one schematic"
+                                .into(),
+                        );
+                    }
+                }
+            }
+        }
+        for (field, value) in [
+            ("architecture", schematic.architecture.as_deref()),
+            ("platform", schematic.platform.as_deref()),
+            ("boot_model", schematic.boot_model.as_deref()),
+        ] {
+            if value.is_some_and(|value| value.trim().is_empty()) {
+                return Err(ConfigError::Validation(format!(
+                    "machine.factory.schematic.{field} must not be empty"
+                )));
+            }
+        }
+    }
+    for (field, value) in [
+        ("version", spec.factory.version.as_deref()),
+        ("base_url", spec.factory.base_url.as_deref()),
+        ("boot_assets_url", spec.factory.boot_assets_url.as_deref()),
+        ("installer_image", spec.factory.installer_image.as_deref()),
+        ("variant", spec.factory.variant.as_deref()),
+    ] {
+        if value.is_some_and(|value| value.trim().is_empty()) {
+            return Err(ConfigError::Validation(format!(
+                "machine.factory.{field} must not be empty"
+            )));
+        }
+    }
+    if let Some(variant) = spec.factory.variant.as_deref() {
+        if !matches!(variant, "production" | "debug") {
+            return Err(ConfigError::Validation(
+                "machine.factory.variant must be 'production' or 'debug'".into(),
+            ));
+        }
+        if variant == "debug" {
+            warnings.push(
+                "machine.factory.variant=debug is not production no-shell media and must not be signed as production"
+                    .into(),
+            );
+        }
+    }
+    if let Some(lock) = &spec.factory.lock {
+        for (field, value) in [
+            ("boot_assets_digest", lock.boot_assets_digest.as_deref()),
+            (
+                "installer_manifest_digest",
+                lock.installer_manifest_digest.as_deref(),
+            ),
+            (
+                "extension_catalog_digest",
+                lock.extension_catalog_digest.as_deref(),
+            ),
+        ] {
+            if let Some(value) = value {
+                validate_sha256_digest(value).map_err(|error| {
+                    ConfigError::Validation(format!("machine.factory.lock.{field}: {error}"))
+                })?;
+            }
+        }
+        for (name, artifact) in &lock.artifacts {
+            if name.trim().is_empty() {
+                return Err(ConfigError::Validation(
+                    "machine.factory.lock.artifacts keys must not be empty".into(),
+                ));
+            }
+            if artifact
+                .reference
+                .as_deref()
+                .is_some_and(|value| value.trim().is_empty())
+            {
+                return Err(ConfigError::Validation(format!(
+                    "machine.factory.lock.artifacts[{name}].reference must not be empty"
+                )));
+            }
+            if let Some(digest) = artifact.digest.as_deref() {
+                validate_sha256_digest(digest).map_err(|error| {
+                    ConfigError::Validation(format!(
+                        "machine.factory.lock.artifacts[{name}].digest: {error}"
+                    ))
+                })?;
             }
         }
     }
@@ -671,6 +947,77 @@ pub fn validate(config: &MachineConfig) -> Result<Vec<String>, ConfigError> {
         }
     }
 
+    if spec.extensions.allow_unsigned {
+        warnings.push(
+            "machine.extensions.allow_unsigned=true disables signed extension provenance checks"
+                .into(),
+        );
+    }
+    for extension in &spec.extensions.items {
+        if extension.name.trim().is_empty() {
+            return Err(ConfigError::Validation(
+                "machine.extensions.items[].name must not be empty".into(),
+            ));
+        }
+        for (field, value) in [
+            ("image", extension.image.as_deref()),
+            ("digest", extension.digest.as_deref()),
+            ("version", extension.version.as_deref()),
+        ] {
+            if value.is_some_and(|value| value.trim().is_empty()) {
+                return Err(ConfigError::Validation(format!(
+                    "machine.extensions.items[].{field} must not be empty"
+                )));
+            }
+        }
+        if extension.digest.is_none() {
+            warnings.push(format!(
+                "machine.extensions.items[{}] has no digest pin",
+                extension.name
+            ));
+        }
+    }
+
+    if spec.runtime.default_runtime.trim().is_empty() {
+        return Err(ConfigError::Validation(
+            "machine.runtime.default_runtime must not be empty".into(),
+        ));
+    }
+    if spec
+        .runtime
+        .reserved_cpu
+        .is_some_and(|reserved| reserved.is_sign_negative())
+    {
+        return Err(ConfigError::Validation(
+            "machine.runtime.reserved_cpu must be >= 0".into(),
+        ));
+    }
+    if spec
+        .runtime
+        .overcommit
+        .is_some_and(|overcommit| overcommit <= 0.0)
+    {
+        return Err(ConfigError::Validation(
+            "machine.runtime.overcommit must be > 0".into(),
+        ));
+    }
+    let health = &spec.upgrade.health_policy;
+    if health
+        .min_uptime_secs
+        .zip(health.timeout_secs)
+        .is_some_and(|(min_uptime, timeout)| min_uptime > timeout)
+    {
+        return Err(ConfigError::Validation(
+            "machine.upgrade.health_policy.min_uptime_secs must be <= timeout_secs".into(),
+        ));
+    }
+    if !health.require_api && !health.require_runtime && !health.require_network {
+        warnings.push(
+            "machine.upgrade.health_policy has no required gates; A/B boot confirmation may be too permissive"
+                .into(),
+        );
+    }
+
     Ok(warnings)
 }
 
@@ -759,6 +1106,16 @@ fn validate_cidr(s: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn validate_sha256_digest(value: &str) -> Result<(), String> {
+    let digest = value
+        .strip_prefix("sha256:")
+        .ok_or_else(|| "must use sha256:<64 hex> format".to_string())?;
+    if digest.len() != 64 || !digest.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err("must use sha256:<64 hex> format".into());
+    }
+    Ok(())
+}
+
 // ── Tests ─────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
@@ -836,6 +1193,181 @@ machine:
     fn defaults_are_valid() {
         let cfg = MachineConfig::default();
         assert!(validate(&cfg).is_ok());
+    }
+
+    #[test]
+    fn install_disk_only_is_valid_for_maintenance_bootstrap() {
+        let mut cfg = MachineConfig::default();
+        cfg.machine.install = Some(InstallConfig {
+            disk: "/dev/sda".into(),
+            ..Default::default()
+        });
+
+        assert!(validate(&cfg).unwrap().is_empty());
+    }
+
+    #[test]
+    fn install_image_requires_manifest_public_key() {
+        let mut cfg = MachineConfig::default();
+        cfg.machine.install = Some(InstallConfig {
+            disk: "/dev/sda".into(),
+            image: Some("factory.example.com/installer/abc:v1.0.0".into()),
+            ..Default::default()
+        });
+
+        assert!(validate(&cfg)
+            .unwrap_err()
+            .to_string()
+            .contains("machine.install.image_public_key"));
+    }
+
+    #[test]
+    fn parses_machineconfig_v1_factory_extensions_and_runtime_contract() {
+        let schematic_id = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let yaml = format!(
+            r#"
+apiVersion: katana.io/v1alpha1
+kind: MachineConfig
+machine:
+  install:
+    disk: /dev/sda
+    image: factory.example.com/installer/{schematic_id}:v1.0.0
+    image_public_key: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+    schematic_id: {schematic_id}
+  factory:
+    variant: production
+    version: v1.0.0
+    base_url: https://factory.example.com
+    installer_image: factory.example.com/installer/{schematic_id}:v1.0.0
+    schematic:
+      id: {schematic_id}
+      architecture: amd64
+      platform: metal
+      boot_model: uki-v1
+    lock:
+      boot_assets_digest: sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+      installer_manifest_digest: sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+      extension_catalog_digest: sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
+      artifacts:
+        iso:
+          reference: https://factory.example.com/iso/{schematic_id}
+          digest: sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd
+          size: 123
+  extensions:
+    catalog: https://factory.example.com/version/v1.0.0/extensions/official
+    items:
+      - name: katana/network-tools
+        image: ghcr.io/example/network-tools:v1.0.0
+        digest: sha256:abc
+        version: v1.0.0
+  runtime:
+    default_runtime: kata
+    nested_compatibility: true
+    reserved_cpu: 0.5
+    reserved_memory_mib: 512
+    overcommit: 1.25
+  upgrade:
+    healthPolicy:
+      require_api: true
+      require_runtime: true
+      require_network: false
+      min_uptime_secs: 10
+      timeout_secs: 300
+"#
+        );
+
+        let cfg = parse_machine_config(&yaml).unwrap();
+        let warnings = validate(&cfg).unwrap();
+
+        assert!(warnings.is_empty());
+        assert_eq!(
+            cfg.machine
+                .factory
+                .schematic
+                .as_ref()
+                .and_then(|schematic| schematic.id.as_deref()),
+            Some(schematic_id)
+        );
+        assert_eq!(cfg.machine.factory.version.as_deref(), Some("v1.0.0"));
+        assert_eq!(cfg.machine.extensions.items.len(), 1);
+        assert_eq!(cfg.machine.runtime.default_runtime, "kata");
+        assert_eq!(cfg.machine.runtime.overcommit, Some(1.25));
+        assert_eq!(cfg.machine.factory.variant.as_deref(), Some("production"));
+        assert_eq!(
+            cfg.machine
+                .factory
+                .lock
+                .as_ref()
+                .and_then(|lock| lock.artifacts.get("iso"))
+                .and_then(|artifact| artifact.digest.as_deref()),
+            Some("sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd")
+        );
+        assert_eq!(cfg.machine.upgrade.health_policy.timeout_secs, Some(300));
+    }
+
+    #[test]
+    fn validates_factory_schematic_id_shape() {
+        let mut cfg = MachineConfig::default();
+        cfg.machine.factory.schematic = Some(FactorySchematicSpec {
+            id: Some("not-sha256".into()),
+            ..Default::default()
+        });
+
+        assert!(validate(&cfg)
+            .unwrap_err()
+            .to_string()
+            .contains("machine.factory.schematic.id"));
+    }
+
+    #[test]
+    fn warns_when_install_and_factory_schematics_diverge() {
+        let id_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let id_b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let mut cfg = MachineConfig::default();
+        cfg.machine.install = Some(InstallConfig {
+            disk: "/dev/sda".into(),
+            image: Some("factory.example.com/installer/a:v1.0.0".into()),
+            image_public_key: Some(
+                "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".into(),
+            ),
+            schematic_id: Some(id_a.into()),
+            ..Default::default()
+        });
+        cfg.machine.factory.schematic = Some(FactorySchematicSpec {
+            id: Some(id_b.into()),
+            ..Default::default()
+        });
+
+        let warnings = validate(&cfg).unwrap();
+        assert!(warnings
+            .iter()
+            .any(|warning| warning.contains("install.schematic_id differs")));
+    }
+
+    #[test]
+    fn validates_factory_lock_digest_shape() {
+        let mut cfg = MachineConfig::default();
+        cfg.machine.factory.lock = Some(FactoryLockSpec {
+            boot_assets_digest: Some("not-a-digest".into()),
+            ..Default::default()
+        });
+
+        assert!(validate(&cfg)
+            .unwrap_err()
+            .to_string()
+            .contains("machine.factory.lock.boot_assets_digest"));
+    }
+
+    #[test]
+    fn validates_upgrade_health_policy_timing() {
+        let mut cfg = MachineConfig::default();
+        cfg.machine.upgrade.health_policy.min_uptime_secs = Some(60);
+        cfg.machine.upgrade.health_policy.timeout_secs = Some(10);
+
+        assert!(validate(&cfg)
+            .unwrap_err()
+            .to_string()
+            .contains("machine.upgrade.health_policy"));
     }
 
     #[test]

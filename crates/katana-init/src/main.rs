@@ -66,36 +66,34 @@ struct NetworkAddressState {
 
 async fn execute_staged_upgrade(record: &StagedUpgradeRecord) -> anyhow::Result<()> {
     let loaded = katana_common::machine_config::load_canonical_machine_config()?;
-    let install = loaded
-        .config
+    let config = loaded.config;
+    let install = config
         .machine
         .install
+        .clone()
         .ok_or_else(|| anyhow::anyhow!("machine.install is required for upgrade"))?;
     let public_key = install.image_public_key.ok_or_else(|| {
         anyhow::anyhow!("machine.install.image_public_key is required for upgrade")
     })?;
-    let expected_schematic_id = install.schematic_id;
     let (payload_dir, manifest) = katana_installer::pull_and_verify_installer(
         &record.image,
         &public_key,
         install.image_cosign_public_key.as_deref(),
     )
     .await?;
-    if let Some(expected) = expected_schematic_id.as_deref() {
-        if manifest.schematic_id != expected {
-            anyhow::bail!(
-                "installer schematic mismatch: config expected {expected}, payload is {}",
-                manifest.schematic_id
-            );
-        }
-    }
-    katana_installer::write_verified_slot_payload(
+    katana_common::installer_artifact::verify_manifest_matches_machine_config(
+        &manifest,
+        &config,
+        Some(&record.image),
+    )?;
+    let slot_manifest = katana_installer::write_verified_slot_payload(
         &payload_dir,
         "b",
         "/dev/disk/by-partlabel/KATANA-ROOT-B",
         "/dev/disk/by-partlabel/KATANA-VERITY-B",
         &public_key,
     )?;
+    persist_meta_artifact_metadata(&slot_manifest, Some(&record.image));
     let bl = katana_bootloader::detect()
         .map_err(|e| anyhow::anyhow!("bootloader detection failed during staged upgrade: {e}"))?;
     bl.set_next_slot(katana_bootloader::Slot::B)
@@ -725,27 +723,7 @@ async fn run() -> anyhow::Result<()> {
 
     // ── A/B boot confirmation ──────────────────────────────────────────────
     if node_configured {
-        match katana_bootloader::detect() {
-            Ok(bl) => {
-                let current_slot = bl
-                    .get_active_slot()
-                    .await
-                    .unwrap_or(katana_bootloader::Slot::A);
-                if let Err(e) = katana_bootloader::confirm_boot(current_slot) {
-                    warn!(error = %e, "boot confirmation write failed");
-                }
-                if let Err(e) = bl.commit_slot(current_slot).await {
-                    warn!(error = %e, "bootloader: failed to mark slot good");
-                } else {
-                    info!(slot = %current_slot, "bootloader: slot confirmed and committed");
-                }
-                commit_meta_boot_success(&current_slot);
-                let _ = std::fs::write("/run/katana/boot-attempts", "0");
-            }
-            Err(e) => {
-                warn!(error = %e, "bootloader not detected — skipping boot confirmation");
-            }
-        }
+        tokio::spawn(confirm_boot_when_health_policy_satisfied());
     } else {
         info!("bootloader: live/unconfigured boot, confirmation not applicable");
     }
@@ -814,9 +792,12 @@ async fn run() -> anyhow::Result<()> {
                 std::fs::read_to_string(katana_common::machine_config::MACHINE_CONFIG_PATH)
             })
                 .unwrap_or_default();
-            let install = katana_common::machine_config::parse_machine_config(&config_yaml)
-                .ok()
-                .and_then(|c| c.machine.install)
+            let parsed_config = katana_common::machine_config::parse_machine_config(&config_yaml)
+                .map_err(|error| anyhow::anyhow!("parse MachineConfig for install trigger: {error}"))?;
+            let install = parsed_config
+                .machine
+                .install
+                .as_ref()
                 .ok_or_else(|| anyhow::anyhow!("install trigger has no validated machine.install"))?;
             let image = install.image.as_deref()
                 .ok_or_else(|| anyhow::anyhow!("machine.install.image is required"))?;
@@ -824,8 +805,13 @@ async fn run() -> anyhow::Result<()> {
                 .ok_or_else(|| anyhow::anyhow!("machine.install.image_public_key is required"))?;
             let cosign_public_key = install.image_cosign_public_key.as_deref();
             let extra_args = install.extra_kernel_args.clone();
-            let (payload_dir, _manifest) =
+            let (payload_dir, manifest) =
                 katana_installer::pull_and_verify_installer(image, public_key, cosign_public_key).await?;
+            katana_common::installer_artifact::verify_manifest_matches_machine_config(
+                &manifest,
+                &parsed_config,
+                Some(image),
+            )?;
 
             // Stop services to free RAM — but do NOT call mounts::teardown*().
             // /proc, /sys, /dev, and the active squashfs mounts must remain
@@ -840,6 +826,7 @@ async fn run() -> anyhow::Result<()> {
 
             match katana_installer::run_full_install(&disk, &config_yaml, &extra_args, &payload_dir) {
                 Ok(()) => {
+                    persist_meta_artifact_metadata(&manifest, Some(image));
                     info!("disk install complete — syncing and rebooting");
                     do_reboot()
                 }
@@ -1164,6 +1151,118 @@ fn commit_meta_boot_success(current_slot: &katana_bootloader::Slot) {
     record.record_boot_success(&current_slot.to_string());
     if let Err(e) = meta.write(&record) {
         warn!(error = %e, "boot META write failed while committing healthy boot");
+    }
+}
+
+async fn confirm_boot_when_health_policy_satisfied() {
+    let policy = katana_common::machine_config::load_canonical_machine_config_or_default()
+        .map(|loaded| loaded.config.machine.upgrade.health_policy)
+        .unwrap_or_default();
+    let min_uptime = std::time::Duration::from_secs(policy.min_uptime_secs.unwrap_or(10));
+    let timeout = std::time::Duration::from_secs(policy.timeout_secs.unwrap_or(300));
+    let started = std::time::Instant::now();
+
+    if !min_uptime.is_zero() {
+        tokio::time::sleep(min_uptime).await;
+    }
+
+    loop {
+        if boot_health_policy_satisfied(&policy) {
+            match katana_bootloader::detect() {
+                Ok(bl) => {
+                    let current_slot = bl
+                        .get_active_slot()
+                        .await
+                        .unwrap_or(katana_bootloader::Slot::A);
+                    if let Err(e) = katana_bootloader::confirm_boot(current_slot) {
+                        warn!(error = %e, "boot confirmation write failed");
+                    }
+                    if let Err(e) = bl.commit_slot(current_slot).await {
+                        warn!(error = %e, "bootloader: failed to mark slot good");
+                    } else {
+                        info!(
+                            slot = %current_slot,
+                            require_api = policy.require_api,
+                            require_runtime = policy.require_runtime,
+                            require_network = policy.require_network,
+                            "bootloader: slot confirmed after health policy"
+                        );
+                    }
+                    commit_meta_boot_success(&current_slot);
+                    let _ = std::fs::write("/run/katana/boot-attempts", "0");
+                }
+                Err(e) => {
+                    warn!(error = %e, "bootloader not detected — skipping boot confirmation");
+                }
+            }
+            return;
+        }
+
+        if started.elapsed() >= timeout {
+            warn!(
+                require_api = policy.require_api,
+                require_runtime = policy.require_runtime,
+                require_network = policy.require_network,
+                "boot health policy timed out; leaving boot unconfirmed so A/B attempt accounting can continue"
+            );
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+    }
+}
+
+fn boot_health_policy_satisfied(
+    policy: &katana_common::machine_config::UpgradeHealthPolicySpec,
+) -> bool {
+    if policy.require_network
+        && !std::path::Path::new("/run/katana/network/connectivity-connected").exists()
+    {
+        return false;
+    }
+
+    let services: Vec<serde_json::Value> = std::fs::read("/run/katana/service-status.json")
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default();
+    if policy.require_api && !services_running(&services, &["katana-api", "katana-trustd"]) {
+        return false;
+    }
+    if policy.require_runtime && !services_running(&services, &["containerd"]) {
+        return false;
+    }
+    true
+}
+
+fn services_running(services: &[serde_json::Value], names: &[&str]) -> bool {
+    names.iter().all(|name| {
+        services.iter().any(|service| {
+            service.get("name").and_then(|value| value.as_str()) == Some(*name)
+                && service
+                    .get("state")
+                    .and_then(|value| value.as_str())
+                    .is_some_and(|state| state == "running")
+        })
+    })
+}
+
+fn persist_meta_artifact_metadata(
+    manifest: &katana_common::installer_artifact::InstallerManifest,
+    installer_image: Option<&str>,
+) {
+    let meta = katana_common::boot_meta::BootMetaPartition::canonical();
+    let mut record = meta.read().unwrap_or_default();
+    record.schematic_id = Some(manifest.schematic_id.clone());
+    record.installed_version = Some(manifest.version.clone());
+    record.architecture = Some(manifest.architecture.clone());
+    record.platform = Some(manifest.platform.clone());
+    record.installer_image = installer_image
+        .map(str::to_string)
+        .or(record.installer_image);
+    record.rootfs_sha256 = Some(manifest.rootfs.sha256.clone());
+    record.verity_root_hash = Some(manifest.verity_params.root_hash.clone());
+    record.sequence = record.sequence.saturating_add(1);
+    if let Err(error) = meta.write(&record) {
+        warn!(error = %error, "boot META write failed while persisting artifact metadata");
     }
 }
 

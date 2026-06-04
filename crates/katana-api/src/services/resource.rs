@@ -589,10 +589,16 @@ fn is_machine_resource_kind(kind: &str) -> bool {
             | "machineconfig"
             | "bootmetadata"
             | "service"
+            | "networklink"
             | "networkaddress"
+            | "networklease"
             | "statedisk"
             | "pkiidentity"
             | "runtimestatus"
+            | "runtimeclass"
+            | "factoryartifact"
+            | "upgradehealthpolicy"
+            | "extensionstatus"
     )
 }
 
@@ -603,10 +609,18 @@ fn normalize_resource_kind(kind: &str) -> &str {
         "MachineConfig" | "machine_config" | "machineconfig" => "machineconfig",
         "BootMetadata" | "boot_metadata" | "bootmetadata" => "bootmetadata",
         "Service" | "service" => "service",
+        "NetworkLink" | "network_link" | "networklink" => "networklink",
         "NetworkAddress" | "network_address" | "networkaddress" => "networkaddress",
+        "NetworkLease" | "network_lease" | "networklease" => "networklease",
         "StateDisk" | "state_disk" | "statedisk" => "statedisk",
         "PkiIdentity" | "pki_identity" | "pkiidentity" | "PKIIdentity" => "pkiidentity",
         "RuntimeStatus" | "runtime_status" | "runtimestatus" => "runtimestatus",
+        "RuntimeClass" | "runtime_class" | "runtimeclass" => "runtimeclass",
+        "FactoryArtifact" | "factory_artifact" | "factoryartifact" => "factoryartifact",
+        "UpgradeHealthPolicy" | "upgrade_health_policy" | "upgradehealthpolicy" => {
+            "upgradehealthpolicy"
+        }
+        "ExtensionStatus" | "extension_status" | "extensionstatus" => "extensionstatus",
         other => other,
     }
 }
@@ -617,10 +631,16 @@ fn resource_kind_label(kind: &str) -> &'static str {
         "machineconfig" => "MachineConfig",
         "bootmetadata" => "BootMetadata",
         "service" => "Service",
+        "networklink" => "NetworkLink",
         "networkaddress" => "NetworkAddress",
+        "networklease" => "NetworkLease",
         "statedisk" => "StateDisk",
         "pkiidentity" => "PkiIdentity",
         "runtimestatus" => "RuntimeStatus",
+        "runtimeclass" => "RuntimeClass",
+        "factoryartifact" => "FactoryArtifact",
+        "upgradehealthpolicy" => "UpgradeHealthPolicy",
+        "extensionstatus" => "ExtensionStatus",
         _ => "Unknown",
     }
 }

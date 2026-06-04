@@ -71,16 +71,16 @@ pub async fn perform_upgrade(
     let loaded =
         tokio::task::spawn_blocking(katana_common::machine_config::load_canonical_machine_config)
             .await??;
-    let install = loaded
-        .config
+    let config = loaded.config;
+    let install = config
         .machine
         .install
+        .clone()
         .ok_or_else(|| anyhow::anyhow!("machine.install is required for upgrade"))?;
     let public_key = install.image_public_key.ok_or_else(|| {
         anyhow::anyhow!("machine.install.image_public_key is required for upgrade")
     })?;
     let cosign_public_key = install.image_cosign_public_key;
-    let expected_schematic_id = install.schematic_id;
     let _ = progress_tx
         .send((20, "Pulling and verifying signed installer OCI".into()))
         .await;
@@ -90,14 +90,11 @@ pub async fn perform_upgrade(
         cosign_public_key.as_deref(),
     )
     .await?;
-    if let Some(expected) = expected_schematic_id.as_deref() {
-        if manifest.schematic_id != expected {
-            anyhow::bail!(
-                "installer schematic mismatch: config expected {expected}, payload is {}",
-                manifest.schematic_id
-            );
-        }
-    }
+    katana_common::installer_artifact::verify_manifest_matches_machine_config(
+        &manifest,
+        &config,
+        Some(image),
+    )?;
     let (root, verity) = match target_slot {
         Slot::A => (
             "/dev/disk/by-partlabel/KATANA-ROOT-A",
@@ -131,6 +128,10 @@ pub async fn perform_upgrade(
     record.last_boot_slot = None;
     record.sequence += 1;
     record.schematic_id = Some(slot_manifest.schematic_id.clone());
+    record.installed_version = Some(slot_manifest.version.clone());
+    record.architecture = Some(slot_manifest.architecture.clone());
+    record.platform = Some(slot_manifest.platform.clone());
+    record.installer_image = Some(image.to_string());
     record.rootfs_sha256 = Some(slot_manifest.rootfs.sha256.clone());
     record.verity_root_hash = Some(slot_manifest.verity_params.root_hash.clone());
     meta.write(&record)?;

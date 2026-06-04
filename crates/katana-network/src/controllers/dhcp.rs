@@ -155,7 +155,17 @@ async fn acquire_loop(
                     return Some(lease);
                 }
 
-                apply_lease(&lease).await;
+                if let Err(error) = apply_lease(&lease).await {
+                    warn!(
+                        iface = %iface,
+                        error = %error,
+                        "DhcpController: DHCP lease received but address apply failed — retrying"
+                    );
+                    let _ = registry.address.send(AddressStatus::None);
+                    registry.notify();
+                    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                    continue;
+                }
                 write_resolv_conf(&lease.dns_servers, lease.gateway);
 
                 let gateway = lease.gateway.map(|g| g.to_string());
@@ -211,14 +221,17 @@ async fn clear_lease(lease: &katana_platform::dhcp::DhcpLease, send_release: boo
 }
 
 /// Apply the DHCP lease to the interface without shelling out to `/bin/ip`.
-async fn apply_lease(lease: &katana_platform::dhcp::DhcpLease) {
+async fn apply_lease(lease: &katana_platform::dhcp::DhcpLease) -> std::io::Result<()> {
     match netdev::apply_ipv4_lease(lease) {
-        Ok(()) => info!(
-            iface = %lease.interface,
-            ip = %format!("{}/{}", lease.ip, lease.prefix_len),
-            gateway = ?lease.gateway,
-            "DHCP lease applied via ioctl"
-        ),
+        Ok(()) => {
+            info!(
+                iface = %lease.interface,
+                ip = %format!("{}/{}", lease.ip, lease.prefix_len),
+                gateway = ?lease.gateway,
+                "DHCP lease applied via ioctl"
+            );
+            Ok(())
+        }
         Err(e) => {
             warn!(
                 iface = %lease.interface,
@@ -227,6 +240,7 @@ async fn apply_lease(lease: &katana_platform::dhcp::DhcpLease) {
                 error = %e,
                 "DHCP lease apply failed"
             );
+            Err(e)
         }
     }
 }
@@ -308,7 +322,11 @@ mod netdev {
             set_link_up(fd, &lease.interface)?;
             if let Some(gateway) = lease.gateway {
                 let _ = delete_default_route(fd, &lease.interface);
-                add_default_route(fd, &lease.interface, gateway)?;
+                if let Err(error) = add_default_route(fd, &lease.interface, gateway) {
+                    if error.raw_os_error() != Some(libc::EEXIST) {
+                        return Err(error);
+                    }
+                }
             }
             Ok(())
         })();
@@ -512,7 +530,12 @@ async fn renew_loop(registry: Arc<Registry>, mut lease: katana_platform::dhcp::D
                 info!(iface = %new_lease.interface, ip = %ip, "DhcpController: lease renewed");
 
                 // Re-apply in case gateway or DNS changed.
-                apply_lease(&new_lease).await;
+                if let Err(error) = apply_lease(&new_lease).await {
+                    warn!(%error, "DhcpController: renewed lease apply failed — clearing address");
+                    let _ = registry.address.send(AddressStatus::None);
+                    registry.notify();
+                    return;
+                }
                 write_resolv_conf(&new_lease.dns_servers, new_lease.gateway);
 
                 if new_lease.ip != lease.ip || new_lease.dns_servers != lease.dns_servers {
