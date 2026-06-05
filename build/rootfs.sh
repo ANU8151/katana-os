@@ -8,6 +8,7 @@ RUST_TARGET="${2:?}"
 BUILD_DIR="${3:?}"
 OUTPUT="${4:?}"
 KERNEL_VERSION="${5:-7.0}"
+KATANA_IMAGE_VARIANT="${KATANA_IMAGE_VARIANT:-production}"
 
 CARGO_RELEASE="${WORKSPACE_ROOT}/target/${RUST_TARGET}/release"
 ROOTFS="${BUILD_DIR}/rootfs"
@@ -487,6 +488,7 @@ cat > "${ROOTFS}/etc/katana/build-info.json" << BIEOF
   "git_sha": "${GIT_SHA}",
   "build_date": "${BUILD_DATE}",
   "kernel_version": "${KERNEL_VERSION}",
+  "variant": "${KATANA_IMAGE_VARIANT}",
   "rust_version": "${RUST_VERSION}",
   "target": "${RUST_TARGET}",
   "rootfs_sha256": "computed-after-squashfs",
@@ -495,12 +497,22 @@ cat > "${ROOTFS}/etc/katana/build-info.json" << BIEOF
 BIEOF
 
 # ── Step C2: Rootfs command policy ────────────────────────────────────────────
-for forbidden_shell in sh ash bash; do
-    if [ -e "${ROOTFS}/bin/${forbidden_shell}" ]; then
-        echo "ERROR: forbidden shell entrypoint present: /bin/${forbidden_shell}" >&2
+if [ "${KATANA_IMAGE_VARIANT}" = "production" ]; then
+    for forbidden_dir in bin sbin usr/bin usr/local/bin; do
+        for forbidden_shell in sh ash bash busybox; do
+            if [ -e "${ROOTFS}/${forbidden_dir}/${forbidden_shell}" ]; then
+                echo "ERROR: forbidden production entrypoint present: /${forbidden_dir}/${forbidden_shell}" >&2
+                exit 1
+            fi
+        done
+    done
+    if find "${ROOTFS}" -type f -o -type l | grep -Eq '/katanactl($|-)'; then
+        echo "ERROR: katanactl is an operator CLI and must not be embedded in production rootfs" >&2
         exit 1
     fi
-done
+else
+    echo "WARN: building non-production rootfs variant: ${KATANA_IMAGE_VARIANT}" >&2
+fi
 
 # DHCP is handled by katana-network's native Rust client. No shell-based udhcpc
 # script or shell-based NTP wrapper is installed.
@@ -616,6 +628,7 @@ cat > "${BUILD_DIR}/build-info.json" << BIEOF
   "git_sha": "${GIT_SHA}",
   "build_date": "${BUILD_DATE}",
   "kernel_version": "${KERNEL_VERSION}",
+  "variant": "${KATANA_IMAGE_VARIANT}",
   "rust_version": "${RUST_VERSION}",
   "target": "${RUST_TARGET}",
   "rootfs_sha256": "${ROOTFS_SHA256}",

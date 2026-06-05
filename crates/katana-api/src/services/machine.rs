@@ -8,6 +8,7 @@ use tokio_stream::Stream;
 use tonic::{Request, Response, Status};
 use tracing::{info, warn};
 
+use katana_common::boot_meta::{normalize_slot, BootMetaPartition};
 use katana_controller::{ResourceKey, ResourceStore};
 use katana_proto::machine::machine_service_server::MachineService;
 use katana_proto::machine::*;
@@ -1222,6 +1223,87 @@ impl MachineService for MachineServiceImpl {
             .await
             .map_err(|e| Status::internal(format!("boot status task: {e}")))?;
         Ok(Response::new(resp))
+    }
+
+    async fn recover(
+        &self,
+        req: Request<RecoveryRequest>,
+    ) -> Result<Response<RecoveryResponse>, Status> {
+        require_role(caller_role(&req), Role::Admin)?;
+        let request = req.into_inner();
+        let reason = if request.reason.trim().is_empty() {
+            "recovery requested via API".to_string()
+        } else {
+            request.reason.trim().to_string()
+        };
+
+        let mut response = match request.action {
+            x if x == RecoveryAction::RecoveryForceSlot as i32 => {
+                let slot = normalize_slot(&request.slot)
+                    .ok_or_else(|| Status::invalid_argument("slot must be 'a' or 'b'"))?;
+                let slot_for_task = slot.clone();
+                let record = tokio::task::spawn_blocking(move || {
+                    let meta = BootMetaPartition::canonical();
+                    let mut record = meta.read()?;
+                    record.next_slot = slot_for_task;
+                    record.boot_attempts = 0;
+                    record.sequence = record.sequence.saturating_add(1);
+                    meta.write(&record)?;
+                    anyhow::Ok(record)
+                })
+                .await
+                .map_err(|e| Status::internal(format!("boot META update task failed: {e}")))?
+                .map_err(|e| Status::internal(format!("failed to force boot slot: {e}")))?;
+                let boot_meta_json = serde_json::to_string_pretty(&record)
+                    .map_err(|e| Status::internal(format!("serialize boot META: {e}")))?;
+                info!(slot, reason, "recovery forced next boot slot");
+                RecoveryResponse {
+                    changed: true,
+                    message: format!("next boot slot forced to {slot}"),
+                    boot_meta_json,
+                }
+            }
+            x if x == RecoveryAction::RecoveryClearStagedUpgrade as i32 => {
+                crate::upgrade::clear_staged_upgrade();
+                info!(reason, "recovery cleared staged upgrade");
+                RecoveryResponse {
+                    changed: true,
+                    message: "staged upgrade cleared".into(),
+                    boot_meta_json: String::new(),
+                }
+            }
+            x if x == RecoveryAction::RecoveryRequestStateReset as i32 => {
+                tokio::fs::create_dir_all("/run/katana").await.ok();
+                let payload =
+                    serde_json::json!({"wipe_data": true, "reason": reason, "source": "recover"})
+                        .to_string();
+                tokio::fs::write("/run/katana/reset-requested", payload)
+                    .await
+                    .map_err(|e| Status::internal(format!("failed to write reset marker: {e}")))?;
+                info!(
+                    reason,
+                    reboot = request.reboot,
+                    "recovery requested state reset"
+                );
+                RecoveryResponse {
+                    changed: true,
+                    message: "state reset marker written".into(),
+                    boot_meta_json: String::new(),
+                }
+            }
+            _ => {
+                return Err(Status::invalid_argument(
+                    "recovery action must be force-slot, clear-staged-upgrade, or request-state-reset",
+                ));
+            }
+        };
+
+        if request.reboot {
+            let _ = init_ctl_send("reboot", None).await;
+            response.message.push_str("; reboot requested");
+        }
+
+        Ok(Response::new(response))
     }
 
     // ── SBOM ──────────────────────────────────────────────────────────────────

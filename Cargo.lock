@@ -2056,6 +2056,7 @@ dependencies = [
  "anyhow",
  "aya",
  "futures",
+ "katana-common",
  "katana-platform",
  "libc",
  "serde",

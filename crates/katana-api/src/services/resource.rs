@@ -210,6 +210,12 @@ impl ResourceService for ResourceServiceImpl {
         req: Request<GetResourceRequest>,
     ) -> Result<Response<GetResourceResponse>, Status> {
         let r = req.into_inner();
+        if r.r#type.trim().is_empty() {
+            let machine_resources = query_machine_resources("", &r.id).unwrap_or_default();
+            return Ok(Response::new(GetResourceResponse {
+                resources: machine_resources,
+            }));
+        }
 
         // First, try the COSI store. For PID1 machine resource kinds, merge
         // store entries with the richer PID1 snapshot so `MachineConfig/current`
@@ -337,15 +343,11 @@ impl ResourceService for ResourceServiceImpl {
         let kind = req.kind.clone();
         let namespace_filter = req.namespace.clone();
 
-        // If kind is empty, we watch a synthetic "all" channel — but the store
-        // only supports per-kind watches. We use a special sentinel kind "" to
-        // mean "subscribe to nothing useful". For a real all-kinds watch the
-        // caller should supply a specific kind. Return Unimplemented for empty
-        // kind to keep the contract clear.
         if kind.is_empty() {
-            return Err(Status::unimplemented(
-                "watching all kinds is not yet supported; please specify a kind",
-            ));
+            return Ok(Response::new(machine_resource_watch_stream(
+                String::new(),
+                namespace_filter,
+            )));
         }
 
         if is_machine_resource_kind(normalize_resource_kind(&kind)) {
@@ -491,10 +493,25 @@ struct MachineResourceSnapshot {
     phase: String,
     observed_at: String,
     #[serde(default)]
+    generation: u64,
+    #[serde(default)]
+    last_transition_at: String,
+    #[serde(default)]
+    controller_owner: Option<String>,
+    #[serde(default)]
+    history: Vec<MachineResourceHistoryEvent>,
+    #[serde(default)]
     dependencies: Vec<MachineResourceDependency>,
     spec: Option<Value>,
     status: Option<Value>,
     details: Option<Value>,
+}
+
+#[derive(Debug, Deserialize)]
+struct MachineResourceHistoryEvent {
+    observed_at: String,
+    phase: String,
+    reason: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -518,14 +535,16 @@ fn load_machine_resource_snapshot() -> Vec<MachineResourceSnapshot> {
 
 fn query_machine_resources(kind: &str, id: &str) -> Option<Vec<Resource>> {
     let requested = normalize_resource_kind(kind);
-    if requested.is_empty() || !is_machine_resource_kind(requested) {
+    if !requested.is_empty() && !is_machine_resource_kind(requested) {
         return None;
     }
 
     let resources = load_machine_resource_snapshot()
         .into_iter()
         .filter(|resource| {
-            requested == "machineresource" || normalize_resource_kind(&resource.kind) == requested
+            requested.is_empty()
+                || requested == "machineresource"
+                || normalize_resource_kind(&resource.kind) == requested
         })
         .filter(|resource| id.is_empty() || resource.name == id)
         .map(machine_resource_to_proto)
@@ -540,6 +559,21 @@ fn machine_resource_to_proto(resource: MachineResourceSnapshot) -> Resource {
     let spec_json = serde_json::json!({
         "spec": resource.spec,
         "status": status,
+        "metadata": {
+            "generation": resource.generation,
+            "controller_owner": resource.controller_owner,
+            "observed_at": resource.observed_at,
+            "last_transition_at": if resource.last_transition_at.is_empty() {
+                serde_json::Value::Null
+            } else {
+                serde_json::Value::String(resource.last_transition_at.clone())
+            },
+            "history": resource.history.iter().map(|event| serde_json::json!({
+                "observed_at": event.observed_at,
+                "phase": phase_label(&event.phase),
+                "reason": event.reason,
+            })).collect::<Vec<_>>(),
+        },
         "dependencies": resource.dependencies.iter().map(|dep| serde_json::json!({
             "kind": resource_kind_label(&dep.resource.kind),
             "name": dep.resource.name,
@@ -588,6 +622,7 @@ fn is_machine_resource_kind(kind: &str) -> bool {
         "machineresource"
             | "machineconfig"
             | "bootmetadata"
+            | "bootmeasurement"
             | "service"
             | "networklink"
             | "networkaddress"
@@ -608,6 +643,7 @@ fn normalize_resource_kind(kind: &str) -> &str {
         | "machineresources" | "resources" => "machineresource",
         "MachineConfig" | "machine_config" | "machineconfig" => "machineconfig",
         "BootMetadata" | "boot_metadata" | "bootmetadata" => "bootmetadata",
+        "BootMeasurement" | "boot_measurement" | "bootmeasurement" => "bootmeasurement",
         "Service" | "service" => "service",
         "NetworkLink" | "network_link" | "networklink" => "networklink",
         "NetworkAddress" | "network_address" | "networkaddress" => "networkaddress",
@@ -630,6 +666,7 @@ fn resource_kind_label(kind: &str) -> &'static str {
         "machineresource" => "MachineResource",
         "machineconfig" => "MachineConfig",
         "bootmetadata" => "BootMetadata",
+        "bootmeasurement" => "BootMeasurement",
         "service" => "Service",
         "networklink" => "NetworkLink",
         "networkaddress" => "NetworkAddress",
@@ -711,7 +748,12 @@ mod tests {
         );
         assert_eq!(normalize_resource_kind("resources"), "machineresource");
         assert_eq!(normalize_resource_kind("NetworkAddress"), "networkaddress");
+        assert_eq!(
+            normalize_resource_kind("BootMeasurement"),
+            "bootmeasurement"
+        );
         assert!(is_machine_resource_kind("MachineResource"));
+        assert!(is_machine_resource_kind("BootMeasurement"));
         assert!(is_machine_resource_kind("Service"));
         assert!(!is_machine_resource_kind("Workload"));
     }

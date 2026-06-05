@@ -67,6 +67,36 @@ pub enum ConfigCmd {
         #[arg(long, default_value = ".")]
         output_dir: String,
     },
+
+    /// Normalize an older MachineConfig document to the current schema.
+    Migrate {
+        /// Input MachineConfig YAML path.
+        #[arg(short, long)]
+        file: String,
+
+        /// Output path. Omit to write migrated YAML to stdout.
+        #[arg(short, long)]
+        output: Option<String>,
+
+        /// Fail if validation emits warnings after migration.
+        #[arg(long)]
+        warnings_as_errors: bool,
+
+        /// Validation mode: relaxed accepts normalized legacy input, strict requires current schema with no warnings.
+        #[arg(long, default_value = "relaxed", value_parser = ["relaxed", "strict"])]
+        validation_mode: String,
+
+        /// Print the migration report as JSON to stderr.
+        #[arg(long)]
+        report: bool,
+    },
+
+    /// Print the current MachineConfig schema contract summary.
+    Schema {
+        /// Output path. Omit to write schema summary JSON to stdout.
+        #[arg(short, long)]
+        output: Option<String>,
+    },
 }
 
 pub fn handle(cmd: ConfigCmd) -> Result<()> {
@@ -96,7 +126,93 @@ pub fn handle(cmd: ConfigCmd) -> Result<()> {
             extensions,
             &output_dir,
         ),
+        ConfigCmd::Migrate {
+            file,
+            output,
+            warnings_as_errors,
+            validation_mode,
+            report,
+        } => handle_migrate(
+            &file,
+            output.as_deref(),
+            warnings_as_errors,
+            &validation_mode,
+            report,
+        ),
+        ConfigCmd::Schema { output } => handle_schema(output.as_deref()),
     }
+}
+
+fn handle_migrate(
+    file: &str,
+    output: Option<&str>,
+    warnings_as_errors: bool,
+    validation_mode: &str,
+    report: bool,
+) -> Result<()> {
+    let path = std::path::PathBuf::from(file);
+    let raw = std::fs::read_to_string(&path).map_err(|e| KatanaError::InvalidFile {
+        path: path.clone(),
+        reason: e.to_string(),
+    })?;
+    let normalized = katana_common::machine_config::parse_machine_config_with_report(&raw)
+        .map_err(|e| KatanaError::Other(format!("parse/migrate MachineConfig: {e}")))?;
+    let warnings = katana_common::machine_config::validate(&normalized.config)
+        .map_err(|e| KatanaError::Other(format!("validate migrated MachineConfig: {e}")))?;
+    let strict = validation_mode == "strict";
+    if strict && normalized.migration.normalized {
+        return Err(KatanaError::Other(format!(
+            "MachineConfig required migration in strict mode: {}",
+            normalized
+                .migration
+                .changes
+                .iter()
+                .map(|change| format!("{}: {}", change.path, change.message))
+                .collect::<Vec<_>>()
+                .join("; ")
+        )));
+    }
+    if (warnings_as_errors || strict) && !warnings.is_empty() {
+        return Err(KatanaError::Other(format!(
+            "migrated MachineConfig has warnings: {}",
+            warnings.join("; ")
+        )));
+    }
+
+    let mut value = serde_yaml::to_value(&normalized.config)
+        .map_err(|e| KatanaError::Other(format!("serialize migrated MachineConfig: {e}")))?;
+    value = prune_nulls(value);
+    let yaml = serde_yaml::to_string(&value)
+        .map_err(|e| KatanaError::Other(format!("serialize migrated MachineConfig YAML: {e}")))?;
+
+    if report {
+        let report = serde_json::json!({
+            "migration": normalized.migration,
+            "warnings": warnings,
+        });
+        eprintln!(
+            "{}",
+            serde_json::to_string_pretty(&report)
+                .unwrap_or_else(|_| "{\"error\":\"render report\"}".into())
+        );
+    } else {
+        for warning in &warnings {
+            eprintln!("warning: {warning}");
+        }
+    }
+
+    match output {
+        Some(path) => {
+            let path = std::path::PathBuf::from(path);
+            std::fs::write(&path, yaml).map_err(|e| KatanaError::InvalidFile {
+                path,
+                reason: e.to_string(),
+            })?;
+        }
+        None => print!("{yaml}"),
+    }
+
+    Ok(())
 }
 
 fn handle_generate(
@@ -370,4 +486,82 @@ fn prune_nulls(v: serde_yaml::Value) -> serde_yaml::Value {
         }
         other => other,
     }
+}
+
+fn handle_schema(output: Option<&str>) -> Result<()> {
+    let schema = serde_json::json!({
+        "apiVersion": katana_common::machine_config::CURRENT_API_VERSION,
+        "kind": katana_common::machine_config::CURRENT_KIND,
+        "validationModes": ["relaxed", "strict"],
+        "canonicalPath": katana_common::machine_config::MACHINE_CONFIG_PATH,
+        "topLevel": ["apiVersion", "kind", "metadata", "machine"],
+        "machine": {
+            "sections": [
+                "cluster",
+                "network",
+                "install",
+                "factory",
+                "security",
+                "storage",
+                "runtime",
+                "upgrade",
+                "extensions",
+                "time"
+            ],
+            "factory": {
+                "requiredForParity": ["schematic.id", "version"],
+                "lockFields": [
+                    "installer_manifest_digest",
+                    "boot_assets_digest",
+                    "extension_catalog_digest",
+                    "rootfs_sha256",
+                    "verity_root_hash"
+                ],
+                "variants": ["production", "debug"]
+            },
+            "network": {
+                "interfaces": [
+                    "name",
+                    "match",
+                    "dhcp",
+                    "addresses",
+                    "routes",
+                    "vlan",
+                    "bond"
+                ],
+                "supportedToday": [
+                    "hotplug DHCP",
+                    "static IPv4",
+                    "DNS/search",
+                    "hostname",
+                    "MTU",
+                    "VLAN create",
+                    "bond sysfs config"
+                ],
+                "declaredButNotFullyAppliedYet": [
+                    "IPv6 route apply",
+                    "VIP apply/revert",
+                    "policy routing apply/revert",
+                    "route metric apply"
+                ]
+            },
+            "install": {
+                "diskWithoutImage": "valid for maintenance bootstrap",
+                "imageRequires": ["image_public_key", "signed installer manifest verification"]
+            }
+        }
+    });
+    let rendered = serde_json::to_string_pretty(&schema)
+        .map_err(|e| KatanaError::Other(format!("render MachineConfig schema: {e}")))?;
+    match output {
+        Some(path) => {
+            let path = std::path::PathBuf::from(path);
+            std::fs::write(&path, rendered).map_err(|e| KatanaError::InvalidFile {
+                path,
+                reason: e.to_string(),
+            })?;
+        }
+        None => println!("{rendered}"),
+    }
+    Ok(())
 }

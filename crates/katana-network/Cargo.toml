@@ -5,6 +5,7 @@ edition = "2021"
 build = "build.rs"
 
 [dependencies]
+katana-common = { path = "../katana-common" }
 katana-platform = { path = "../katana-platform", default-features = false, features = ["dhcp"] }
 aya = { workspace = true }
 tokio = { workspace = true }

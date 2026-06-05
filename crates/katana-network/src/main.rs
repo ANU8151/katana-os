@@ -22,7 +22,7 @@ async fn main() -> anyhow::Result<()> {
         .with_target(true)
         .init();
 
-    info!("katana-network: starting NetworkLink / DHCP / Connectivity controllers");
+    info!("katana-network: starting NetworkLink / Declarative / DHCP / Connectivity controllers");
 
     let registry = Registry::new();
     registry.clear_network_markers();
@@ -37,6 +37,7 @@ async fn main() -> anyhow::Result<()> {
     };
 
     let link = tokio::spawn(controllers::network_link::run(Arc::clone(&registry)));
+    let declarative = tokio::spawn(controllers::declarative::run(Arc::clone(&registry)));
     let dhcp = tokio::spawn(controllers::dhcp::run(Arc::clone(&registry)));
     let connectivity = tokio::spawn(controllers::connectivity::run(Arc::clone(&registry)));
     let telemetry = tokio::spawn(telemetry_socket::run(recorder));
@@ -45,6 +46,7 @@ async fn main() -> anyhow::Result<()> {
     info!("katana-network: shutdown requested");
 
     link.abort();
+    declarative.abort();
     dhcp.abort();
     connectivity.abort();
     telemetry.abort();

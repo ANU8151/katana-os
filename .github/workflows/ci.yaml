@@ -227,10 +227,10 @@ jobs:
             xorriso \
             zstd
 
-      - name: Verify CI does not embed production mTLS secrets
+      - name: Verify production image contract inputs
         run: |
-          test -f build/first-boot.sh
-          grep -q "Generating node PKI" build/first-boot.sh
+          test ! -f build/first-boot.sh
+          grep -R "No shell-based udhcpc" build/rootfs.sh
           if git ls-files | grep -Ei '(^|/)(ca|server|client)\.(key|pem|p12|pfx)$'; then
             echo "Refusing to build with checked-in TLS private key material." >&2
             exit 1
@@ -243,8 +243,17 @@ jobs:
           sudo env \
             "PATH=${PATH}" \
             "SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH}" \
+            "KATANA_IMAGE_VARIANT=production" \
             "SUDO_USER=${USER}" \
             make -C build all
+
+      - name: Verify production rootfs no-shell/no-operator-CLI gate
+        run: |
+          test ! -e build/_build/rootfs/bin/sh
+          test ! -e build/_build/rootfs/bin/ash
+          test ! -e build/_build/rootfs/bin/bash
+          test ! -e build/_build/rootfs/usr/local/bin/katanactl
+          grep -q '"variant": "production"' build/_build/build-info.json
 
       - name: Upload KatanaOS ISO artifacts
         uses: actions/upload-artifact@v4

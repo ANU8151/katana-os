@@ -10,6 +10,8 @@ KERNEL_VERSION ?= 6.12.47
 RUST_TARGET    ?= x86_64-unknown-linux-musl
 OUTPUT_DIR     ?= dist
 BUILD_DIR      ?= _build
+KATANA_IMAGE_VARIANT ?= production
+export KATANA_IMAGE_VARIANT
 
 # Derive major version number for kernel.org URL path (v6.x, v7.x, …).
 KERNEL_MAJOR    = $(firstword $(subst ., ,$(KERNEL_VERSION)))

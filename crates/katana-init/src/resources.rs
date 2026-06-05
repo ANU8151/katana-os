@@ -1,6 +1,10 @@
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 use serde_json::Value;
+use tokio::sync::{watch, RwLock};
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -8,6 +12,7 @@ use serde_json::Value;
 pub enum ResourceKind {
     MachineConfig,
     BootMetadata,
+    BootMeasurement,
     Service,
     NetworkLink,
     NetworkAddress,
@@ -21,7 +26,7 @@ pub enum ResourceKind {
     ExtensionStatus,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 #[allow(dead_code)]
 pub enum ResourcePhase {
@@ -47,11 +52,24 @@ pub struct ResourceDependency {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct ResourceHistoryEvent {
+    pub observed_at: DateTime<Utc>,
+    pub phase: ResourcePhase,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct MachineResource {
     pub kind: ResourceKind,
     pub name: String,
     pub phase: ResourcePhase,
     pub observed_at: DateTime<Utc>,
+    pub generation: u64,
+    pub last_transition_at: DateTime<Utc>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub controller_owner: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub history: Vec<ResourceHistoryEvent>,
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub dependencies: Vec<ResourceDependency>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -69,11 +87,16 @@ impl MachineResource {
         phase: ResourcePhase,
         details: Value,
     ) -> Self {
+        let observed_at = Utc::now();
         Self {
             kind,
             name: name.into(),
             phase,
-            observed_at: Utc::now(),
+            observed_at,
+            generation: 0,
+            last_transition_at: observed_at,
+            controller_owner: controller_owner_from_details(&details),
+            history: Vec::new(),
             dependencies: Vec::new(),
             spec: None,
             status: Some(details.clone()),
@@ -96,8 +119,155 @@ impl MachineResource {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct ResourceKey {
+    kind: String,
+    name: String,
+}
+
+impl ResourceKey {
+    fn new(kind: &ResourceKind, name: &str) -> Self {
+        Self {
+            kind: format!("{kind:?}"),
+            name: name.to_string(),
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct ResourceStore {
+    inner: Arc<RwLock<BTreeMap<ResourceKey, MachineResource>>>,
+    tx: watch::Sender<u64>,
+}
+
+impl Default for ResourceStore {
+    fn default() -> Self {
+        let (tx, _rx) = watch::channel(0);
+        Self {
+            inner: Arc::new(RwLock::new(BTreeMap::new())),
+            tx,
+        }
+    }
+}
+
+impl ResourceStore {
+    #[allow(dead_code)]
+    pub fn subscribe(&self) -> watch::Receiver<u64> {
+        self.tx.subscribe()
+    }
+
+    #[allow(dead_code)]
+    pub async fn upsert(&self, resource: MachineResource) {
+        self.upsert_many([resource]).await;
+    }
+
+    pub async fn upsert_many<I>(&self, resources: I)
+    where
+        I: IntoIterator<Item = MachineResource>,
+    {
+        let mut guard = self.inner.write().await;
+        let generation = self.tx.borrow().wrapping_add(1);
+        for mut resource in resources {
+            let key = ResourceKey::new(&resource.kind, &resource.name);
+            if let Some(previous) = guard.get(&key) {
+                apply_resource_metadata(&mut resource, previous, generation);
+            } else {
+                initialize_resource_metadata(&mut resource, generation);
+            }
+            guard.insert(key, resource);
+        }
+        drop(guard);
+        self.bump_generation();
+    }
+
+    #[allow(dead_code)]
+    pub async fn remove(&self, kind: ResourceKind, name: &str) {
+        let key = ResourceKey::new(&kind, name);
+        self.inner.write().await.remove(&key);
+        self.bump_generation();
+    }
+
+    pub async fn snapshot(&self) -> Vec<MachineResource> {
+        self.inner.read().await.values().cloned().collect()
+    }
+
+    pub async fn publish_snapshot(&self) {
+        write_snapshot(&self.snapshot().await);
+    }
+
+    fn bump_generation(&self) {
+        let next = self.tx.borrow().wrapping_add(1);
+        let _ = self.tx.send(next);
+    }
+}
+
+fn initialize_resource_metadata(resource: &mut MachineResource, generation: u64) {
+    resource.generation = generation;
+    resource.last_transition_at = resource.observed_at;
+    if resource.controller_owner.is_none() {
+        resource.controller_owner = resource
+            .details
+            .as_ref()
+            .and_then(controller_owner_from_details);
+    }
+    resource.history = vec![ResourceHistoryEvent {
+        observed_at: resource.observed_at,
+        phase: resource.phase.clone(),
+        reason: "resource observed".into(),
+    }];
+}
+
+fn apply_resource_metadata(
+    resource: &mut MachineResource,
+    previous: &MachineResource,
+    generation: u64,
+) {
+    resource.generation = generation;
+    if resource.controller_owner.is_none() {
+        resource.controller_owner = resource
+            .details
+            .as_ref()
+            .and_then(controller_owner_from_details)
+            .or_else(|| previous.controller_owner.clone());
+    }
+
+    let transitioned = resource.phase != previous.phase || resource.status != previous.status;
+    resource.last_transition_at = if transitioned {
+        resource.observed_at
+    } else {
+        previous.last_transition_at
+    };
+    resource.history = previous.history.clone();
+    if transitioned {
+        resource.history.push(ResourceHistoryEvent {
+            observed_at: resource.observed_at,
+            phase: resource.phase.clone(),
+            reason: "phase or status changed".into(),
+        });
+    }
+    const MAX_HISTORY: usize = 8;
+    if resource.history.len() > MAX_HISTORY {
+        resource
+            .history
+            .drain(0..resource.history.len() - MAX_HISTORY);
+    }
+}
+
+fn controller_owner_from_details(details: &Value) -> Option<String> {
+    details
+        .get("controller")
+        .and_then(Value::as_str)
+        .filter(|controller| !controller.trim().is_empty())
+        .map(str::to_string)
+}
+
+pub trait ResourceController {
+    fn name(&self) -> &'static str;
+    fn reconcile(&self) -> Vec<MachineResource>;
+}
+
 pub fn write_snapshot(resources: &[MachineResource]) {
-    let Ok(json) = serde_json::to_vec(resources) else {
+    let Ok(json) = serde_json::to_vec_pretty(resources) else {
         return;
     };
     let _ = std::fs::create_dir_all("/run/katana");

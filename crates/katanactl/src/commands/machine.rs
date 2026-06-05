@@ -289,11 +289,31 @@ pub enum MachineCmd {
         output: Option<String>,
     },
 
-    /// Produce an API-only disaster recovery report from META and machine resources
+    /// Produce a recovery report, or apply one API-only recovery mutation
     Recover {
         /// Output file path (default: ./katana-recovery-report.json)
         #[arg(long, short)]
         output: Option<String>,
+
+        /// Force the next boot slot in META ("a" or "b")
+        #[arg(long, value_parser = ["a", "b"])]
+        force_slot: Option<String>,
+
+        /// Clear a staged upgrade request from STATE
+        #[arg(long)]
+        clear_staged_upgrade: bool,
+
+        /// Request a STATE reset marker for the next reboot
+        #[arg(long)]
+        reset_state: bool,
+
+        /// Reboot after applying the recovery mutation
+        #[arg(long)]
+        reboot: bool,
+
+        /// Human-readable recovery reason written to node logs/markers
+        #[arg(long, default_value = "requested via katanactl recover")]
+        reason: String,
     },
 
     /// Generate node config locally (like talosctl gen config).
@@ -1890,7 +1910,57 @@ pub async fn handle(cmd: MachineCmd, client: &mut KatanaClient, fmt: OutputForma
             println!("Support bundle written: {path}");
         }
 
-        MachineCmd::Recover { output } => {
+        MachineCmd::Recover {
+            output,
+            force_slot,
+            clear_staged_upgrade,
+            reset_state,
+            reboot,
+            reason,
+        } => {
+            let mutation_count = usize::from(force_slot.is_some())
+                + usize::from(clear_staged_upgrade)
+                + usize::from(reset_state);
+            if mutation_count > 1 {
+                return Err(KatanaError::Other(
+                    "select exactly one recovery mutation".into(),
+                ));
+            }
+            if mutation_count == 1 {
+                let (action, slot) = if let Some(slot) = force_slot {
+                    (
+                        katana_proto::machine::RecoveryAction::RecoveryForceSlot as i32,
+                        slot.clone(),
+                    )
+                } else if clear_staged_upgrade {
+                    (
+                        katana_proto::machine::RecoveryAction::RecoveryClearStagedUpgrade as i32,
+                        String::new(),
+                    )
+                } else {
+                    (
+                        katana_proto::machine::RecoveryAction::RecoveryRequestStateReset as i32,
+                        String::new(),
+                    )
+                };
+                let response = client
+                    .machine
+                    .recover(katana_proto::machine::RecoveryRequest {
+                        action,
+                        slot,
+                        reboot,
+                        reason: reason.clone(),
+                    })
+                    .await
+                    .map_err(KatanaError::from)?
+                    .into_inner();
+                println!("{}", response.message);
+                if !response.boot_meta_json.is_empty() {
+                    println!("{}", response.boot_meta_json);
+                }
+                return Ok(());
+            }
+
             let mut report = collect_recovery_report(client).await?;
             redact_support_bundle(&mut report);
             let path = output.unwrap_or_else(|| "katana-recovery-report.json".to_string());
@@ -1904,7 +1974,7 @@ pub async fn handle(cmd: MachineCmd, client: &mut KatanaClient, fmt: OutputForma
                 reason: format!("write recovery report: {e}"),
             })?;
             println!("Recovery report written: {path}");
-            println!("Recovery mutations are intentionally API-only; use this report to decide slot/reset/upgrade actions from maintenance mode.");
+            println!("Recovery mutations are API-only: use --force-slot, --clear-staged-upgrade, or --reset-state after reviewing the report.");
         }
 
         // Handled in main.rs before gRPC client is built.

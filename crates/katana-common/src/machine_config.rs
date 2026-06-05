@@ -5,6 +5,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
+pub const CURRENT_API_VERSION: &str = "katana.io/v1alpha1";
+pub const CURRENT_KIND: &str = "MachineConfig";
+
 // ── Error ─────────────────────────────────────────────────────────────────────
 
 #[derive(Debug, Error)]
@@ -70,7 +73,54 @@ pub struct LoadedMachineConfig {
     pub raw_yaml: String,
     pub sha256: String,
     pub config: MachineConfig,
+    pub migration: ConfigMigrationReport,
     pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct ConfigMigrationReport {
+    pub from_api_version: Option<String>,
+    pub to_api_version: String,
+    pub normalized: bool,
+    pub changes: Vec<ConfigMigrationChange>,
+    pub warnings: Vec<String>,
+}
+
+impl ConfigMigrationReport {
+    fn new(from_api_version: Option<String>) -> Self {
+        Self {
+            from_api_version,
+            to_api_version: CURRENT_API_VERSION.into(),
+            normalized: false,
+            changes: Vec::new(),
+            warnings: Vec::new(),
+        }
+    }
+
+    fn change(
+        &mut self,
+        path: impl Into<String>,
+        action: impl Into<String>,
+        message: impl Into<String>,
+    ) {
+        self.normalized = true;
+        self.changes.push(ConfigMigrationChange {
+            path: path.into(),
+            action: action.into(),
+            message: message.into(),
+        });
+    }
+
+    fn warn(&mut self, message: impl Into<String>) {
+        self.warnings.push(message.into());
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConfigMigrationChange {
+    pub path: String,
+    pub action: String,
+    pub message: String,
 }
 
 // ── Machine spec ───────────────────────────────────────────────────────────────
@@ -146,6 +196,11 @@ pub struct NetworkSpec {
 pub struct InterfaceSpec {
     /// Interface name (e.g. "eth0", "ens3").
     pub name: String,
+    /// Optional stable hardware match criteria. When present, katana-network
+    /// resolves the real Linux link by these fields before falling back to
+    /// `name`.
+    #[serde(default, rename = "match")]
+    pub match_: Option<LinkMatchSpec>,
     /// Static CIDR addresses (e.g. "192.168.1.10/24").
     #[serde(default)]
     pub addresses: Vec<String>,
@@ -164,6 +219,19 @@ pub struct InterfaceSpec {
     pub vlans: Vec<VlanSpec>,
     /// Virtual IP for HA (Layer 2 floating IP).
     pub vip: Option<VipSpec>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct LinkMatchSpec {
+    /// Kernel interface name glob/exact value, e.g. "en*" or "eth0".
+    pub name: Option<String>,
+    /// MAC address, case-insensitive, e.g. "52:54:00:12:34:56".
+    pub mac: Option<String>,
+    /// Driver module basename, e.g. "atl1c", "e1000", "igc".
+    pub driver: Option<String>,
+    /// Device sysfs bus path suffix or substring.
+    pub bus_path: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -581,6 +649,12 @@ pub struct EventsSinkConfig {
 /// scalar values and lists, but mappings are recursively merged so that
 /// a partial overlay document doesn't wipe unmentioned sibling keys.
 pub fn parse_machine_config(yaml: &str) -> Result<MachineConfig, ConfigError> {
+    Ok(parse_machine_config_with_report(yaml)?.config)
+}
+
+pub fn parse_machine_config_with_report(
+    yaml: &str,
+) -> Result<NormalizedMachineConfig, ConfigError> {
     // Split on document boundaries.  We accept both `\n---\n` and `---\n` at
     // the start of a line so that the first document needn't be preceded by `---`.
     let raw_parts: Vec<&str> = yaml.split("\n---").collect();
@@ -592,7 +666,18 @@ pub fn parse_machine_config(yaml: &str) -> Result<MachineConfig, ConfigError> {
         .collect();
 
     if parts.is_empty() {
-        return Ok(MachineConfig::default());
+        let config = MachineConfig {
+            api_version: Some(CURRENT_API_VERSION.into()),
+            kind: Some(CURRENT_KIND.into()),
+            ..Default::default()
+        };
+        let mut migration = ConfigMigrationReport::new(None);
+        migration.change(
+            "$",
+            "default",
+            "empty MachineConfig normalized to current apiVersion/kind",
+        );
+        return Ok(NormalizedMachineConfig { config, migration });
     }
 
     let mut merged: serde_yaml::Value = serde_yaml::from_str(parts[0])?;
@@ -602,20 +687,32 @@ pub fn parse_machine_config(yaml: &str) -> Result<MachineConfig, ConfigError> {
         deep_merge(&mut merged, overlay);
     }
 
-    Ok(serde_yaml::from_value(merged)?)
+    let migration = migrate_machine_config_value(&mut merged);
+    Ok(NormalizedMachineConfig {
+        config: serde_yaml::from_value(merged)?,
+        migration,
+    })
+}
+
+#[derive(Debug, Clone)]
+pub struct NormalizedMachineConfig {
+    pub config: MachineConfig,
+    pub migration: ConfigMigrationReport,
 }
 
 /// Load, parse, validate, and fingerprint a machine config document.
 pub fn load_machine_config(path: impl AsRef<Path>) -> Result<LoadedMachineConfig, ConfigError> {
     let path = path.as_ref();
     let raw_yaml = std::fs::read_to_string(path)?;
-    let config = parse_machine_config(&raw_yaml)?;
+    let normalized = parse_machine_config_with_report(&raw_yaml)?;
+    let config = normalized.config;
     let warnings = validate(&config)?;
     Ok(LoadedMachineConfig {
         path: path.to_path_buf(),
         sha256: machine_config_sha256(&raw_yaml),
         raw_yaml,
         config,
+        migration: normalized.migration,
         warnings,
     })
 }
@@ -637,18 +734,195 @@ pub fn load_machine_config_or_default(
         Ok(loaded) => Ok(loaded),
         Err(ConfigError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
             let raw_yaml = String::new();
-            let config = MachineConfig::default();
+            let normalized = parse_machine_config_with_report("")?;
+            let config = normalized.config;
             let warnings = validate(&config)?;
             Ok(LoadedMachineConfig {
                 path: path.to_path_buf(),
                 sha256: machine_config_sha256(&raw_yaml),
                 raw_yaml,
                 config,
+                migration: normalized.migration,
                 warnings,
             })
         }
         Err(e) => Err(e),
     }
+}
+
+fn migrate_machine_config_value(value: &mut serde_yaml::Value) -> ConfigMigrationReport {
+    let from = mapping_get_str(value, "apiVersion").map(str::to_string);
+    let mut report = ConfigMigrationReport::new(from.clone());
+
+    if !matches!(from.as_deref(), Some(CURRENT_API_VERSION)) {
+        mapping_set_str(value, "apiVersion", CURRENT_API_VERSION);
+        report.change(
+            "apiVersion",
+            "set",
+            format!(
+                "normalized apiVersion from {} to {CURRENT_API_VERSION}",
+                from.as_deref().unwrap_or("<missing>")
+            ),
+        );
+    }
+
+    let kind = mapping_get_str(value, "kind").map(str::to_string);
+    if !matches!(kind.as_deref(), Some(CURRENT_KIND)) {
+        mapping_set_str(value, "kind", CURRENT_KIND);
+        report.change(
+            "kind",
+            "set",
+            format!(
+                "normalized kind from {} to {CURRENT_KIND}",
+                kind.as_deref().unwrap_or("<missing>")
+            ),
+        );
+    }
+
+    if let Some(machine) = mapping_get_mut(value, "machine") {
+        if mapping_move(machine, "pki", "security") {
+            report.change(
+                "machine.pki",
+                "rename",
+                "renamed legacy machine.pki to machine.security",
+            );
+        }
+
+        if let Some(install) = mapping_get_mut(machine, "install") {
+            if mapping_move(install, "public_key", "image_public_key") {
+                report.change(
+                    "machine.install.public_key",
+                    "rename",
+                    "renamed legacy install public_key to image_public_key",
+                );
+            }
+            if mapping_move(install, "publicKey", "image_public_key") {
+                report.change(
+                    "machine.install.publicKey",
+                    "rename",
+                    "renamed legacy install publicKey to image_public_key",
+                );
+            }
+        }
+
+        if let Some(factory) = mapping_get_mut(machine, "factory") {
+            let mut schematic_updates = Vec::new();
+            for (legacy, current) in [
+                ("schematic_id", "id"),
+                ("schematicId", "id"),
+                ("architecture", "architecture"),
+                ("platform", "platform"),
+                ("boot_model", "boot_model"),
+                ("bootModel", "boot_model"),
+            ] {
+                if let Some(value) = mapping_remove(factory, legacy) {
+                    schematic_updates.push((legacy.to_string(), current.to_string(), value));
+                }
+            }
+            if !schematic_updates.is_empty() {
+                let schematic = mapping_get_or_insert_mapping(factory, "schematic");
+                for (legacy, current, value) in schematic_updates {
+                    mapping_insert_value(schematic, &current, value);
+                    report.change(
+                        format!("machine.factory.{legacy}"),
+                        "move",
+                        format!(
+                            "moved legacy factory field to machine.factory.schematic.{current}"
+                        ),
+                    );
+                }
+            }
+            if mapping_move(factory, "installerImage", "installer_image") {
+                report.change(
+                    "machine.factory.installerImage",
+                    "rename",
+                    "renamed legacy installerImage to installer_image",
+                );
+            }
+            if mapping_move(factory, "bootAssetsUrl", "boot_assets_url") {
+                report.change(
+                    "machine.factory.bootAssetsUrl",
+                    "rename",
+                    "renamed legacy bootAssetsUrl to boot_assets_url",
+                );
+            }
+        }
+    }
+
+    if !matches!(
+        report.from_api_version.as_deref(),
+        Some(CURRENT_API_VERSION) | None
+    ) {
+        report.warn(format!(
+            "parsed unsupported apiVersion {:?} through best-effort migration",
+            report.from_api_version
+        ));
+    }
+
+    report
+}
+
+fn mapping_get_str<'a>(value: &'a serde_yaml::Value, key: &str) -> Option<&'a str> {
+    match value {
+        serde_yaml::Value::Mapping(map) => map
+            .get(serde_yaml::Value::String(key.into()))
+            .and_then(serde_yaml::Value::as_str),
+        _ => None,
+    }
+}
+
+fn mapping_get_mut<'a>(
+    value: &'a mut serde_yaml::Value,
+    key: &str,
+) -> Option<&'a mut serde_yaml::Value> {
+    match value {
+        serde_yaml::Value::Mapping(map) => map.get_mut(serde_yaml::Value::String(key.into())),
+        _ => None,
+    }
+}
+
+fn mapping_set_str(value: &mut serde_yaml::Value, key: &str, new_value: &str) {
+    let serde_yaml::Value::Mapping(map) = value else {
+        return;
+    };
+    map.insert(
+        serde_yaml::Value::String(key.into()),
+        serde_yaml::Value::String(new_value.into()),
+    );
+}
+
+fn mapping_remove(value: &mut serde_yaml::Value, key: &str) -> Option<serde_yaml::Value> {
+    match value {
+        serde_yaml::Value::Mapping(map) => map.remove(serde_yaml::Value::String(key.into())),
+        _ => None,
+    }
+}
+
+fn mapping_insert_value(value: &mut serde_yaml::Value, key: &str, new_value: serde_yaml::Value) {
+    let serde_yaml::Value::Mapping(map) = value else {
+        return;
+    };
+    map.insert(serde_yaml::Value::String(key.into()), new_value);
+}
+
+fn mapping_move(value: &mut serde_yaml::Value, old_key: &str, new_key: &str) -> bool {
+    let Some(old_value) = mapping_remove(value, old_key) else {
+        return false;
+    };
+    mapping_insert_value(value, new_key, old_value);
+    true
+}
+
+fn mapping_get_or_insert_mapping<'a>(
+    value: &'a mut serde_yaml::Value,
+    key: &str,
+) -> &'a mut serde_yaml::Value {
+    let serde_yaml::Value::Mapping(map) = value else {
+        *value = serde_yaml::Value::Mapping(Default::default());
+        return mapping_get_or_insert_mapping(value, key);
+    };
+    map.entry(serde_yaml::Value::String(key.into()))
+        .or_insert_with(|| serde_yaml::Value::Mapping(Default::default()))
 }
 
 /// Load the canonical machine config if present, otherwise return defaults.
@@ -883,6 +1157,33 @@ pub fn validate(config: &MachineConfig) -> Result<Vec<String>, ConfigError> {
 
     // Network interfaces
     for iface in &spec.network.interfaces {
+        if iface.name.trim().is_empty() {
+            let has_match = iface.match_.as_ref().is_some_and(|m| {
+                m.name.as_deref().is_some_and(|v| !v.trim().is_empty())
+                    || m.mac.as_deref().is_some_and(|v| !v.trim().is_empty())
+                    || m.driver.as_deref().is_some_and(|v| !v.trim().is_empty())
+                    || m.bus_path.as_deref().is_some_and(|v| !v.trim().is_empty())
+            });
+            if !has_match {
+                return Err(ConfigError::Validation(
+                    "network interface name cannot be empty unless match criteria are set".into(),
+                ));
+            }
+        }
+
+        if let Some(link_match) = &iface.match_ {
+            validate_link_match(&iface.name, link_match)?;
+        }
+
+        if let Some(mtu) = iface.mtu {
+            if !(576..=9216).contains(&mtu) {
+                return Err(ConfigError::Validation(format!(
+                    "interface {}: mtu {mtu} outside supported range 576..=9216",
+                    iface.name
+                )));
+            }
+        }
+
         if iface.dhcp && !iface.addresses.is_empty() {
             warnings.push(format!(
                 "interface {}: both dhcp=true and static addresses set — dhcp takes precedence",
@@ -909,6 +1210,40 @@ pub fn validate(config: &MachineConfig) -> Result<Vec<String>, ConfigError> {
                     iface.name, route.gateway
                 ))
             })?;
+        }
+
+        for vlan in &iface.vlans {
+            if vlan.id == 0 || vlan.id > 4094 {
+                return Err(ConfigError::Validation(format!(
+                    "interface {}: VLAN id {} outside valid range 1..=4094",
+                    iface.name, vlan.id
+                )));
+            }
+            for addr in &vlan.addresses {
+                validate_cidr(addr).map_err(|e| {
+                    ConfigError::Validation(format!(
+                        "interface {} vlan {}: address {addr:?}: {e}",
+                        iface.name, vlan.id
+                    ))
+                })?;
+            }
+        }
+
+        if let Some(bond) = &iface.bond {
+            if bond.interfaces.is_empty() {
+                return Err(ConfigError::Validation(format!(
+                    "interface {}: bond requires at least one member interface",
+                    iface.name
+                )));
+            }
+            for member in &bond.interfaces {
+                if member.trim().is_empty() {
+                    return Err(ConfigError::Validation(format!(
+                        "interface {}: bond member name cannot be empty",
+                        iface.name
+                    )));
+                }
+            }
         }
     }
 
@@ -1019,6 +1354,50 @@ pub fn validate(config: &MachineConfig) -> Result<Vec<String>, ConfigError> {
     }
 
     Ok(warnings)
+}
+
+fn validate_link_match(
+    interface_name: &str,
+    link_match: &LinkMatchSpec,
+) -> Result<(), ConfigError> {
+    if [
+        link_match.name.as_deref(),
+        link_match.mac.as_deref(),
+        link_match.driver.as_deref(),
+        link_match.bus_path.as_deref(),
+    ]
+    .iter()
+    .flatten()
+    .all(|value| value.trim().is_empty())
+    {
+        return Err(ConfigError::Validation(format!(
+            "interface {interface_name}: match criteria cannot be empty"
+        )));
+    }
+
+    if let Some(mac) = &link_match.mac {
+        validate_mac_address(mac).map_err(|e| {
+            ConfigError::Validation(format!(
+                "interface {interface_name}: match.mac {mac:?}: {e}"
+            ))
+        })?;
+    }
+
+    Ok(())
+}
+
+fn validate_mac_address(mac: &str) -> Result<(), &'static str> {
+    let parts: Vec<&str> = mac.split(':').collect();
+    if parts.len() != 6 {
+        return Err("must contain 6 colon-separated octets");
+    }
+    if !parts
+        .iter()
+        .all(|part| part.len() == 2 && part.chars().all(|c| c.is_ascii_hexdigit()))
+    {
+        return Err("must use two hexadecimal characters per octet");
+    }
+    Ok(())
 }
 
 /// Returns the current schema version string.
@@ -1160,6 +1539,57 @@ machine:
     }
 
     #[test]
+    fn migration_normalizes_legacy_factory_and_install_fields() {
+        let yaml = r#"
+apiVersion: katana.io/v1
+machine:
+  install:
+    disk: /dev/sda
+    image: factory.example.com/installer/abc:v1.0.0
+    public_key: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+  factory:
+    schematic_id: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+    architecture: amd64
+    platform: metal
+    bootModel: uki-v1
+    installerImage: factory.example.com/installer/abc:v1.0.0
+"#;
+
+        let normalized = parse_machine_config_with_report(yaml).unwrap();
+
+        assert!(normalized.migration.normalized);
+        assert_eq!(
+            normalized.config.api_version.as_deref(),
+            Some(CURRENT_API_VERSION)
+        );
+        assert_eq!(normalized.config.kind.as_deref(), Some(CURRENT_KIND));
+        assert_eq!(
+            normalized
+                .config
+                .machine
+                .install
+                .as_ref()
+                .and_then(|install| install.image_public_key.as_deref()),
+            Some("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+        );
+        assert_eq!(
+            normalized
+                .config
+                .machine
+                .factory
+                .schematic
+                .as_ref()
+                .and_then(|schematic| schematic.id.as_deref()),
+            Some("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+        );
+        assert_eq!(
+            normalized.config.machine.factory.installer_image.as_deref(),
+            Some("factory.example.com/installer/abc:v1.0.0")
+        );
+        assert!(validate(&normalized.config).is_ok());
+    }
+
+    #[test]
     fn validate_invalid_hostname() {
         let mut cfg = MachineConfig::default();
         cfg.machine.hostname = Some("not valid!".into());
@@ -1171,6 +1601,7 @@ machine:
         let mut cfg = MachineConfig::default();
         cfg.machine.network.interfaces.push(InterfaceSpec {
             name: "eth0".into(),
+            match_: None,
             addresses: vec!["192.168.1.10".into()], // missing /prefix
             routes: vec![],
             dhcp: false,

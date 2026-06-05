@@ -38,6 +38,36 @@ struct NetworkRuntimeState {
 }
 
 #[derive(Debug, Deserialize)]
+struct DeclarativeNetworkState {
+    #[serde(default)]
+    config_hash: String,
+    #[serde(default)]
+    hostname: Option<String>,
+    #[serde(default)]
+    interfaces: Vec<DeclarativeInterfaceState>,
+    #[serde(default)]
+    dns_servers: Vec<String>,
+    #[serde(default)]
+    search_domains: Vec<String>,
+    #[serde(default)]
+    warnings: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct DeclarativeInterfaceState {
+    desired_name: String,
+    resolved_name: Option<String>,
+    mode: String,
+    #[serde(default)]
+    addresses: Vec<String>,
+    #[serde(default)]
+    routes: Vec<String>,
+    status: String,
+    #[serde(default)]
+    warnings: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
 struct NetworkAddressState {
     assigned: bool,
     ip: Option<String>,
@@ -191,6 +221,7 @@ pub struct ServiceReconciler {
     stop_requested: bool,
     registry: Arc<Registry>,
     dev_mode: bool,
+    resource_store: crate::resources::ResourceStore,
     last_network_ip: String,
     /// Guard for `add_extension_services` — the call leaks strings to
     /// `'static`, so it must be one-shot.
@@ -259,6 +290,7 @@ impl ServiceReconciler {
             stop_requested: false,
             registry,
             dev_mode,
+            resource_store: crate::resources::ResourceStore::default(),
             last_network_ip: String::new(),
             extensions_loaded: false,
         }
@@ -1052,21 +1084,7 @@ impl ServiceReconciler {
     }
 
     fn write_status_snapshot(&self) {
-        let mut resources = Vec::new();
-        resources.push(machine_config_resource());
-        if let Some(resource) = boot_meta_resource() {
-            resources.push(resource);
-        }
-        resources.push(network_address_resource());
-        resources.push(network_lease_resource());
-        resources.push(network_link_resource());
-        resources.push(connectivity_resource());
-        resources.push(state_disk_resource());
-        resources.push(factory_artifact_resource());
-        resources.push(pki_identity_resource());
-        resources.push(runtime_class_resource());
-        resources.push(upgrade_health_policy_resource());
-        resources.push(runtime_status_resource());
+        let mut resources = reconcile_typed_resources();
         let entries: Vec<serde_json::Value> = self
             .services
             .iter()
@@ -1121,7 +1139,11 @@ impl ServiceReconciler {
         if let Ok(json) = serde_json::to_string(&entries) {
             let _ = std::fs::write("/run/katana/service-status.json", json);
         }
-        crate::resources::write_snapshot(&resources);
+        let store = self.resource_store.clone();
+        tokio::spawn(async move {
+            store.upsert_many(resources).await;
+            store.publish_snapshot().await;
+        });
     }
 
     pub(crate) fn drain_control_cmds(&mut self) {
@@ -1149,6 +1171,186 @@ impl ServiceReconciler {
             }
         }
     }
+}
+
+struct MachineConfigController;
+struct BootMetadataController;
+struct BootMeasurementController;
+struct NetworkLinkController;
+struct NetworkLeaseController;
+struct NetworkAddressController;
+struct ConnectivityController;
+struct StateDiskController;
+struct PkiIdentityController;
+struct FactoryArtifactController;
+struct UpgradeHealthPolicyController;
+struct RuntimeClassController;
+struct RuntimeStatusController;
+
+impl crate::resources::ResourceController for MachineConfigController {
+    fn name(&self) -> &'static str {
+        "machine-config"
+    }
+
+    fn reconcile(&self) -> Vec<crate::resources::MachineResource> {
+        vec![machine_config_resource()]
+    }
+}
+
+impl crate::resources::ResourceController for BootMetadataController {
+    fn name(&self) -> &'static str {
+        "boot-metadata"
+    }
+
+    fn reconcile(&self) -> Vec<crate::resources::MachineResource> {
+        boot_meta_resource().into_iter().collect()
+    }
+}
+
+impl crate::resources::ResourceController for BootMeasurementController {
+    fn name(&self) -> &'static str {
+        "boot-measurement"
+    }
+
+    fn reconcile(&self) -> Vec<crate::resources::MachineResource> {
+        vec![boot_measurement_resource()]
+    }
+}
+
+impl crate::resources::ResourceController for NetworkLinkController {
+    fn name(&self) -> &'static str {
+        "network-link"
+    }
+
+    fn reconcile(&self) -> Vec<crate::resources::MachineResource> {
+        vec![network_link_resource()]
+    }
+}
+
+impl crate::resources::ResourceController for NetworkLeaseController {
+    fn name(&self) -> &'static str {
+        "network-lease"
+    }
+
+    fn reconcile(&self) -> Vec<crate::resources::MachineResource> {
+        vec![network_lease_resource()]
+    }
+}
+
+impl crate::resources::ResourceController for NetworkAddressController {
+    fn name(&self) -> &'static str {
+        "network-address"
+    }
+
+    fn reconcile(&self) -> Vec<crate::resources::MachineResource> {
+        vec![network_address_resource()]
+    }
+}
+
+impl crate::resources::ResourceController for ConnectivityController {
+    fn name(&self) -> &'static str {
+        "connectivity"
+    }
+
+    fn reconcile(&self) -> Vec<crate::resources::MachineResource> {
+        vec![connectivity_resource()]
+    }
+}
+
+impl crate::resources::ResourceController for StateDiskController {
+    fn name(&self) -> &'static str {
+        "state-disk"
+    }
+
+    fn reconcile(&self) -> Vec<crate::resources::MachineResource> {
+        vec![state_disk_resource()]
+    }
+}
+
+impl crate::resources::ResourceController for PkiIdentityController {
+    fn name(&self) -> &'static str {
+        "pki-identity"
+    }
+
+    fn reconcile(&self) -> Vec<crate::resources::MachineResource> {
+        vec![pki_identity_resource()]
+    }
+}
+
+impl crate::resources::ResourceController for FactoryArtifactController {
+    fn name(&self) -> &'static str {
+        "factory-artifact"
+    }
+
+    fn reconcile(&self) -> Vec<crate::resources::MachineResource> {
+        vec![factory_artifact_resource()]
+    }
+}
+
+impl crate::resources::ResourceController for UpgradeHealthPolicyController {
+    fn name(&self) -> &'static str {
+        "upgrade-health-policy"
+    }
+
+    fn reconcile(&self) -> Vec<crate::resources::MachineResource> {
+        vec![upgrade_health_policy_resource()]
+    }
+}
+
+impl crate::resources::ResourceController for RuntimeClassController {
+    fn name(&self) -> &'static str {
+        "runtime-class"
+    }
+
+    fn reconcile(&self) -> Vec<crate::resources::MachineResource> {
+        vec![runtime_class_resource()]
+    }
+}
+
+impl crate::resources::ResourceController for RuntimeStatusController {
+    fn name(&self) -> &'static str {
+        "runtime-status"
+    }
+
+    fn reconcile(&self) -> Vec<crate::resources::MachineResource> {
+        vec![runtime_status_resource()]
+    }
+}
+
+fn reconcile_typed_resources() -> Vec<crate::resources::MachineResource> {
+    let controllers: [&dyn crate::resources::ResourceController; 13] = [
+        &MachineConfigController,
+        &BootMetadataController,
+        &BootMeasurementController,
+        &NetworkLinkController,
+        &NetworkLeaseController,
+        &NetworkAddressController,
+        &ConnectivityController,
+        &StateDiskController,
+        &PkiIdentityController,
+        &FactoryArtifactController,
+        &UpgradeHealthPolicyController,
+        &RuntimeClassController,
+        &RuntimeStatusController,
+    ];
+
+    let mut resources = Vec::new();
+    for controller in controllers {
+        for mut resource in controller.reconcile() {
+            let controller_name = controller.name();
+            resource.details = Some(match resource.details.take() {
+                Some(mut details) => {
+                    if let Some(object) = details.as_object_mut() {
+                        object.insert("controller".into(), serde_json::json!(controller_name));
+                    }
+                    details
+                }
+                None => serde_json::json!({ "controller": controller_name }),
+            });
+            resources.push(resource);
+        }
+    }
+    resources
 }
 
 fn service_spec(entry: ServiceEntry) -> serde_json::Value {
@@ -1240,7 +1442,10 @@ fn machine_config_resource() -> crate::resources::MachineResource {
                 "path": loaded.path,
                 "sha256": loaded.sha256,
                 "configured": !loaded.raw_yaml.is_empty(),
+                "api_version": loaded.config.api_version,
+                "kind": loaded.config.kind,
                 "warnings": loaded.warnings,
+                "migration": loaded.migration,
                 "hostname": loaded.config.machine.hostname,
                 "api_listen": loaded.config.machine.api.listen,
                 "install_configured": loaded.config.machine.install.is_some(),
@@ -1298,13 +1503,103 @@ fn boot_meta_resource() -> Option<crate::resources::MachineResource> {
     }
 }
 
+fn boot_measurement_resource() -> crate::resources::MachineResource {
+    let build_info: Option<serde_json::Value> = std::fs::read("/etc/katana/build-info.json")
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok());
+    let meta = katana_common::boot_meta::BootMetaPartition::canonical()
+        .read()
+        .ok();
+    let config = katana_common::machine_config::load_canonical_machine_config_or_default().ok();
+
+    let rootfs_sha256 = meta
+        .as_ref()
+        .and_then(|record| record.rootfs_sha256.clone())
+        .or_else(|| {
+            build_info
+                .as_ref()
+                .and_then(|value| value.get("rootfs_sha256"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string)
+        });
+    let verity_root_hash = meta
+        .as_ref()
+        .and_then(|record| record.verity_root_hash.clone())
+        .or_else(|| {
+            build_info
+                .as_ref()
+                .and_then(|value| value.get("verity_roothash"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string)
+        });
+    let schematic_id = meta
+        .as_ref()
+        .and_then(|record| record.schematic_id.clone())
+        .or_else(|| {
+            config
+                .as_ref()
+                .and_then(|loaded| loaded.config.machine.factory.schematic.as_ref())
+                .and_then(|schematic| schematic.id.clone())
+        });
+    let complete = rootfs_sha256
+        .as_deref()
+        .is_some_and(|value| !value.starts_with("computed-"))
+        && verity_root_hash
+            .as_deref()
+            .is_some_and(|value| !value.starts_with("computed-"));
+
+    crate::resources::MachineResource::new(
+        crate::resources::ResourceKind::BootMeasurement,
+        "current",
+        if complete {
+            crate::resources::ResourcePhase::Running
+        } else {
+            crate::resources::ResourcePhase::Reconciling
+        },
+        serde_json::json!({
+            "measurement_source": "build-info+META+MachineConfig",
+            "tpm_quote": "not_configured",
+            "build_info": build_info,
+            "meta_present": meta.is_some(),
+            "machine_config_sha256": config.as_ref().map(|loaded| loaded.sha256.clone()),
+            "schematic_id": schematic_id,
+            "rootfs_sha256": rootfs_sha256,
+            "verity_root_hash": verity_root_hash,
+        }),
+    )
+    .with_dependencies(vec![
+        crate::resources::dependency(
+            crate::resources::ResourceKind::MachineConfig,
+            "current",
+            crate::resources::ResourcePhase::Running,
+        ),
+        crate::resources::dependency(
+            crate::resources::ResourceKind::BootMetadata,
+            "current",
+            crate::resources::ResourcePhase::Running,
+        ),
+    ])
+}
+
 fn network_address_resource() -> crate::resources::MachineResource {
     let state: Option<NetworkRuntimeState> = std::fs::read("/run/katana/network-state.json")
         .ok()
         .and_then(|bytes| serde_json::from_slice(&bytes).ok());
+    let declarative = read_declarative_network_state();
     let assigned = state.as_ref().is_some_and(|state| state.address.assigned);
     let link_up = std::path::Path::new("/run/katana/network/link-up").exists();
-    let phase = if assigned {
+    let declarative_degraded = declarative.as_ref().is_some_and(|state| {
+        !state.warnings.is_empty()
+            || state.interfaces.iter().any(|iface| {
+                matches!(
+                    iface.status.as_str(),
+                    "apply_failed" | "invalid_static_address" | "waiting_for_matching_link"
+                ) || !iface.warnings.is_empty()
+            })
+    });
+    let phase = if declarative_degraded {
+        crate::resources::ResourcePhase::Degraded
+    } else if assigned {
         crate::resources::ResourcePhase::Running
     } else if link_up {
         crate::resources::ResourcePhase::Reconciling
@@ -1320,12 +1615,35 @@ fn network_address_resource() -> crate::resources::MachineResource {
             "ip": state.as_ref().and_then(|state| state.address.ip.clone()),
             "gateway": state.as_ref().and_then(|state| state.address.gateway.clone()),
             "state_file": "/run/katana/network-state.json",
+            "declarative_state_file": "/run/katana/declarative-network-state.json",
+            "declarative": declarative.as_ref().map(|state| serde_json::json!({
+                "config_hash": state.config_hash,
+                "hostname": state.hostname,
+                "dns_servers": state.dns_servers,
+                "search_domains": state.search_domains,
+                "warnings": state.warnings,
+                "interfaces": state.interfaces.iter().map(|iface| serde_json::json!({
+                    "desired_name": iface.desired_name,
+                    "resolved_name": iface.resolved_name,
+                    "mode": iface.mode,
+                    "addresses": iface.addresses,
+                    "routes": iface.routes,
+                    "status": iface.status,
+                    "warnings": iface.warnings,
+                })).collect::<Vec<_>>(),
+            })),
         }),
     )
     .with_spec(serde_json::json!({
         "source": "katana-network",
-        "mode": "dynamic_dhcp",
+        "mode": if declarative.is_some() { "declarative_or_dhcp" } else { "dynamic_dhcp" },
     }))
+}
+
+fn read_declarative_network_state() -> Option<DeclarativeNetworkState> {
+    std::fs::read("/run/katana/declarative-network-state.json")
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
 }
 
 fn network_link_resource() -> crate::resources::MachineResource {
@@ -1349,12 +1667,21 @@ fn network_lease_resource() -> crate::resources::MachineResource {
     let state: Option<NetworkRuntimeState> = std::fs::read("/run/katana/network-state.json")
         .ok()
         .and_then(|bytes| serde_json::from_slice(&bytes).ok());
+    let declarative = read_declarative_network_state();
+    let dhcp_delegated = declarative.as_ref().is_some_and(|state| {
+        state
+            .interfaces
+            .iter()
+            .any(|iface| iface.mode == "dhcp" || iface.status == "dhcp_delegated")
+    });
     let assigned = state.as_ref().is_some_and(|state| state.address.assigned);
     crate::resources::MachineResource::new(
         crate::resources::ResourceKind::NetworkLease,
         "primary",
-        if assigned {
+        if assigned && dhcp_delegated {
             crate::resources::ResourcePhase::Running
+        } else if dhcp_delegated {
+            crate::resources::ResourcePhase::Reconciling
         } else {
             crate::resources::ResourcePhase::Pending
         },
@@ -1363,6 +1690,7 @@ fn network_lease_resource() -> crate::resources::MachineResource {
             "ip": state.as_ref().and_then(|state| state.address.ip.clone()),
             "gateway": state.as_ref().and_then(|state| state.address.gateway.clone()),
             "state_file": "/run/katana/network-state.json",
+            "dhcp_delegated": dhcp_delegated,
         }),
     )
     .with_spec(serde_json::json!({

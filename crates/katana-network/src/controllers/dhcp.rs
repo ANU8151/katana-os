@@ -3,6 +3,7 @@ use std::sync::Arc;
 use tokio::task::JoinHandle;
 use tracing::{info, warn};
 
+use crate::controllers::netdev;
 use crate::registry::{AddressStatus, ConnectivityStatus, LinkStatus, Registry};
 
 /// DhcpController — watches `registry.link` and acquires/renews DHCP leases.
@@ -44,6 +45,19 @@ pub async fn run(registry: Arc<Registry>) {
                 let status = link_rx.borrow().clone();
                 match status {
                     LinkStatus::Up { iface } => {
+                        if !interface_allows_dhcp(&iface) {
+                            info!(
+                                iface = %iface,
+                                "DhcpController: declarative static network config owns interface — skipping DHCP"
+                            );
+                            abort_task(&mut acquire_handle, "DHCP acquisition");
+                            abort_task(&mut renew_handle, "DHCP renewal");
+                            if let Some(lease) = active_lease.take() {
+                                clear_lease(&lease, true).await;
+                            }
+                            continue;
+                        }
+
                         // Link-UP events after a flap must always start a clean
                         // DHCP instance. Abort stale acquire/renew tasks even
                         // when the interface name is unchanged.
@@ -134,6 +148,24 @@ fn link_is_still_up(registry: &Registry, expected_iface: &str) -> bool {
         &*registry.link.borrow(),
         LinkStatus::Up { iface } if iface == expected_iface
     )
+}
+
+fn interface_allows_dhcp(iface: &str) -> bool {
+    match katana_common::machine_config::load_canonical_machine_config_or_default() {
+        Ok(loaded) => loaded
+            .config
+            .machine
+            .network
+            .interfaces
+            .iter()
+            .find(|configured| configured.name == iface)
+            .map(|configured| configured.dhcp || configured.addresses.is_empty())
+            .unwrap_or(true),
+        Err(error) => {
+            warn!(%error, "DhcpController: failed to read MachineConfig — allowing DHCP");
+            true
+        }
+    }
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
@@ -297,222 +329,6 @@ fn write_resolv_conf(dns_servers: &[std::net::Ipv4Addr], gateway: Option<std::ne
     // Best-effort: also write /etc/resolv.conf so tools that don't know about
     // /run/resolv.conf find the correct servers.  Silently ignored on EROFS.
     let _ = std::fs::write("/etc/resolv.conf", &content);
-}
-
-#[allow(unsafe_code)]
-mod netdev {
-    use std::ffi::CString;
-    use std::net::Ipv4Addr;
-    use std::os::fd::RawFd;
-
-    use katana_platform::dhcp::DhcpLease;
-
-    const RTF_UP: libc::c_ushort = 0x0001;
-    const RTF_GATEWAY: libc::c_ushort = 0x0002;
-    #[cfg(target_env = "musl")]
-    type IoctlRequest = libc::c_int;
-    #[cfg(not(target_env = "musl"))]
-    type IoctlRequest = libc::c_ulong;
-
-    pub fn apply_ipv4_lease(lease: &DhcpLease) -> std::io::Result<()> {
-        let fd = inet_ioctl_socket()?;
-        let result = (|| {
-            set_ipv4_addr(fd, &lease.interface, lease.ip)?;
-            set_ipv4_netmask(fd, &lease.interface, prefix_to_netmask(lease.prefix_len))?;
-            set_link_up(fd, &lease.interface)?;
-            if let Some(gateway) = lease.gateway {
-                let _ = delete_default_route(fd, &lease.interface);
-                if let Err(error) = add_default_route(fd, &lease.interface, gateway) {
-                    if error.raw_os_error() != Some(libc::EEXIST) {
-                        return Err(error);
-                    }
-                }
-            }
-            Ok(())
-        })();
-        // SAFETY: fd was returned by socket(2) and is owned by this function.
-        unsafe {
-            libc::close(fd);
-        }
-        result
-    }
-
-    pub fn clear_ipv4_lease(lease: &DhcpLease) -> std::io::Result<()> {
-        let fd = inet_ioctl_socket()?;
-        let result = (|| {
-            if lease.gateway.is_some() {
-                let _ = delete_default_route(fd, &lease.interface);
-            }
-            set_ipv4_addr(fd, &lease.interface, Ipv4Addr::UNSPECIFIED)?;
-            Ok(())
-        })();
-        // SAFETY: fd was returned by socket(2) and is owned by this function.
-        unsafe {
-            libc::close(fd);
-        }
-        result
-    }
-
-    fn inet_ioctl_socket() -> std::io::Result<RawFd> {
-        // SAFETY: socket arguments are constants. The returned fd is checked.
-        let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
-        if fd < 0 {
-            Err(std::io::Error::last_os_error())
-        } else {
-            Ok(fd)
-        }
-    }
-
-    fn set_ipv4_addr(fd: RawFd, iface: &str, ip: Ipv4Addr) -> std::io::Result<()> {
-        let mut ifr = named_ifreq(iface)?;
-        ifr.ifr_ifru.ifru_addr = sockaddr_for(ip);
-        ioctl_ifreq(fd, ioctl_request(libc::SIOCSIFADDR), &mut ifr)
-    }
-
-    fn set_ipv4_netmask(fd: RawFd, iface: &str, mask: Ipv4Addr) -> std::io::Result<()> {
-        let mut ifr = named_ifreq(iface)?;
-        ifr.ifr_ifru.ifru_netmask = sockaddr_for(mask);
-        ioctl_ifreq(fd, ioctl_request(libc::SIOCSIFNETMASK), &mut ifr)
-    }
-
-    fn set_link_up(fd: RawFd, iface: &str) -> std::io::Result<()> {
-        let mut ifr = named_ifreq(iface)?;
-        ioctl_ifreq(fd, ioctl_request(libc::SIOCGIFFLAGS), &mut ifr)?;
-        // SAFETY: SIOCGIFFLAGS initialized the flags union member.
-        let current = unsafe { ifr.ifr_ifru.ifru_flags };
-        ifr.ifr_ifru.ifru_flags = current | (libc::IFF_UP as libc::c_short);
-        ioctl_ifreq(fd, ioctl_request(libc::SIOCSIFFLAGS), &mut ifr)
-    }
-
-    fn add_default_route(fd: RawFd, iface: &str, gateway: Ipv4Addr) -> std::io::Result<()> {
-        let mut dev = CString::new(iface).map_err(invalid_input)?;
-        let mut route = default_route(iface, &mut dev, gateway)?;
-        ioctl_route(fd, ioctl_request(libc::SIOCADDRT), &mut route)
-    }
-
-    fn delete_default_route(fd: RawFd, iface: &str) -> std::io::Result<()> {
-        let mut dev = CString::new(iface).map_err(invalid_input)?;
-        let mut route = default_route(iface, &mut dev, Ipv4Addr::UNSPECIFIED)?;
-        ioctl_route(fd, ioctl_request(libc::SIOCDELRT), &mut route)
-    }
-
-    fn default_route(
-        iface: &str,
-        dev: &mut CString,
-        gateway: Ipv4Addr,
-    ) -> std::io::Result<libc::rtentry> {
-        if iface.len() >= libc::IFNAMSIZ {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "interface name too long",
-            ));
-        }
-
-        // SAFETY: rtentry is a plain C struct; zero is the kernel API's default
-        // for all padding and optional route fields.
-        let mut route: libc::rtentry = unsafe { std::mem::zeroed() };
-        route.rt_dst = sockaddr_for(Ipv4Addr::UNSPECIFIED);
-        route.rt_genmask = sockaddr_for(Ipv4Addr::UNSPECIFIED);
-        route.rt_gateway = sockaddr_for(gateway);
-        route.rt_flags = if gateway.is_unspecified() {
-            RTF_UP
-        } else {
-            RTF_UP | RTF_GATEWAY
-        };
-        route.rt_dev = dev.as_ptr() as *mut libc::c_char;
-        Ok(route)
-    }
-
-    fn named_ifreq(iface: &str) -> std::io::Result<libc::ifreq> {
-        if iface.len() >= libc::IFNAMSIZ {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "interface name too long",
-            ));
-        }
-
-        // SAFETY: ifreq is a plain C struct; all fields are set before ioctl use.
-        let mut ifr: libc::ifreq = unsafe { std::mem::zeroed() };
-        for (dst, src) in ifr.ifr_name.iter_mut().zip(iface.as_bytes()) {
-            *dst = *src as libc::c_char;
-        }
-        Ok(ifr)
-    }
-
-    fn sockaddr_for(ip: Ipv4Addr) -> libc::sockaddr {
-        let inaddr = libc::in_addr {
-            s_addr: u32::from(ip).to_be(),
-        };
-        let sockaddr = libc::sockaddr_in {
-            sin_family: libc::AF_INET as libc::sa_family_t,
-            sin_port: 0,
-            sin_addr: inaddr,
-            sin_zero: [0; 8],
-        };
-
-        // SAFETY: sockaddr_in and sockaddr have compatible initial layout for
-        // AF_INET kernel ioctls. The destination is zeroed first so padding is
-        // deterministic.
-        unsafe {
-            let mut out: libc::sockaddr = std::mem::zeroed();
-            std::ptr::copy_nonoverlapping(
-                &sockaddr as *const libc::sockaddr_in as *const u8,
-                &mut out as *mut libc::sockaddr as *mut u8,
-                std::mem::size_of::<libc::sockaddr_in>(),
-            );
-            out
-        }
-    }
-
-    fn prefix_to_netmask(prefix: u8) -> Ipv4Addr {
-        let prefix = prefix.min(32);
-        let mask = if prefix == 0 {
-            0
-        } else {
-            u32::MAX << (32 - prefix)
-        };
-        Ipv4Addr::from(mask)
-    }
-
-    fn ioctl_ifreq(fd: RawFd, request: IoctlRequest, ifr: &mut libc::ifreq) -> std::io::Result<()> {
-        // SAFETY: fd is an AF_INET SOCK_DGRAM socket and ifr points to a valid
-        // mutable ifreq for the duration of the syscall.
-        let rc = unsafe { libc::ioctl(fd, request, ifr as *mut libc::ifreq) };
-        if rc < 0 {
-            Err(std::io::Error::last_os_error())
-        } else {
-            Ok(())
-        }
-    }
-
-    fn ioctl_route(
-        fd: RawFd,
-        request: IoctlRequest,
-        route: &mut libc::rtentry,
-    ) -> std::io::Result<()> {
-        // SAFETY: fd is an AF_INET SOCK_DGRAM socket and route points to a valid
-        // mutable rtentry for the duration of the syscall.
-        let rc = unsafe { libc::ioctl(fd, request, route as *mut libc::rtentry) };
-        if rc < 0 {
-            Err(std::io::Error::last_os_error())
-        } else {
-            Ok(())
-        }
-    }
-
-    fn invalid_input(error: impl std::fmt::Display) -> std::io::Error {
-        std::io::Error::new(std::io::ErrorKind::InvalidInput, error.to_string())
-    }
-
-    #[cfg(target_env = "musl")]
-    fn ioctl_request(request: libc::c_ulong) -> IoctlRequest {
-        request as IoctlRequest
-    }
-
-    #[cfg(not(target_env = "musl"))]
-    fn ioctl_request(request: libc::c_ulong) -> IoctlRequest {
-        request
-    }
 }
 
 /// Background task: renews the DHCP lease at 50% of its TTL.

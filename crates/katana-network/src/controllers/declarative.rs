@@ -1,0 +1,503 @@
+use std::collections::HashSet;
+use std::hash::{Hash, Hasher};
+use std::net::{IpAddr, Ipv4Addr};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use katana_common::machine_config::{InterfaceSpec, LinkMatchSpec, MachineConfig};
+use serde::{Deserialize, Serialize};
+use tracing::{info, warn};
+
+use crate::controllers::netdev::{self, Ipv4Cidr};
+use crate::registry::{AddressStatus, Registry};
+
+const DECLARATIVE_STATE: &str = "/run/katana/declarative-network-state.json";
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+struct DeclarativeNetworkState {
+    schema_version: String,
+    config_hash: String,
+    hostname: Option<String>,
+    interfaces: Vec<AppliedInterfaceState>,
+    dns_servers: Vec<String>,
+    search_domains: Vec<String>,
+    warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+struct AppliedInterfaceState {
+    desired_name: String,
+    resolved_name: Option<String>,
+    mode: String,
+    addresses: Vec<String>,
+    routes: Vec<String>,
+    status: String,
+    warnings: Vec<String>,
+}
+
+pub async fn run(registry: Arc<Registry>) {
+    let mut link_rx = registry.link.subscribe();
+    let mut interval = tokio::time::interval(Duration::from_secs(10));
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+    let mut previous_state = read_previous_state();
+
+    loop {
+        tokio::select! {
+            _ = interval.tick() => {
+                reconcile_once(&registry, &mut previous_state).await;
+            }
+            changed = link_rx.changed() => {
+                if changed.is_err() {
+                    warn!("DeclarativeNetworkController: registry link channel closed");
+                    break;
+                }
+                reconcile_once(&registry, &mut previous_state).await;
+            }
+        }
+    }
+}
+
+async fn reconcile_once(registry: &Registry, previous_state: &mut Option<DeclarativeNetworkState>) {
+    let loaded = match katana_common::machine_config::load_canonical_machine_config_or_default() {
+        Ok(loaded) => loaded,
+        Err(error) => {
+            warn!(%error, "DeclarativeNetworkController: MachineConfig load failed");
+            return;
+        }
+    };
+
+    let config_hash = config_hash(&loaded.config);
+    let mut state = DeclarativeNetworkState {
+        schema_version: "katana.io/declarative-network-state/v1alpha1".into(),
+        config_hash: config_hash.clone(),
+        hostname: loaded.config.machine.hostname.clone(),
+        dns_servers: loaded.config.machine.network.nameservers.clone(),
+        search_domains: loaded.config.machine.network.search_domains.clone(),
+        ..Default::default()
+    };
+
+    if previous_state
+        .as_ref()
+        .is_some_and(|previous| previous.config_hash != config_hash)
+    {
+        revert_removed_static_addresses(previous_state.as_ref(), &loaded.config, &mut state);
+    }
+
+    apply_hostname(loaded.config.machine.hostname.as_deref(), &mut state);
+    apply_dns(&loaded.config, &mut state);
+
+    for iface in &loaded.config.machine.network.interfaces {
+        reconcile_interface(registry, iface, &loaded.config, &mut state).await;
+    }
+
+    if loaded.config.machine.network.routing_rules.is_empty() {
+        // no-op
+    } else {
+        state
+            .warnings
+            .push("policy routing rules are parsed and validated but not applied yet".into());
+    }
+
+    write_state(&state);
+    *previous_state = Some(state);
+}
+
+async fn reconcile_interface(
+    registry: &Registry,
+    iface: &InterfaceSpec,
+    config: &MachineConfig,
+    state: &mut DeclarativeNetworkState,
+) {
+    let resolved = resolve_interface(iface).or_else(|| {
+        iface
+            .bond
+            .is_some()
+            .then(|| iface.name.clone())
+            .filter(|name| !name.trim().is_empty())
+    });
+    let mut applied = AppliedInterfaceState {
+        desired_name: iface.name.clone(),
+        resolved_name: resolved.clone(),
+        mode: if iface.dhcp { "dhcp" } else { "static" }.into(),
+        addresses: iface.addresses.clone(),
+        routes: iface
+            .routes
+            .iter()
+            .map(|route| format!("{} via {}", route.network, route.gateway))
+            .collect(),
+        status: "pending".into(),
+        ..Default::default()
+    };
+
+    if iface.vip.is_some() {
+        applied
+            .warnings
+            .push("VIP assignment is parsed and validated but not applied yet".into());
+    }
+
+    let Some(real_iface) = resolved else {
+        applied.status = "waiting_for_matching_link".into();
+        state.interfaces.push(applied);
+        return;
+    };
+
+    if let Some(bond) = &iface.bond {
+        match apply_bond(&real_iface, bond.mode.as_deref(), &bond.interfaces) {
+            Ok(()) => applied
+                .warnings
+                .push("bond master/member state reconciled through sysfs bonding API".into()),
+            Err(error) => applied.warnings.push(format!(
+                "bond apply failed or unsupported by kernel: {error}"
+            )),
+        }
+    }
+
+    if let Some(mtu) = iface.mtu {
+        if let Err(error) = netdev::set_mtu(&real_iface, mtu) {
+            applied
+                .warnings
+                .push(format!("MTU {mtu} apply failed on {real_iface}: {error}"));
+        }
+    }
+
+    for vlan in &iface.vlans {
+        let vlan_iface = format!("{real_iface}.{}", vlan.id);
+        match netdev::create_vlan(&real_iface, &vlan_iface, vlan.id) {
+            Ok(()) => {
+                for address in &vlan.addresses {
+                    match Ipv4Cidr::parse(address) {
+                        Ok(cidr) => {
+                            if let Err(error) = netdev::apply_static_ipv4(&vlan_iface, cidr, None) {
+                                applied.warnings.push(format!(
+                                    "VLAN {} address {} apply failed: {error}",
+                                    vlan.id, address
+                                ));
+                            }
+                        }
+                        Err(error) => applied.warnings.push(format!(
+                            "VLAN {} address {} is not IPv4 and was not applied: {error}",
+                            vlan.id, address
+                        )),
+                    }
+                }
+            }
+            Err(error) => applied.warnings.push(format!(
+                "VLAN {} creation failed or unsupported by kernel: {error}",
+                vlan.id
+            )),
+        }
+    }
+
+    if iface.dhcp {
+        applied.status = "dhcp_delegated".into();
+        state.interfaces.push(applied);
+        return;
+    }
+
+    if iface.addresses.is_empty() {
+        applied.status = "link_matched_no_addresses".into();
+        state.interfaces.push(applied);
+        return;
+    }
+
+    let Some(primary) = iface.addresses.first() else {
+        applied.status = "link_matched_no_addresses".into();
+        state.interfaces.push(applied);
+        return;
+    };
+
+    if iface.addresses.len() > 1 {
+        applied
+            .warnings
+            .push("only the first IPv4 static address is applied by current controller".into());
+    }
+
+    let cidr = match Ipv4Cidr::parse(primary) {
+        Ok(cidr) => cidr,
+        Err(error) => {
+            applied.status = "invalid_static_address".into();
+            applied.warnings.push(error.to_string());
+            state.interfaces.push(applied);
+            return;
+        }
+    };
+
+    let default_gateway = iface
+        .routes
+        .iter()
+        .find(|route| route.network == "0.0.0.0/0")
+        .and_then(|route| route.gateway.parse::<Ipv4Addr>().ok());
+
+    match netdev::apply_static_ipv4(&real_iface, cidr, default_gateway) {
+        Ok(()) => {
+            applied.status = "applied".into();
+            info!(
+                iface = %real_iface,
+                address = %primary,
+                gateway = ?default_gateway,
+                "DeclarativeNetworkController: static IPv4 applied"
+            );
+        }
+        Err(error) => {
+            applied.status = "apply_failed".into();
+            applied.warnings.push(error.to_string());
+            state.interfaces.push(applied);
+            return;
+        }
+    }
+
+    for route in &iface.routes {
+        if route.network == "0.0.0.0/0" {
+            continue;
+        }
+        if route.metric.is_some() {
+            applied
+                .warnings
+                .push(format!("route {} metric is not applied yet", route.network));
+        }
+        match route.gateway.parse::<Ipv4Addr>() {
+            Ok(gateway) => {
+                if let Err(error) = netdev::apply_ipv4_route(&real_iface, &route.network, gateway) {
+                    applied
+                        .warnings
+                        .push(format!("route {} apply failed: {error}", route.network));
+                }
+            }
+            Err(_) => applied.warnings.push(format!(
+                "route {} gateway is not IPv4; IPv6 routes are not applied yet",
+                route.network
+            )),
+        }
+    }
+
+    let dns_servers = config.machine.network.nameservers.clone();
+    let gateway = default_gateway.map(|gateway| gateway.to_string());
+    let _ = registry.address.send(AddressStatus::Assigned {
+        iface: real_iface,
+        ip: primary.clone(),
+        gateway,
+        dns_servers,
+    });
+    registry.notify();
+
+    state.interfaces.push(applied);
+}
+
+fn apply_hostname(hostname: Option<&str>, state: &mut DeclarativeNetworkState) {
+    let Some(hostname) = hostname else {
+        return;
+    };
+    if let Err(error) = std::fs::write("/proc/sys/kernel/hostname", hostname) {
+        state
+            .warnings
+            .push(format!("failed to apply hostname {hostname:?}: {error}"));
+    }
+    let _ = std::fs::write("/etc/hostname", format!("{hostname}\n"));
+}
+
+fn apply_dns(config: &MachineConfig, state: &mut DeclarativeNetworkState) {
+    if config.machine.network.nameservers.is_empty()
+        && config.machine.network.search_domains.is_empty()
+    {
+        return;
+    }
+
+    let mut content = String::new();
+    for server in &config.machine.network.nameservers {
+        content.push_str("nameserver ");
+        content.push_str(server);
+        content.push('\n');
+    }
+    if !config.machine.network.search_domains.is_empty() {
+        content.push_str("search ");
+        content.push_str(&config.machine.network.search_domains.join(" "));
+        content.push('\n');
+    }
+
+    let _ = std::fs::create_dir_all("/run");
+    if let Err(error) = std::fs::write("/run/resolv.conf", &content) {
+        state
+            .warnings
+            .push(format!("failed to write /run/resolv.conf: {error}"));
+    }
+    let _ = std::fs::write("/etc/resolv.conf", &content);
+}
+
+fn apply_bond(master: &str, mode: Option<&str>, members: &[String]) -> std::io::Result<()> {
+    let masters = Path::new("/sys/class/net/bonding_masters");
+    if !masters.exists() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "bonding_masters sysfs control is absent",
+        ));
+    }
+    if !Path::new("/sys/class/net").join(master).exists() {
+        std::fs::write(masters, format!("+{master}"))?;
+    }
+
+    if let Some(mode) = mode {
+        let mode_path = Path::new("/sys/class/net")
+            .join(master)
+            .join("bonding/mode");
+        let _ = std::fs::write(mode_path, mode);
+    }
+
+    let slaves = Path::new("/sys/class/net")
+        .join(master)
+        .join("bonding/slaves");
+    for member in members {
+        let current = std::fs::read_to_string(&slaves).unwrap_or_default();
+        if current
+            .split_whitespace()
+            .any(|existing| existing == member)
+        {
+            continue;
+        }
+        std::fs::write(&slaves, format!("+{member}"))?;
+    }
+    Ok(())
+}
+
+fn revert_removed_static_addresses(
+    previous: Option<&DeclarativeNetworkState>,
+    config: &MachineConfig,
+    state: &mut DeclarativeNetworkState,
+) {
+    let Some(previous) = previous else {
+        return;
+    };
+    let desired: HashSet<&str> = config
+        .machine
+        .network
+        .interfaces
+        .iter()
+        .filter(|iface| !iface.dhcp && !iface.addresses.is_empty())
+        .map(|iface| iface.name.as_str())
+        .collect();
+
+    for previous_iface in &previous.interfaces {
+        if previous_iface.mode != "static" || desired.contains(previous_iface.desired_name.as_str())
+        {
+            continue;
+        }
+        if let Some(real_iface) = &previous_iface.resolved_name {
+            match netdev::clear_static_ipv4(real_iface) {
+                Ok(()) => state
+                    .warnings
+                    .push(format!("cleared removed static address from {real_iface}")),
+                Err(error) => state.warnings.push(format!(
+                    "failed to clear removed static address from {real_iface}: {error}"
+                )),
+            }
+        }
+    }
+}
+
+fn resolve_interface(iface: &InterfaceSpec) -> Option<String> {
+    let Some(link_match) = iface.match_.as_ref() else {
+        return link_exists(&iface.name).then(|| iface.name.clone());
+    };
+
+    for candidate in list_links() {
+        if link_matches(&candidate, link_match) {
+            return Some(candidate);
+        }
+    }
+
+    link_exists(&iface.name).then(|| iface.name.clone())
+}
+
+fn link_matches(iface: &str, link_match: &LinkMatchSpec) -> bool {
+    if let Some(pattern) = link_match.name.as_deref() {
+        if !glob_match(pattern, iface) {
+            return false;
+        }
+    }
+    if let Some(mac) = link_match.mac.as_deref() {
+        let path = Path::new("/sys/class/net").join(iface).join("address");
+        let Ok(actual) = std::fs::read_to_string(path) else {
+            return false;
+        };
+        if !actual.trim().eq_ignore_ascii_case(mac.trim()) {
+            return false;
+        }
+    }
+    if let Some(driver) = link_match.driver.as_deref() {
+        let path = Path::new("/sys/class/net")
+            .join(iface)
+            .join("device/driver");
+        let Ok(actual) = std::fs::read_link(path) else {
+            return false;
+        };
+        if actual.file_name().and_then(|name| name.to_str()) != Some(driver) {
+            return false;
+        }
+    }
+    if let Some(bus_path) = link_match.bus_path.as_deref() {
+        let path = Path::new("/sys/class/net").join(iface).join("device");
+        let Ok(actual) = std::fs::canonicalize(path) else {
+            return false;
+        };
+        if !actual.to_string_lossy().contains(bus_path) {
+            return false;
+        }
+    }
+    true
+}
+
+fn glob_match(pattern: &str, value: &str) -> bool {
+    if pattern == "*" || pattern == value {
+        return true;
+    }
+    match pattern.split_once('*') {
+        Some((prefix, suffix)) => value.starts_with(prefix) && value.ends_with(suffix),
+        None => false,
+    }
+}
+
+fn list_links() -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir("/sys/class/net") else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .filter(|name| name != "lo")
+        .collect()
+}
+
+fn link_exists(iface: &str) -> bool {
+    Path::new("/sys/class/net").join(iface).exists()
+}
+
+fn read_previous_state() -> Option<DeclarativeNetworkState> {
+    let bytes = std::fs::read(DECLARATIVE_STATE).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+fn write_state(state: &DeclarativeNetworkState) {
+    if let Some(parent) = PathBuf::from(DECLARATIVE_STATE).parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let Ok(bytes) = serde_json::to_vec_pretty(state) else {
+        return;
+    };
+    let tmp = format!("{DECLARATIVE_STATE}.tmp");
+    if std::fs::write(&tmp, bytes).is_ok() {
+        let _ = std::fs::rename(tmp, DECLARATIVE_STATE);
+    }
+}
+
+fn config_hash(config: &MachineConfig) -> String {
+    let bytes = serde_json::to_vec(config).unwrap_or_default();
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    bytes.hash(&mut hasher);
+    format!("{:016x}", hasher.finish())
+}
+
+#[allow(dead_code)]
+fn _is_ipv4_address(value: &str) -> bool {
+    value.parse::<IpAddr>().is_ok_and(|ip| ip.is_ipv4())
+}
