@@ -498,12 +498,7 @@ disabled_plugins = [
   ConfigPath = "/etc/kata-containers/runtime-rs/configuration.toml"
 CTDEOF
 
-for forbidden_shell in sh ash bash; do
-    if [ -e "${ROOTFS_DIR}/bin/${forbidden_shell}" ]; then
-        echo "ERROR: forbidden shell entrypoint present: /bin/${forbidden_shell}" >&2
-        exit 1
-    fi
-done
+KATANA_IMAGE_VARIANT="${KATANA_IMAGE_VARIANT}" sh "${WORKSPACE_ROOT}/build/audit-rootfs.sh" "${ROOTFS_DIR}"
 
 # TLS CA certificates.
 for ca_bundle in /etc/ssl/certs/ca-certificates.crt /etc/pki/tls/certs/ca-bundle.crt; do

@@ -57,6 +57,24 @@ impl ArtifactStore {
         self.root.is_some() || self.s3.is_some() || self.oci.is_some()
     }
 
+    pub fn backends(&self) -> Vec<&'static str> {
+        let mut backends = Vec::new();
+        if self.root.is_some() {
+            backends.push("local");
+        }
+        if self.s3.is_some() {
+            backends.push("s3");
+        }
+        if self.oci.is_some() {
+            backends.push("oci");
+        }
+        backends
+    }
+
+    pub fn cdn_configured(&self) -> bool {
+        self.cdn_base_url.is_some()
+    }
+
     pub fn resolve(&self, artifact: &Path) -> Option<PathBuf> {
         Some(self.root.as_ref()?.join(artifact.file_name()?))
     }

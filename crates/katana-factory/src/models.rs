@@ -94,6 +94,8 @@ pub struct BootAssetsManifest {
     pub schema_version: &'static str,
     pub schematic_id: String,
     pub version: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub channel: Option<String>,
     pub architecture: String,
     pub platform: String,
     pub boot_model: BootModel,
@@ -117,6 +119,23 @@ pub struct FactoryCatalog {
     pub formats: Vec<&'static str>,
     pub architectures: Vec<&'static str>,
     pub platforms: Vec<&'static str>,
+    pub channels: Vec<FactoryChannel>,
+    pub supply_chain: FactorySupplyChain,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct FactoryChannel {
+    pub name: String,
+    pub version: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct FactorySupplyChain {
+    pub artifact_cache_backends: Vec<&'static str>,
+    pub cdn_configured: bool,
+    pub ed25519_attestations: bool,
+    pub cosign_blob_signing: bool,
+    pub cosign_oci_verification: bool,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
@@ -140,6 +159,8 @@ pub struct OfficialOverlay {
 pub struct ArtifactMetadata {
     pub schematic_id: String,
     pub version: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub channel: Option<String>,
     pub architecture: String,
     pub platform: String,
     pub format: String,

@@ -18,16 +18,15 @@ pub mod firewall;
 pub mod controllers;
 #[cfg(feature = "controllers")]
 pub use controllers::{
-    AddressController, BondController, ClusterConfigController, ClusterEndpointController,
-    CpuController, CpuPerfController, DeviceController, DiagnosticsController, DiscoveryController,
-    DnsController, EtcFileController, EventsSinkController, ExtensionStatusController,
-    FirewallController, HostnameController, KernelModuleController, KernelParamController,
-    KmsgLogController, LinkController, LocalAffiliateController, MachineStatusController,
-    MemberController, MemoryController, MemoryPerfController, MountController, NftablesController,
-    NodeAddressController, NodeIdentityController, PciController, ProbeController, RouteController,
-    RoutingRuleController, SecureBootController, SecurityStateController, SmbiosController,
-    SystemDiskController, TimeServerController, TimeSyncController, UniqueTokenController,
-    VipController, VlanController, VolumeConfigController, WatchdogController,
+    AddressController, ClusterConfigController, ClusterEndpointController, CpuController,
+    CpuPerfController, DeviceController, DiagnosticsController, DiscoveryController, DnsController,
+    EtcFileController, EventsSinkController, ExtensionStatusController, FirewallController,
+    HostnameController, KernelModuleController, KernelParamController, KmsgLogController,
+    LocalAffiliateController, MachineStatusController, MemberController, MemoryController,
+    MemoryPerfController, MountController, NodeAddressController, NodeIdentityController,
+    PciController, ProbeController, SecureBootController, SecurityStateController,
+    SmbiosController, SystemDiskController, TimeSyncController, UniqueTokenController,
+    VolumeConfigController, WatchdogController,
 };
 pub use detect::detect;
 

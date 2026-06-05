@@ -1173,6 +1173,18 @@ impl MachineService for MachineServiceImpl {
         Ok(Response::new(resp))
     }
 
+    async fn issue_tpm_quote(
+        &self,
+        req: Request<TpmQuoteRequest>,
+    ) -> Result<Response<TpmQuoteResponse>, Status> {
+        require_role(caller_role(&req), Role::Reader)?;
+        let request = req.into_inner();
+        let resp = tokio::task::spawn_blocking(move || issue_tpm_quote_blocking(request))
+            .await
+            .map_err(|e| Status::internal(format!("TPM quote task: {e}")))??;
+        Ok(Response::new(resp))
+    }
+
     // ── Diagnostics framework ─────────────────────────────────────────────────
 
     async fn get_diagnostics(
@@ -1541,9 +1553,7 @@ fn read_security_state() -> SecurityStateResponse {
         .map(|s| s.trim() == "1")
         .unwrap_or(false);
 
-    // PCR values from /sys/kernel/security/tpm0/binary_bios_measurements is
-    // complex to parse; use a simpler path if tpm2-tools writes them, or skip.
-    let pcr_sha256_values = std::collections::HashMap::new();
+    let pcr_sha256_values = read_tpm_sha256_pcrs();
 
     SecurityStateResponse {
         secure_boot_enabled,
@@ -1553,6 +1563,192 @@ fn read_security_state() -> SecurityStateResponse {
         pcr_sha256_values,
         secure_boot_state,
     }
+}
+
+fn read_tpm_sha256_pcrs() -> std::collections::HashMap<u32, String> {
+    let output = std::process::Command::new("tpm2_pcrread")
+        .args(["sha256:0,2,4,7,9,10"])
+        .output();
+    let Ok(output) = output else {
+        return std::collections::HashMap::new();
+    };
+    if !output.status.success() {
+        return std::collections::HashMap::new();
+    }
+    parse_tpm2_pcrread_sha256(&String::from_utf8_lossy(&output.stdout))
+}
+
+fn issue_tpm_quote_blocking(request: TpmQuoteRequest) -> Result<TpmQuoteResponse, Status> {
+    let pcrs = normalize_quote_pcrs(&request.pcrs)?;
+    let nonce = decode_hex_bytes(&request.nonce_hex)
+        .map_err(|error| Status::invalid_argument(format!("invalid nonce_hex: {error}")))?;
+    if nonce.is_empty() {
+        return Err(Status::invalid_argument("nonce_hex must not be empty"));
+    }
+
+    let ak_context = configured_path("KATANA_TPM_AK_CONTEXT", "/var/lib/katana/tpm/ak.ctx");
+    if !std::path::Path::new(&ak_context).exists() {
+        return Err(Status::failed_precondition(format!(
+            "TPM AK context not found at {ak_context}; provision one or set KATANA_TPM_AK_CONTEXT"
+        )));
+    }
+    let ak_public_path = configured_path("KATANA_TPM_AK_PUBLIC", "/var/lib/katana/tpm/ak.pub");
+    let ak_cert_path = configured_path("KATANA_TPM_AK_CERT", "/var/lib/katana/tpm/ak.crt");
+
+    let workdir = std::env::temp_dir().join(format!(
+        "katana-tpm-quote-{}-{}",
+        std::process::id(),
+        chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
+    ));
+    std::fs::create_dir_all(&workdir)
+        .map_err(|error| Status::internal(format!("create quote workdir: {error}")))?;
+    let nonce_path = workdir.join("nonce.bin");
+    let quote_path = workdir.join("quote.bin");
+    let sig_path = workdir.join("quote.sig");
+    let pcr_path = workdir.join("pcr.bin");
+    std::fs::write(&nonce_path, &nonce)
+        .map_err(|error| Status::internal(format!("write quote nonce: {error}")))?;
+
+    let pcr_selection = format!(
+        "sha256:{}",
+        pcrs.iter()
+            .map(u32::to_string)
+            .collect::<Vec<_>>()
+            .join(",")
+    );
+    let output = std::process::Command::new("tpm2_quote")
+        .args([
+            "-c",
+            &ak_context,
+            "-l",
+            &pcr_selection,
+            "-q",
+            nonce_path.to_str().unwrap_or_default(),
+            "-m",
+            quote_path.to_str().unwrap_or_default(),
+            "-s",
+            sig_path.to_str().unwrap_or_default(),
+            "-o",
+            pcr_path.to_str().unwrap_or_default(),
+        ])
+        .output()
+        .map_err(|error| Status::failed_precondition(format!("run tpm2_quote: {error}")))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let _ = std::fs::remove_dir_all(&workdir);
+        return Err(Status::failed_precondition(format!(
+            "tpm2_quote failed: {}",
+            stderr.trim()
+        )));
+    }
+
+    let quote_blob = read_binary_file(&quote_path, "quote blob")?;
+    let signature = read_binary_file(&sig_path, "quote signature")?;
+    let pcr_digest = read_binary_file(&pcr_path, "PCR digest")?;
+    let ak_public_pem = std::fs::read_to_string(&ak_public_path).unwrap_or_default();
+    let ak_cert_pem = std::fs::read_to_string(&ak_cert_path).unwrap_or_default();
+    let pcr_sha256_values = read_tpm_sha256_pcrs()
+        .into_iter()
+        .filter(|(index, _)| pcrs.contains(index))
+        .collect();
+    let _ = std::fs::remove_dir_all(&workdir);
+
+    Ok(TpmQuoteResponse {
+        bank: "sha256".into(),
+        pcrs,
+        nonce_hex: hex_encode(&nonce),
+        quote_blob,
+        signature,
+        pcr_digest,
+        pcr_sha256_values,
+        ak_public_pem,
+        ak_cert_pem,
+        verifier_hint:
+            "tpm2_checkquote -u ak.pub -m quote.bin -s quote.sig -f pcr.bin -q nonce.bin".into(),
+    })
+}
+
+fn normalize_quote_pcrs(pcrs: &[u32]) -> Result<Vec<u32>, Status> {
+    let mut pcrs = if pcrs.is_empty() {
+        vec![0, 2, 4, 7, 9, 10]
+    } else {
+        pcrs.to_vec()
+    };
+    pcrs.sort_unstable();
+    pcrs.dedup();
+    if let Some(index) = pcrs.iter().find(|index| **index > 23) {
+        return Err(Status::invalid_argument(format!(
+            "PCR index {index} is outside TPM2 PCR range 0..23"
+        )));
+    }
+    Ok(pcrs)
+}
+
+fn configured_path(name: &str, fallback: &str) -> String {
+    std::env::var(name)
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| fallback.to_string())
+}
+
+fn read_binary_file(path: &std::path::Path, label: &str) -> Result<Vec<u8>, Status> {
+    std::fs::read(path).map_err(|error| Status::internal(format!("read {label}: {error}")))
+}
+
+fn decode_hex_bytes(input: &str) -> Result<Vec<u8>, String> {
+    let mut value = input.trim();
+    if let Some(stripped) = value.strip_prefix("0x") {
+        value = stripped;
+    }
+    if value.len() % 2 != 0 {
+        return Err("hex string must have an even length".into());
+    }
+    let mut bytes = Vec::with_capacity(value.len() / 2);
+    for idx in (0..value.len()).step_by(2) {
+        let byte =
+            u8::from_str_radix(&value[idx..idx + 2], 16).map_err(|error| error.to_string())?;
+        bytes.push(byte);
+    }
+    Ok(bytes)
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
+}
+
+fn parse_tpm2_pcrread_sha256(output: &str) -> std::collections::HashMap<u32, String> {
+    let mut values = std::collections::HashMap::new();
+    let mut in_sha256 = false;
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if trimmed == "sha256:" || trimmed == "sha256" {
+            in_sha256 = true;
+            continue;
+        }
+        if trimmed.ends_with(':') && !trimmed.chars().next().is_some_and(|ch| ch.is_ascii_digit()) {
+            in_sha256 = trimmed.trim_end_matches(':') == "sha256";
+            continue;
+        }
+        if !in_sha256 {
+            continue;
+        }
+        let Some((idx, value)) = trimmed.split_once(':') else {
+            continue;
+        };
+        let Ok(index) = idx.trim().parse::<u32>() else {
+            continue;
+        };
+        let digest = value.trim().trim_start_matches("0x").to_ascii_lowercase();
+        if digest.len() == 64 && digest.chars().all(|ch| ch.is_ascii_hexdigit()) {
+            values.insert(index, digest);
+        }
+    }
+    values
 }
 
 fn read_secure_boot() -> (bool, String) {
@@ -2121,4 +2317,28 @@ fn scan_block_devices() -> Vec<DiskInfo> {
 
     disks.sort_by(|a, b| a.device.cmp(&b.device));
     disks
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_tpm2_pcrread_sha256;
+
+    #[test]
+    fn parses_tpm2_pcrread_sha256_output() {
+        let values = parse_tpm2_pcrread_sha256(
+            r#"
+sha256:
+  0 : 0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+  7: 0xBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB
+"#,
+        );
+        assert_eq!(
+            values.get(&0).map(String::as_str),
+            Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+        );
+        assert_eq!(
+            values.get(&7).map(String::as_str),
+            Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+        );
+    }
 }

@@ -33,6 +33,7 @@ KERNEL_TARBALL  = linux-$(KERNEL_VERSION).tar.xz
 KERNEL_URL      = https://cdn.kernel.org/pub/linux/kernel/v$(KERNEL_MAJOR).x/$(KERNEL_TARBALL)
 KERNEL_DIR      = $(BUILD_DIR)/linux-$(KERNEL_VERSION)
 ROOTFS_DIR      = $(BUILD_DIR)/rootfs
+ISO_ROOTFS_DIR  = $(BUILD_DIR)/iso-rootfs
 SQUASHFS        = $(BUILD_DIR)/rootfs.squashfs
 IMAGE           = $(OUTPUT_DIR)/katana.img
 
@@ -53,7 +54,7 @@ KATA_STATIC_URL    ?= https://github.com/kata-containers/kata-containers/release
 
 # ── Phony targets ────────────────────────────────────────────────────────────
 
-.PHONY: all kernel kernel-image kernel-clean rootfs image os-assets iso uki disk verity-info katanactl katanactl-dist katanactl-windows clean sign check qemu-uefi fetch-external factory-assets factory-dist factory-dist-raw factory-dist-all factory-registry-login factory-base-image factory-publish-base factory-imager factory-publish-imager factory-publish-release
+.PHONY: all kernel kernel-image kernel-clean rootfs image os-assets audit-rootfs talos-gates iso uki disk verity-info katanactl katanactl-dist katanactl-windows clean sign check qemu-uefi fetch-external factory-assets factory-dist factory-dist-raw factory-dist-all factory-registry-login factory-base-image factory-publish-base factory-imager factory-publish-imager factory-publish-release
 
 all: kernel rootfs iso disk katanactl-dist
 	@echo "==> Katana build complete. Image: $(IMAGE)"
@@ -81,6 +82,17 @@ check:
 	cd $(WORKSPACE_ROOT) && $(CARGO) clippy --workspace -- -D warnings
 	cd $(WORKSPACE_ROOT) && $(CARGO) test --workspace
 	cd $(WORKSPACE_ROOT) && $(CARGO) audit --deny warnings
+
+audit-rootfs:
+	chmod +x audit-rootfs.sh
+	@if [ -d "$(ISO_ROOTFS_DIR)" ]; then \
+		./audit-rootfs.sh "$(ISO_ROOTFS_DIR)"; \
+	else \
+		./audit-rootfs.sh "$(ROOTFS_DIR)"; \
+	fi
+
+talos-gates:
+	cd $(WORKSPACE_ROOT) && sh hack/ci-talos-gates.sh
 
 # ── Rust binaries ────────────────────────────────────────────────────────────
 
@@ -397,11 +409,13 @@ fetch-external:
 os-assets: rust-binaries $(BUILD_DIR)/vmlinuz
 	chmod +x iso.sh
 	KATANA_ASSETS_ONLY=1 ./iso.sh $(WORKSPACE_ROOT) $(RUST_TARGET) $(BUILD_DIR) $(OUTPUT_DIR) $(BUILD_DIR)/vmlinuz
+	$(MAKE) audit-rootfs
 	@echo "==> OS assets: $(BUILD_DIR)/{vmlinuz,katana.initrd,rootfs.squashfs,rootfs.squashfs.verity}"
 
 iso: rust-binaries $(BUILD_DIR)/vmlinuz
 	chmod +x iso.sh
 	./iso.sh $(WORKSPACE_ROOT) $(RUST_TARGET) $(BUILD_DIR) $(OUTPUT_DIR) $(BUILD_DIR)/vmlinuz
+	$(MAKE) audit-rootfs
 	@echo "==> ISO: $(ISO)"
 
 # Development ISO — GRUB defaults to DEV MODE (no mTLS, plain gRPC).

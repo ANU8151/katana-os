@@ -43,6 +43,7 @@ impl Controller for WorkloadController {
                     "periodic reconcile"
                 );
 
+                let failed = workloads.iter().filter(|w| w.state == "Failed").count();
                 for w in &workloads {
                     if w.state == "Failed" {
                         warn!(
@@ -60,6 +61,24 @@ impl Controller for WorkloadController {
                             );
                         }
                     }
+                }
+                let marker = serde_json::json!({
+                    "controller": "workload",
+                    "count": workloads.len(),
+                    "failed": failed,
+                    "healthy": failed == 0,
+                    "observed_at_unix": std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|duration| duration.as_secs())
+                        .unwrap_or_default(),
+                });
+                let _ = std::fs::create_dir_all("/run/katana");
+                if failed == 0 {
+                    let _ = std::fs::write("/run/katana/workload-reconcile-ok", marker.to_string());
+                } else {
+                    let _ =
+                        std::fs::write("/run/katana/workload-reconcile-failed", marker.to_string());
+                    let _ = std::fs::remove_file("/run/katana/workload-reconcile-ok");
                 }
 
                 Ok(ReconcileResult::Requeue(std::time::Duration::from_secs(30)))

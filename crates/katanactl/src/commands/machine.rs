@@ -4,7 +4,7 @@ use std::{
 };
 
 use clap::Subcommand;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use katana_common::machine_config::{
@@ -27,6 +27,57 @@ const GRPC_RETRY_DELAYS: &[std::time::Duration] = &[
     std::time::Duration::from_secs(5),
     std::time::Duration::from_secs(5),
 ];
+
+#[derive(Debug, Serialize)]
+struct TpmQuoteBundle {
+    schema_version: &'static str,
+    bank: String,
+    pcrs: Vec<u32>,
+    nonce_hex: String,
+    quote_blob_hex: String,
+    signature_hex: String,
+    pcr_digest_hex: String,
+    pcr_sha256_values: std::collections::BTreeMap<u32, String>,
+    ak_public_pem: String,
+    ak_cert_pem: String,
+    verifier_hint: String,
+}
+
+impl TpmQuoteBundle {
+    fn from_response(resp: katana_proto::machine::TpmQuoteResponse) -> Self {
+        Self {
+            schema_version: "katana.io/tpm-quote-bundle/v1alpha1",
+            bank: resp.bank,
+            pcrs: resp.pcrs,
+            nonce_hex: resp.nonce_hex,
+            quote_blob_hex: hex_encode(&resp.quote_blob),
+            signature_hex: hex_encode(&resp.signature),
+            pcr_digest_hex: hex_encode(&resp.pcr_digest),
+            pcr_sha256_values: resp.pcr_sha256_values.into_iter().collect(),
+            ak_public_pem: resp.ak_public_pem,
+            ak_cert_pem: resp.ak_cert_pem,
+            verifier_hint: resp.verifier_hint,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct TpmQuotePolicy {
+    #[serde(default = "default_tpm_policy_schema")]
+    schema_version: String,
+    #[serde(default = "default_tpm_policy_bank")]
+    bank: String,
+    #[serde(default)]
+    pcr_sha256_values: std::collections::BTreeMap<u32, String>,
+}
+
+fn default_tpm_policy_schema() -> String {
+    "katana.io/tpm-quote-policy/v1alpha1".into()
+}
+
+fn default_tpm_policy_bank() -> String {
+    "sha256".into()
+}
 
 fn is_transient_grpc_status(status: &tonic::Status) -> bool {
     if !matches!(
@@ -261,6 +312,29 @@ pub enum MachineCmd {
 
     /// Show node security state (SecureBoot, TPM, FIPS, PCR values)
     Security,
+
+    /// Request a machine-level TPM2 quote for remote measured-boot verification
+    Quote {
+        /// Hex nonce/challenge. Generate fresh random bytes for every verification.
+        #[arg(long)]
+        nonce_hex: String,
+
+        /// PCR indices from SHA-256 bank, comma-separated. Defaults to 0,2,4,7,9,10.
+        #[arg(long, value_delimiter = ',')]
+        pcrs: Vec<u32>,
+
+        /// Output JSON bundle path. Defaults to ./katana-tpm-quote.json.
+        #[arg(long, short)]
+        output: Option<String>,
+
+        /// Optional local AK public key path for immediate tpm2_checkquote verification.
+        #[arg(long)]
+        ak_public: Option<String>,
+
+        /// Optional measured-boot policy JSON with expected PCR SHA-256 values.
+        #[arg(long)]
+        policy: Option<String>,
+    },
 
     /// Run health diagnostics checks
     Diagnostics,
@@ -1686,9 +1760,12 @@ pub async fn handle(cmd: MachineCmd, client: &mut KatanaClient, fmt: OutputForma
                         "tpm_present": resp.tpm_present,
                         "fips_enabled": resp.fips_enabled,
                         "kernel_modules_signed": resp.kernel_modules_signed,
+                        "pcr_sha256_values": resp.pcr_sha256_values,
                     })
                 ),
                 _ => {
+                    let mut pcrs = resp.pcr_sha256_values.into_iter().collect::<Vec<_>>();
+                    pcrs.sort_unstable_by_key(|(index, _)| *index);
                     let mut table = output::styled_table(&["PROPERTY", "VALUE"]);
                     table.add_row(vec![
                         "Secure Boot",
@@ -1719,6 +1796,82 @@ pub async fn handle(cmd: MachineCmd, client: &mut KatanaClient, fmt: OutputForma
                             "not enforced"
                         },
                     ]);
+                    for (index, value) in pcrs {
+                        table.add_row(vec![format!("PCR {index} SHA256"), value]);
+                    }
+                    println!("{table}");
+                }
+            }
+        }
+
+        MachineCmd::Quote {
+            nonce_hex,
+            pcrs,
+            output,
+            ak_public,
+            policy,
+        } => {
+            let resp = client
+                .machine
+                .issue_tpm_quote(katana_proto::machine::TpmQuoteRequest {
+                    nonce_hex: nonce_hex.clone(),
+                    pcrs,
+                })
+                .await
+                .map_err(KatanaError::from)?
+                .into_inner();
+            let bundle = TpmQuoteBundle::from_response(resp);
+            let output = output.unwrap_or_else(|| "katana-tpm-quote.json".into());
+            let json = serde_json::to_string_pretty(&bundle)
+                .map_err(|error| KatanaError::Other(error.to_string()))?;
+            std::fs::write(&output, json)?;
+            let verified = if let Some(ak_public) = ak_public {
+                verify_tpm_quote_bundle(&bundle, &ak_public)?
+            } else {
+                false
+            };
+            let policy_verified = if let Some(policy) = policy {
+                verify_tpm_quote_policy(&bundle, &policy)?;
+                true
+            } else {
+                false
+            };
+            match fmt {
+                OutputFormat::Json => println!(
+                    "{}",
+                    serde_json::json!({
+                        "output": output,
+                        "bank": bundle.bank,
+                        "pcrs": bundle.pcrs,
+                        "nonce_hex": bundle.nonce_hex,
+                        "verified": verified,
+                        "policy_verified": policy_verified,
+                        "verifier_hint": bundle.verifier_hint,
+                    })
+                ),
+                _ => {
+                    let pcrs = bundle
+                        .pcrs
+                        .iter()
+                        .map(u32::to_string)
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    let verified_label = if verified { "yes" } else { "not requested" };
+                    let mut table = output::styled_table(&["FIELD", "VALUE"]);
+                    table.add_row(vec!["Bundle", &output]);
+                    table.add_row(vec!["Bank", &bundle.bank]);
+                    table.add_row(vec!["PCRs", &pcrs]);
+                    table.add_row(vec!["Nonce", &bundle.nonce_hex]);
+                    table.add_row(vec!["Verified locally", verified_label]);
+                    table.add_row(vec![
+                        "Policy verified",
+                        if policy_verified {
+                            "yes"
+                        } else {
+                            "not requested"
+                        },
+                    ]);
+                    table.add_row(vec!["Verifier", &bundle.verifier_hint]);
                     println!("{table}");
                 }
             }
@@ -2560,6 +2713,116 @@ fn looks_like_pem_private_key(value: &str) -> bool {
     value.contains("-----BEGIN") && value.contains("PRIVATE KEY-----")
 }
 
+fn verify_tpm_quote_bundle(bundle: &TpmQuoteBundle, ak_public: &str) -> Result<bool> {
+    let workdir = std::env::temp_dir().join(format!(
+        "katanactl-tpm-verify-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or_default()
+    ));
+    std::fs::create_dir_all(&workdir)?;
+    let nonce_path = workdir.join("nonce.bin");
+    let quote_path = workdir.join("quote.bin");
+    let sig_path = workdir.join("quote.sig");
+    let pcr_path = workdir.join("pcr.bin");
+    std::fs::write(&nonce_path, decode_hex_bytes(&bundle.nonce_hex)?)?;
+    std::fs::write(&quote_path, decode_hex_bytes(&bundle.quote_blob_hex)?)?;
+    std::fs::write(&sig_path, decode_hex_bytes(&bundle.signature_hex)?)?;
+    std::fs::write(&pcr_path, decode_hex_bytes(&bundle.pcr_digest_hex)?)?;
+
+    let output = std::process::Command::new("tpm2_checkquote")
+        .args([
+            "-u",
+            ak_public,
+            "-m",
+            quote_path.to_str().unwrap_or_default(),
+            "-s",
+            sig_path.to_str().unwrap_or_default(),
+            "-f",
+            pcr_path.to_str().unwrap_or_default(),
+            "-q",
+            nonce_path.to_str().unwrap_or_default(),
+        ])
+        .output()?;
+    let _ = std::fs::remove_dir_all(&workdir);
+    if output.status.success() {
+        return Ok(true);
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    Err(KatanaError::Other(format!(
+        "tpm2_checkquote failed: {}",
+        stderr.trim()
+    )))
+}
+
+fn verify_tpm_quote_policy(bundle: &TpmQuoteBundle, policy_path: &str) -> Result<()> {
+    let data = std::fs::read_to_string(policy_path)?;
+    let policy: TpmQuotePolicy =
+        serde_json::from_str(&data).map_err(|error| KatanaError::Other(error.to_string()))?;
+    if policy.schema_version != "katana.io/tpm-quote-policy/v1alpha1" {
+        return Err(KatanaError::Other(format!(
+            "unsupported TPM quote policy schema: {}",
+            policy.schema_version
+        )));
+    }
+    if !policy.bank.eq_ignore_ascii_case(&bundle.bank) {
+        return Err(KatanaError::Other(format!(
+            "TPM quote bank mismatch: policy={} quote={}",
+            policy.bank, bundle.bank
+        )));
+    }
+    if policy.pcr_sha256_values.is_empty() {
+        return Err(KatanaError::Other(
+            "TPM quote policy must include at least one expected PCR value".into(),
+        ));
+    }
+    for (pcr, expected) in &policy.pcr_sha256_values {
+        let Some(actual) = bundle.pcr_sha256_values.get(pcr) else {
+            return Err(KatanaError::Other(format!(
+                "TPM quote missing PCR {pcr} required by policy"
+            )));
+        };
+        if !expected.eq_ignore_ascii_case(actual) {
+            return Err(KatanaError::Other(format!(
+                "TPM PCR {pcr} mismatch: expected {} got {}",
+                expected, actual
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn decode_hex_bytes(input: &str) -> Result<Vec<u8>> {
+    let mut value = input.trim();
+    if let Some(stripped) = value.strip_prefix("0x") {
+        value = stripped;
+    }
+    if value.len() % 2 != 0 {
+        return Err(KatanaError::Other(
+            "hex string must have an even length".into(),
+        ));
+    }
+    let mut out = Vec::with_capacity(value.len() / 2);
+    for idx in (0..value.len()).step_by(2) {
+        out.push(
+            u8::from_str_radix(&value[idx..idx + 2], 16)
+                .map_err(|error| KatanaError::Other(error.to_string()))?,
+        );
+    }
+    Ok(out)
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
+}
+
 fn rpc_error_json(status: tonic::Status) -> serde_json::Value {
     json!({
         "error": status.message(),
@@ -2939,5 +3202,40 @@ mod tests {
         assert!(!rendered.contains("abc"));
         assert!(rendered.contains("public"));
         assert!(rendered.contains("<redacted>"));
+    }
+
+    #[test]
+    fn tpm_quote_policy_rejects_pcr_mismatch() {
+        let mut pcrs = std::collections::BTreeMap::new();
+        pcrs.insert(7, "aa".repeat(32));
+        let bundle = TpmQuoteBundle {
+            schema_version: "katana.io/tpm-quote-bundle/v1alpha1",
+            bank: "sha256".into(),
+            pcrs: vec![7],
+            nonce_hex: "00".into(),
+            quote_blob_hex: String::new(),
+            signature_hex: String::new(),
+            pcr_digest_hex: String::new(),
+            pcr_sha256_values: pcrs,
+            ak_public_pem: String::new(),
+            ak_cert_pem: String::new(),
+            verifier_hint: String::new(),
+        };
+        let policy =
+            std::env::temp_dir().join(format!("katanactl-policy-test-{}.json", std::process::id()));
+        std::fs::write(
+            &policy,
+            serde_json::json!({
+                "schema_version": "katana.io/tpm-quote-policy/v1alpha1",
+                "bank": "sha256",
+                "pcr_sha256_values": { "7": "bb".repeat(32) }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let result = verify_tpm_quote_policy(&bundle, policy.to_str().unwrap());
+        let _ = std::fs::remove_file(policy);
+        assert!(result.is_err());
     }
 }

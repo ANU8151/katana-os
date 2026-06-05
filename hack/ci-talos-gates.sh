@@ -1,0 +1,44 @@
+#!/bin/sh
+set -eu
+
+ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
+BUILD_DIR="${BUILD_DIR:-build/_build}"
+ROOTFS_DIR="${ROOTFS_DIR:-}"
+
+cd "${ROOT}"
+
+echo "==> fmt"
+cargo fmt --all -- --check
+
+echo "==> workspace check"
+cargo check --workspace
+
+echo "==> contract tests"
+cargo test -p katana-common
+cargo test -p katana-api
+cargo test -p katana-factory
+cargo test -p katanactl
+
+echo "==> shell smoke syntax"
+for script in \
+    build/audit-rootfs.sh \
+    hack/provision-tpm-ak.sh \
+    hack/smoke-factory-infra.sh \
+    hack/smoke-tpm-quote.sh; do
+    sh -n "${script}"
+done
+
+if [ -z "${ROOTFS_DIR}" ] && [ -d "${BUILD_DIR}/iso-rootfs" ]; then
+    ROOTFS_DIR="${BUILD_DIR}/iso-rootfs"
+elif [ -z "${ROOTFS_DIR}" ]; then
+    ROOTFS_DIR="${BUILD_DIR}/rootfs"
+fi
+
+if [ -d "${ROOTFS_DIR}" ]; then
+    echo "==> production rootfs audit"
+    KATANA_IMAGE_VARIANT=production sh build/audit-rootfs.sh "${ROOTFS_DIR}"
+else
+    echo "WARN: rootfs not found at ${ROOTFS_DIR}; run make -C build os-assets to audit image contents" >&2
+fi
+
+echo "==> Talos-style local gates passed"

@@ -33,10 +33,7 @@ pub use files::EtcFileController;
 pub use firewall::FirewallController;
 pub use hardware::{CpuController, MemoryController, PciController, SmbiosController};
 pub use hostname::HostnameController;
-pub use network::{
-    BondController, LinkController, NftablesController, NodeAddressController, ProbeController,
-    RouteController, RoutingRuleController, TimeServerController, VipController, VlanController,
-};
+pub use network::{NodeAddressController, ProbeController};
 pub use perf::{CpuPerfController, MemoryPerfController};
 pub use runtime::{
     DiagnosticsController, EventsSinkController, ExtensionStatusController, KernelModuleController,

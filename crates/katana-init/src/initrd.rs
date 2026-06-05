@@ -43,6 +43,15 @@ fn fatal(msg: &str) -> ! {
     }
 }
 
+fn cstring(value: &str) -> std::io::Result<CString> {
+    CString::new(value).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("string contains interior NUL: {value:?}"),
+        )
+    })
+}
+
 // ── Pseudo-filesystem mounts ──────────────────────────────────────────────────
 
 fn mount_pseudo() {
@@ -54,9 +63,18 @@ fn mount_pseudo() {
     ] {
         let _ = fs::create_dir_all(dst);
         unsafe {
-            let s = CString::new(src).unwrap();
-            let d = CString::new(dst).unwrap();
-            let f = CString::new(fstype).unwrap();
+            let Ok(s) = cstring(src) else {
+                log(&format!("mount {dst}: invalid source"));
+                continue;
+            };
+            let Ok(d) = cstring(dst) else {
+                log(&format!("mount {dst}: invalid target"));
+                continue;
+            };
+            let Ok(f) = cstring(fstype) else {
+                log(&format!("mount {dst}: invalid fstype"));
+                continue;
+            };
             libc::mount(s.as_ptr(), d.as_ptr(), f.as_ptr(), 0, std::ptr::null());
         }
     }
@@ -136,7 +154,7 @@ fn losetup(image_path: &str) -> std::io::Result<String> {
     };
     let loop_path = format!("/dev/loop{free_num}");
     if !Path::new(&loop_path).exists() {
-        let p = CString::new(loop_path.clone()).unwrap();
+        let p = cstring(&loop_path)?;
         let dev = libc::makedev(7, free_num as _);
         unsafe {
             libc::mknod(p.as_ptr(), libc::S_IFBLK | 0o660, dev);
@@ -232,7 +250,9 @@ fn ensure_mapper_control() {
     // /dev/mapper/control yet if dm_mod init runs after devtmpfs mount.
     // mknod it explicitly: misc device, major=10, minor=236 (DM_CTRL_MINOR).
     if !Path::new("/dev/mapper/control").exists() {
-        let p = CString::new("/dev/mapper/control").unwrap();
+        let Ok(p) = cstring("/dev/mapper/control") else {
+            fatal("invalid /dev/mapper/control CString");
+        };
         unsafe {
             libc::mknod(p.as_ptr(), libc::S_IFCHR | 0o600, libc::makedev(10, 236));
         }
@@ -299,7 +319,9 @@ fn create_verity_device(data_loop: &str, hash_loop: &str, p: &VerityParams) -> s
     // dm_ioctl.dev (offset 40, u64) is filled by huge_encode_dev() which calls
     // new_encode_dev(): (minor&0xff) | (major<<8) | ((minor&~0xff)<<12).
     // This is already the userspace dev_t format — pass directly to mknod.
-    let dev_raw = u64::from_ne_bytes(buf[40..48].try_into().unwrap());
+    let mut dev_raw_bytes = [0u8; 8];
+    dev_raw_bytes.copy_from_slice(&buf[40..48]);
+    let dev_raw = u64::from_ne_bytes(dev_raw_bytes);
     let major = ((dev_raw >> 8) & 0xfff) as u32;
     let minor = ((dev_raw & 0xff) | ((dev_raw >> 12) & 0xfffff00)) as u32;
     log(&format!(
@@ -322,7 +344,7 @@ fn create_verity_device(data_loop: &str, hash_loop: &str, p: &VerityParams) -> s
         log(&format!("dm node: symlinked {target} -> {dm_auto}"));
     } else {
         // Fallback: mknod using dev_raw directly (already userspace dev_t format)
-        let node = CString::new(target.as_str()).unwrap();
+        let node = cstring(&target)?;
         unsafe {
             libc::mknod(node.as_ptr(), libc::S_IFBLK | 0o600, dev_raw as libc::dev_t);
         }
@@ -336,13 +358,13 @@ fn create_verity_device(data_loop: &str, hash_loop: &str, p: &VerityParams) -> s
 
 fn do_switch_root(newroot: &str, init: &str) -> ! {
     unsafe {
-        let nr = CString::new(newroot).unwrap();
-        let iv = CString::new(init).unwrap();
+        let nr = cstring(newroot).unwrap_or_else(|e| fatal(&format!("switch_root newroot: {e}")));
+        let iv = cstring(init).unwrap_or_else(|e| fatal(&format!("switch_root init: {e}")));
         if libc::chdir(nr.as_ptr()) < 0 {
             fatal("chdir failed");
         }
-        let dot = CString::new(".").unwrap();
-        let slash = CString::new("/").unwrap();
+        let dot = cstring(".").unwrap_or_else(|e| fatal(&format!("switch_root dot: {e}")));
+        let slash = cstring("/").unwrap_or_else(|e| fatal(&format!("switch_root slash: {e}")));
         libc::mount(
             dot.as_ptr(),
             slash.as_ptr(),
@@ -350,7 +372,7 @@ fn do_switch_root(newroot: &str, init: &str) -> ! {
             libc::MS_MOVE,
             std::ptr::null(),
         );
-        libc::chroot(CString::new(".").unwrap().as_ptr());
+        libc::chroot(dot.as_ptr());
         let args: [*const libc::c_char; 2] = [iv.as_ptr(), std::ptr::null()];
         libc::execv(iv.as_ptr(), args.as_ptr());
         fatal("execv failed");
@@ -416,9 +438,11 @@ pub fn run() -> ! {
 
     // 8. Mount rootfs.
     unsafe {
-        let src = CString::new("/dev/mapper/katana-rootfs").unwrap();
-        let dst = CString::new("/mnt/root").unwrap();
-        let fs = CString::new("squashfs").unwrap();
+        let src = cstring("/dev/mapper/katana-rootfs")
+            .unwrap_or_else(|e| fatal(&format!("mount source CString: {e}")));
+        let dst =
+            cstring("/mnt/root").unwrap_or_else(|e| fatal(&format!("mount target CString: {e}")));
+        let fs = cstring("squashfs").unwrap_or_else(|e| fatal(&format!("mount fs CString: {e}")));
         if libc::mount(
             src.as_ptr(),
             dst.as_ptr(),
@@ -517,7 +541,7 @@ pub fn run() -> ! {
 
     // 12. /dev/kvm + loopback.
     if !Path::new("/dev/kvm").exists() {
-        let p = CString::new("/dev/kvm").unwrap();
+        let p = cstring("/dev/kvm").unwrap_or_else(|e| fatal(&format!("/dev/kvm CString: {e}")));
         unsafe {
             libc::mknod(p.as_ptr(), libc::S_IFCHR | 0o666, libc::makedev(10, 232));
         }

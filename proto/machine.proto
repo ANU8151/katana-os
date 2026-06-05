@@ -44,6 +44,8 @@ service MachineService {
 
     // ── Security state ────────────────────────────────────────────────────
     rpc GetSecurityState (SecurityStateRequest) returns (SecurityStateResponse);
+    // Issue a machine-level TPM2 quote over selected PCRs for remote verification.
+    rpc IssueTpmQuote (TpmQuoteRequest) returns (TpmQuoteResponse);
 
     // ── Diagnostics framework ─────────────────────────────────────────────
     rpc GetDiagnostics (DiagnosticsRequest) returns (DiagnosticsResponse);
@@ -495,6 +497,26 @@ message SecurityStateResponse {
     map<uint32, string> pcr_sha256_values = 5;
     // Human-readable SecureBoot state string (e.g. "enabled", "disabled", "setup").
     string secure_boot_state = 6;
+}
+
+message TpmQuoteRequest {
+    // Caller-provided nonce/challenge. Hex is accepted with or without 0x prefix.
+    string nonce_hex = 1;
+    // PCR indices to quote from the SHA-256 bank. Defaults to 0,2,4,7,9,10.
+    repeated uint32 pcrs = 2;
+}
+
+message TpmQuoteResponse {
+    string bank = 1;
+    repeated uint32 pcrs = 2;
+    string nonce_hex = 3;
+    bytes quote_blob = 4;
+    bytes signature = 5;
+    bytes pcr_digest = 6;
+    map<uint32, string> pcr_sha256_values = 7;
+    string ak_public_pem = 8;
+    string ak_cert_pem = 9;
+    string verifier_hint = 10;
 }
 
 // ── Diagnostics framework ─────────────────────────────────────────────────────

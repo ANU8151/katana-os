@@ -1547,6 +1547,7 @@ fn boot_measurement_resource() -> crate::resources::MachineResource {
         && verity_root_hash
             .as_deref()
             .is_some_and(|value| !value.starts_with("computed-"));
+    let tpm_pcrs = read_tpm_pcrs();
 
     crate::resources::MachineResource::new(
         crate::resources::ResourceKind::BootMeasurement,
@@ -1557,8 +1558,9 @@ fn boot_measurement_resource() -> crate::resources::MachineResource {
             crate::resources::ResourcePhase::Reconciling
         },
         serde_json::json!({
-            "measurement_source": "build-info+META+MachineConfig",
+            "measurement_source": "build-info+META+MachineConfig+TPM_PCR",
             "tpm_quote": "not_configured",
+            "tpm_pcrs": tpm_pcrs,
             "build_info": build_info,
             "meta_present": meta.is_some(),
             "machine_config_sha256": config.as_ref().map(|loaded| loaded.sha256.clone()),
@@ -1579,6 +1581,40 @@ fn boot_measurement_resource() -> crate::resources::MachineResource {
             crate::resources::ResourcePhase::Running,
         ),
     ])
+}
+
+fn read_tpm_pcrs() -> serde_json::Value {
+    let tpm_present =
+        std::path::Path::new("/dev/tpm0").exists() || std::path::Path::new("/dev/tpmrm0").exists();
+    if !tpm_present {
+        return serde_json::json!({
+            "present": false,
+            "status": "no_tpm_device",
+        });
+    }
+
+    let output = std::process::Command::new("tpm2_pcrread")
+        .args(["sha256:0,2,4,7,9,10"])
+        .output();
+    match output {
+        Ok(output) if output.status.success() => serde_json::json!({
+            "present": true,
+            "status": "read",
+            "bank": "sha256",
+            "indices": [0, 2, 4, 7, 9, 10],
+            "raw": String::from_utf8_lossy(&output.stdout).trim(),
+        }),
+        Ok(output) => serde_json::json!({
+            "present": true,
+            "status": "read_failed",
+            "error": String::from_utf8_lossy(&output.stderr).trim(),
+        }),
+        Err(error) => serde_json::json!({
+            "present": true,
+            "status": "tool_unavailable",
+            "error": error.to_string(),
+        }),
+    }
 }
 
 fn network_address_resource() -> crate::resources::MachineResource {
@@ -1851,8 +1887,10 @@ fn upgrade_health_policy_resource() -> crate::resources::MachineResource {
             "require_api": policy.require_api,
             "require_runtime": policy.require_runtime,
             "require_network": policy.require_network,
+            "require_workloads": policy.require_workloads,
             "min_uptime_secs": policy.min_uptime_secs,
             "timeout_secs": policy.timeout_secs,
+            "workload_reconcile_ok": std::path::Path::new("/run/katana/workload-reconcile-ok").exists(),
         }),
     )
     .with_spec(serde_json::json!({

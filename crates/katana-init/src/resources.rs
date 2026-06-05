@@ -59,6 +59,15 @@ pub struct ResourceHistoryEvent {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct ResourceCondition {
+    pub r#type: String,
+    pub status: String,
+    pub reason: String,
+    pub message: String,
+    pub last_transition_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct MachineResource {
     pub kind: ResourceKind,
     pub name: String,
@@ -72,6 +81,8 @@ pub struct MachineResource {
     pub history: Vec<ResourceHistoryEvent>,
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub dependencies: Vec<ResourceDependency>,
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub conditions: Vec<ResourceCondition>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub spec: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -98,6 +109,7 @@ impl MachineResource {
             controller_owner: controller_owner_from_details(&details),
             history: Vec::new(),
             dependencies: Vec::new(),
+            conditions: Vec::new(),
             spec: None,
             status: Some(details.clone()),
             details: Some(details),
@@ -115,6 +127,24 @@ impl MachineResource {
 
     pub fn with_dependencies(mut self, dependencies: Vec<ResourceDependency>) -> Self {
         self.dependencies = dependencies;
+        self
+    }
+
+    #[allow(dead_code)]
+    pub fn with_condition(
+        mut self,
+        r#type: impl Into<String>,
+        status: impl Into<String>,
+        reason: impl Into<String>,
+        message: impl Into<String>,
+    ) -> Self {
+        self.conditions.push(ResourceCondition {
+            r#type: r#type.into(),
+            status: status.into(),
+            reason: reason.into(),
+            message: message.into(),
+            last_transition_at: self.observed_at,
+        });
         self
     }
 }
@@ -215,6 +245,7 @@ fn initialize_resource_metadata(resource: &mut MachineResource, generation: u64)
         phase: resource.phase.clone(),
         reason: "resource observed".into(),
     }];
+    ensure_ready_condition(resource);
 }
 
 fn apply_resource_metadata(
@@ -238,6 +269,7 @@ fn apply_resource_metadata(
         previous.last_transition_at
     };
     resource.history = previous.history.clone();
+    resource.conditions = reconcile_conditions(&resource.conditions, &previous.conditions);
     if transitioned {
         resource.history.push(ResourceHistoryEvent {
             observed_at: resource.observed_at,
@@ -245,12 +277,59 @@ fn apply_resource_metadata(
             reason: "phase or status changed".into(),
         });
     }
+    ensure_ready_condition(resource);
     const MAX_HISTORY: usize = 8;
     if resource.history.len() > MAX_HISTORY {
         resource
             .history
             .drain(0..resource.history.len() - MAX_HISTORY);
     }
+}
+
+fn ensure_ready_condition(resource: &mut MachineResource) {
+    if resource
+        .conditions
+        .iter()
+        .any(|condition| condition.r#type == "Ready")
+    {
+        return;
+    }
+
+    let (status, reason, message) = match resource.phase {
+        ResourcePhase::Running => ("True", "PhaseRunning", "resource is running"),
+        ResourcePhase::Pending | ResourcePhase::Reconciling => {
+            ("False", "Reconciling", "resource is still reconciling")
+        }
+        ResourcePhase::Degraded => ("False", "Degraded", "resource is degraded"),
+        ResourcePhase::Failed => ("False", "Failed", "resource failed"),
+        ResourcePhase::Stopped => ("False", "Stopped", "resource is stopped"),
+        ResourcePhase::Unknown => ("Unknown", "Unknown", "resource phase is unknown"),
+    };
+    resource.conditions.push(ResourceCondition {
+        r#type: "Ready".into(),
+        status: status.into(),
+        reason: reason.into(),
+        message: message.into(),
+        last_transition_at: resource.last_transition_at,
+    });
+}
+
+fn reconcile_conditions(
+    current: &[ResourceCondition],
+    previous: &[ResourceCondition],
+) -> Vec<ResourceCondition> {
+    current
+        .iter()
+        .cloned()
+        .map(|mut condition| {
+            if let Some(prev) = previous.iter().find(|prev| prev.r#type == condition.r#type) {
+                if prev.status == condition.status && prev.reason == condition.reason {
+                    condition.last_transition_at = prev.last_transition_at;
+                }
+            }
+            condition
+        })
+        .collect()
 }
 
 fn controller_owner_from_details(details: &Value) -> Option<String> {

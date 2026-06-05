@@ -1185,6 +1185,7 @@ async fn confirm_boot_when_health_policy_satisfied() {
                             require_api = policy.require_api,
                             require_runtime = policy.require_runtime,
                             require_network = policy.require_network,
+                            require_workloads = policy.require_workloads,
                             "bootloader: slot confirmed after health policy"
                         );
                     }
@@ -1203,6 +1204,7 @@ async fn confirm_boot_when_health_policy_satisfied() {
                 require_api = policy.require_api,
                 require_runtime = policy.require_runtime,
                 require_network = policy.require_network,
+                require_workloads = policy.require_workloads,
                 "boot health policy timed out; leaving boot unconfirmed so A/B attempt accounting can continue"
             );
             return;
@@ -1228,6 +1230,11 @@ fn boot_health_policy_satisfied(
         return false;
     }
     if policy.require_runtime && !services_running(&services, &["containerd"]) {
+        return false;
+    }
+    if policy.require_workloads
+        && !std::path::Path::new("/run/katana/workload-reconcile-ok").exists()
+    {
         return false;
     }
     true

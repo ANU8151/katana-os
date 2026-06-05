@@ -9,6 +9,10 @@ BUILD_DIR="${3:?}"
 OUTPUT="${4:?}"
 KERNEL_VERSION="${5:-7.0}"
 KATANA_IMAGE_VARIANT="${KATANA_IMAGE_VARIANT:-production}"
+production_build=0
+if [ "${KATANA_IMAGE_VARIANT}" = "production" ]; then
+    production_build=1
+fi
 
 CARGO_RELEASE="${WORKSPACE_ROOT}/target/${RUST_TARGET}/release"
 ROOTFS="${BUILD_DIR}/rootfs"
@@ -364,13 +368,26 @@ strip_kata_kernel_debug() {
     echo "  stripped: kata guest kernel debug symbols (${before} -> ${after})"
 }
 
-# External binaries (placeholders — these are downloaded in Dockerfile.builder)
+missing_runtime_artifact() {
+    artifact="$1"
+    hint="$2"
+    if [ "${production_build}" -eq 1 ]; then
+        echo "ERROR: required production runtime artifact is missing: ${artifact}" >&2
+        echo "       ${hint}" >&2
+        echo "       Use KATANA_IMAGE_VARIANT=debug only for explicitly debug-marked images." >&2
+        exit 1
+    fi
+    echo "WARN: ${artifact} missing — creating debug/dev placeholder" >&2
+}
+
+# External binaries. Production images must carry real runtime artifacts; debug
+# and dev variants may create placeholders for fast local iteration.
 for ext_bin in containerd virtiofsd; do
     if [ -f "${BUILD_DIR}/external/${ext_bin}" ]; then
         cp "${BUILD_DIR}/external/${ext_bin}" "${ROOTFS}/usr/local/bin/${ext_bin}"
         copy_shared_lib_deps "${ROOTFS}/usr/local/bin/${ext_bin}"
     else
-        echo "WARN: External binary not found: ${ext_bin} (placeholder created)" >&2
+        missing_runtime_artifact "${ext_bin}" "Run make -C build fetch-external before building production media."
         touch "${ROOTFS}/usr/local/bin/${ext_bin}"
         chmod 0755 "${ROOTFS}/usr/local/bin/${ext_bin}"
     fi
@@ -424,7 +441,7 @@ unset _storage_xtrace_was_on
 KATA_TAR="${BUILD_DIR}/external/kata-static.tar.zst"
 for kata_bin in containerd-shim-kata-v2 kata-runtime; do
     if ! bundle_kata_binary "${kata_bin}"; then
-        echo "WARN: ${kata_bin} not found (placeholder created)" >&2
+        missing_runtime_artifact "${kata_bin}" "Run make -C build fetch-external so kata-static can be extracted."
         touch "${ROOTFS}/usr/local/bin/${kata_bin}"
         chmod 0755 "${ROOTFS}/usr/local/bin/${kata_bin}"
     fi
@@ -443,14 +460,14 @@ if [ -f "${BUILD_DIR}/external/kata-vmlinux.bin" ]; then
     strip_kata_kernel_debug "${ROOTFS}/usr/lib/katana/kernel/vmlinux.bin"
     echo "  bundled: kata guest kernel ($(du -sh "${ROOTFS}/usr/lib/katana/kernel/vmlinux.bin" | awk '{print $1}'))"
 else
-    echo "WARN: Kata guest kernel not found (placeholder created)" >&2
+    missing_runtime_artifact "kata guest kernel" "Run make -C build fetch-external so kata-vmlinux.bin is available."
     touch "${ROOTFS}/usr/lib/katana/kernel/vmlinux.bin"
 fi
 if [ -f "${BUILD_DIR}/external/kata-initrd.img" ]; then
     cp "${BUILD_DIR}/external/kata-initrd.img" "${ROOTFS}/usr/lib/katana/kernel/initrd.img"
     echo "  bundled: kata guest initrd ($(du -sh "${BUILD_DIR}/external/kata-initrd.img" | awk '{print $1}'))"
 else
-    echo "WARN: Kata guest initrd not found (placeholder created)" >&2
+    missing_runtime_artifact "kata guest initrd" "Run make -C build fetch-external so kata-initrd.img is available."
     touch "${ROOTFS}/usr/lib/katana/kernel/initrd.img"
 fi
 
@@ -498,18 +515,7 @@ BIEOF
 
 # ── Step C2: Rootfs command policy ────────────────────────────────────────────
 if [ "${KATANA_IMAGE_VARIANT}" = "production" ]; then
-    for forbidden_dir in bin sbin usr/bin usr/local/bin; do
-        for forbidden_shell in sh ash bash busybox; do
-            if [ -e "${ROOTFS}/${forbidden_dir}/${forbidden_shell}" ]; then
-                echo "ERROR: forbidden production entrypoint present: /${forbidden_dir}/${forbidden_shell}" >&2
-                exit 1
-            fi
-        done
-    done
-    if find "${ROOTFS}" -type f -o -type l | grep -Eq '/katanactl($|-)'; then
-        echo "ERROR: katanactl is an operator CLI and must not be embedded in production rootfs" >&2
-        exit 1
-    fi
+    KATANA_IMAGE_VARIANT="${KATANA_IMAGE_VARIANT}" sh "${WORKSPACE_ROOT}/build/audit-rootfs.sh" "${ROOTFS}"
 else
     echo "WARN: building non-production rootfs variant: ${KATANA_IMAGE_VARIANT}" >&2
 fi

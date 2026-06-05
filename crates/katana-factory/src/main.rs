@@ -25,8 +25,8 @@ use axum::{
 use jobs::{BuildJob, JobStore};
 use models::{
     ArtifactEndpoint, ArtifactMetadata, BootAssetsManifest, BootModel, BuildImageResponse,
-    CreateSchematicResponse, Customization, FactoryCatalog, OfficialExtension, OfficialOverlay,
-    Schematic, SchematicContract, SchematicResponse,
+    CreateSchematicResponse, Customization, FactoryCatalog, FactoryChannel, FactorySupplyChain,
+    OfficialExtension, OfficialOverlay, Schematic, SchematicContract, SchematicResponse,
 };
 use policy::SecurityPolicy;
 use serde::Deserialize;
@@ -748,12 +748,19 @@ async fn readyz(State(state): State<AppState>) -> Result<Json<serde_json::Value>
         "auth_configured": state.policy.auth_configured(),
         "rate_limit_per_minute": state.policy.rate_limit_per_minute(),
         "shared_artifact_store": state.artifact_store.configured(),
+        "artifact_cache_backends": state.artifact_store.backends(),
+        "cdn_configured": state.artifact_store.cdn_configured(),
+        "cosign_blob_signing": env_present("KATANA_FACTORY_COSIGN_SIGNING_KEY"),
+        "cosign_oci_verification": env_present("KATANA_FACTORY_COSIGN_PUBLIC_KEY"),
         "durable_job_store": state.jobs.configured(),
     })))
 }
 
-async fn catalog() -> Json<FactoryCatalog> {
-    Json(FactoryCatalog {
+async fn catalog(State(state): State<AppState>) -> Result<Json<FactoryCatalog>, FactoryError> {
+    let versions = catalog::versions()
+        .await
+        .map_err(|error| FactoryError::unavailable(error.message))?;
+    Ok(Json(FactoryCatalog {
         api_version: "v1",
         boot_models: vec!["uki-v1"],
         formats: vec![
@@ -772,7 +779,15 @@ async fn catalog() -> Json<FactoryCatalog> {
         ],
         architectures: vec!["amd64", "arm64"],
         platforms: assets::PLATFORMS.to_vec(),
-    })
+        channels: release_channels(&versions),
+        supply_chain: FactorySupplyChain {
+            artifact_cache_backends: state.artifact_store.backends(),
+            cdn_configured: state.artifact_store.cdn_configured(),
+            ed25519_attestations: env_present("KATANA_FACTORY_SIGNING_KEY_HEX"),
+            cosign_blob_signing: env_present("KATANA_FACTORY_COSIGN_SIGNING_KEY"),
+            cosign_oci_verification: env_present("KATANA_FACTORY_COSIGN_PUBLIC_KEY"),
+        },
+    }))
 }
 
 async fn list_versions() -> Result<Json<Vec<String>>, FactoryError> {
@@ -834,6 +849,12 @@ fn text_response(value: String, content_type: &str) -> Result<Response, FactoryE
         .header(header::CONTENT_TYPE, content_type)
         .body(Body::from(value))
         .map_err(|error| FactoryError::internal(format!("build text response: {error}")))
+}
+
+fn env_present(name: &str) -> bool {
+    std::env::var(name)
+        .map(|value| !value.trim().is_empty())
+        .unwrap_or(false)
 }
 
 fn json_response<T: serde::Serialize>(value: &T) -> Result<Response, FactoryError> {
@@ -930,8 +951,8 @@ async fn get_artifact_metadata(
     validate_schematic_id(&id)?;
     validate_format(&format)?;
     let schematic = lookup_schematic(&state, &id).await?;
-    catalog::validate_version(&version)
-        .map_err(|error| FactoryError::bad_request(error.message))?;
+    let version_ref = resolve_version_reference(&version).await?;
+    let version = version_ref.version;
     let path = artifact_path(&id, &version, &format);
     let cache_path = if path.exists() {
         Some(path)
@@ -953,7 +974,8 @@ async fn get_artifact_metadata(
     let download_url = format!("/api/v1/image/{id}/{version}/{format}");
     Ok(Json(ArtifactMetadata {
         schematic_id: id.clone(),
-        version,
+        version: version.clone(),
+        channel: version_ref.channel,
         architecture: schematic.architecture,
         platform: schematic.platform,
         format: format.clone(),
@@ -972,10 +994,14 @@ async fn get_boot_assets_manifest(
     Path((id, version)): Path<(String, String)>,
 ) -> Result<Json<BootAssetsManifest>, FactoryError> {
     validate_schematic_id(&id)?;
-    catalog::validate_version(&version)
-        .map_err(|error| FactoryError::bad_request(error.message))?;
+    let version_ref = resolve_version_reference(&version).await?;
     let schematic = lookup_schematic(&state, &id).await?;
-    Ok(Json(boot_assets_manifest(&id, &version, &schematic)))
+    Ok(Json(boot_assets_manifest(
+        &id,
+        &version_ref.version,
+        version_ref.channel,
+        &schematic,
+    )))
 }
 
 #[derive(Debug, Deserialize)]
@@ -992,16 +1018,10 @@ async fn submit_build_job(
     validate_schematic_id(&request.schematic_id)?;
     validate_format(&request.format)?;
     let _schematic = lookup_schematic(&state, &request.schematic_id).await?;
-    catalog::validate_version(&request.version)
-        .map_err(|error| FactoryError::bad_request(error.message))?;
+    let version = resolve_version_reference(&request.version).await?.version;
     let job = state
         .jobs
-        .submit(
-            state.clone(),
-            request.schematic_id,
-            request.version,
-            request.format,
-        )
+        .submit(state.clone(), request.schematic_id, version, request.format)
         .await;
     Ok((StatusCode::ACCEPTED, Json(job)))
 }
@@ -1067,7 +1087,8 @@ async fn build_talos_style_image(
 ) -> Result<Response, FactoryError> {
     validate_schematic_id(id)?;
     let schematic = lookup_schematic(state, id).await?;
-    catalog::validate_version(version).map_err(|error| FactoryError::bad_request(error.message))?;
+    let version_ref = resolve_version_reference(version).await?;
+    let version = version_ref.version;
     if let Some(platform) = path.strip_prefix("cmdline-") {
         let asset = assets::ImageAsset::pxe_path(platform)
             .map_err(|error| FactoryError::bad_request(error.message))?;
@@ -1075,7 +1096,7 @@ async fn build_talos_style_image(
         return text_response(kernel_cmdline(&schematic), "text/plain");
     }
     if matches!(path, "manifest" | "manifest.json" | "boot-assets.json") {
-        let manifest = boot_assets_manifest(id, version, &schematic);
+        let manifest = boot_assets_manifest(id, &version, version_ref.channel, &schematic);
         return json_response(&manifest);
     }
     let asset = assets::ImageAsset::parse(path)
@@ -1084,7 +1105,7 @@ async fn build_talos_style_image(
     asset
         .ensure_buildable()
         .map_err(|error| FactoryError::unavailable(error.message))?;
-    build_image_response(state, id, version, asset.format).await
+    build_image_response(state, id, &version, asset.format).await
 }
 
 async fn pxe_script(
@@ -1093,8 +1114,7 @@ async fn pxe_script(
 ) -> Result<Response, FactoryError> {
     validate_schematic_id(&id)?;
     let schematic = lookup_schematic(&state, &id).await?;
-    catalog::validate_version(&version)
-        .map_err(|error| FactoryError::bad_request(error.message))?;
+    let version = resolve_version_reference(&version).await?.version;
     let asset = assets::ImageAsset::pxe_path(&path)
         .map_err(|error| FactoryError::bad_request(error.message))?;
     ensure_asset_matches_schematic(&asset, &schematic)?;
@@ -1161,17 +1181,18 @@ async fn build_image_response(
 ) -> Result<Response, FactoryError> {
     validate_schematic_id(id)?;
     let _schematic = lookup_schematic(&state, &id).await?;
-    catalog::validate_version(requested_version)
-        .map_err(|error| FactoryError::bad_request(error.message))?;
+    let version = resolve_version_reference(requested_version).await?.version;
     validate_format(format)?;
 
     info!(
         schematic_id = %id,
+        requested_version = %requested_version,
+        version = %version,
         image_format = %format,
         "Building image format {format} for schematic {id}"
     );
 
-    let response = match build_artifact_cached(state, id, requested_version, format).await {
+    let response = match build_artifact_cached(state, id, &version, format).await {
         Ok(response) => response,
         Err(e) => {
             error!(
@@ -1534,14 +1555,96 @@ fn registry_bytes_response(
         .map_err(|e| FactoryError::internal(format!("build OCI registry response: {e}")))
 }
 
-async fn latest_stable_version() -> Result<String, FactoryError> {
-    catalog::versions()
+#[derive(Debug, Clone)]
+struct VersionReference {
+    version: String,
+    channel: Option<String>,
+}
+
+async fn resolve_version_reference(reference: &str) -> Result<VersionReference, FactoryError> {
+    let reference = reference.trim();
+    catalog::validate_version(reference)
+        .map_err(|error| FactoryError::bad_request(error.message))?;
+    let versions = catalog::versions()
         .await
-        .map_err(|error| FactoryError::unavailable(error.message))?
+        .map_err(|error| FactoryError::unavailable(error.message))?;
+    if let Some(channel) = release_channels(&versions).into_iter().find(|channel| {
+        channel.name == reference || (reference == "latest" && channel.name == "stable")
+    }) {
+        return Ok(VersionReference {
+            version: channel.version,
+            channel: Some(channel.name),
+        });
+    }
+    Ok(VersionReference {
+        version: reference.to_string(),
+        channel: None,
+    })
+}
+
+async fn latest_stable_version() -> Result<String, FactoryError> {
+    let versions = catalog::versions()
+        .await
+        .map_err(|error| FactoryError::unavailable(error.message))?;
+    if let Some(channel) = release_channels(&versions)
+        .into_iter()
+        .find(|channel| channel.name == "stable")
+    {
+        return Ok(channel.version);
+    }
+    versions
         .into_iter()
         .rev()
         .find(|version| !version.contains('-'))
         .ok_or_else(|| FactoryError::not_found("no stable factory version is available".into()))
+}
+
+fn release_channels(versions: &[String]) -> Vec<FactoryChannel> {
+    let mut channels = configured_release_channels();
+    if !channels.iter().any(|channel| channel.name == "stable") {
+        if let Some(version) = versions.iter().rev().find(|version| !version.contains('-')) {
+            channels.push(FactoryChannel {
+                name: "stable".into(),
+                version: version.clone(),
+            });
+        }
+    }
+    if !channels.iter().any(|channel| channel.name == "latest") {
+        if let Some(version) = versions.last() {
+            channels.push(FactoryChannel {
+                name: "latest".into(),
+                version: version.clone(),
+            });
+        }
+    }
+    channels.sort_unstable_by(|left, right| left.name.cmp(&right.name));
+    channels.dedup_by(|left, right| left.name == right.name);
+    channels
+}
+
+fn configured_release_channels() -> Vec<FactoryChannel> {
+    let Ok(value) = std::env::var("KATANA_FACTORY_CHANNELS") else {
+        return Vec::new();
+    };
+    value
+        .split(',')
+        .filter_map(|entry| {
+            let (name, version) = entry.split_once('=')?;
+            let name = name.trim();
+            let version = version.trim();
+            if name.is_empty() || version.is_empty() {
+                return None;
+            }
+            Some(FactoryChannel {
+                name: name.to_string(),
+                version: version.to_string(),
+            })
+        })
+        .filter(|channel| {
+            catalog::validate_version(&channel.name).is_ok()
+                && catalog::validate_version(&channel.version).is_ok()
+        })
+        .collect()
 }
 
 fn hex_sha256(bytes: &[u8]) -> String {
@@ -1691,7 +1794,12 @@ fn schematic_contract(id: &str, schematic: &Schematic) -> SchematicContract {
     }
 }
 
-fn boot_assets_manifest(id: &str, version: &str, schematic: &Schematic) -> BootAssetsManifest {
+fn boot_assets_manifest(
+    id: &str,
+    version: &str,
+    channel: Option<String>,
+    schematic: &Schematic,
+) -> BootAssetsManifest {
     let mut contract_schematic = schematic.clone();
     contract_schematic.base_version = version.to_string();
     let contract = schematic_contract(id, &contract_schematic);
@@ -1699,6 +1807,7 @@ fn boot_assets_manifest(id: &str, version: &str, schematic: &Schematic) -> BootA
         schema_version: "katana.io/factory-boot-assets/v1alpha1",
         schematic_id: id.to_string(),
         version: version.to_string(),
+        channel,
         architecture: contract.architecture,
         platform: contract.platform,
         boot_model: contract.boot_model,
@@ -2017,7 +2126,7 @@ mod tests {
         let mut value = schematic();
         value.customization.kernel_args = vec!["katana.target=metal".into()];
         let id = schematic_id(&value).unwrap();
-        let manifest = boot_assets_manifest(&id, "v1.2.3", &value);
+        let manifest = boot_assets_manifest(&id, "v1.2.3", Some("stable".into()), &value);
 
         assert_eq!(
             manifest.schema_version,
@@ -2025,6 +2134,7 @@ mod tests {
         );
         assert_eq!(manifest.schematic_id, id);
         assert_eq!(manifest.version, "v1.2.3");
+        assert_eq!(manifest.channel.as_deref(), Some("stable"));
         assert_eq!(
             manifest.installer_image,
             format!(

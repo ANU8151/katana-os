@@ -1,0 +1,72 @@
+#!/bin/sh
+set -eu
+
+FACTORY_URL="${FACTORY_URL:-http://localhost:8080}"
+FACTORY_TOKEN="${FACTORY_TOKEN:-${KATANA_FACTORY_AUTH_TOKEN:-}}"
+KATANACTL="${KATANACTL:-build/dist/katanactl}"
+SCHEMATIC_ID="${SCHEMATIC_ID:-}"
+CHANNEL="${CHANNEL:-stable}"
+FORMAT="${FORMAT:-iso}"
+OUTPUT="${OUTPUT:-katana-${CHANNEL}.${FORMAT}}"
+BUILD="${BUILD:-0}"
+
+for command in curl jq; do
+    command -v "${command}" >/dev/null 2>&1 || {
+        echo "${command} is required" >&2
+        exit 1
+    }
+done
+
+[ -x "${KATANACTL}" ] || {
+    echo "katanactl not executable: ${KATANACTL}" >&2
+    echo "run: make -C build katanactl" >&2
+    exit 1
+}
+
+auth_args=""
+curl_auth=""
+if [ -n "${FACTORY_TOKEN}" ]; then
+    auth_args="--token ${FACTORY_TOKEN}"
+    curl_auth="-H authorization: Bearer ${FACTORY_TOKEN}"
+fi
+
+echo "==> Probing factory readiness"
+# shellcheck disable=SC2086
+curl -fsS ${curl_auth} "${FACTORY_URL}/readyz" | jq -e '
+  .status == "ready"
+  and (.shared_artifact_store | type == "boolean")
+  and (.artifact_cache_backends | type == "array")
+  and (.cosign_blob_signing | type == "boolean")
+  and (.cosign_oci_verification | type == "boolean")' >/dev/null
+
+echo "==> Probing factory catalog and channel ${CHANNEL}"
+# shellcheck disable=SC2086
+curl -fsS ${curl_auth} "${FACTORY_URL}/api/v1/catalog" | jq -e --arg channel "${CHANNEL}" '
+  .api_version == "v1"
+  and (.supply_chain.artifact_cache_backends | type == "array")
+  and (.channels[]? | select(.name == $channel) | .version | length > 0)' >/dev/null
+
+if [ -z "${SCHEMATIC_ID}" ]; then
+    echo "SCHEMATIC_ID is required for artifact/build smoke" >&2
+    echo "catalog/readyz checks passed" >&2
+    exit 0
+fi
+
+echo "==> Probing artifact metadata for ${SCHEMATIC_ID}:${CHANNEL}/${FORMAT}"
+# shellcheck disable=SC2086
+"${KATANACTL}" --format json factory artifact "${SCHEMATIC_ID}" "${CHANNEL}" "${FORMAT}" \
+    --factory "${FACTORY_URL}" ${auth_args} | jq -e \
+    --arg channel "${CHANNEL}" '.channel == $channel and (.version | length > 0)' >/dev/null
+
+if [ "${BUILD}" = "1" ]; then
+    echo "==> Building/downloading ${FORMAT} for channel ${CHANNEL}"
+    # shellcheck disable=SC2086
+    "${KATANACTL}" factory download "${SCHEMATIC_ID}" "${CHANNEL}" "${FORMAT}" \
+        --factory "${FACTORY_URL}" ${auth_args} --output "${OUTPUT}"
+    test -s "${OUTPUT}"
+    echo "downloaded: ${OUTPUT}"
+else
+    echo "set BUILD=1 to build/download ${FORMAT}"
+fi
+
+echo "factory infra smoke passed"

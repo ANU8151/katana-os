@@ -1,38 +1,31 @@
-//! Network controllers (Talos-style).
+//! Network status helpers (Talos-style).
 //!
-//! Manages all aspects of node networking:
-//! - [`LinkController`] — interface up/down, MTU configuration.
-//! - [`RouteController`] — static routing table entries from MachineConfig.
-//! - [`NftablesController`] — nftables-based firewall rules.
-//! - [`TimeServerController`] — NTP server configuration.
-//! - [`ProbeController`] — TCP/ICMP connectivity health checks.
-//! - [`NodeAddressController`] — publishes the node's primary IP as a resource.
-//! - [`BondController`] — Linux bonding interfaces.
-//! - [`VlanController`] — VLAN sub-interfaces.
-//! - [`VipController`] — Virtual IP (Layer 2 floating IP) for HA.
-//! - [`RoutingRuleController`] — policy routing rules (ip rule).
+//! `katana-network` is the only authoritative mutating network owner. This
+//! module remains for status/resource types and non-mutating observation
+//! controllers only. Legacy mutating controller implementations stay private
+//! while their logic is migrated into `katana-network`.
 
+#[allow(dead_code)]
 mod bond;
+#[allow(dead_code)]
 mod link;
+#[allow(dead_code)]
 mod nftables;
 mod node_address;
 mod probe;
+#[allow(dead_code)]
 mod route;
+#[allow(dead_code)]
 mod routing_rule;
+#[allow(dead_code)]
 mod time_server;
+#[allow(dead_code)]
 mod vip;
+#[allow(dead_code)]
 mod vlan;
 
-pub use bond::BondController;
-pub use link::LinkController;
-pub use nftables::NftablesController;
 pub use node_address::NodeAddressController;
 pub use probe::ProbeController;
-pub use route::RouteController;
-pub use routing_rule::RoutingRuleController;
-pub use time_server::TimeServerController;
-pub use vip::VipController;
-pub use vlan::VlanController;
 
 use serde::{Deserialize, Serialize};
 

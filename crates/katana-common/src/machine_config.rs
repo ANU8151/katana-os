@@ -436,6 +436,9 @@ pub struct UpgradeHealthPolicySpec {
     pub require_runtime: bool,
     /// Require network connectivity before confirming boot. Defaults false for air-gapped nodes.
     pub require_network: bool,
+    /// Require the workload controller to have reconciled all configured/running workloads.
+    #[serde(default)]
+    pub require_workloads: bool,
     /// Optional grace period before boot confirmation.
     pub min_uptime_secs: Option<u64>,
     /// Overall timeout for health confirmation before rollback logic keeps counting attempts.
@@ -448,6 +451,7 @@ impl Default for UpgradeHealthPolicySpec {
             require_api: true,
             require_runtime: true,
             require_network: false,
+            require_workloads: false,
             min_uptime_secs: Some(10),
             timeout_secs: Some(300),
         }

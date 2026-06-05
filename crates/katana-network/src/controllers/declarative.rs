@@ -1,15 +1,15 @@
 use std::collections::HashSet;
 use std::hash::{Hash, Hasher};
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use katana_common::machine_config::{InterfaceSpec, LinkMatchSpec, MachineConfig};
+use katana_common::machine_config::{InterfaceSpec, LinkMatchSpec, MachineConfig, RoutingRuleSpec};
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 
-use crate::controllers::netdev::{self, Ipv4Cidr};
+use crate::controllers::netdev::{self, Ipv4Cidr, Ipv6Cidr};
 use crate::registry::{AddressStatus, Registry};
 
 const DECLARATIVE_STATE: &str = "/run/katana/declarative-network-state.json";
@@ -32,6 +32,7 @@ struct AppliedInterfaceState {
     mode: String,
     addresses: Vec<String>,
     routes: Vec<String>,
+    vip_ipv4: Option<String>,
     status: String,
     warnings: Vec<String>,
 }
@@ -91,14 +92,9 @@ async fn reconcile_once(registry: &Registry, previous_state: &mut Option<Declara
     for iface in &loaded.config.machine.network.interfaces {
         reconcile_interface(registry, iface, &loaded.config, &mut state).await;
     }
+    revert_removed_vips(previous_state.as_ref(), &state);
 
-    if loaded.config.machine.network.routing_rules.is_empty() {
-        // no-op
-    } else {
-        state
-            .warnings
-            .push("policy routing rules are parsed and validated but not applied yet".into());
-    }
+    apply_policy_routing(&loaded.config.machine.network.routing_rules, &mut state);
 
     write_state(&state);
     *previous_state = Some(state);
@@ -127,15 +123,10 @@ async fn reconcile_interface(
             .iter()
             .map(|route| format!("{} via {}", route.network, route.gateway))
             .collect(),
+        vip_ipv4: iface.vip.as_ref().map(|vip| vip.ip.clone()),
         status: "pending".into(),
         ..Default::default()
     };
-
-    if iface.vip.is_some() {
-        applied
-            .warnings
-            .push("VIP assignment is parsed and validated but not applied yet".into());
-    }
 
     let Some(real_iface) = resolved else {
         applied.status = "waiting_for_matching_link".into();
@@ -162,6 +153,24 @@ async fn reconcile_interface(
         }
     }
 
+    if let Some(vip) = &iface.vip {
+        match vip.ip.parse::<Ipv4Addr>() {
+            Ok(ip) => match netdev::apply_vip_ipv4(&real_iface, ip) {
+                Ok(()) => info!(
+                    iface = %real_iface,
+                    vip = %vip.ip,
+                    "DeclarativeNetworkController: VIP IPv4 applied"
+                ),
+                Err(error) => applied
+                    .warnings
+                    .push(format!("VIP {} apply failed: {error}", vip.ip)),
+            },
+            Err(_) => applied
+                .warnings
+                .push(format!("VIP {} is not IPv4 and was not applied", vip.ip)),
+        }
+    }
+
     for vlan in &iface.vlans {
         let vlan_iface = format!("{real_iface}.{}", vlan.id);
         match netdev::create_vlan(&real_iface, &vlan_iface, vlan.id) {
@@ -176,10 +185,20 @@ async fn reconcile_interface(
                                 ));
                             }
                         }
-                        Err(error) => applied.warnings.push(format!(
-                            "VLAN {} address {} is not IPv4 and was not applied: {error}",
-                            vlan.id, address
-                        )),
+                        Err(ipv4_error) => match Ipv6Cidr::parse(address) {
+                            Ok(cidr) => {
+                                if let Err(error) = netdev::apply_static_ipv6(&vlan_iface, cidr) {
+                                    applied.warnings.push(format!(
+                                        "VLAN {} IPv6 address {} apply failed: {error}",
+                                        vlan.id, address
+                                    ));
+                                }
+                            }
+                            Err(_) => applied.warnings.push(format!(
+                                "VLAN {} address {} is invalid: {ipv4_error}",
+                                vlan.id, address
+                            )),
+                        },
                     }
                 }
             }
@@ -208,67 +227,90 @@ async fn reconcile_interface(
         return;
     };
 
-    if iface.addresses.len() > 1 {
-        applied
-            .warnings
-            .push("only the first IPv4 static address is applied by current controller".into());
-    }
-
-    let cidr = match Ipv4Cidr::parse(primary) {
-        Ok(cidr) => cidr,
-        Err(error) => {
-            applied.status = "invalid_static_address".into();
-            applied.warnings.push(error.to_string());
-            state.interfaces.push(applied);
-            return;
-        }
-    };
-
     let default_gateway = iface
         .routes
         .iter()
         .find(|route| route.network == "0.0.0.0/0")
         .and_then(|route| route.gateway.parse::<Ipv4Addr>().ok());
 
-    match netdev::apply_static_ipv4(&real_iface, cidr, default_gateway) {
-        Ok(()) => {
-            applied.status = "applied".into();
-            info!(
-                iface = %real_iface,
-                address = %primary,
-                gateway = ?default_gateway,
-                "DeclarativeNetworkController: static IPv4 applied"
-            );
-        }
-        Err(error) => {
-            applied.status = "apply_failed".into();
-            applied.warnings.push(error.to_string());
-            state.interfaces.push(applied);
-            return;
-        }
+    match Ipv4Cidr::parse(primary) {
+        Ok(cidr) => match netdev::apply_static_ipv4(&real_iface, cidr, default_gateway) {
+            Ok(()) => {
+                applied.status = "applied".into();
+                info!(
+                    iface = %real_iface,
+                    address = %primary,
+                    gateway = ?default_gateway,
+                    "DeclarativeNetworkController: static IPv4 applied"
+                );
+            }
+            Err(error) => {
+                applied.status = "apply_failed".into();
+                applied.warnings.push(error.to_string());
+                state.interfaces.push(applied);
+                return;
+            }
+        },
+        Err(ipv4_error) => match Ipv6Cidr::parse(primary) {
+            Ok(cidr) => {
+                if let Err(error) = netdev::apply_static_ipv6(&real_iface, cidr) {
+                    applied.status = "apply_failed".into();
+                    applied
+                        .warnings
+                        .push(format!("primary IPv6 address apply failed: {error}"));
+                    state.interfaces.push(applied);
+                    return;
+                }
+                applied.status = "applied".into();
+                info!(
+                    iface = %real_iface,
+                    address = %primary,
+                    "DeclarativeNetworkController: static IPv6 applied"
+                );
+            }
+            Err(_) => {
+                applied.status = "invalid_static_address".into();
+                applied.warnings.push(ipv4_error.to_string());
+                state.interfaces.push(applied);
+                return;
+            }
+        },
+    }
+
+    for address in iface.addresses.iter().skip(1) {
+        apply_additional_address(&real_iface, address, &mut applied);
     }
 
     for route in &iface.routes {
         if route.network == "0.0.0.0/0" {
             continue;
         }
-        if route.metric.is_some() {
-            applied
-                .warnings
-                .push(format!("route {} metric is not applied yet", route.network));
-        }
         match route.gateway.parse::<Ipv4Addr>() {
             Ok(gateway) => {
-                if let Err(error) = netdev::apply_ipv4_route(&real_iface, &route.network, gateway) {
+                if let Err(error) =
+                    netdev::apply_ipv4_route(&real_iface, &route.network, gateway, route.metric)
+                {
                     applied
                         .warnings
                         .push(format!("route {} apply failed: {error}", route.network));
                 }
             }
-            Err(_) => applied.warnings.push(format!(
-                "route {} gateway is not IPv4; IPv6 routes are not applied yet",
-                route.network
-            )),
+            Err(_) => match route.gateway.parse::<Ipv6Addr>() {
+                Ok(gateway) => {
+                    if let Err(error) =
+                        netdev::apply_ipv6_route(&real_iface, &route.network, gateway, route.metric)
+                    {
+                        applied.warnings.push(format!(
+                            "IPv6 route {} apply failed: {error}",
+                            route.network
+                        ));
+                    }
+                }
+                Err(_) => applied.warnings.push(format!(
+                    "route {} gateway is not a valid IPv4 or IPv6 address",
+                    route.network
+                )),
+            },
         }
     }
 
@@ -283,6 +325,30 @@ async fn reconcile_interface(
     registry.notify();
 
     state.interfaces.push(applied);
+}
+
+fn apply_additional_address(iface: &str, address: &str, applied: &mut AppliedInterfaceState) {
+    match Ipv4Cidr::parse(address) {
+        Ok(cidr) => {
+            if let Err(error) = netdev::apply_ipv4_alias(iface, cidr) {
+                applied.warnings.push(format!(
+                    "additional IPv4 address {address} apply failed: {error}"
+                ));
+            }
+        }
+        Err(_) => match Ipv6Cidr::parse(address) {
+            Ok(cidr) => {
+                if let Err(error) = netdev::apply_static_ipv6(iface, cidr) {
+                    applied
+                        .warnings
+                        .push(format!("IPv6 address {address} apply failed: {error}"));
+                }
+            }
+            Err(error) => applied
+                .warnings
+                .push(format!("address {address} is invalid: {error}")),
+        },
+    }
 }
 
 fn apply_hostname(hostname: Option<&str>, state: &mut DeclarativeNetworkState) {
@@ -323,6 +389,58 @@ fn apply_dns(config: &MachineConfig, state: &mut DeclarativeNetworkState) {
             .push(format!("failed to write /run/resolv.conf: {error}"));
     }
     let _ = std::fs::write("/etc/resolv.conf", &content);
+}
+
+fn apply_policy_routing(rules: &[RoutingRuleSpec], state: &mut DeclarativeNetworkState) {
+    for rule in rules {
+        if let Err(error) = netdev::apply_policy_rule(&rule.from, rule.table, rule.priority) {
+            state.warnings.push(format!(
+                "policy routing rule from {} table {} apply failed: {error}",
+                rule.from, rule.table
+            ));
+        }
+    }
+}
+
+fn revert_removed_vips(
+    previous: Option<&DeclarativeNetworkState>,
+    current: &DeclarativeNetworkState,
+) {
+    let Some(previous) = previous else {
+        return;
+    };
+    let desired: HashSet<(String, String)> = current
+        .interfaces
+        .iter()
+        .filter_map(|iface| {
+            Some((
+                iface.resolved_name.clone()?,
+                iface.vip_ipv4.as_ref()?.clone(),
+            ))
+        })
+        .collect();
+
+    for iface in &previous.interfaces {
+        let Some(real_iface) = iface.resolved_name.as_deref() else {
+            continue;
+        };
+        let Some(vip) = iface.vip_ipv4.as_deref() else {
+            continue;
+        };
+        if desired.contains(&(real_iface.to_string(), vip.to_string())) {
+            continue;
+        }
+        if let Ok(ip) = vip.parse::<Ipv4Addr>() {
+            if let Err(error) = netdev::clear_vip_ipv4(real_iface, ip) {
+                warn!(
+                    iface = real_iface,
+                    vip,
+                    error = %error,
+                    "DeclarativeNetworkController: failed to clear removed VIP"
+                );
+            }
+        }
+    }
 }
 
 fn apply_bond(master: &str, mode: Option<&str>, members: &[String]) -> std::io::Result<()> {

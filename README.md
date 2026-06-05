@@ -77,6 +77,9 @@ sudo make -C build disk
 # Build signed factory maintenance ISOs, installer OCI archives, and local katanactl
 make -C build factory-dist
 
+# Run local Talos-style architecture gates
+make -C build talos-gates
+
 # Build full standalone operator CLI distribution binaries
 make -C build katanactl-dist
 
@@ -211,6 +214,13 @@ The Make targets use deterministic development signing keys by default; override
 `katanactl` is rebuilt by `factory-dist` as a standalone local artifact and can
 be distributed fully through `make -C build katanactl-dist`; it is not part of
 production ISO/rootfs media.
+
+`make -C build talos-gates` is the local pre-release gate for architecture
+contracts: Rust formatting, workspace compile checks, focused contract tests,
+smoke-script syntax, and the production rootfs no-shell audit when rootfs
+assets exist. Release candidates should add environment-backed QEMU,
+SecureBoot, installer OCI, A/B rollback, networking, manifest tamper, and TPM
+quote validation.
 
 ## Architecture
 
@@ -391,6 +401,8 @@ export KATANA_FACTORY_JOB_STORE_DIR=/var/lib/katana-factory/jobs
 export KATANA_FACTORY_JOB_LEASE_TTL_SECONDS=900
 # Optional CDN overlay. Artifacts are verified locally before a 307 redirect.
 export KATANA_FACTORY_CDN_BASE_URL=https://cdn.example.com/katana-factory
+# Optional release channels. Channel names resolve to concrete versions before cache lookup.
+export KATANA_FACTORY_CHANNELS=stable=v1.0.0,beta=v1.1.0-beta.1
 cargo run -p katana-factory
 
 curl -fsS https://factory.example.com/healthz
@@ -441,7 +453,7 @@ curl -sS -X POST https://factory.example.com/api/v1/jobs \
 ```
 
 Set `KATANA_FACTORY_COSIGN_PUBLIC_KEY` to additionally require cosign signatures when the factory pulls base or extension images.
-The factory serializes concurrent builds for the same schematic and format, verifies persisted schematic hashes on lookup, and returns JSON errors for API and registry failures.
+The factory serializes concurrent builds for the same schematic and format, verifies persisted schematic hashes on lookup, and returns JSON errors for API and registry failures. `/readyz` and `/api/v1/catalog` expose artifact cache, CDN, channel, Ed25519, and cosign state so CI/CD can assert the release pipeline before publishing.
 Behind a TLS-terminating ingress, omit `KATANA_FACTORY_TLS_CERT`/`KATANA_FACTORY_TLS_KEY`, set `KATANA_FACTORY_TRUST_FORWARDED_PROTO=1`, and preserve `X-Forwarded-Proto: https`.
 
 Talos-compatible discovery and download routes are also available:
@@ -459,6 +471,9 @@ docker pull factory.example.com/metal-installer/<schematic-id>:v1.0.0
 Schematics are version-independent: the schematic ID hashes customization,
 architecture, platform, and boot model but excludes the legacy `base_version`
 field. Select the release in image, PXE, OCI tag, and async-job requests.
+When `KATANA_FACTORY_CHANNELS` is set, requests for `stable`, `beta`, or
+`latest` resolve to concrete versions before manifest generation, installer OCI
+publication, and remote cache reads/writes.
 
 Versioned extension and overlay catalogs are JSON files under
 `build/_factory/catalog/<version>/extensions.json` and `overlays.json`. Override
@@ -473,6 +488,34 @@ Mirror base OCI images and catalog extension/overlay references into an air-gapp
 registry with `hack/mirror-factory-artifacts.sh <source> <destination> <version>...`.
 Run `hack/test-factory-registry.sh` to validate OCI push/pull against a disposable
 local registry before deploying registry-backed persistence.
+
+Hardware and factory release smoke checks:
+
+```bash
+# On a TPM2 node, provision a machine AK for measured-boot quotes.
+sudo hack/provision-tpm-ak.sh
+
+# From an operator machine, request a signed TPM quote and verify with the AK public key.
+KATANACTL=build/dist/katanactl \
+KATANACTL_NODE_ARGS="--context katana-prod" \
+AK_PUBLIC=/var/lib/katana/tpm/ak.pub \
+hack/smoke-tpm-quote.sh
+
+# Against a deployed factory, verify readyz/catalog supply-chain state and channel metadata.
+FACTORY_URL=https://factory.example.com \
+FACTORY_TOKEN="${KATANA_FACTORY_AUTH_TOKEN}" \
+CHANNEL=stable \
+hack/smoke-factory-infra.sh
+
+# Add SCHEMATIC_ID and BUILD=1 to force a channel build/download smoke.
+FACTORY_URL=https://factory.example.com \
+FACTORY_TOKEN="${KATANA_FACTORY_AUTH_TOKEN}" \
+SCHEMATIC_ID=<schematic-id> \
+CHANNEL=stable \
+FORMAT=iso \
+BUILD=1 \
+hack/smoke-factory-infra.sh
+```
 
 ### Operator Installation and Upgrade
 
@@ -531,6 +574,7 @@ All commands support `--format table|json|yaml` (`-f`) unless marked *local* (no
 | `machine service-stop <svc>` | Stop a supervised service for this boot only |
 | `machine service-restart <svc>` | Restart a supervised service for this boot only |
 | `machine security` | Show security status (TPM, SecureBoot, mTLS) |
+| `machine quote --nonce-hex HEX [--pcrs 0,2,4,7,9,10] [--output katana-tpm-quote.json] [--ak-public ak.pub]` | Request a machine TPM2 quote and optionally verify it locally with `tpm2_checkquote` |
 | `machine diagnostics` | Run system diagnostics |
 | `machine boot-status` | Show A/B slot boot status |
 | `machine sbom` | Show software bill of materials and installed system extensions |
@@ -627,6 +671,14 @@ All commands support `--format table|json|yaml` (`-f`) unless marked *local* (no
 | `logs tenant <name> [--tail N]` | Stream tenant logs |
 
 ### `attestation` — TPM2 attestation
+
+Machine-level measured boot uses `machine quote`: the node signs a caller nonce
+over selected SHA-256 PCRs with its configured AK context
+(`KATANA_TPM_AK_CONTEXT`, default `/var/lib/katana/tpm/ak.ctx`). The JSON bundle
+contains quote, signature, PCR digest, PCR values, and verifier metadata. Pass
+`--ak-public` to have `katanactl` run `tpm2_checkquote` locally. Workload-level
+attestation remains under the `attestation` command group and issues short-lived
+tokens after policy verification.
 
 | Command | Description |
 |---|---|

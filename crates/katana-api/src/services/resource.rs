@@ -502,6 +502,8 @@ struct MachineResourceSnapshot {
     history: Vec<MachineResourceHistoryEvent>,
     #[serde(default)]
     dependencies: Vec<MachineResourceDependency>,
+    #[serde(default)]
+    conditions: Vec<MachineResourceCondition>,
     spec: Option<Value>,
     status: Option<Value>,
     details: Option<Value>,
@@ -518,6 +520,16 @@ struct MachineResourceHistoryEvent {
 struct MachineResourceDependency {
     resource: MachineResourceRef,
     required_phase: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct MachineResourceCondition {
+    #[serde(rename = "type")]
+    type_: String,
+    status: String,
+    reason: String,
+    message: String,
+    last_transition_at: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -573,6 +585,13 @@ fn machine_resource_to_proto(resource: MachineResourceSnapshot) -> Resource {
                 "phase": phase_label(&event.phase),
                 "reason": event.reason,
             })).collect::<Vec<_>>(),
+            "conditions": resource.conditions.iter().map(|condition| serde_json::json!({
+                "type": condition.type_,
+                "status": condition.status,
+                "reason": condition.reason,
+                "message": condition.message,
+                "last_transition_at": condition.last_transition_at,
+            })).collect::<Vec<_>>(),
         },
         "dependencies": resource.dependencies.iter().map(|dep| serde_json::json!({
             "kind": resource_kind_label(&dep.resource.kind),
@@ -590,7 +609,7 @@ fn machine_resource_to_proto(resource: MachineResourceSnapshot) -> Resource {
         phase,
         spec_json,
         namespace: String::new(),
-        generation: 0,
+        generation: resource.generation,
         labels: std::collections::HashMap::new(),
     }
 }

@@ -30,6 +30,13 @@ The main architectural difference is runtime focus: Talos centers Kubernetes, wh
 
 Prefer resource/controller semantics over one-shot boot logic. Long-running concerns such as networking, block discovery, PKI identity state, runtime readiness, extension status, upgrade health, and factory artifact status should be represented as resources and reconciled continuously or periodically. Avoid blocking PID1 on DHCP, hardware late-arrival, external registry access, or network availability.
 
+PID1 resource output should move toward typed controller ownership, not wider
+snapshot glue. Every machine resource should expose stable `spec`, `status`,
+`metadata.generation`, `metadata.controller_owner`, `metadata.conditions`,
+history, and dependencies. When changing the machine resource graph, preserve
+`katanactl get/watch/inspect` compatibility and avoid schema churn unless the
+MachineConfig/resource schema version is also updated.
+
 ## Coding Style & Naming Conventions
 
 Use Rust 2021 conventions and `rustfmt` defaults: four-space indentation, `snake_case` modules/functions, `UpperCamelCase` types, and `SCREAMING_SNAKE_CASE` constants. Keep shared disk, artifact, and machine-config contracts in `katana-common` instead of duplicating policy across binaries or shell scripts. Prefer `tracing` for operational logs and `anyhow`/typed errors following nearby code.
@@ -53,6 +60,13 @@ must enforce the signed installer manifest contract before any disk write.
 
 Factory changes should preserve the schematic contract: one content-addressed schematic plus version must resolve to the same ISO/UKI/PXE/raw/installer/manifest artifact matrix. Prefer extending `SchematicContract` or `BootAssetsManifest` over inventing one-off URLs or response shapes.
 
+Factory release-channel changes must preserve supply-chain immutability:
+channels resolve to concrete versions before cache lookup; generated blobs
+must be backed by source signing metadata, installer manifest signatures, and
+optional cosign provenance when configured. Do not publish channel aliases,
+CDN redirects, or cache hits that cannot be verified locally against the
+schematic/version/artifact digest contract.
+
 Install and upgrade code must verify signed installer manifests against the
 MachineConfig factory/install contract before writing disks: schematic ID,
 version, architecture, platform, and installer image reference should remain in
@@ -65,6 +79,38 @@ runtime dependencies to production images; use Rust services, control sockets,
 or authenticated APIs for mutations. Debug images must be represented as an
 explicit `machine.factory.variant=debug` contract and must not be signed or
 published as production media.
+
+Production image builders must run the rootfs audit gate. `build/audit-rootfs.sh`
+is the canonical check for forbidden shell/debug/operator tools, and production
+ISO/factory paths should fail hard if it detects `/bin/sh`, BusyBox shell
+entrypoints, `katanactl`, SSH daemons, DHCP shell clients, or shell scripts in
+runtime locations. Keep `katanactl` as a dist artifact only.
+
+Production builders must also fail hard when required external runtime
+artifacts are missing. Do not create empty placeholders for `containerd`,
+`virtiofsd`, Kata shim/runtime binaries, guest kernels, guest initrds, or other
+runtime-critical payloads in production media. Placeholder files are only
+acceptable in an explicitly debug/dev variant and must be visibly marked as
+non-production.
+
+`katana-network` is the authoritative declarative network reconciler. Avoid
+adding new mutating network ownership to `katana-platform` unless it is a
+pure helper API used by `katana-network`. Static IPv4/IPv6, DHCP hotplug,
+VLANs, bonds, routes, route metrics, VIPs, DNS, hostname, and policy routing
+should converge through the same background network resource lifecycle with
+apply/revert state recorded under `/run/katana`.
+
+Measured boot work must tie TPM quote data back to factory and boot metadata.
+Machine-level quote APIs should include caller nonces, selected PCR values,
+AK identity metadata, and enough verifier context to compare against the
+factory lock, UKI/rootfs/verity digests, and boot measurement resources.
+Do not treat a quote as trusted merely because `tpm2_checkquote` succeeds;
+policy verification must bind it to expected release artifacts.
+
+Early boot and initrd code is panic-sensitive. Static musl or `panic=abort`
+builds turn unchecked `unwrap()`/`expect()` calls into SIGABRT with little
+diagnostic context, so initrd/PID1 boot paths should return errors or call the
+structured fatal logger instead of panicking.
 
 `katanactl` is an operator utility, not an OS runtime binary. `factory-dist`
 should rebuild it as a standalone `build/dist/katanactl` artifact for local
@@ -92,6 +138,13 @@ metadata.
 Place focused unit tests next to code in `#[cfg(test)]` modules; use crate-level `tests/` for integration behavior. Name tests by expected behavior, for example `signed_installer_manifest_detects_payload_tampering`. For boot, installer, factory, or partition changes, run workspace checks plus the relevant image/QEMU validation when host tooling is available.
 
 For machine-resource, boot metadata, or factory contract changes, include focused tests for parsing/serialization behavior and run at least `cargo check --workspace` plus the touched crate tests.
+
+For Talos-style architecture work, run `make -C build talos-gates` when host
+tooling is available. It exercises formatting, workspace checks, contract
+tests, smoke-script syntax, and production rootfs audit if a rootfs has been
+built. For release candidates, add QEMU UEFI/BIOS, SecureBoot, installer OCI,
+A/B rollback, network hotplug/static, manifest tamper, and TPM quote smoke
+validation as environment-dependent evidence.
 
 For MachineConfig schema or generator changes, include parsing/validation tests
 in `katana-common` and run `cargo test -p katana-common` plus

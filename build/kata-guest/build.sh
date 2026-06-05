@@ -9,12 +9,18 @@ set -euo pipefail
 
 BUILD_DIR="${1:?Usage: build.sh <build_dir>}"
 KATA_TAR="${BUILD_DIR}/external/kata-static.tar.zst"
+KATANA_IMAGE_VARIANT="${KATANA_IMAGE_VARIANT:-production}"
 
 echo "==> Extracting Kata guest artifacts (runtime-rs)..."
 
 if [ ! -f "${KATA_TAR}" ]; then
+    if [ "${KATANA_IMAGE_VARIANT}" = "production" ]; then
+        echo "ERROR: kata-static archive not found at ${KATA_TAR}" >&2
+        echo "       Production builds must run make -C build fetch-external first." >&2
+        exit 1
+    fi
     echo "WARN: kata-static archive not found at ${KATA_TAR}" >&2
-    echo "WARN: Creating placeholder artifacts — workloads will not start" >&2
+    echo "WARN: Creating debug/dev placeholder artifacts — workloads will not start" >&2
     touch "${BUILD_DIR}/external/kata-vmlinux.bin"
     touch "${BUILD_DIR}/external/kata-initrd.img"
     exit 0
