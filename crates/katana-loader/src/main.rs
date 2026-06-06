@@ -40,6 +40,15 @@ fn fatal(msg: &str) -> ! {
     }
 }
 
+fn cstring(value: &str) -> std::io::Result<CString> {
+    CString::new(value).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("string contains interior NUL: {value:?}"),
+        )
+    })
+}
+
 // ── Pseudo-filesystem mounts ──────────────────────────────────────────────────
 
 fn mount_pseudo() {
@@ -51,9 +60,18 @@ fn mount_pseudo() {
         ("tmpfs", "/run", "tmpfs"),
     ] {
         let _ = fs::create_dir_all(dst);
-        let src_c = CString::new(src).unwrap();
-        let dst_c = CString::new(dst).unwrap();
-        let fs_c = CString::new(fstype).unwrap();
+        let Ok(src_c) = cstring(src) else {
+            log(&format!("mount {dst}: invalid source"));
+            continue;
+        };
+        let Ok(dst_c) = cstring(dst) else {
+            log(&format!("mount {dst}: invalid target"));
+            continue;
+        };
+        let Ok(fs_c) = cstring(fstype) else {
+            log(&format!("mount {dst}: invalid fstype"));
+            continue;
+        };
         unsafe {
             libc::mount(
                 src_c.as_ptr(),
@@ -85,7 +103,7 @@ fn losetup(image_path: &str) -> std::io::Result<String> {
     };
     let loop_path = format!("/dev/loop{free_num}");
     if !Path::new(&loop_path).exists() {
-        let path_c = CString::new(loop_path.clone()).unwrap();
+        let path_c = cstring(&loop_path)?;
         let dev = libc::makedev(7, free_num as _);
         unsafe {
             libc::mknod(path_c.as_ptr(), libc::S_IFBLK | 0o660, dev);
@@ -275,7 +293,9 @@ const DM_DEVICE_NAME: &str = "katana-rootfs";
 fn ensure_mapper_control() {
     if !Path::new("/dev/mapper/control").exists() {
         let _ = fs::create_dir_all("/dev/mapper");
-        let p = CString::new("/dev/mapper/control").unwrap();
+        let Ok(p) = cstring("/dev/mapper/control") else {
+            fatal("invalid /dev/mapper/control CString");
+        };
         // DM control: misc char device, major=10, minor=236 (DM_CTRL_MINOR).
         unsafe { libc::mknod(p.as_ptr(), libc::S_IFCHR | 0o600, libc::makedev(10, 236)) };
         log("/dev/mapper/control: created (major=10 minor=236)");
@@ -289,7 +309,7 @@ fn create_verity_device(
     params: &VerityParams,
 ) -> std::io::Result<()> {
     ensure_mapper_control();
-    let ctrl_path = CString::new("/dev/mapper/control").unwrap();
+    let ctrl_path = cstring("/dev/mapper/control")?;
     let ctrl_fd = unsafe { libc::open(ctrl_path.as_ptr(), libc::O_RDWR) };
     if ctrl_fd < 0 {
         return Err(std::io::Error::last_os_error());
@@ -361,7 +381,9 @@ fn create_verity_device(
     // 4. Create /dev/mapper/katana-rootfs device node.
     // devtmpfs auto-creates /dev/dm-N when the DM device is activated; wait for it
     // then symlink.  Fall back to mknod if devtmpfs is too slow.
-    let dev_raw = u64::from_ne_bytes(buf[40..48].try_into().unwrap());
+    let mut dev_raw_bytes = [0u8; 8];
+    dev_raw_bytes.copy_from_slice(&buf[40..48]);
+    let dev_raw = u64::from_ne_bytes(dev_raw_bytes);
     let minor = ((dev_raw & 0xff) | ((dev_raw >> 12) & 0xfffff00)) as u32;
     let target = format!("/dev/mapper/{DM_DEVICE_NAME}");
     let dm_auto = format!("/dev/dm-{minor}");
@@ -375,7 +397,7 @@ fn create_verity_device(
         let _ = std::os::unix::fs::symlink(&dm_auto, &target);
         log(&format!("dm node: {target} -> {dm_auto}"));
     } else {
-        let node = CString::new(target.as_str()).unwrap();
+        let node = cstring(&target)?;
         unsafe { libc::mknod(node.as_ptr(), libc::S_IFBLK | 0o600, dev_raw as libc::dev_t) };
         log(&format!("dm node: mknod {target} (dev={dev_raw:#x})"));
     }
@@ -386,9 +408,9 @@ fn create_verity_device(
 // ── squashfs mount ────────────────────────────────────────────────────────────
 
 fn mount_squashfs(src: &str, mountpoint: &str) -> std::io::Result<()> {
-    let src_c = CString::new(src).unwrap();
-    let dst_c = CString::new(mountpoint).unwrap();
-    let fs_c = CString::new("squashfs").unwrap();
+    let src_c = cstring(src)?;
+    let dst_c = cstring(mountpoint)?;
+    let fs_c = cstring("squashfs")?;
     let ret = unsafe {
         libc::mount(
             src_c.as_ptr(),
@@ -411,7 +433,7 @@ fn ensure_kvm_node() {
     if Path::new("/dev/kvm").exists() {
         return;
     }
-    let path_c = CString::new("/dev/kvm").unwrap();
+    let path_c = cstring("/dev/kvm").unwrap_or_else(|e| fatal(&format!("/dev/kvm CString: {e}")));
     let dev = libc::makedev(10, 232);
     let ret = unsafe { libc::mknod(path_c.as_ptr(), libc::S_IFCHR | 0o666, dev) };
     if ret == 0 {
@@ -461,8 +483,20 @@ fn preserve_rootfs_payload(newroot: &str) {
         }
     }
 
-    let src_c = CString::new(src).unwrap();
-    let dst_c = CString::new(dst.as_str()).unwrap();
+    let src_c = match cstring(src) {
+        Ok(value) => value,
+        Err(e) => {
+            log(&format!("WARN: bind-mount source CString failed: {e}"));
+            return;
+        }
+    };
+    let dst_c = match cstring(&dst) {
+        Ok(value) => value,
+        Err(e) => {
+            log(&format!("WARN: bind-mount target CString failed: {e}"));
+            return;
+        }
+    };
     let rc = unsafe {
         libc::mount(
             src_c.as_ptr(),
@@ -494,8 +528,8 @@ fn switch_root(newroot: &str, init: &str) -> ! {
     for fs in ["/dev", "/proc", "/sys", "/run"] {
         let dst = format!("{newroot}{fs}");
         let _ = fs::create_dir_all(&dst);
-        let src_c = CString::new(fs).unwrap();
-        let dst_c = CString::new(dst.as_str()).unwrap();
+        let src_c = cstring(fs).unwrap_or_else(|e| fatal(&format!("mount --move source: {e}")));
+        let dst_c = cstring(&dst).unwrap_or_else(|e| fatal(&format!("mount --move target: {e}")));
         let rc = unsafe {
             libc::mount(
                 src_c.as_ptr(),
@@ -516,8 +550,9 @@ fn switch_root(newroot: &str, init: &str) -> ! {
     }
 
     // Step 2: pivot into the new root and exec the real init.
-    let newroot_c = CString::new(newroot).unwrap();
-    let init_c = CString::new(init).unwrap();
+    let newroot_c =
+        cstring(newroot).unwrap_or_else(|e| fatal(&format!("switch_root newroot: {e}")));
+    let init_c = cstring(init).unwrap_or_else(|e| fatal(&format!("switch_root init: {e}")));
     unsafe {
         if libc::chdir(newroot_c.as_ptr()) < 0 {
             fatal(&format!(
@@ -525,8 +560,8 @@ fn switch_root(newroot: &str, init: &str) -> ! {
                 std::io::Error::last_os_error()
             ));
         }
-        let dot = CString::new(".").unwrap();
-        let slash = CString::new("/").unwrap();
+        let dot = cstring(".").unwrap_or_else(|e| fatal(&format!("switch_root dot: {e}")));
+        let slash = cstring("/").unwrap_or_else(|e| fatal(&format!("switch_root slash: {e}")));
         let rc = libc::mount(
             dot.as_ptr(),
             slash.as_ptr(),
@@ -540,7 +575,7 @@ fn switch_root(newroot: &str, init: &str) -> ! {
                 std::io::Error::last_os_error()
             ));
         }
-        if libc::chroot(CString::new(".").unwrap().as_ptr()) < 0 {
+        if libc::chroot(dot.as_ptr()) < 0 {
             fatal(&format!("chroot .: {}", std::io::Error::last_os_error()));
         }
         let args: [*const libc::c_char; 2] = [init_c.as_ptr(), std::ptr::null()];
@@ -639,9 +674,33 @@ fn overlay_kata_config(newroot: &str) {
     // 1. Mount a private tmpfs at a scratch path (inside the initrd's ramfs).
     let scratch = "/tmp/kata-cfg-rw";
     let _ = fs::create_dir_all(scratch);
-    let scratch_c = CString::new(scratch).unwrap();
-    let tmpfs_c = CString::new("tmpfs").unwrap();
-    let opts_c = CString::new("mode=0755").unwrap();
+    let scratch_c = match cstring(scratch) {
+        Ok(value) => value,
+        Err(e) => {
+            log(&format!(
+                "WARN: kata-cfg-overlay: scratch CString failed: {e}"
+            ));
+            return;
+        }
+    };
+    let tmpfs_c = match cstring("tmpfs") {
+        Ok(value) => value,
+        Err(e) => {
+            log(&format!(
+                "WARN: kata-cfg-overlay: tmpfs CString failed: {e}"
+            ));
+            return;
+        }
+    };
+    let opts_c = match cstring("mode=0755") {
+        Ok(value) => value,
+        Err(e) => {
+            log(&format!(
+                "WARN: kata-cfg-overlay: options CString failed: {e}"
+            ));
+            return;
+        }
+    };
     let rc = unsafe {
         libc::mount(
             tmpfs_c.as_ptr(),
@@ -670,7 +729,15 @@ fn overlay_kata_config(newroot: &str) {
 
     // 3. Bind-mount the populated tmpfs over the squashfs directory in the
     //    new root.  After switch_root this is visible as /etc/kata-containers.
-    let dst_c = CString::new(src_dir.as_str()).unwrap();
+    let dst_c = match cstring(&src_dir) {
+        Ok(value) => value,
+        Err(e) => {
+            log(&format!(
+                "WARN: kata-cfg-overlay: destination CString failed: {e}"
+            ));
+            return;
+        }
+    };
     let rc = unsafe {
         libc::mount(
             scratch_c.as_ptr(),
@@ -803,8 +870,9 @@ fn main() {
     //     on first boot (no STATE disk / no config).  The operator drives
     //     installation exclusively via `katanactl machine apply-config` on port 50000.
     log("INFO [katana-loader]: Booting in Live/Maintenance mode. Awaiting cluster configuration via API.");
-    let env_key = CString::new("KATANA_INSTALL_DISK").unwrap();
-    let env_val = CString::new("skip").unwrap();
+    let env_key =
+        cstring("KATANA_INSTALL_DISK").unwrap_or_else(|e| fatal(&format!("env key: {e}")));
+    let env_val = cstring("skip").unwrap_or_else(|e| fatal(&format!("env value: {e}")));
     unsafe { libc::setenv(env_key.as_ptr(), env_val.as_ptr(), 1) };
 
     // 10. switch_root — replaces this process; must be the final instruction.

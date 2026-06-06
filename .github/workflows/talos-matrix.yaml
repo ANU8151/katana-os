@@ -1,0 +1,176 @@
+name: Talos-Level Matrix
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_image_build:
+        description: Build factory distribution artifacts
+        required: false
+        default: "false"
+      run_qemu_smoke:
+        description: Run QEMU smoke targets when host supports KVM
+        required: false
+        default: "false"
+      run_tpm_smoke:
+        description: Run TPM quote smoke on a TPM-capable runner
+        required: false
+        default: "false"
+  pull_request:
+    branches:
+      - main
+  push:
+    branches:
+      - main
+
+env:
+  CARGO_TERM_COLOR: always
+
+permissions:
+  contents: read
+
+jobs:
+  talos-gates:
+    name: local Talos gates
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+          targets: x86_64-unknown-linux-musl
+
+      - name: Setup protoc
+        uses: arduino/setup-protoc@v3
+        with:
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install gate dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends shellcheck mtools dosfstools xorriso
+
+      - name: Run local gates
+        run: make -C build talos-gates
+
+  contract-tests:
+    name: contract and tamper tests
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+
+      - name: Setup protoc
+        uses: arduino/setup-protoc@v3
+        with:
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run manifest tamper and MachineConfig compatibility tests
+        run: |
+          cargo test -p katana-common signed_installer_manifest_detects_payload_tampering
+          cargo test -p katana-common migration_normalizes_legacy_factory_and_install_fields
+          cargo test -p katanactl tpm_quote_policy
+
+  rootfs-audit:
+    name: production rootfs audit
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Audit checked-in/generated rootfs when present
+        run: |
+          if [ -d build/_build/iso-rootfs ]; then
+            build/audit-rootfs.sh build/_build/iso-rootfs
+          else
+            echo "No build/_build/iso-rootfs present; rootfs audit is covered by image jobs."
+          fi
+
+  image-build:
+    name: factory distribution build
+    runs-on: ubuntu-latest
+    if: github.event_name == 'workflow_dispatch' && inputs.run_image_build == 'true'
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+
+      - name: Setup protoc
+        uses: arduino/setup-protoc@v3
+        with:
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install image dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential musl-tools mtools dosfstools xorriso squashfs-tools cryptsetup-bin
+
+      - name: Build factory distribution
+        run: sudo make -C build factory-dist
+
+      - name: Upload factory dist
+        uses: actions/upload-artifact@v4
+        with:
+          name: factory-dist
+          path: build/dist
+          if-no-files-found: error
+
+  qemu-smoke:
+    name: QEMU boot smoke
+    runs-on: ubuntu-latest
+    if: github.event_name == 'workflow_dispatch' && inputs.run_qemu_smoke == 'true'
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install QEMU dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 ovmf
+
+      - name: Run UEFI smoke target
+        run: make -C build qemu-uefi
+
+  tpm-smoke:
+    name: TPM quote smoke
+    runs-on: self-hosted
+    if: github.event_name == 'workflow_dispatch' && inputs.run_tpm_smoke == 'true'
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Require TPM device
+        run: |
+          test -e /dev/tpm0 -o -e /dev/tpmrm0
+          command -v tpm2_quote
+          command -v tpm2_checkquote
+
+      - name: Build katanactl TPM verifier tests
+        run: cargo test -p katanactl tpm_quote_policy

@@ -11,6 +11,7 @@ use tokio::sync::broadcast;
 use tokio::task::JoinHandle;
 use tracing::{error, info, warn};
 
+use crate::controllers::machine_resource_controllers::reconcile_typed_resources;
 use crate::event_log::{EventKind, EventRingBuffer, ServiceHistoryEvent};
 use crate::health::HealthCheckKind;
 use crate::reaper;
@@ -1129,6 +1130,7 @@ impl ServiceReconciler {
                         phase,
                         details.clone(),
                     )
+                    .with_controller_owner("ServiceController")
                     .with_spec(service_spec(s.entry))
                     .with_dependencies(service_dependencies(s.entry)),
                 );
@@ -1171,186 +1173,6 @@ impl ServiceReconciler {
             }
         }
     }
-}
-
-struct MachineConfigController;
-struct BootMetadataController;
-struct BootMeasurementController;
-struct NetworkLinkController;
-struct NetworkLeaseController;
-struct NetworkAddressController;
-struct ConnectivityController;
-struct StateDiskController;
-struct PkiIdentityController;
-struct FactoryArtifactController;
-struct UpgradeHealthPolicyController;
-struct RuntimeClassController;
-struct RuntimeStatusController;
-
-impl crate::resources::ResourceController for MachineConfigController {
-    fn name(&self) -> &'static str {
-        "machine-config"
-    }
-
-    fn reconcile(&self) -> Vec<crate::resources::MachineResource> {
-        vec![machine_config_resource()]
-    }
-}
-
-impl crate::resources::ResourceController for BootMetadataController {
-    fn name(&self) -> &'static str {
-        "boot-metadata"
-    }
-
-    fn reconcile(&self) -> Vec<crate::resources::MachineResource> {
-        boot_meta_resource().into_iter().collect()
-    }
-}
-
-impl crate::resources::ResourceController for BootMeasurementController {
-    fn name(&self) -> &'static str {
-        "boot-measurement"
-    }
-
-    fn reconcile(&self) -> Vec<crate::resources::MachineResource> {
-        vec![boot_measurement_resource()]
-    }
-}
-
-impl crate::resources::ResourceController for NetworkLinkController {
-    fn name(&self) -> &'static str {
-        "network-link"
-    }
-
-    fn reconcile(&self) -> Vec<crate::resources::MachineResource> {
-        vec![network_link_resource()]
-    }
-}
-
-impl crate::resources::ResourceController for NetworkLeaseController {
-    fn name(&self) -> &'static str {
-        "network-lease"
-    }
-
-    fn reconcile(&self) -> Vec<crate::resources::MachineResource> {
-        vec![network_lease_resource()]
-    }
-}
-
-impl crate::resources::ResourceController for NetworkAddressController {
-    fn name(&self) -> &'static str {
-        "network-address"
-    }
-
-    fn reconcile(&self) -> Vec<crate::resources::MachineResource> {
-        vec![network_address_resource()]
-    }
-}
-
-impl crate::resources::ResourceController for ConnectivityController {
-    fn name(&self) -> &'static str {
-        "connectivity"
-    }
-
-    fn reconcile(&self) -> Vec<crate::resources::MachineResource> {
-        vec![connectivity_resource()]
-    }
-}
-
-impl crate::resources::ResourceController for StateDiskController {
-    fn name(&self) -> &'static str {
-        "state-disk"
-    }
-
-    fn reconcile(&self) -> Vec<crate::resources::MachineResource> {
-        vec![state_disk_resource()]
-    }
-}
-
-impl crate::resources::ResourceController for PkiIdentityController {
-    fn name(&self) -> &'static str {
-        "pki-identity"
-    }
-
-    fn reconcile(&self) -> Vec<crate::resources::MachineResource> {
-        vec![pki_identity_resource()]
-    }
-}
-
-impl crate::resources::ResourceController for FactoryArtifactController {
-    fn name(&self) -> &'static str {
-        "factory-artifact"
-    }
-
-    fn reconcile(&self) -> Vec<crate::resources::MachineResource> {
-        vec![factory_artifact_resource()]
-    }
-}
-
-impl crate::resources::ResourceController for UpgradeHealthPolicyController {
-    fn name(&self) -> &'static str {
-        "upgrade-health-policy"
-    }
-
-    fn reconcile(&self) -> Vec<crate::resources::MachineResource> {
-        vec![upgrade_health_policy_resource()]
-    }
-}
-
-impl crate::resources::ResourceController for RuntimeClassController {
-    fn name(&self) -> &'static str {
-        "runtime-class"
-    }
-
-    fn reconcile(&self) -> Vec<crate::resources::MachineResource> {
-        vec![runtime_class_resource()]
-    }
-}
-
-impl crate::resources::ResourceController for RuntimeStatusController {
-    fn name(&self) -> &'static str {
-        "runtime-status"
-    }
-
-    fn reconcile(&self) -> Vec<crate::resources::MachineResource> {
-        vec![runtime_status_resource()]
-    }
-}
-
-fn reconcile_typed_resources() -> Vec<crate::resources::MachineResource> {
-    let controllers: [&dyn crate::resources::ResourceController; 13] = [
-        &MachineConfigController,
-        &BootMetadataController,
-        &BootMeasurementController,
-        &NetworkLinkController,
-        &NetworkLeaseController,
-        &NetworkAddressController,
-        &ConnectivityController,
-        &StateDiskController,
-        &PkiIdentityController,
-        &FactoryArtifactController,
-        &UpgradeHealthPolicyController,
-        &RuntimeClassController,
-        &RuntimeStatusController,
-    ];
-
-    let mut resources = Vec::new();
-    for controller in controllers {
-        for mut resource in controller.reconcile() {
-            let controller_name = controller.name();
-            resource.details = Some(match resource.details.take() {
-                Some(mut details) => {
-                    if let Some(object) = details.as_object_mut() {
-                        object.insert("controller".into(), serde_json::json!(controller_name));
-                    }
-                    details
-                }
-                None => serde_json::json!({ "controller": controller_name }),
-            });
-            resources.push(resource);
-        }
-    }
-    resources
 }
 
 fn service_spec(entry: ServiceEntry) -> serde_json::Value {
@@ -1432,7 +1254,7 @@ fn health_check_spec(health_check: Option<HealthCheckKind>) -> serde_json::Value
     }
 }
 
-fn machine_config_resource() -> crate::resources::MachineResource {
+pub(super) fn machine_config_resource() -> crate::resources::MachineResource {
     match katana_common::machine_config::load_canonical_machine_config_or_default() {
         Ok(loaded) => crate::resources::MachineResource::new(
             crate::resources::ResourceKind::MachineConfig,
@@ -1463,7 +1285,7 @@ fn machine_config_resource() -> crate::resources::MachineResource {
     }
 }
 
-fn boot_meta_resource() -> Option<crate::resources::MachineResource> {
+pub(super) fn boot_meta_resource() -> Option<crate::resources::MachineResource> {
     let meta = katana_common::boot_meta::BootMetaPartition::canonical();
     match meta.read() {
         Ok(record) => Some(crate::resources::MachineResource::new(
@@ -1503,7 +1325,7 @@ fn boot_meta_resource() -> Option<crate::resources::MachineResource> {
     }
 }
 
-fn boot_measurement_resource() -> crate::resources::MachineResource {
+pub(super) fn boot_measurement_resource() -> crate::resources::MachineResource {
     let build_info: Option<serde_json::Value> = std::fs::read("/etc/katana/build-info.json")
         .ok()
         .and_then(|bytes| serde_json::from_slice(&bytes).ok());
@@ -1617,7 +1439,7 @@ fn read_tpm_pcrs() -> serde_json::Value {
     }
 }
 
-fn network_address_resource() -> crate::resources::MachineResource {
+pub(super) fn network_address_resource() -> crate::resources::MachineResource {
     let state: Option<NetworkRuntimeState> = std::fs::read("/run/katana/network-state.json")
         .ok()
         .and_then(|bytes| serde_json::from_slice(&bytes).ok());
@@ -1682,7 +1504,7 @@ fn read_declarative_network_state() -> Option<DeclarativeNetworkState> {
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
 }
 
-fn network_link_resource() -> crate::resources::MachineResource {
+pub(super) fn network_link_resource() -> crate::resources::MachineResource {
     let link_up = std::path::Path::new("/run/katana/network/link-up").exists();
     crate::resources::MachineResource::new(
         crate::resources::ResourceKind::NetworkLink,
@@ -1699,7 +1521,7 @@ fn network_link_resource() -> crate::resources::MachineResource {
     )
 }
 
-fn network_lease_resource() -> crate::resources::MachineResource {
+pub(super) fn network_lease_resource() -> crate::resources::MachineResource {
     let state: Option<NetworkRuntimeState> = std::fs::read("/run/katana/network-state.json")
         .ok()
         .and_then(|bytes| serde_json::from_slice(&bytes).ok());
@@ -1740,7 +1562,7 @@ fn network_lease_resource() -> crate::resources::MachineResource {
     )])
 }
 
-fn connectivity_resource() -> crate::resources::MachineResource {
+pub(super) fn connectivity_resource() -> crate::resources::MachineResource {
     let connected = std::path::Path::new("/run/katana/network/connectivity-connected").exists();
     crate::resources::MachineResource::new(
         crate::resources::ResourceKind::RuntimeStatus,
@@ -1762,7 +1584,7 @@ fn connectivity_resource() -> crate::resources::MachineResource {
     )])
 }
 
-fn state_disk_resource() -> crate::resources::MachineResource {
+pub(super) fn state_disk_resource() -> crate::resources::MachineResource {
     let mount = proc_mount_entry("/var/lib/katana");
     let mounted = mount.is_some();
     let persistent = mount
@@ -1793,7 +1615,7 @@ fn state_disk_resource() -> crate::resources::MachineResource {
     }))
 }
 
-fn pki_identity_resource() -> crate::resources::MachineResource {
+pub(super) fn pki_identity_resource() -> crate::resources::MachineResource {
     let pki_dir = std::fs::read_to_string("/run/katana/pki-dir")
         .ok()
         .map(|dir| dir.trim().to_string())
@@ -1823,7 +1645,7 @@ fn pki_identity_resource() -> crate::resources::MachineResource {
     )])
 }
 
-fn factory_artifact_resource() -> crate::resources::MachineResource {
+pub(super) fn factory_artifact_resource() -> crate::resources::MachineResource {
     let loaded = katana_common::machine_config::load_canonical_machine_config_or_default().ok();
     let config = loaded.as_ref().map(|loaded| &loaded.config.machine.factory);
     let meta = katana_common::boot_meta::BootMetaPartition::canonical()
@@ -1874,7 +1696,7 @@ fn factory_artifact_resource() -> crate::resources::MachineResource {
     )])
 }
 
-fn upgrade_health_policy_resource() -> crate::resources::MachineResource {
+pub(super) fn upgrade_health_policy_resource() -> crate::resources::MachineResource {
     let policy = katana_common::machine_config::load_canonical_machine_config_or_default()
         .ok()
         .map(|loaded| loaded.config.machine.upgrade.health_policy)
@@ -1903,7 +1725,7 @@ fn upgrade_health_policy_resource() -> crate::resources::MachineResource {
     )])
 }
 
-fn runtime_class_resource() -> crate::resources::MachineResource {
+pub(super) fn runtime_class_resource() -> crate::resources::MachineResource {
     let runtime = katana_common::machine_config::load_canonical_machine_config_or_default()
         .ok()
         .map(|loaded| loaded.config.machine.runtime)
@@ -1926,7 +1748,7 @@ fn runtime_class_resource() -> crate::resources::MachineResource {
     }))
 }
 
-fn runtime_status_resource() -> crate::resources::MachineResource {
+pub(super) fn runtime_status_resource() -> crate::resources::MachineResource {
     let degraded = std::path::Path::new("/run/katana/network-degraded").exists();
     let maintenance = std::path::Path::new("/run/katana/maintenance").exists();
     crate::resources::MachineResource::new(

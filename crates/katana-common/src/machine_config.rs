@@ -82,6 +82,7 @@ pub struct ConfigMigrationReport {
     pub from_api_version: Option<String>,
     pub to_api_version: String,
     pub normalized: bool,
+    pub applied_steps: Vec<String>,
     pub changes: Vec<ConfigMigrationChange>,
     pub warnings: Vec<String>,
 }
@@ -92,8 +93,16 @@ impl ConfigMigrationReport {
             from_api_version,
             to_api_version: CURRENT_API_VERSION.into(),
             normalized: false,
+            applied_steps: Vec::new(),
             changes: Vec::new(),
             warnings: Vec::new(),
+        }
+    }
+
+    fn step(&mut self, id: impl Into<String>) {
+        let id = id.into();
+        if !self.applied_steps.iter().any(|existing| existing == &id) {
+            self.applied_steps.push(id);
         }
     }
 
@@ -758,8 +767,67 @@ fn migrate_machine_config_value(value: &mut serde_yaml::Value) -> ConfigMigratio
     let from = mapping_get_str(value, "apiVersion").map(str::to_string);
     let mut report = ConfigMigrationReport::new(from.clone());
 
+    for step in machine_config_migration_registry() {
+        (step.apply)(value, &mut report);
+    }
+
+    report
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct MachineConfigMigrationStep {
+    pub id: &'static str,
+    pub from: &'static str,
+    pub to: &'static str,
+    pub description: &'static str,
+    apply: fn(&mut serde_yaml::Value, &mut ConfigMigrationReport),
+}
+
+pub fn machine_config_migration_registry() -> &'static [MachineConfigMigrationStep] {
+    &[
+        MachineConfigMigrationStep {
+            id: "v1alpha1.normalize-type-meta",
+            from: "*",
+            to: CURRENT_API_VERSION,
+            description: "normalize MachineConfig apiVersion and kind",
+            apply: migrate_type_meta,
+        },
+        MachineConfigMigrationStep {
+            id: "v1alpha1.legacy-security",
+            from: "*",
+            to: CURRENT_API_VERSION,
+            description: "rename legacy machine.pki to machine.security",
+            apply: migrate_legacy_security,
+        },
+        MachineConfigMigrationStep {
+            id: "v1alpha1.legacy-install",
+            from: "*",
+            to: CURRENT_API_VERSION,
+            description: "rename legacy install public key fields",
+            apply: migrate_legacy_install,
+        },
+        MachineConfigMigrationStep {
+            id: "v1alpha1.legacy-factory",
+            from: "*",
+            to: CURRENT_API_VERSION,
+            description: "move legacy factory fields into schematic contract",
+            apply: migrate_legacy_factory,
+        },
+        MachineConfigMigrationStep {
+            id: "v1alpha1.unsupported-version-warning",
+            from: "*",
+            to: CURRENT_API_VERSION,
+            description: "warn when an unknown apiVersion was normalized best-effort",
+            apply: migrate_unsupported_version_warning,
+        },
+    ]
+}
+
+fn migrate_type_meta(value: &mut serde_yaml::Value, report: &mut ConfigMigrationReport) {
+    let from = report.from_api_version.clone();
     if !matches!(from.as_deref(), Some(CURRENT_API_VERSION)) {
         mapping_set_str(value, "apiVersion", CURRENT_API_VERSION);
+        report.step("v1alpha1.normalize-type-meta");
         report.change(
             "apiVersion",
             "set",
@@ -773,6 +841,7 @@ fn migrate_machine_config_value(value: &mut serde_yaml::Value) -> ConfigMigratio
     let kind = mapping_get_str(value, "kind").map(str::to_string);
     if !matches!(kind.as_deref(), Some(CURRENT_KIND)) {
         mapping_set_str(value, "kind", CURRENT_KIND);
+        report.step("v1alpha1.normalize-type-meta");
         report.change(
             "kind",
             "set",
@@ -782,18 +851,26 @@ fn migrate_machine_config_value(value: &mut serde_yaml::Value) -> ConfigMigratio
             ),
         );
     }
+}
 
+fn migrate_legacy_security(value: &mut serde_yaml::Value, report: &mut ConfigMigrationReport) {
     if let Some(machine) = mapping_get_mut(value, "machine") {
         if mapping_move(machine, "pki", "security") {
+            report.step("v1alpha1.legacy-security");
             report.change(
                 "machine.pki",
                 "rename",
                 "renamed legacy machine.pki to machine.security",
             );
         }
+    }
+}
 
+fn migrate_legacy_install(value: &mut serde_yaml::Value, report: &mut ConfigMigrationReport) {
+    if let Some(machine) = mapping_get_mut(value, "machine") {
         if let Some(install) = mapping_get_mut(machine, "install") {
             if mapping_move(install, "public_key", "image_public_key") {
+                report.step("v1alpha1.legacy-install");
                 report.change(
                     "machine.install.public_key",
                     "rename",
@@ -801,6 +878,7 @@ fn migrate_machine_config_value(value: &mut serde_yaml::Value) -> ConfigMigratio
                 );
             }
             if mapping_move(install, "publicKey", "image_public_key") {
+                report.step("v1alpha1.legacy-install");
                 report.change(
                     "machine.install.publicKey",
                     "rename",
@@ -808,7 +886,11 @@ fn migrate_machine_config_value(value: &mut serde_yaml::Value) -> ConfigMigratio
                 );
             }
         }
+    }
+}
 
+fn migrate_legacy_factory(value: &mut serde_yaml::Value, report: &mut ConfigMigrationReport) {
+    if let Some(machine) = mapping_get_mut(value, "machine") {
         if let Some(factory) = mapping_get_mut(machine, "factory") {
             let mut schematic_updates = Vec::new();
             for (legacy, current) in [
@@ -827,6 +909,7 @@ fn migrate_machine_config_value(value: &mut serde_yaml::Value) -> ConfigMigratio
                 let schematic = mapping_get_or_insert_mapping(factory, "schematic");
                 for (legacy, current, value) in schematic_updates {
                     mapping_insert_value(schematic, &current, value);
+                    report.step("v1alpha1.legacy-factory");
                     report.change(
                         format!("machine.factory.{legacy}"),
                         "move",
@@ -837,6 +920,7 @@ fn migrate_machine_config_value(value: &mut serde_yaml::Value) -> ConfigMigratio
                 }
             }
             if mapping_move(factory, "installerImage", "installer_image") {
+                report.step("v1alpha1.legacy-factory");
                 report.change(
                     "machine.factory.installerImage",
                     "rename",
@@ -844,6 +928,7 @@ fn migrate_machine_config_value(value: &mut serde_yaml::Value) -> ConfigMigratio
                 );
             }
             if mapping_move(factory, "bootAssetsUrl", "boot_assets_url") {
+                report.step("v1alpha1.legacy-factory");
                 report.change(
                     "machine.factory.bootAssetsUrl",
                     "rename",
@@ -852,18 +937,22 @@ fn migrate_machine_config_value(value: &mut serde_yaml::Value) -> ConfigMigratio
             }
         }
     }
+}
 
+fn migrate_unsupported_version_warning(
+    _value: &mut serde_yaml::Value,
+    report: &mut ConfigMigrationReport,
+) {
     if !matches!(
         report.from_api_version.as_deref(),
         Some(CURRENT_API_VERSION) | None
     ) {
+        report.step("v1alpha1.unsupported-version-warning");
         report.warn(format!(
             "parsed unsupported apiVersion {:?} through best-effort migration",
             report.from_api_version
         ));
     }
-
-    report
 }
 
 fn mapping_get_str<'a>(value: &'a serde_yaml::Value, key: &str) -> Option<&'a str> {
@@ -1562,6 +1651,21 @@ machine:
         let normalized = parse_machine_config_with_report(yaml).unwrap();
 
         assert!(normalized.migration.normalized);
+        assert!(normalized
+            .migration
+            .applied_steps
+            .iter()
+            .any(|step| step == "v1alpha1.normalize-type-meta"));
+        assert!(normalized
+            .migration
+            .applied_steps
+            .iter()
+            .any(|step| step == "v1alpha1.legacy-install"));
+        assert!(normalized
+            .migration
+            .applied_steps
+            .iter()
+            .any(|step| step == "v1alpha1.legacy-factory"));
         assert_eq!(
             normalized.config.api_version.as_deref(),
             Some(CURRENT_API_VERSION)

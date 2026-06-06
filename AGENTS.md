@@ -37,6 +37,13 @@ history, and dependencies. When changing the machine resource graph, preserve
 `katanactl get/watch/inspect` compatibility and avoid schema churn unless the
 MachineConfig/resource schema version is also updated.
 
+Keep PID1 machine resource controllers in explicit controller modules rather
+than embedding them in service supervisor code. `ServiceController`,
+`MachineConfigController`, `NetworkStatusController`, `PKIIdentityController`,
+`BootMetadataController`, `FactoryArtifactController`, and related owners
+should be visible in resource metadata so support bundles and `katanactl
+inspect` can explain ownership.
+
 ## Coding Style & Naming Conventions
 
 Use Rust 2021 conventions and `rustfmt` defaults: four-space indentation, `snake_case` modules/functions, `UpperCamelCase` types, and `SCREAMING_SNAKE_CASE` constants. Keep shared disk, artifact, and machine-config contracts in `katana-common` instead of duplicating policy across binaries or shell scripts. Prefer `tracing` for operational logs and `anyhow`/typed errors following nearby code.
@@ -51,6 +58,11 @@ shared structs instead of constructing YAML with string templates. Keep
 `machine.upgrade.health_policy` backward-compatible; old configs must parse to
 safe defaults and new strict checks should only reject explicitly invalid pins
 or policies.
+
+MachineConfig compatibility changes should go through the migration registry,
+not one-off parse-time rewrites. Migration reports should include applied step
+IDs, warnings, and normalized output so `katanactl config migrate/schema` can
+remain stable as v1alpha1 evolves toward v1beta1 and v1.
 
 `machine.install.disk` by itself is valid for Talos-style maintenance bootstrap.
 Do not require `machine.install.image` merely because an install disk is
@@ -107,6 +119,14 @@ factory lock, UKI/rootfs/verity digests, and boot measurement resources.
 Do not treat a quote as trusted merely because `tpm2_checkquote` succeeds;
 policy verification must bind it to expected release artifacts.
 
+TPM/FDE code must use the canonical TPM backend and must not silently fall back
+to plaintext software sealing in production. Software fallback is only allowed
+behind an explicit insecure development opt-in, and sealed records should carry
+enough metadata to distinguish TPM-bound material from fallback material.
+`katanactl machine quote --policy-output` may create a baseline PCR policy, but
+release verification must still bind that policy to factory lock and boot asset
+digests before trusting a node.
+
 Early boot and initrd code is panic-sensitive. Static musl or `panic=abort`
 builds turn unchecked `unwrap()`/`expect()` calls into SIGABRT with little
 diagnostic context, so initrd/PID1 boot paths should return errors or call the
@@ -145,6 +165,11 @@ tests, smoke-script syntax, and production rootfs audit if a rootfs has been
 built. For release candidates, add QEMU UEFI/BIOS, SecureBoot, installer OCI,
 A/B rollback, network hotplug/static, manifest tamper, and TPM quote smoke
 validation as environment-dependent evidence.
+
+The `.github/workflows/talos-matrix.yaml` workflow is the canonical automated
+matrix skeleton for Talos-level validation. Keep new release gates wired there
+or in `make -C build talos-gates`; do not let production-only checks live only
+as undocumented local commands.
 
 For MachineConfig schema or generator changes, include parsing/validation tests
 in `katana-common` and run `cargo test -p katana-common` plus

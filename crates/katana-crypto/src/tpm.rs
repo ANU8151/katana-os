@@ -1,34 +1,77 @@
+use std::path::Path;
+use std::process::Command;
+
 use tracing::{info, warn};
 use zeroize::Zeroize;
 
-/// Handle to a TPM2-sealed key.
+/// Handle to TPM2-sealed key material.
 pub struct SealedKey {
     blob: Vec<u8>,
+    handle: Option<u32>,
+    software_fallback: bool,
 }
 
 impl SealedKey {
-    /// Wrap raw key material for TPM2 sealing (stub — real implementation in Part 9).
+    /// Seal raw key material using the canonical TPM2 path.
+    ///
+    /// Production calls must set `KATANA_TPM_SEAL_HANDLE` to a persistent TPM2
+    /// handle, for example `0x81010020`. A plaintext software fallback exists
+    /// only for explicit debug/dev use via `KATANA_TPM_INSECURE_SOFTWARE_SEAL=1`.
     pub fn seal(key_material: &mut [u8]) -> anyhow::Result<Self> {
-        // SECURITY WARNING: This software TPM sealing sequence is an INSECURE STUB.
-        // Key material is stored in plaintext memory — no TPM2 hardware binding,
-        // no PCR policy, no NVRAM sealing.  Any process with memory access can
-        // extract sealed keys.  Replace with a real tss2-esapi / ibmtss binding
-        // before deploying in a production environment.
-        warn!(
-            "INSECURE STUB: TPM2 sealing is NOT cryptographically bound to hardware — \
-             key material is stored in plaintext; do not use in production"
-        );
-        let blob = key_material.to_vec();
-        key_material.zeroize();
-        info!(
-            blob_len = blob.len(),
-            "key material prepared for TPM2 sealing"
-        );
-        Ok(Self { blob })
+        if let Some(handle) = configured_handle()? {
+            seal_to_handle(key_material, handle)?;
+            key_material.zeroize();
+            info!(
+                handle = format_args!("0x{handle:08x}"),
+                "key material sealed to TPM2"
+            );
+            return Ok(Self {
+                blob: Vec::new(),
+                handle: Some(handle),
+                software_fallback: false,
+            });
+        }
+
+        if std::env::var("KATANA_TPM_INSECURE_SOFTWARE_SEAL").as_deref() == Ok("1") {
+            warn!(
+                "INSECURE DEBUG ONLY: TPM2 software seal fallback enabled; \
+                 key material is not hardware-bound"
+            );
+            let blob = key_material.to_vec();
+            key_material.zeroize();
+            return Ok(Self {
+                blob,
+                handle: None,
+                software_fallback: true,
+            });
+        }
+
+        anyhow::bail!(
+            "TPM sealing requires KATANA_TPM_SEAL_HANDLE; set \
+             KATANA_TPM_INSECURE_SOFTWARE_SEAL=1 only for debug/dev images"
+        )
+    }
+
+    pub fn unseal(&self) -> anyhow::Result<Vec<u8>> {
+        if let Some(handle) = self.handle {
+            return unseal_from_handle(handle);
+        }
+        if self.software_fallback {
+            return Ok(self.blob.clone());
+        }
+        anyhow::bail!("sealed key has neither TPM handle nor debug fallback blob")
     }
 
     pub fn blob(&self) -> &[u8] {
         &self.blob
+    }
+
+    pub fn handle(&self) -> Option<u32> {
+        self.handle
+    }
+
+    pub fn is_tpm_bound(&self) -> bool {
+        self.handle.is_some() && !self.software_fallback
     }
 }
 
@@ -36,4 +79,144 @@ impl Drop for SealedKey {
     fn drop(&mut self) {
         self.blob.zeroize();
     }
+}
+
+pub fn is_tpm_available() -> bool {
+    Path::new("/dev/tpm0").exists() || Path::new("/dev/tpmrm0").exists()
+}
+
+pub fn seal_to_handle(key_material: &[u8], handle: u32) -> anyhow::Result<()> {
+    if !is_tpm_available() {
+        anyhow::bail!("no TPM2 device found");
+    }
+    let tmp = tempfile_dir("katana-crypto-tpm-seal")?;
+    let key_file = tmp.join("key.bin");
+    let primary_ctx = tmp.join("primary.ctx");
+    let pub_file = tmp.join("seal.pub");
+    let priv_file = tmp.join("seal.priv");
+    let ctx_file = tmp.join("seal.ctx");
+    std::fs::write(&key_file, key_material)?;
+
+    run_tpm2(CommandSpec::new("tpm2_createprimary").args([
+        "-C",
+        "o",
+        "-c",
+        path_str(&primary_ctx)?,
+    ]))?;
+    run_tpm2(CommandSpec::new("tpm2_create").args([
+        "-C",
+        path_str(&primary_ctx)?,
+        "-i",
+        path_str(&key_file)?,
+        "-u",
+        path_str(&pub_file)?,
+        "-r",
+        path_str(&priv_file)?,
+    ]))?;
+    run_tpm2(CommandSpec::new("tpm2_load").args([
+        "-C",
+        path_str(&primary_ctx)?,
+        "-u",
+        path_str(&pub_file)?,
+        "-r",
+        path_str(&priv_file)?,
+        "-c",
+        path_str(&ctx_file)?,
+    ]))?;
+    let handle_hex = format!("0x{handle:08x}");
+    run_tpm2(CommandSpec::new("tpm2_evictcontrol").args([
+        "-C",
+        "o",
+        "-c",
+        path_str(&ctx_file)?,
+        &handle_hex,
+    ]))?;
+    let _ = std::fs::remove_dir_all(&tmp);
+    Ok(())
+}
+
+pub fn unseal_from_handle(handle: u32) -> anyhow::Result<Vec<u8>> {
+    if !is_tpm_available() {
+        anyhow::bail!("no TPM2 device found");
+    }
+    let handle_hex = format!("0x{handle:08x}");
+    let output = Command::new("tpm2_unseal")
+        .args(["-c", &handle_hex])
+        .output()
+        .map_err(|error| anyhow::anyhow!("spawn tpm2_unseal: {error}"))?;
+    if !output.status.success() {
+        anyhow::bail!(
+            "tpm2_unseal {handle_hex}: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    Ok(output.stdout)
+}
+
+fn configured_handle() -> anyhow::Result<Option<u32>> {
+    let Ok(raw) = std::env::var("KATANA_TPM_SEAL_HANDLE") else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let value = trimmed.strip_prefix("0x").unwrap_or(trimmed);
+    Ok(Some(u32::from_str_radix(value, 16)?))
+}
+
+struct CommandSpec<'a> {
+    cmd: &'a str,
+    args: Vec<&'a str>,
+}
+
+impl<'a> CommandSpec<'a> {
+    fn new(cmd: &'a str) -> Self {
+        Self {
+            cmd,
+            args: Vec::new(),
+        }
+    }
+
+    fn args<const N: usize>(mut self, args: [&'a str; N]) -> Self {
+        self.args.extend(args);
+        self
+    }
+}
+
+fn run_tpm2(spec: CommandSpec<'_>) -> anyhow::Result<()> {
+    let output = Command::new(spec.cmd)
+        .args(spec.args)
+        .output()
+        .map_err(|error| anyhow::anyhow!("spawn {}: {error}", spec.cmd))?;
+    if !output.status.success() {
+        anyhow::bail!(
+            "{} failed: {}",
+            spec.cmd,
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    Ok(())
+}
+
+fn tempfile_dir(prefix: &str) -> anyhow::Result<std::path::PathBuf> {
+    let dir = std::env::temp_dir().join(format!("{prefix}-{}", uuid_like_suffix()));
+    std::fs::create_dir_all(&dir)?;
+    Ok(dir)
+}
+
+fn uuid_like_suffix() -> String {
+    format!(
+        "{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or_default()
+    )
+}
+
+fn path_str(path: &Path) -> anyhow::Result<&str> {
+    path.to_str()
+        .ok_or_else(|| anyhow::anyhow!("path is not UTF-8: {}", path.display()))
 }

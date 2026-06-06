@@ -130,6 +130,17 @@ impl MachineResource {
         self
     }
 
+    pub fn with_controller_owner(mut self, controller_name: impl Into<String>) -> Self {
+        let controller_name = controller_name.into();
+        self.controller_owner = Some(controller_name.clone());
+        self.details = Some(merge_controller_detail(
+            self.details.take(),
+            &controller_name,
+        ));
+        self.status = self.details.clone();
+        self
+    }
+
     #[allow(dead_code)]
     pub fn with_condition(
         mut self,
@@ -343,6 +354,52 @@ fn controller_owner_from_details(details: &Value) -> Option<String> {
 pub trait ResourceController {
     fn name(&self) -> &'static str;
     fn reconcile(&self) -> Vec<MachineResource>;
+}
+
+pub struct ResourceControllerRuntime<'a> {
+    controllers: Vec<&'a dyn ResourceController>,
+}
+
+impl<'a> ResourceControllerRuntime<'a> {
+    pub fn new(controllers: impl IntoIterator<Item = &'a dyn ResourceController>) -> Self {
+        Self {
+            controllers: controllers.into_iter().collect(),
+        }
+    }
+
+    pub fn reconcile_all(&self) -> Vec<MachineResource> {
+        let mut resources = Vec::new();
+        for controller in &self.controllers {
+            for mut resource in controller.reconcile() {
+                set_controller_owner(&mut resource, controller.name());
+                resources.push(resource);
+            }
+        }
+        resources
+    }
+}
+
+fn set_controller_owner(resource: &mut MachineResource, controller_name: &'static str) {
+    resource
+        .controller_owner
+        .get_or_insert_with(|| controller_name.to_string());
+    resource.details = Some(merge_controller_detail(
+        resource.details.take(),
+        controller_name,
+    ));
+    resource.status = resource.details.clone();
+}
+
+fn merge_controller_detail(details: Option<Value>, controller_name: &str) -> Value {
+    match details {
+        Some(mut details) => {
+            if let Some(object) = details.as_object_mut() {
+                object.insert("controller".into(), serde_json::json!(controller_name));
+            }
+            details
+        }
+        None => serde_json::json!({ "controller": controller_name }),
+    }
 }
 
 pub fn write_snapshot(resources: &[MachineResource]) {

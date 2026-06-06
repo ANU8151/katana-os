@@ -2,27 +2,11 @@
 //!
 //! `katana-network` is the only authoritative mutating network owner. This
 //! module remains for status/resource types and non-mutating observation
-//! controllers only. Legacy mutating controller implementations stay private
-//! while their logic is migrated into `katana-network`.
+//! controllers only. Mutating network reconcilers belong in `katana-network`,
+//! not in this platform crate.
 
-#[allow(dead_code)]
-mod bond;
-#[allow(dead_code)]
-mod link;
-#[allow(dead_code)]
-mod nftables;
 mod node_address;
 mod probe;
-#[allow(dead_code)]
-mod route;
-#[allow(dead_code)]
-mod routing_rule;
-#[allow(dead_code)]
-mod time_server;
-#[allow(dead_code)]
-mod vip;
-#[allow(dead_code)]
-mod vlan;
 
 pub use node_address::NodeAddressController;
 pub use probe::ProbeController;
