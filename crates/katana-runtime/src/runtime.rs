@@ -413,7 +413,12 @@ impl RuntimeManager {
 
     /// Register the Arc<Self> so supervise tasks can upgrade back.
     pub fn register_arc(self: &Arc<Self>) {
-        *self.self_weak.write().unwrap() = Some(Arc::downgrade(self));
+        match self.self_weak.write() {
+            Ok(mut guard) => *guard = Some(Arc::downgrade(self)),
+            Err(error) => {
+                error!(error = %error, "runtime self weak lock poisoned; supervise restart callbacks disabled");
+            }
+        }
     }
 
     /// Create and start a new workload backed by a Dragonball microVM.
@@ -670,7 +675,14 @@ impl RuntimeManager {
         let vm_clone = Arc::clone(&vm);
         let tx_clone = self.event_tx.clone();
         let ctd_clone = Arc::clone(&ctd);
-        let weak_self = self.self_weak.read().unwrap().clone().unwrap_or_default();
+        let weak_self = self
+            .self_weak
+            .read()
+            .map(|guard| guard.clone().unwrap_or_default())
+            .unwrap_or_else(|error| {
+                warn!(error = %error, "runtime self weak lock poisoned; spawning workload without restart callback");
+                Weak::new()
+            });
         tokio::spawn(Self::supervise(vm_clone, tx_clone, ctd_clone, weak_self));
 
         info!(vm_id = %vm_id, tenant = %req.tenant, workload = %req.name, "workload created");

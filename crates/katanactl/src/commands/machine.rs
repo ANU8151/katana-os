@@ -8,8 +8,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use katana_common::machine_config::{
-    CaSpec, ExtensionsSpec, FactorySchematicSpec, FactorySpec, InstallConfig, MachineConfig,
-    RuntimePolicySpec, SystemExtensionSpec, UpgradePolicySpec,
+    load_machine_config, CaSpec, ExtensionsSpec, FactoryLockSpec, FactorySchematicSpec,
+    FactorySpec, InstallConfig, MachineConfig, RuntimePolicySpec, SystemExtensionSpec,
+    UpgradePolicySpec,
 };
 
 use crate::client::KatanaClient;
@@ -72,16 +73,26 @@ struct TpmQuotePolicy {
     #[serde(default)]
     verifier_hint: Option<String>,
     #[serde(default)]
+    factory_schematic: Option<FactorySchematicSpec>,
+    #[serde(default)]
+    factory_lock: Option<FactoryLockSpec>,
+    #[serde(default)]
     pcr_sha256_values: std::collections::BTreeMap<u32, String>,
 }
 
 impl TpmQuotePolicy {
-    fn from_bundle(bundle: &TpmQuoteBundle, source: Option<String>) -> Self {
+    fn from_bundle(
+        bundle: &TpmQuoteBundle,
+        source: Option<String>,
+        config: Option<&MachineConfig>,
+    ) -> Self {
         Self {
             schema_version: default_tpm_policy_schema(),
             bank: bundle.bank.clone(),
             source,
             verifier_hint: Some(bundle.verifier_hint.clone()),
+            factory_schematic: config.and_then(|config| config.machine.factory.schematic.clone()),
+            factory_lock: config.and_then(|config| config.machine.factory.lock.clone()),
             pcr_sha256_values: bundle.pcr_sha256_values.clone(),
         }
     }
@@ -354,6 +365,10 @@ pub enum MachineCmd {
         /// Write a measured-boot PCR policy baseline derived from this quote.
         #[arg(long)]
         policy_output: Option<String>,
+
+        /// MachineConfig used to enrich --policy-output with factory lock metadata.
+        #[arg(long)]
+        policy_machine_config: Option<String>,
     },
 
     /// Run health diagnostics checks
@@ -1831,6 +1846,7 @@ pub async fn handle(cmd: MachineCmd, client: &mut KatanaClient, fmt: OutputForma
             ak_public,
             policy,
             policy_output,
+            policy_machine_config,
         } => {
             let resp = client
                 .machine
@@ -1858,8 +1874,24 @@ pub async fn handle(cmd: MachineCmd, client: &mut KatanaClient, fmt: OutputForma
                 false
             };
             let policy_output = if let Some(policy_output) = policy_output {
-                let baseline =
-                    TpmQuotePolicy::from_bundle(&bundle, Some(format!("quote:{output}")));
+                let loaded_policy_config = if let Some(path) = policy_machine_config.as_deref() {
+                    Some(
+                        load_machine_config(path)
+                            .map_err(|error| {
+                                KatanaError::Other(format!(
+                                    "load policy MachineConfig {path}: {error}"
+                                ))
+                            })?
+                            .config,
+                    )
+                } else {
+                    None
+                };
+                let baseline = TpmQuotePolicy::from_bundle(
+                    &bundle,
+                    Some(format!("quote:{output}")),
+                    loaded_policy_config.as_ref(),
+                );
                 let json = serde_json::to_string_pretty(&baseline)
                     .map_err(|error| KatanaError::Other(error.to_string()))?;
                 std::fs::write(&policy_output, json)?;
@@ -3292,7 +3324,7 @@ mod tests {
             ak_cert_pem: String::new(),
             verifier_hint: "factory-lock".into(),
         };
-        let policy = TpmQuotePolicy::from_bundle(&bundle, Some("quote:test".into()));
+        let policy = TpmQuotePolicy::from_bundle(&bundle, Some("quote:test".into()), None);
         let path = std::env::temp_dir().join(format!(
             "katanactl-policy-baseline-test-{}.json",
             std::process::id()
@@ -3302,5 +3334,44 @@ mod tests {
         let result = verify_tpm_quote_policy(&bundle, path.to_str().unwrap());
         let _ = std::fs::remove_file(path);
         assert!(result.is_ok());
+    }
+
+    #[test]
+    fn tpm_quote_policy_baseline_carries_factory_lock_context() {
+        let mut pcrs = std::collections::BTreeMap::new();
+        pcrs.insert(7, "aa".repeat(32));
+        let bundle = TpmQuoteBundle {
+            schema_version: "katana.io/tpm-quote-bundle/v1alpha1",
+            bank: "sha256".into(),
+            pcrs: vec![7],
+            nonce_hex: "00".into(),
+            quote_blob_hex: String::new(),
+            signature_hex: String::new(),
+            pcr_digest_hex: String::new(),
+            pcr_sha256_values: pcrs,
+            ak_public_pem: String::new(),
+            ak_cert_pem: String::new(),
+            verifier_hint: "factory-lock".into(),
+        };
+        let mut config = MachineConfig::default();
+        config.machine.factory.schematic = Some(FactorySchematicSpec {
+            id: Some("a".repeat(64)),
+            ..Default::default()
+        });
+        config.machine.factory.lock = Some(FactoryLockSpec {
+            boot_assets_digest: Some(format!("sha256:{}", "b".repeat(64))),
+            ..Default::default()
+        });
+
+        let policy = TpmQuotePolicy::from_bundle(&bundle, Some("quote:test".into()), Some(&config));
+
+        assert_eq!(
+            policy.factory_schematic.and_then(|schematic| schematic.id),
+            Some("a".repeat(64))
+        );
+        assert_eq!(
+            policy.factory_lock.and_then(|lock| lock.boot_assets_digest),
+            Some(format!("sha256:{}", "b".repeat(64)))
+        );
     }
 }

@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use tracing::{info, warn};
@@ -135,6 +135,93 @@ pub fn seal_to_handle(key_material: &[u8], handle: u32) -> anyhow::Result<()> {
     Ok(())
 }
 
+pub fn seal_to_object_files(
+    data: &[u8],
+    public_path: &Path,
+    private_path: &Path,
+) -> anyhow::Result<()> {
+    if !is_tpm_available() {
+        anyhow::bail!("no TPM2 device found");
+    }
+    let tmp = tempfile_dir("katana-crypto-tpm-object-seal")?;
+    let data_file = tmp.join("data.bin");
+    let primary_ctx = tmp.join("primary.ctx");
+    let tmp_pub = tmp.join("seal.pub");
+    let tmp_priv = tmp.join("seal.priv");
+    std::fs::write(&data_file, data)?;
+
+    run_tpm2(CommandSpec::new("tpm2_createprimary").args([
+        "-C",
+        "o",
+        "-c",
+        path_str(&primary_ctx)?,
+    ]))?;
+    run_tpm2(CommandSpec::new("tpm2_create").args([
+        "-C",
+        path_str(&primary_ctx)?,
+        "-i",
+        path_str(&data_file)?,
+        "-u",
+        path_str(&tmp_pub)?,
+        "-r",
+        path_str(&tmp_priv)?,
+    ]))?;
+
+    if let Some(parent) = public_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    if let Some(parent) = private_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::copy(&tmp_pub, public_path)?;
+    std::fs::copy(&tmp_priv, private_path)?;
+    let _ = std::fs::remove_dir_all(&tmp);
+    Ok(())
+}
+
+pub fn unseal_from_object_files(
+    public_path: &Path,
+    private_path: &Path,
+) -> anyhow::Result<Vec<u8>> {
+    if !is_tpm_available() {
+        anyhow::bail!("no TPM2 device found");
+    }
+    let tmp = tempfile_dir("katana-crypto-tpm-object-unseal")?;
+    let primary_ctx = tmp.join("primary.ctx");
+    let ctx_file = tmp.join("seal.ctx");
+
+    run_tpm2(CommandSpec::new("tpm2_createprimary").args([
+        "-C",
+        "o",
+        "-c",
+        path_str(&primary_ctx)?,
+    ]))?;
+    run_tpm2(CommandSpec::new("tpm2_load").args([
+        "-C",
+        path_str(&primary_ctx)?,
+        "-u",
+        path_str(public_path)?,
+        "-r",
+        path_str(private_path)?,
+        "-c",
+        path_str(&ctx_file)?,
+    ]))?;
+
+    let output = Command::new("tpm2_unseal")
+        .args(["-c", path_str(&ctx_file)?])
+        .output()
+        .map_err(|error| anyhow::anyhow!("spawn tpm2_unseal: {error}"))?;
+    let _ = std::fs::remove_dir_all(&tmp);
+    if !output.status.success() {
+        anyhow::bail!(
+            "tpm2_unseal {}: {}",
+            private_path.display(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    Ok(output.stdout)
+}
+
 pub fn unseal_from_handle(handle: u32) -> anyhow::Result<Vec<u8>> {
     if !is_tpm_available() {
         anyhow::bail!("no TPM2 device found");
@@ -151,6 +238,57 @@ pub fn unseal_from_handle(handle: u32) -> anyhow::Result<Vec<u8>> {
         );
     }
     Ok(output.stdout)
+}
+
+pub fn evict_handle(handle: u32) -> anyhow::Result<()> {
+    if !is_tpm_available() {
+        anyhow::bail!("no TPM2 device found");
+    }
+    let handle_hex = format!("0x{handle:08x}");
+    run_tpm2(CommandSpec::new("tpm2_evictcontrol").args(["-C", "o", "-c", &handle_hex]))
+}
+
+pub fn verify_tpm2_quote(
+    ak_public: &[u8],
+    quote_blob: &[u8],
+    signature: &[u8],
+    pcr_values: &[u8],
+) -> anyhow::Result<bool> {
+    let tmp = tempfile_dir("katana-crypto-tpm-quote")?;
+    let ak_path = tmp.join("ak.pub");
+    let quote_path = tmp.join("quote.bin");
+    let sig_path = tmp.join("quote.sig");
+    let pcr_path = tmp.join("pcrs.bin");
+
+    std::fs::write(&ak_path, ak_public)?;
+    std::fs::write(&quote_path, quote_blob)?;
+    std::fs::write(&sig_path, signature)?;
+    std::fs::write(&pcr_path, pcr_values)?;
+
+    let output = Command::new("tpm2_checkquote")
+        .args([
+            "--public",
+            path_str(&ak_path)?,
+            "--message",
+            path_str(&quote_path)?,
+            "--signature",
+            path_str(&sig_path)?,
+            "--pcrs",
+            path_str(&pcr_path)?,
+            "--hash-algorithm",
+            "sha256",
+        ])
+        .output()
+        .map_err(|error| anyhow::anyhow!("spawn tpm2_checkquote: {error}"))?;
+    let _ = std::fs::remove_dir_all(&tmp);
+    if !output.status.success() {
+        warn!(
+            stderr = %String::from_utf8_lossy(&output.stderr).trim(),
+            "tpm2_checkquote rejected quote"
+        );
+        return Ok(false);
+    }
+    Ok(true)
 }
 
 fn configured_handle() -> anyhow::Result<Option<u32>> {
@@ -199,7 +337,7 @@ fn run_tpm2(spec: CommandSpec<'_>) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn tempfile_dir(prefix: &str) -> anyhow::Result<std::path::PathBuf> {
+fn tempfile_dir(prefix: &str) -> anyhow::Result<PathBuf> {
     let dir = std::env::temp_dir().join(format!("{prefix}-{}", uuid_like_suffix()));
     std::fs::create_dir_all(&dir)?;
     Ok(dir)

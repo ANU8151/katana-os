@@ -491,9 +491,19 @@ fn prune_nulls(v: serde_yaml::Value) -> serde_yaml::Value {
 fn handle_schema(output: Option<&str>) -> Result<()> {
     let schema = serde_json::json!({
         "apiVersion": katana_common::machine_config::CURRENT_API_VERSION,
+        "supportedApiVersions": katana_common::machine_config::SUPPORTED_API_VERSIONS,
         "kind": katana_common::machine_config::CURRENT_KIND,
         "validationModes": ["relaxed", "strict"],
         "canonicalPath": katana_common::machine_config::MACHINE_CONFIG_PATH,
+        "migrationRegistry": katana_common::machine_config::machine_config_migration_registry()
+            .iter()
+            .map(|step| serde_json::json!({
+                "id": step.id,
+                "from": step.from,
+                "to": step.to,
+                "description": step.description,
+            }))
+            .collect::<Vec<_>>(),
         "topLevel": ["apiVersion", "kind", "metadata", "machine"],
         "machine": {
             "sections": [

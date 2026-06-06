@@ -7,6 +7,8 @@ use thiserror::Error;
 
 pub const CURRENT_API_VERSION: &str = "katana.io/v1alpha1";
 pub const CURRENT_KIND: &str = "MachineConfig";
+pub const SUPPORTED_API_VERSIONS: &[&str] =
+    &["katana.io/v1alpha1", "katana.io/v1beta1", "katana.io/v1"];
 
 // ── Error ─────────────────────────────────────────────────────────────────────
 
@@ -943,10 +945,11 @@ fn migrate_unsupported_version_warning(
     _value: &mut serde_yaml::Value,
     report: &mut ConfigMigrationReport,
 ) {
-    if !matches!(
-        report.from_api_version.as_deref(),
-        Some(CURRENT_API_VERSION) | None
-    ) {
+    if report
+        .from_api_version
+        .as_deref()
+        .is_some_and(|version| !SUPPORTED_API_VERSIONS.contains(&version))
+    {
         report.step("v1alpha1.unsupported-version-warning");
         report.warn(format!(
             "parsed unsupported apiVersion {:?} through best-effort migration",
@@ -1062,8 +1065,6 @@ fn deep_merge(base: &mut serde_yaml::Value, overlay: serde_yaml::Value) {
 pub fn validate(config: &MachineConfig) -> Result<Vec<String>, ConfigError> {
     let mut warnings = Vec::new();
 
-    // API version enforcement
-    const SUPPORTED_API_VERSIONS: &[&str] = &["katana.io/v1alpha1"];
     if let Some(ref version) = config.api_version {
         if !SUPPORTED_API_VERSIONS.contains(&version.as_str()) {
             warnings.push(format!(
@@ -1495,7 +1496,7 @@ fn validate_mac_address(mac: &str) -> Result<(), &'static str> {
 
 /// Returns the current schema version string.
 pub fn schema_version() -> &'static str {
-    "katana.io/v1alpha1"
+    CURRENT_API_VERSION
 }
 
 /// A single difference between two configs.
@@ -1695,6 +1696,28 @@ machine:
             Some("factory.example.com/installer/abc:v1.0.0")
         );
         assert!(validate(&normalized.config).is_ok());
+    }
+
+    #[test]
+    fn migration_accepts_supported_future_api_versions_without_unknown_warning() {
+        let yaml = r#"
+apiVersion: katana.io/v1beta1
+kind: MachineConfig
+machine:
+  hostname: beta-node
+"#;
+
+        let normalized = parse_machine_config_with_report(yaml).unwrap();
+
+        assert_eq!(
+            normalized.config.api_version.as_deref(),
+            Some(CURRENT_API_VERSION)
+        );
+        assert!(normalized
+            .migration
+            .warnings
+            .iter()
+            .all(|warning| !warning.contains("unsupported apiVersion")));
     }
 
     #[test]
