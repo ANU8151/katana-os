@@ -54,7 +54,7 @@ KATA_STATIC_URL    ?= https://github.com/kata-containers/kata-containers/release
 
 # ── Phony targets ────────────────────────────────────────────────────────────
 
-.PHONY: all kernel kernel-image kernel-clean rootfs image os-assets audit-rootfs talos-gates iso uki disk verity-info katanactl katanactl-dist katanactl-windows clean sign check qemu-uefi fetch-external factory-assets factory-dist factory-dist-raw factory-dist-all factory-registry-login factory-base-image factory-publish-base factory-imager factory-publish-imager factory-publish-release
+.PHONY: all kernel kernel-image kernel-clean rootfs image os-assets audit-rootfs talos-gates iso uki disk verity-info katanactl katanactl-dist katanactl-windows clean sign check qemu-uefi qemu-bios fetch-external factory-assets factory-dist factory-dist-raw factory-dist-all factory-registry-login factory-base-image factory-publish-base factory-imager factory-publish-imager factory-publish-release
 
 all: kernel rootfs iso disk katanactl-dist
 	@echo "==> Katana build complete. Image: $(IMAGE)"
@@ -462,6 +462,23 @@ qemu-uefi: iso
 	  -device usb-storage,drive=installer \
 	  -netdev "user,id=net0,hostfwd=tcp::15054-:50051" \
 	  -device virtio-net-pci,netdev=net0 \
+	  -nographic -no-reboot
+
+# ── BIOS QEMU test (GRUB El Torito path) ─────────────────────────────────────
+
+qemu-bios: iso
+	@command -v qemu-system-x86_64 >/dev/null 2>&1 || { echo "ERROR: qemu-system-x86_64 not found — install: apt install qemu-system-x86"; exit 1; }
+	@if ! xorriso -indev "$(ISO)" -report_system_area plain 2>/dev/null | grep -qi "El Torito"; then \
+		echo "ERROR: $(ISO) does not contain El Torito boot metadata"; \
+		echo "       Install grub-pc-bin and rebuild the ISO for BIOS boot support."; \
+		exit 1; \
+	fi
+	@echo "==> Booting $(ISO) through legacy BIOS / GRUB El Torito..."
+	qemu-system-x86_64 -m 2G -smp 2 -enable-kvm -cpu host \
+	  -drive if=none,id=installer,media=cdrom,format=raw,file=$(ISO),readonly=on \
+	  -device ide-cd,drive=installer,bootindex=1 \
+	  -netdev "user,id=net0,hostfwd=tcp::15055-:50051" \
+	  -device e1000,netdev=net0 \
 	  -nographic -no-reboot
 
 # ── dm-verity info ────────────────────────────────────────────────────────────

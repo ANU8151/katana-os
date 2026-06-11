@@ -122,6 +122,9 @@ message WatchResourcesRequest {
     string kind = 1;
     // Namespace filter (empty = all namespaces).
     string namespace = 2;
+    // Replay only machine-resource journal events newer than this sequence.
+    // Zero means replay all retained events before switching to live polling.
+    uint64 resume_after_sequence = 3;
 }
 
 enum ResourceEventType {
@@ -135,6 +138,9 @@ message ResourceEvent {
     Resource resource = 2;
     // Previous value (only set for RESOURCE_UPDATED events).
     Resource old_resource = 3;
+    // Monotonic machine-resource journal sequence when replayed from durable
+    // PID1 history. Zero for legacy live controller events.
+    uint64 sequence = 4;
 }
 
 // ── Controller dependency graph ───────────────────────────────────────────

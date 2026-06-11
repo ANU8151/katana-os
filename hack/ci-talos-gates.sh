@@ -24,6 +24,8 @@ for script in \
     build/audit-rootfs.sh \
     hack/check-artifact-hygiene.sh \
     hack/provision-tpm-ak.sh \
+    hack/promote-factory-release.sh \
+    hack/smoke-network-hotplug.sh \
     hack/smoke-factory-infra.sh \
     hack/smoke-tpm-quote.sh; do
     sh -n "${script}"

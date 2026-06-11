@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
@@ -8,6 +9,7 @@ use tokio::sync::{watch, RwLock};
 
 const MACHINE_RESOURCE_EVENTS_PATH: &str = "/run/katana/machine-resource-events.jsonl";
 const MAX_EVENT_JOURNAL_BYTES: u64 = 2 * 1024 * 1024;
+static EVENT_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -435,6 +437,7 @@ fn resource_event_json(
     previous: Option<&MachineResource>,
 ) -> serde_json::Value {
     serde_json::json!({
+        "sequence": next_event_sequence(),
         "observed_at": Utc::now(),
         "event_type": event_type,
         "kind": resource.kind,
@@ -447,6 +450,24 @@ fn resource_event_json(
             "generation": previous.generation,
         })),
     })
+}
+
+fn next_event_sequence() -> u64 {
+    if EVENT_SEQUENCE.load(Ordering::Relaxed) == 0 {
+        let max_sequence = read_max_event_sequence().unwrap_or(0);
+        let _ =
+            EVENT_SEQUENCE.compare_exchange(0, max_sequence, Ordering::Relaxed, Ordering::Relaxed);
+    }
+    EVENT_SEQUENCE.fetch_add(1, Ordering::Relaxed) + 1
+}
+
+fn read_max_event_sequence() -> Option<u64> {
+    let contents = std::fs::read_to_string(MACHINE_RESOURCE_EVENTS_PATH).ok()?;
+    contents
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter_map(|event| event.get("sequence").and_then(serde_json::Value::as_u64))
+        .max()
 }
 
 fn append_resource_events(events: &[serde_json::Value]) {

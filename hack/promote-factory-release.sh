@@ -1,0 +1,84 @@
+#!/bin/sh
+set -eu
+
+FACTORY_URL="${FACTORY_URL:-http://localhost:8080}"
+FACTORY_TOKEN="${FACTORY_TOKEN:-${KATANA_FACTORY_AUTH_TOKEN:-}}"
+KATANACTL="${KATANACTL:-build/dist/katanactl}"
+SCHEMATIC_ID="${SCHEMATIC_ID:-}"
+VERSION="${VERSION:-}"
+CHANNEL="${CHANNEL:-stable}"
+AUDIT_LOG="${AUDIT_LOG:-build/dist/factory-release-audit.jsonl}"
+
+for command in curl jq date; do
+    command -v "${command}" >/dev/null 2>&1 || {
+        echo "${command} is required" >&2
+        exit 1
+    }
+done
+
+[ -x "${KATANACTL}" ] || {
+    echo "katanactl not executable: ${KATANACTL}" >&2
+    echo "run: make -C build katanactl" >&2
+    exit 1
+}
+
+[ -n "${SCHEMATIC_ID}" ] || {
+    echo "SCHEMATIC_ID is required" >&2
+    exit 1
+}
+
+[ -n "${VERSION}" ] || {
+    echo "VERSION is required; channels must promote to immutable versions" >&2
+    exit 1
+}
+
+auth_args=""
+if [ -n "${FACTORY_TOKEN}" ]; then
+    auth_args="--token ${FACTORY_TOKEN}"
+fi
+
+factory_get() {
+    path="$1"
+    if [ -n "${FACTORY_TOKEN}" ]; then
+        curl -fsS -H "authorization: Bearer ${FACTORY_TOKEN}" "${FACTORY_URL}${path}"
+    else
+        curl -fsS "${FACTORY_URL}${path}"
+    fi
+}
+
+echo "==> Checking factory readiness"
+ready="$(factory_get "/readyz")"
+echo "${ready}" | jq -e '.status == "ready"' >/dev/null
+
+echo "==> Checking factory catalog"
+catalog="$(factory_get "/api/v1/catalog")"
+echo "${catalog}" | jq -e --arg version "${VERSION}" '
+  (.versions[]? == $version)
+  and (.supply_chain.artifact_cache_backends | type == "array")' >/dev/null
+
+mkdir -p "$(dirname "${AUDIT_LOG}")"
+
+for format in iso uki raw installer-oci; do
+    echo "==> Resolving ${format} for ${SCHEMATIC_ID}:${VERSION}"
+    # shellcheck disable=SC2086
+    metadata="$("${KATANACTL}" --format json factory artifact "${SCHEMATIC_ID}" "${VERSION}" "${format}" \
+        --factory "${FACTORY_URL}" ${auth_args})"
+    echo "${metadata}" | jq -e \
+      --arg schematic_id "${SCHEMATIC_ID}" \
+      --arg version "${VERSION}" \
+      --arg format "${format}" '
+      .version == $version
+      and .schematic_id == $schematic_id
+      and .format == $format
+      and (.digest == null or (.digest | startswith("sha256:")))' >/dev/null
+    jq -c \
+        --arg promoted_at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+        --arg channel "${CHANNEL}" \
+        '. + {promoted_at: $promoted_at, channel: $channel}' \
+        <<EOF >> "${AUDIT_LOG}"
+${metadata}
+EOF
+done
+
+echo "factory release promotion preflight passed"
+echo "audit log: ${AUDIT_LOG}"

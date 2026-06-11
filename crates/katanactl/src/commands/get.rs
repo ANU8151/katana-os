@@ -23,6 +23,9 @@ pub struct WatchArgs {
     /// Namespace filter (empty = all namespaces)
     #[arg(long, default_value = "")]
     pub namespace: String,
+    /// Replay machine-resource events newer than this durable sequence
+    #[arg(long, default_value_t = 0)]
+    pub resume_after_sequence: u64,
 }
 
 #[derive(Subcommand, Debug)]
@@ -192,6 +195,7 @@ pub async fn handle_watch(args: WatchArgs, client: &mut KatanaClient) -> Result<
     let req = WatchResourcesRequest {
         kind: args.kind.clone(),
         namespace: args.namespace.clone(),
+        resume_after_sequence: args.resume_after_sequence,
     };
 
     let mut stream = client
@@ -213,8 +217,13 @@ pub async fn handle_watch(args: WatchArgs, client: &mut KatanaClient) -> Result<
                     _ => "UNKNOWN",
                 };
                 if let Some(r) = event.resource {
+                    let sequence = if event.sequence == 0 {
+                        String::new()
+                    } else {
+                        format!(" seq={}", event.sequence)
+                    };
                     println!(
-                        "{:<8} {}/{} phase={} gen={}",
+                        "{:<8} {}/{} phase={} gen={}{}",
                         event_label,
                         if r.namespace.is_empty() {
                             "cluster".to_string()
@@ -223,7 +232,8 @@ pub async fn handle_watch(args: WatchArgs, client: &mut KatanaClient) -> Result<
                         },
                         r.name,
                         r.phase,
-                        r.generation
+                        r.generation,
+                        sequence
                     );
                     if event.old_resource.is_some() {
                         if let Some(old) = event.old_resource {

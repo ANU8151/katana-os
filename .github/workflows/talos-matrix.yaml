@@ -181,6 +181,12 @@ jobs:
       - name: Probe release channel and artifact metadata
         run: BUILD=0 hack/smoke-factory-infra.sh
 
+      - name: Promotion preflight and audit log
+        env:
+          CHANNEL: stable
+        run: |
+          VERSION="${GITHUB_REF_NAME#release/}" hack/promote-factory-release.sh
+
   qemu-smoke:
     name: QEMU UEFI boot smoke
     runs-on: ubuntu-latest
@@ -198,6 +204,24 @@ jobs:
 
       - name: Run UEFI smoke target
         run: make -C build qemu-uefi
+
+  qemu-bios-smoke:
+    name: QEMU BIOS boot smoke
+    runs-on: ubuntu-latest
+    if: (github.event_name == 'workflow_dispatch' && inputs.run_qemu_smoke == 'true') || startsWith(github.ref, 'refs/heads/release/')
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install QEMU BIOS dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 xorriso grub-pc-bin
+
+      - name: Run BIOS smoke target
+        run: make -C build qemu-bios
 
   release-contract-smoke:
     name: release contract smoke
@@ -232,6 +256,7 @@ jobs:
         run: |
           cargo check -p katana-network
           cargo test -p katana-common validates_static_interface_config
+          sudo SKIP_CARGO_TEST=1 hack/smoke-network-hotplug.sh
 
       - name: Factory same-schematic artifact matrix contract
         run: |

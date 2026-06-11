@@ -343,11 +343,13 @@ impl ResourceService for ResourceServiceImpl {
         let req = request.into_inner();
         let kind = req.kind.clone();
         let namespace_filter = req.namespace.clone();
+        let resume_after_sequence = req.resume_after_sequence;
 
         if kind.is_empty() {
             return Ok(Response::new(machine_resource_watch_stream(
                 String::new(),
                 namespace_filter,
+                resume_after_sequence,
             )));
         }
 
@@ -355,6 +357,7 @@ impl ResourceService for ResourceServiceImpl {
             return Ok(Response::new(machine_resource_watch_stream(
                 kind,
                 namespace_filter,
+                resume_after_sequence,
             )));
         }
 
@@ -378,6 +381,7 @@ impl ResourceService for ResourceServiceImpl {
                                     event_type: ResourceEventType::ResourceCreated as i32,
                                     resource: Some(entry_to_proto_ref(e)),
                                     old_resource: None,
+                                    sequence: 0,
                                 }
                             }
                             katana_controller::ResourceEvent::Updated { old, new } => {
@@ -385,6 +389,7 @@ impl ResourceService for ResourceServiceImpl {
                                     event_type: ResourceEventType::ResourceUpdated as i32,
                                     resource: Some(entry_to_proto_ref(new)),
                                     old_resource: Some(entry_to_proto_ref(old)),
+                                    sequence: 0,
                                 }
                             }
                             katana_controller::ResourceEvent::Deleted(e) => {
@@ -392,6 +397,7 @@ impl ResourceService for ResourceServiceImpl {
                                     event_type: ResourceEventType::ResourceDeleted as i32,
                                     resource: Some(entry_to_proto_ref(e)),
                                     old_resource: None,
+                                    sequence: 0,
                                 }
                             }
                         };
@@ -413,9 +419,10 @@ impl ResourceService for ResourceServiceImpl {
 fn machine_resource_watch_stream(
     kind: String,
     namespace_filter: String,
+    resume_after_sequence: u64,
 ) -> Pin<Box<dyn Stream<Item = Result<ResourceEvent, Status>> + Send>> {
     let stream = async_stream::stream! {
-        for event in load_machine_resource_journal(&kind, &namespace_filter) {
+        for event in load_machine_resource_journal(&kind, &namespace_filter, resume_after_sequence) {
             yield Ok(event);
         }
 
@@ -437,6 +444,7 @@ fn machine_resource_watch_stream(
                         event_type: ResourceEventType::ResourceCreated as i32,
                         resource: Some(resource.clone()),
                         old_resource: None,
+                        sequence: 0,
                     }),
                     Some(old)
                         if old.phase != resource.phase
@@ -447,6 +455,7 @@ fn machine_resource_watch_stream(
                             event_type: ResourceEventType::ResourceUpdated as i32,
                             resource: Some(resource.clone()),
                             old_resource: Some(old.clone()),
+                            sequence: 0,
                         })
                     }
                     Some(_) => None,
@@ -464,6 +473,7 @@ fn machine_resource_watch_stream(
                         event_type: ResourceEventType::ResourceDeleted as i32,
                         resource: Some(old),
                         old_resource: None,
+                        sequence: 0,
                     });
                 }
             }
@@ -545,6 +555,8 @@ struct MachineResourceRef {
 
 #[derive(Debug, Deserialize)]
 struct MachineResourceJournalEvent {
+    #[serde(default)]
+    sequence: u64,
     event_type: String,
     kind: String,
     name: String,
@@ -573,7 +585,11 @@ fn load_machine_resource_snapshot() -> Vec<MachineResourceSnapshot> {
     serde_json::from_slice(&bytes).unwrap_or_default()
 }
 
-fn load_machine_resource_journal(kind: &str, namespace_filter: &str) -> Vec<ResourceEvent> {
+fn load_machine_resource_journal(
+    kind: &str,
+    namespace_filter: &str,
+    resume_after_sequence: u64,
+) -> Vec<ResourceEvent> {
     if !namespace_filter.is_empty() {
         return Vec::new();
     }
@@ -582,6 +598,7 @@ fn load_machine_resource_journal(kind: &str, namespace_filter: &str) -> Vec<Reso
     };
     data.lines()
         .filter_map(|line| serde_json::from_str::<MachineResourceJournalEvent>(line).ok())
+        .filter(|event| event.sequence > resume_after_sequence)
         .filter(|event| {
             kind.is_empty()
                 || normalize_resource_kind(kind) == "machineresource"
@@ -622,6 +639,7 @@ fn machine_resource_journal_event_to_proto(
         event_type,
         resource: Some(resource),
         old_resource,
+        sequence: event.sequence,
     })
 }
 

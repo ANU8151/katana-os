@@ -5,6 +5,7 @@ use chrono::Utc;
 use nix::sys::wait::{waitpid, WaitPidFlag, WaitStatus};
 use nix::unistd::Pid;
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use tokio::io::AsyncBufReadExt;
 use tokio::process::{Child, Command};
 use tokio::sync::broadcast;
@@ -12,6 +13,7 @@ use tokio::task::JoinHandle;
 use tracing::{error, info, warn};
 
 use crate::controllers::machine_resource_controllers::reconcile_typed_resources;
+use crate::controllers::service_controller::{restart_backoff, ExitDecision, ServiceController};
 use crate::event_log::{EventKind, EventRingBuffer, ServiceHistoryEvent};
 use crate::health::HealthCheckKind;
 use crate::reaper;
@@ -142,11 +144,6 @@ impl Drop for ManagedService {
     fn drop(&mut self) {
         self.abort_health();
     }
-}
-
-fn backoff_duration(attempt: u32) -> Duration {
-    let secs = 1u64.checked_shl(attempt.min(4)).unwrap_or(30).min(30);
-    Duration::from_secs(secs)
 }
 
 fn read_assigned_network_state() -> Option<(String, Option<String>)> {
@@ -893,10 +890,8 @@ impl ServiceReconciler {
             self.services[i].state = ServiceState::Restarting {
                 attempt: self.services[i].restart_attempt,
                 next_restart_at: now
-                    + chrono::Duration::from_std(backoff_duration(
-                        self.services[i].restart_attempt,
-                    ))
-                    .unwrap_or_default(),
+                    + chrono::Duration::from_std(restart_backoff(self.services[i].restart_attempt))
+                        .unwrap_or_default(),
             };
             self.emit_event(name, old, self.services[i].state.clone());
         }
@@ -1057,38 +1052,39 @@ impl ServiceReconciler {
                     svc.child = None;
                     info!("service exited service={name} exit_code={code:?}");
 
-                    let should_restart = match svc.entry.restart_policy {
-                        RestartPolicy::Always => !self.stop_requested,
-                        RestartPolicy::OnFailure => code != Some(0) && !self.stop_requested,
-                        RestartPolicy::Never => false,
-                    };
-
-                    if should_restart {
-                        svc.restart_attempt += 1;
-                        let delay = backoff_duration(svc.restart_attempt);
-                        let next =
-                            Utc::now() + chrono::Duration::from_std(delay).unwrap_or_default();
-                        svc.event_log
-                            .push(ServiceHistoryEvent::new(EventKind::Restarted {
+                    match ServiceController::exit_decision(
+                        svc.entry.restart_policy,
+                        code,
+                        self.stop_requested,
+                        svc.restart_attempt + 1,
+                    ) {
+                        ExitDecision::Restart { delay } => {
+                            svc.restart_attempt += 1;
+                            let next =
+                                Utc::now() + chrono::Duration::from_std(delay).unwrap_or_default();
+                            svc.event_log
+                                .push(ServiceHistoryEvent::new(EventKind::Restarted {
+                                    attempt: svc.restart_attempt,
+                                }));
+                            svc.state = ServiceState::Restarting {
                                 attempt: svc.restart_attempt,
-                            }));
-                        svc.state = ServiceState::Restarting {
-                            attempt: svc.restart_attempt,
-                            next_restart_at: next,
-                        };
-                        warn!(
-                            "scheduling restart service={name} attempt={} delay_secs={}",
-                            svc.restart_attempt,
-                            delay.as_secs(),
-                        );
-                    } else {
-                        svc.event_log
-                            .push(ServiceHistoryEvent::new(EventKind::Stopped {
-                                exit_code: code,
-                            }));
-                        svc.state = ServiceState::Stopped { exit_code: code };
-                        // Permanent stop — release the health-watcher.
-                        svc.abort_health();
+                                next_restart_at: next,
+                            };
+                            warn!(
+                                "scheduling restart service={name} attempt={} delay_secs={}",
+                                svc.restart_attempt,
+                                delay.as_secs(),
+                            );
+                        }
+                        ExitDecision::Stop => {
+                            svc.event_log
+                                .push(ServiceHistoryEvent::new(EventKind::Stopped {
+                                    exit_code: code,
+                                }));
+                            svc.state = ServiceState::Stopped { exit_code: code };
+                            // Permanent stop — release the health-watcher.
+                            svc.abort_health();
+                        }
                     }
 
                     self.emit_event(name, old, self.services[i].state.clone());
@@ -1423,6 +1419,7 @@ pub(super) fn boot_measurement_resource() -> crate::resources::MachineResource {
         .into_iter()
         .find(|path| std::path::Path::new(path).exists())
         .map(str::to_string);
+    let tpm_eventlog_sha256 = tpm_eventlog_path.as_deref().and_then(read_file_sha256sum);
 
     crate::resources::MachineResource::new(
         crate::resources::ResourceKind::BootMeasurement,
@@ -1444,6 +1441,7 @@ pub(super) fn boot_measurement_resource() -> crate::resources::MachineResource {
             "rootfs_sha256": rootfs_sha256,
             "verity_root_hash": verity_root_hash,
             "tpm_eventlog_path": tpm_eventlog_path,
+            "tpm_eventlog_sha256": tpm_eventlog_sha256,
         }),
     )
     .with_dependencies(vec![
@@ -1458,6 +1456,12 @@ pub(super) fn boot_measurement_resource() -> crate::resources::MachineResource {
             crate::resources::ResourcePhase::Running,
         ),
     ])
+}
+
+fn read_file_sha256sum(path: &str) -> Option<String> {
+    let bytes = std::fs::read(path).ok()?;
+    let digest = Sha256::digest(bytes);
+    Some(format!("{digest:x}"))
 }
 
 fn read_tpm_pcrs() -> serde_json::Value {
