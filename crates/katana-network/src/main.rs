@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use flight_recorder::{configured_capacity, FlightRecorder};
 use registry::Registry;
-use tracing::info;
+use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
@@ -62,10 +62,17 @@ async fn wait_for_shutdown() {
     {
         use tokio::signal::unix::{signal, SignalKind};
 
-        let mut sigterm = signal(SignalKind::terminate()).expect("install SIGTERM handler");
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => {}
-            _ = sigterm.recv() => {}
+        match signal(SignalKind::terminate()) {
+            Ok(mut sigterm) => {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = sigterm.recv() => {}
+                }
+            }
+            Err(error) => {
+                warn!(%error, "katana-network: failed to install SIGTERM handler");
+                let _ = tokio::signal::ctrl_c().await;
+            }
         }
     }
 

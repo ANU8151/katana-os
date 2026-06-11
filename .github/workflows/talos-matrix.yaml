@@ -18,9 +18,11 @@ on:
   pull_request:
     branches:
       - main
+      - "release/**"
   push:
     branches:
       - main
+      - "release/**"
 
 env:
   CARGO_TERM_COLOR: always
@@ -109,7 +111,8 @@ jobs:
   image-build:
     name: factory distribution build
     runs-on: ubuntu-latest
-    if: github.event_name == 'workflow_dispatch' && inputs.run_image_build == 'true'
+    if: (github.event_name == 'workflow_dispatch' && inputs.run_image_build == 'true') || startsWith(github.ref, 'refs/heads/release/')
+    timeout-minutes: 60
 
     steps:
       - name: Checkout
@@ -147,7 +150,8 @@ jobs:
   qemu-smoke:
     name: QEMU boot smoke
     runs-on: ubuntu-latest
-    if: github.event_name == 'workflow_dispatch' && inputs.run_qemu_smoke == 'true'
+    if: (github.event_name == 'workflow_dispatch' && inputs.run_qemu_smoke == 'true') || startsWith(github.ref, 'refs/heads/release/')
+    timeout-minutes: 20
 
     steps:
       - name: Checkout

@@ -131,7 +131,12 @@ pub async fn run(registry: Arc<Registry>) {
                     }
                 }
             }
-            result = async { acquire_handle.as_mut().expect("guarded acquire handle").await }, if acquire_handle.is_some() => {
+            result = async {
+                match acquire_handle.as_mut() {
+                    Some(handle) => handle.await,
+                    None => std::future::pending().await,
+                }
+            }, if acquire_handle.is_some() => {
                 let joined = result;
                 acquire_handle = None;
                 match joined {

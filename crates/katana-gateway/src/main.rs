@@ -106,10 +106,14 @@ async fn main() -> anyhow::Result<()> {
     }
 
     // ── Await SIGTERM for graceful shutdown ───────────────────────────
-    tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-        .expect("SIGTERM handler")
-        .recv()
-        .await;
+    match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+        Ok(mut sigterm) => {
+            sigterm.recv().await;
+        }
+        Err(error) => {
+            warn!(%error, "failed to install SIGTERM handler");
+        }
+    }
 
     info!("received SIGTERM, shutting down");
 

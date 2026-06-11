@@ -340,10 +340,14 @@ async fn main() -> anyhow::Result<()> {
     // SIGTERM listener
     let shutdown_tx2 = shutdown_tx.clone();
     tokio::spawn(async move {
-        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-            .expect("SIGTERM handler")
-            .recv()
-            .await;
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut sigterm) => {
+                sigterm.recv().await;
+            }
+            Err(error) => {
+                tracing::warn!(%error, "failed to install SIGTERM handler");
+            }
+        }
         info!("received SIGTERM, shutting down");
         let _ = shutdown_tx2.send(true);
     });

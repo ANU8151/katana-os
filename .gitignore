@@ -21,9 +21,14 @@ build/efiboot.img
 build/initrd
 build/katana-amd64.iso
 build/katana-serial.log
+build/*.log
 build/rootfs.squashfs
 build/systemd-bootx64.efi
 build/vmlinuz
+build/linux-*.tar.xz
+build/linux-image*
+build/linux-modules*
+build/firmware.list
 *.o
 
 # Downloaded packages

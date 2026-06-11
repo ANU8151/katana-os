@@ -6,6 +6,9 @@ use serde::Serialize;
 use serde_json::Value;
 use tokio::sync::{watch, RwLock};
 
+const MACHINE_RESOURCE_EVENTS_PATH: &str = "/run/katana/machine-resource-events.jsonl";
+const MAX_EVENT_JOURNAL_BYTES: u64 = 2 * 1024 * 1024;
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "snake_case")]
 #[allow(dead_code)]
@@ -208,23 +211,33 @@ impl ResourceStore {
     {
         let mut guard = self.inner.write().await;
         let generation = self.tx.borrow().wrapping_add(1);
+        let mut events = Vec::new();
         for mut resource in resources {
             let key = ResourceKey::new(&resource.kind, &resource.name);
             if let Some(previous) = guard.get(&key) {
+                let old_phase = previous.phase.clone();
                 apply_resource_metadata(&mut resource, previous, generation);
+                if old_phase != resource.phase || previous.status != resource.status {
+                    events.push(resource_event_json("updated", &resource, Some(previous)));
+                }
             } else {
                 initialize_resource_metadata(&mut resource, generation);
+                events.push(resource_event_json("created", &resource, None));
             }
             guard.insert(key, resource);
         }
         drop(guard);
+        append_resource_events(&events);
         self.bump_generation();
     }
 
     #[allow(dead_code)]
     pub async fn remove(&self, kind: ResourceKind, name: &str) {
         let key = ResourceKey::new(&kind, name);
-        self.inner.write().await.remove(&key);
+        let removed = self.inner.write().await.remove(&key);
+        if let Some(resource) = removed {
+            append_resource_events(&[resource_event_json("deleted", &resource, None)]);
+        }
         self.bump_generation();
     }
 
@@ -414,6 +427,58 @@ pub fn write_snapshot(resources: &[MachineResource]) {
     if std::fs::write(&tmp, json).is_ok() {
         let _ = std::fs::rename(tmp, "/run/katana/machine-resources.json");
     }
+}
+
+fn resource_event_json(
+    event_type: &str,
+    resource: &MachineResource,
+    previous: Option<&MachineResource>,
+) -> serde_json::Value {
+    serde_json::json!({
+        "observed_at": Utc::now(),
+        "event_type": event_type,
+        "kind": resource.kind,
+        "name": resource.name,
+        "phase": resource.phase,
+        "generation": resource.generation,
+        "controller_owner": resource.controller_owner,
+        "previous": previous.map(|previous| serde_json::json!({
+            "phase": previous.phase,
+            "generation": previous.generation,
+        })),
+    })
+}
+
+fn append_resource_events(events: &[serde_json::Value]) {
+    if events.is_empty() {
+        return;
+    }
+    let _ = std::fs::create_dir_all("/run/katana");
+    rotate_resource_event_journal_if_needed();
+    let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(MACHINE_RESOURCE_EVENTS_PATH)
+    else {
+        return;
+    };
+    for event in events {
+        if serde_json::to_writer(&mut file, event).is_ok() {
+            use std::io::Write;
+            let _ = file.write_all(b"\n");
+        }
+    }
+}
+
+fn rotate_resource_event_journal_if_needed() {
+    let Ok(meta) = std::fs::metadata(MACHINE_RESOURCE_EVENTS_PATH) else {
+        return;
+    };
+    if meta.len() <= MAX_EVENT_JOURNAL_BYTES {
+        return;
+    }
+    let rotated = format!("{MACHINE_RESOURCE_EVENTS_PATH}.1");
+    let _ = std::fs::rename(MACHINE_RESOURCE_EVENTS_PATH, rotated);
 }
 
 pub fn dependency(

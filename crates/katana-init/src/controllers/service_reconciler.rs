@@ -301,17 +301,15 @@ impl ServiceReconciler {
     ///
     /// **MUST be called at most once per process lifetime** — the strings
     /// loaded from each YAML file are promoted to `'static` to fit the
-    /// `ServiceEntry` definition, so calling this twice would leak again.
-    /// The guard panics rather than silently leaking on repeat calls; the
-    /// boot path in `main.rs` calls it exactly once after the reconciler is
-    /// constructed.
+    /// `ServiceEntry` definition, so repeated calls are rejected and logged.
     pub fn add_extension_services(&mut self, specs: Vec<ExtensionServiceSpec>) {
         if self.extensions_loaded {
-            panic!(
+            warn!(
                 "ServiceReconciler::add_extension_services called twice — \
                     extension entries leak strings to satisfy the &'static \
-                    bound on ServiceEntry, so this must be a one-shot operation"
+                    bound on ServiceEntry; ignoring duplicate registration"
             );
+            return;
         }
         self.extensions_loaded = true;
 
@@ -381,6 +379,7 @@ impl ServiceReconciler {
 
     /// Launch every currently-ready service, then enter the reactive reconcile loop.
     pub async fn run(&mut self) -> anyhow::Result<()> {
+        self.spawn_typed_resource_controller_runtime();
         info!("ServiceReconciler: initial concurrent ready-set launch");
         self.spawn_ready_pending().await;
         info!(
@@ -389,6 +388,20 @@ impl ServiceReconciler {
         );
         self.reconcile_loop().await;
         Ok(())
+    }
+
+    fn spawn_typed_resource_controller_runtime(&self) {
+        let store = self.resource_store.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(5));
+            interval.tick().await;
+            loop {
+                let resources = reconcile_typed_resources();
+                store.upsert_many(resources).await;
+                store.publish_snapshot().await;
+                interval.tick().await;
+            }
+        });
     }
 
     pub fn stop_all(&mut self) {

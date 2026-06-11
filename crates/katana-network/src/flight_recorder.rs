@@ -5,6 +5,7 @@ use std::{
 };
 
 use serde::Serialize;
+use tracing::warn;
 
 pub const DEFAULT_CAPACITY: usize = 4096;
 pub const SNAPSHOT_SOCKET_PATH: &str = "/run/katana/network-flight-recorder.sock";
@@ -54,7 +55,10 @@ impl FlightRecorder {
     }
 
     pub fn push(&self, event: ConnectionEvent) {
-        let mut events = self.events.lock().expect("flight recorder lock poisoned");
+        let Ok(mut events) = self.events.lock() else {
+            warn!("network flight recorder lock poisoned; dropping event");
+            return;
+        };
         if events.len() == self.capacity {
             events.pop_front();
         }
@@ -62,12 +66,12 @@ impl FlightRecorder {
     }
 
     pub fn snapshot(&self) -> Vec<ConnectionEvent> {
-        self.events
-            .lock()
-            .expect("flight recorder lock poisoned")
-            .iter()
-            .cloned()
-            .collect()
+        let Ok(events) = self.events.lock() else {
+            warn!("network flight recorder lock poisoned; returning empty snapshot");
+            return Vec::new();
+        };
+
+        events.iter().cloned().collect()
     }
 }
 
