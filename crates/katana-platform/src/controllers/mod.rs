@@ -1,8 +1,13 @@
-//! Platform-specific controllers that manage node networking, block devices,
-//! and hardware.
+//! Platform-specific controllers for block devices, hardware, runtime status,
+//! and platform metadata.
 //!
 //! Each controller is a long-running reconciler that watches for config changes
 //! and continuously reconciles the corresponding kernel/system state.
+//!
+//! Networking is intentionally split: `katana-network` is the only mutating
+//! owner for addresses, routes, VLANs, bonds, DNS leases, VIPs, and policy
+//! routing.  The network controllers exported here are status/probe helpers
+//! used by higher-level resources; do not add new network mutation here.
 
 mod address;
 pub mod block;

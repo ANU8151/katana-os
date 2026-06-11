@@ -82,7 +82,10 @@ impl AcceptedCAs {
 
     pub fn add_pem(&self, pem: &str) {
         if let Ok(der) = pem_to_der(pem) {
-            let mut guard = self.inner.write().unwrap();
+            let Ok(mut guard) = self.inner.write() else {
+                warn!("CA rotation accepted_cas lock poisoned; cannot add CA");
+                return;
+            };
             if !guard.contains(&der) {
                 guard.push(der);
             }
@@ -92,14 +95,23 @@ impl AcceptedCAs {
     #[allow(dead_code)]
     pub fn remove_pem(&self, pem: &str) {
         if let Ok(der) = pem_to_der(pem) {
-            let mut guard = self.inner.write().unwrap();
+            let Ok(mut guard) = self.inner.write() else {
+                warn!("CA rotation accepted_cas lock poisoned; cannot remove CA");
+                return;
+            };
             guard.retain(|c| c != &der);
         }
     }
 
     #[allow(dead_code)]
     pub fn all_ders(&self) -> Vec<Vec<u8>> {
-        self.inner.read().unwrap().clone()
+        self.inner
+            .read()
+            .map(|guard| guard.clone())
+            .unwrap_or_else(|_| {
+                warn!("CA rotation accepted_cas lock poisoned; returning empty CA list");
+                Vec::new()
+            })
     }
 }
 
@@ -199,7 +211,11 @@ pub async fn rotate_ca(
         // disk (we overwrote it in phase 3). Remove all DERs except the new CA.
         let new_der = pem_to_der(&state.new_ca_pem).unwrap_or_default();
         {
-            let mut guard = accepted_cas.inner.write().unwrap();
+            let Ok(mut guard) = accepted_cas.inner.write() else {
+                let msg = "accepted_cas lock poisoned while removing old CA".to_string();
+                progress("Phase4RemoveOld", &msg, true);
+                return Err(msg);
+            };
             guard.retain(|d| d == &new_der);
         }
         info!("CA rotation phase 4: old CA removed from trust store");

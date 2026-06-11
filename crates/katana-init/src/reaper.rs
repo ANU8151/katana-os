@@ -20,6 +20,8 @@ pub enum ReaperError {
     Pipe(nix::Error),
     #[error("failed to install SIGCHLD handler: {0}")]
     Signal(nix::Error),
+    #[error("SIGCHLD reaper already installed")]
+    AlreadyInstalled,
 }
 
 /// Raw fd for the write-end of the self-pipe. Accessed from signal handler context
@@ -77,7 +79,7 @@ impl Drop for Receiver {
 /// Returns a [`Receiver`] that the ServiceManager polls to detect child exits.
 pub fn install() -> Result<Receiver, ReaperError> {
     if INSTALLED.swap(true, Ordering::SeqCst) {
-        panic!("reaper::install() called more than once");
+        return Err(ReaperError::AlreadyInstalled);
     }
 
     let (pipe_rd, pipe_wr) = pipe().map_err(ReaperError::Pipe)?;

@@ -1745,6 +1745,46 @@ machine:
     }
 
     #[test]
+    fn validates_static_interface_config() {
+        let mut cfg = MachineConfig::default();
+        cfg.machine.network.interfaces.push(InterfaceSpec {
+            name: "eth0".into(),
+            match_: None,
+            addresses: vec!["192.168.1.10/24".into(), "fd00::10/64".into()],
+            routes: vec![
+                RouteSpec {
+                    network: "0.0.0.0/0".into(),
+                    gateway: "192.168.1.1".into(),
+                    metric: Some(100),
+                },
+                RouteSpec {
+                    network: "::/0".into(),
+                    gateway: "fd00::1".into(),
+                    metric: Some(100),
+                },
+            ],
+            dhcp: false,
+            mtu: Some(1500),
+            bond: None,
+            vlans: vec![VlanSpec {
+                id: 100,
+                addresses: vec!["10.100.0.10/24".into()],
+            }],
+            vip: Some(VipSpec {
+                ip: "192.168.1.20".into(),
+            }),
+        });
+        cfg.machine.network.nameservers = vec!["192.168.1.1".into(), "fd00::1".into()];
+        cfg.machine.network.routing_rules.push(RoutingRuleSpec {
+            from: "192.168.1.0/24".into(),
+            table: 100,
+            priority: Some(1000),
+        });
+
+        assert!(validate(&cfg).is_ok());
+    }
+
+    #[test]
     fn validate_invalid_log_level() {
         let mut cfg = MachineConfig::default();
         cfg.machine.logging.level = "verbose".into();

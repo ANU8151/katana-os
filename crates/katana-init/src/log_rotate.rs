@@ -1,4 +1,5 @@
 #![allow(dead_code)]
+#![allow(unsafe_code)] // dup(2) emergency fd fallback when all log files fail.
 /// Rotating log writer.
 ///
 /// Appends to `<log_dir>/<name>.log`. When the file exceeds `max_bytes`,
@@ -6,6 +7,7 @@
 ///
 /// Writes from a child process pipe are forwarded by a background tokio task.
 use std::io::{BufWriter, Write};
+use std::os::fd::{FromRawFd, RawFd};
 use std::path::PathBuf;
 
 use tracing::{info, warn};
@@ -59,8 +61,29 @@ pub fn open_log(name: &str) -> std::fs::File {
             std::fs::OpenOptions::new()
                 .write(true)
                 .open("/dev/null")
-                .expect("cannot open /dev/null")
+                .unwrap_or_else(|error| {
+                    warn!(%error, "log: cannot open /dev/null — duplicating stderr");
+                    duplicate_fd_as_file(2).unwrap_or_else(|| {
+                        // fd 2 should exist for PID1/service processes. If it
+                        // does not, construct a File from it anyway so callers
+                        // receive a handle instead of panicking in early boot.
+                        // SAFETY: this is an emergency fallback reached only
+                        // after every filesystem-backed log target failed.
+                        unsafe { std::fs::File::from_raw_fd(2) }
+                    })
+                })
         })
+}
+
+fn duplicate_fd_as_file(fd: RawFd) -> Option<std::fs::File> {
+    // SAFETY: dup does not take ownership of fd and returns a new owned fd on
+    // success.  The returned File owns only the duplicated descriptor.
+    let duped = unsafe { libc::dup(fd) };
+    if duped < 0 {
+        return None;
+    }
+    // SAFETY: duped is a fresh owned file descriptor from dup(2).
+    Some(unsafe { std::fs::File::from_raw_fd(duped) })
 }
 
 /// Rotate log files for `name` if they exceed `MAX_LOG_BYTES`.

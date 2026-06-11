@@ -1,6 +1,6 @@
 #![allow(unsafe_code)]
 
-use std::net::SocketAddr;
+use std::net::{Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
@@ -58,7 +58,7 @@ impl Default for GatewayConfig {
     fn default() -> Self {
         Self {
             uplink_interface: "eth0".to_string(),
-            proxy_listen_addr: "[::]:443".parse().expect("valid addr"),
+            proxy_listen_addr: SocketAddr::from((Ipv6Addr::UNSPECIFIED, 443)),
             tls_cert_path: PathBuf::from("/var/lib/katana/pki/gateway.crt"),
             tls_key_path: PathBuf::from("/var/lib/katana/pki/gateway.key"),
             ca_cert_path: PathBuf::from("/var/lib/katana/pki/ca.crt"),

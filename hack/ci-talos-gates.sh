@@ -22,11 +22,15 @@ cargo test -p katanactl
 echo "==> shell smoke syntax"
 for script in \
     build/audit-rootfs.sh \
+    hack/check-artifact-hygiene.sh \
     hack/provision-tpm-ak.sh \
     hack/smoke-factory-infra.sh \
     hack/smoke-tpm-quote.sh; do
     sh -n "${script}"
 done
+
+echo "==> artifact hygiene"
+sh hack/check-artifact-hygiene.sh
 
 if [ -z "${ROOTFS_DIR}" ] && [ -d "${BUILD_DIR}/iso-rootfs" ]; then
     ROOTFS_DIR="${BUILD_DIR}/iso-rootfs"

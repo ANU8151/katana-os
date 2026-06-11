@@ -1,4 +1,4 @@
-use std::net::SocketAddr;
+use std::net::{Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
@@ -33,7 +33,7 @@ pub struct ApiConfig {
 }
 
 fn default_bind_addr() -> SocketAddr {
-    "[::]:50051".parse().expect("valid default addr")
+    SocketAddr::from((Ipv6Addr::UNSPECIFIED, 50051))
 }
 
 fn default_tls_cert_path() -> PathBuf {

@@ -119,12 +119,10 @@ async fn handle_request(
     let route = match router.resolve(host, tenant).await {
         Some(r) => r,
         None => {
-            return Ok(Response::builder()
-                .status(StatusCode::SERVICE_UNAVAILABLE)
-                .body(http_body_util::Full::new(bytes::Bytes::from(
-                    "503 Service Unavailable: no route matched",
-                )))
-                .expect("valid response"));
+            return Ok(text_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "503 Service Unavailable: no route matched",
+            ));
         }
     };
 
@@ -139,12 +137,7 @@ async fn handle_request(
                 error = %e,
                 "upstream forwarding failed"
             );
-            Ok(Response::builder()
-                .status(StatusCode::BAD_GATEWAY)
-                .body(http_body_util::Full::new(bytes::Bytes::from(
-                    "502 Bad Gateway",
-                )))
-                .expect("valid response"))
+            Ok(text_response(StatusCode::BAD_GATEWAY, "502 Bad Gateway"))
         }
     }
 }
@@ -215,7 +208,23 @@ async fn forward_to_upstream(
     }
     let response = builder
         .body(http_body_util::Full::new(body_bytes))
-        .expect("valid response");
+        .unwrap_or_else(|error| {
+            error!(%error, "failed to build upstream response");
+            text_response(StatusCode::BAD_GATEWAY, "502 Bad Gateway")
+        });
 
     Ok(response)
+}
+
+fn text_response(
+    status: StatusCode,
+    body: &'static str,
+) -> Response<http_body_util::Full<bytes::Bytes>> {
+    Response::builder()
+        .status(status)
+        .body(http_body_util::Full::new(bytes::Bytes::from(body)))
+        .unwrap_or_else(|error| {
+            error!(%error, "failed to build static gateway response");
+            Response::new(http_body_util::Full::new(bytes::Bytes::new()))
+        })
 }

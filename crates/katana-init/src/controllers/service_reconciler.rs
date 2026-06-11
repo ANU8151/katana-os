@@ -1391,6 +1391,27 @@ pub(super) fn boot_measurement_resource() -> crate::resources::MachineResource {
                 .and_then(|loaded| loaded.config.machine.factory.schematic.as_ref())
                 .and_then(|schematic| schematic.id.clone())
         });
+    let factory_lock_digests = config
+        .as_ref()
+        .and_then(|loaded| loaded.config.machine.factory.lock.as_ref())
+        .map(|lock| {
+            let mut digests = serde_json::Map::new();
+            if let Some(digest) = lock.boot_assets_digest.as_ref() {
+                digests.insert("boot_assets_manifest".into(), serde_json::json!(digest));
+            }
+            if let Some(digest) = lock.installer_manifest_digest.as_ref() {
+                digests.insert("installer_manifest".into(), serde_json::json!(digest));
+            }
+            if let Some(digest) = lock.extension_catalog_digest.as_ref() {
+                digests.insert("extension_catalog".into(), serde_json::json!(digest));
+            }
+            for (name, artifact) in &lock.artifacts {
+                if let Some(digest) = artifact.digest.as_ref() {
+                    digests.insert(format!("artifact:{name}"), serde_json::json!(digest));
+                }
+            }
+            serde_json::Value::Object(digests)
+        });
     let complete = rootfs_sha256
         .as_deref()
         .is_some_and(|value| !value.starts_with("computed-"))
@@ -1398,6 +1419,10 @@ pub(super) fn boot_measurement_resource() -> crate::resources::MachineResource {
             .as_deref()
             .is_some_and(|value| !value.starts_with("computed-"));
     let tpm_pcrs = read_tpm_pcrs();
+    let tpm_eventlog_path = ["/sys/kernel/security/tpm0/binary_bios_measurements"]
+        .into_iter()
+        .find(|path| std::path::Path::new(path).exists())
+        .map(str::to_string);
 
     crate::resources::MachineResource::new(
         crate::resources::ResourceKind::BootMeasurement,
@@ -1415,8 +1440,10 @@ pub(super) fn boot_measurement_resource() -> crate::resources::MachineResource {
             "meta_present": meta.is_some(),
             "machine_config_sha256": config.as_ref().map(|loaded| loaded.sha256.clone()),
             "schematic_id": schematic_id,
+            "factory_lock_digests": factory_lock_digests,
             "rootfs_sha256": rootfs_sha256,
             "verity_root_hash": verity_root_hash,
+            "tpm_eventlog_path": tpm_eventlog_path,
         }),
     )
     .with_dependencies(vec![

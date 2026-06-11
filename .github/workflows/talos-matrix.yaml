@@ -147,8 +147,42 @@ jobs:
           path: build/dist
           if-no-files-found: error
 
+  factory-release-infra:
+    name: factory release infra smoke
+    runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/heads/release/')
+    env:
+      FACTORY_URL: ${{ secrets.KATANA_FACTORY_URL }}
+      FACTORY_TOKEN: ${{ secrets.KATANA_FACTORY_AUTH_TOKEN }}
+      SCHEMATIC_ID: ${{ secrets.KATANA_FACTORY_SMOKE_SCHEMATIC_ID }}
+      CHANNEL: stable
+      FORMAT: iso
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Require release factory smoke configuration
+        run: |
+          test -n "${FACTORY_URL}"
+          test -n "${SCHEMATIC_ID}"
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build standalone katanactl
+        run: make -C build katanactl
+
+      - name: Probe release channel and artifact metadata
+        run: BUILD=0 hack/smoke-factory-infra.sh
+
   qemu-smoke:
-    name: QEMU boot smoke
+    name: QEMU UEFI boot smoke
     runs-on: ubuntu-latest
     if: (github.event_name == 'workflow_dispatch' && inputs.run_qemu_smoke == 'true') || startsWith(github.ref, 'refs/heads/release/')
     timeout-minutes: 20
@@ -165,10 +199,49 @@ jobs:
       - name: Run UEFI smoke target
         run: make -C build qemu-uefi
 
+  release-contract-smoke:
+    name: release contract smoke
+    runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/heads/release/')
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Setup protoc
+        uses: arduino/setup-protoc@v3
+        with:
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: A/B rollback contract
+        run: cargo test -p katana-common boot_meta
+
+      - name: Installer OCI and manifest parity contract
+        run: |
+          cargo test -p katana-common installer_manifest_matches_machineconfig_factory_contract
+          cargo test -p katana-common installer_manifest_rejects_machineconfig_factory_mismatch
+          cargo test -p katana-common installer_manifest_rejects_provenance_schematic_mismatch
+
+      - name: Static/hotplug network controller compile gate
+        run: |
+          cargo check -p katana-network
+          cargo test -p katana-common validates_static_interface_config
+
+      - name: Factory same-schematic artifact matrix contract
+        run: |
+          cargo test -p katana-factory schematic_contract_exposes_versioned_artifact_matrix
+          cargo test -p katana-factory boot_assets_manifest_matches_schematic_contract
+
   tpm-smoke:
     name: TPM quote smoke
     runs-on: self-hosted
-    if: github.event_name == 'workflow_dispatch' && inputs.run_tpm_smoke == 'true'
+    if: (github.event_name == 'workflow_dispatch' && inputs.run_tpm_smoke == 'true') || startsWith(github.ref, 'refs/heads/release/')
 
     steps:
       - name: Checkout

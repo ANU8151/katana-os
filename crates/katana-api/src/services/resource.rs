@@ -18,6 +18,7 @@ use katana_storage::StorageManager;
 use katana_tenant::TenantManager;
 
 const MACHINE_RESOURCES_PATH: &str = "/run/katana/machine-resources.json";
+const MACHINE_RESOURCE_EVENTS_PATH: &str = "/run/katana/machine-resource-events.jsonl";
 
 pub struct ResourceServiceImpl {
     scheduler: Arc<ResourceScheduler>,
@@ -414,6 +415,10 @@ fn machine_resource_watch_stream(
     namespace_filter: String,
 ) -> Pin<Box<dyn Stream<Item = Result<ResourceEvent, Status>> + Send>> {
     let stream = async_stream::stream! {
+        for event in load_machine_resource_journal(&kind, &namespace_filter) {
+            yield Ok(event);
+        }
+
         let mut previous: HashMap<String, Resource> = HashMap::new();
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
 
@@ -538,11 +543,114 @@ struct MachineResourceRef {
     name: String,
 }
 
+#[derive(Debug, Deserialize)]
+struct MachineResourceJournalEvent {
+    event_type: String,
+    kind: String,
+    name: String,
+    phase: String,
+    #[serde(default)]
+    generation: u64,
+    #[serde(default)]
+    controller_owner: Option<String>,
+    #[serde(default)]
+    observed_at: String,
+    #[serde(default)]
+    previous: Option<MachineResourceJournalPrevious>,
+}
+
+#[derive(Debug, Deserialize)]
+struct MachineResourceJournalPrevious {
+    phase: String,
+    #[serde(default)]
+    generation: u64,
+}
+
 fn load_machine_resource_snapshot() -> Vec<MachineResourceSnapshot> {
     let Ok(bytes) = std::fs::read(MACHINE_RESOURCES_PATH) else {
         return Vec::new();
     };
     serde_json::from_slice(&bytes).unwrap_or_default()
+}
+
+fn load_machine_resource_journal(kind: &str, namespace_filter: &str) -> Vec<ResourceEvent> {
+    if !namespace_filter.is_empty() {
+        return Vec::new();
+    }
+    let Ok(data) = std::fs::read_to_string(MACHINE_RESOURCE_EVENTS_PATH) else {
+        return Vec::new();
+    };
+    data.lines()
+        .filter_map(|line| serde_json::from_str::<MachineResourceJournalEvent>(line).ok())
+        .filter(|event| {
+            kind.is_empty()
+                || normalize_resource_kind(kind) == "machineresource"
+                || normalize_resource_kind(&event.kind) == normalize_resource_kind(kind)
+        })
+        .filter_map(machine_resource_journal_event_to_proto)
+        .collect()
+}
+
+fn machine_resource_journal_event_to_proto(
+    event: MachineResourceJournalEvent,
+) -> Option<ResourceEvent> {
+    let event_type = match event.event_type.as_str() {
+        "created" => ResourceEventType::ResourceCreated as i32,
+        "updated" => ResourceEventType::ResourceUpdated as i32,
+        "deleted" => ResourceEventType::ResourceDeleted as i32,
+        _ => return None,
+    };
+    let resource = journal_resource_to_proto(
+        &event.kind,
+        &event.name,
+        &event.phase,
+        event.generation,
+        event.controller_owner.clone(),
+        &event.observed_at,
+    );
+    let old_resource = event.previous.as_ref().map(|previous| {
+        journal_resource_to_proto(
+            &event.kind,
+            &event.name,
+            &previous.phase,
+            previous.generation,
+            event.controller_owner,
+            &event.observed_at,
+        )
+    });
+    Some(ResourceEvent {
+        event_type,
+        resource: Some(resource),
+        old_resource,
+    })
+}
+
+fn journal_resource_to_proto(
+    kind: &str,
+    name: &str,
+    phase: &str,
+    generation: u64,
+    controller_owner: Option<String>,
+    observed_at: &str,
+) -> Resource {
+    Resource {
+        r#type: resource_kind_label(kind).to_string(),
+        id: name.to_string(),
+        name: name.to_string(),
+        phase: phase_label(phase).to_string(),
+        spec_json: serde_json::json!({
+            "metadata": {
+                "generation": generation,
+                "controller_owner": controller_owner,
+                "observed_at": observed_at,
+                "replayed_from": "machine-resource-events.jsonl",
+            }
+        })
+        .to_string(),
+        namespace: String::new(),
+        generation,
+        labels: std::collections::HashMap::new(),
+    }
 }
 
 fn query_machine_resources(kind: &str, id: &str) -> Option<Vec<Resource>> {

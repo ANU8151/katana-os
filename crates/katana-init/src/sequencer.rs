@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::time::Instant;
 
 use tokio::sync::watch;
-use tracing::info;
+use tracing::{info, warn};
 
 /// Ordered boot phases. The ordinal determines phase ordering for wait_for().
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -83,9 +83,13 @@ impl Sequencer {
         let phase_str = phase.to_string();
 
         // Record timestamp
-        {
-            let mut times = self.phase_times.lock().unwrap();
-            times.insert(phase_str.clone(), Instant::now());
+        match self.phase_times.lock() {
+            Ok(mut times) => {
+                times.insert(phase_str.clone(), Instant::now());
+            }
+            Err(_) => {
+                warn!("sequencer phase timestamp lock poisoned; continuing without timestamp")
+            }
         }
 
         // Write to file so other processes can read it
@@ -132,8 +136,10 @@ impl Sequencer {
     /// Returns how long ago the given phase was entered, or None if it hasn't
     /// been entered yet.
     pub fn elapsed_since(&self, phase: &Phase) -> Option<std::time::Duration> {
-        let times = self.phase_times.lock().unwrap();
-        times.get(&phase.to_string()).map(|t| t.elapsed())
+        self.phase_times
+            .lock()
+            .ok()
+            .and_then(|times| times.get(&phase.to_string()).map(|t| t.elapsed()))
     }
 
     /// Current phase string (for display).
