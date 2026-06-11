@@ -1868,6 +1868,7 @@ dependencies = [
  "thiserror 2.0.18",
  "time",
  "tokio",
+ "tokio-rustls",
  "tokio-stream",
  "tonic 0.12.3",
  "tracing",

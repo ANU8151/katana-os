@@ -43,6 +43,7 @@ async fn main() -> anyhow::Result<()> {
     let trustd_service = service::TrustdServiceImpl::load(&pki_dir)
         .await
         .context("failed to load PKI from disk")?;
+    trustd_service.spawn_disk_reload_watcher();
 
     let uds =
         tokio::net::UnixListener::bind(sock_path).context("failed to bind trustd Unix socket")?;
@@ -53,10 +54,14 @@ async fn main() -> anyhow::Result<()> {
     // SIGTERM handler
     let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
     tokio::spawn(async move {
-        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-            .expect("SIGTERM handler")
-            .recv()
-            .await;
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut sigterm) => {
+                sigterm.recv().await;
+            }
+            Err(error) => {
+                tracing::warn!(%error, "failed to install SIGTERM handler");
+            }
+        }
         let _ = shutdown_tx.send(true);
     });
 

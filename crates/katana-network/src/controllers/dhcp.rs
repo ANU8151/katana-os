@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::time::Duration;
 
 use tokio::task::JoinHandle;
 use tracing::{info, warn};
@@ -35,6 +36,9 @@ pub async fn run(registry: Arc<Registry>) {
     let mut renew_handle: Option<JoinHandle<()>> = None;
     // Most recent lease — used to send DHCPRELEASE when the link drops.
     let mut active_lease: Option<katana_platform::dhcp::DhcpLease> = None;
+    // Incremented on every link transition. Acquisition tasks capture the
+    // generation and self-cancel after debounce if a newer flap arrived.
+    let mut link_generation: u64 = 0;
 
     loop {
         tokio::select! {
@@ -43,6 +47,7 @@ pub async fn run(registry: Arc<Registry>) {
                     break;
                 }
                 let status = link_rx.borrow().clone();
+                link_generation = link_generation.wrapping_add(1);
                 match status {
                     LinkStatus::Up { iface } => {
                         if !interface_allows_dhcp(&iface) {
@@ -67,18 +72,41 @@ pub async fn run(registry: Arc<Registry>) {
                             clear_lease(&lease, false).await;
                         }
 
-                        info!(iface = %iface, "DhcpController: link UP — starting fresh DHCP acquisition");
+                        let generation = link_generation;
+                        info!(
+                            iface = %iface,
+                            generation,
+                            "DhcpController: carrier UP — scheduling fresh DHCP acquisition after hysteresis"
+                        );
                         let _ = registry.address.send(AddressStatus::None);
                         let _ = registry.connectivity.send(ConnectivityStatus::Unknown);
                         registry.notify();
 
                         let registry2 = Arc::clone(&registry);
                         acquire_handle = Some(tokio::spawn(async move {
+                            tokio::time::sleep(Duration::from_secs(1)).await;
+                            if !link_is_still_up(&registry2, &iface) {
+                                info!(
+                                    iface = %iface,
+                                    generation,
+                                    "DhcpController: carrier did not survive hysteresis — skipping DHCP"
+                                );
+                                return None;
+                            }
+                            info!(
+                                iface = %iface,
+                                generation,
+                                "DhcpController: hysteresis elapsed — opening fresh DHCP socket and starting DISCOVER"
+                            );
                             acquire_loop(registry2, iface).await
                         }));
                     }
                     LinkStatus::Down { iface } => {
-                        warn!(iface = %iface, "DhcpController: link DOWN — cancelling DHCP and clearing address");
+                        warn!(
+                            iface = %iface,
+                            generation = link_generation,
+                            "DhcpController: carrier DOWN — cancelling DHCP, clearing timers, and clearing address"
+                        );
                         abort_task(&mut acquire_handle, "DHCP acquisition");
                         abort_task(&mut renew_handle, "DHCP renewal");
                         if let Some(lease) = active_lease.take() {

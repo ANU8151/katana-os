@@ -57,22 +57,22 @@ pub async fn dhcp_acquire(iface: &str) -> anyhow::Result<DhcpLease> {
     let discover = build_discover(xid, &mac);
     let sock = bind_udp_socket(iface)?;
 
-    send_broadcast(&sock, &discover)?;
+    send_broadcast(&sock, &discover).await?;
     debug!(iface, xid, "DHCP DISCOVER sent");
 
     // ── OFFER ─────────────────────────────────────────────────────────────────
-    let offer = recv_with_timeout(&sock, xid, MessageType::Offer, Duration::from_secs(5))?;
+    let offer = recv_with_timeout(&sock, xid, MessageType::Offer, Duration::from_secs(5)).await?;
     let offered_ip = offer.yiaddr();
     let server_id = extract_server_id(&offer).unwrap_or(Ipv4Addr::BROADCAST);
     debug!(iface, ?offered_ip, ?server_id, "DHCP OFFER received");
 
     // ── REQUEST ───────────────────────────────────────────────────────────────
     let request = build_request(xid, &mac, offered_ip, server_id);
-    send_broadcast(&sock, &request)?;
+    send_broadcast(&sock, &request).await?;
     debug!(iface, xid, "DHCP REQUEST sent");
 
     // ── ACK ───────────────────────────────────────────────────────────────────
-    let ack = recv_with_timeout(&sock, xid, MessageType::Ack, Duration::from_secs(5))?;
+    let ack = recv_with_timeout(&sock, xid, MessageType::Ack, Duration::from_secs(5)).await?;
     let acked_ip = ack.yiaddr();
 
     let lease = parse_lease(iface, acked_ip, &ack);
@@ -116,7 +116,7 @@ pub async fn dhcp_release(lease: &DhcpLease) -> anyhow::Result<()> {
     // RELEASE is normally unicast to the server, but on many networks the
     // gateway acts as the relay and broadcast still reaches it.  We have no
     // routing table entry for the server here, so broadcast is the safe path.
-    send_broadcast(&sock, &payload)?;
+    send_broadcast(&sock, &payload).await?;
 
     info!(
         iface = %lease.interface,
@@ -144,9 +144,9 @@ pub async fn dhcp_renew(lease: &DhcpLease) -> anyhow::Result<DhcpLease> {
     let request = build_request(xid, &mac, lease.ip, server_id);
 
     let sock = bind_udp_socket(&lease.interface)?;
-    send_broadcast(&sock, &request)?;
+    send_broadcast(&sock, &request).await?;
 
-    let ack = recv_with_timeout(&sock, xid, MessageType::Ack, Duration::from_secs(10))?;
+    let ack = recv_with_timeout(&sock, xid, MessageType::Ack, Duration::from_secs(10)).await?;
     let acked_ip = ack.yiaddr();
     let renewed = parse_lease(&lease.interface, acked_ip, &ack);
 
@@ -179,7 +179,7 @@ fn read_mac(iface: &str) -> anyhow::Result<[u8; 6]> {
 }
 
 /// Bind a `SOCK_DGRAM` socket on port 68, bound to the given interface.
-fn bind_udp_socket(iface: &str) -> anyhow::Result<std::net::UdpSocket> {
+fn bind_udp_socket(iface: &str) -> anyhow::Result<tokio::net::UdpSocket> {
     use std::net::UdpSocket;
 
     let sock = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, CLIENT_PORT))
@@ -212,10 +212,10 @@ fn bind_udp_socket(iface: &str) -> anyhow::Result<std::net::UdpSocket> {
         }
     }
 
-    sock.set_read_timeout(Some(Duration::from_secs(1)))
-        .map_err(|e| anyhow::anyhow!("set_read_timeout: {e}"))?;
+    sock.set_nonblocking(true)
+        .map_err(|e| anyhow::anyhow!("set_nonblocking: {e}"))?;
 
-    Ok(sock)
+    tokio::net::UdpSocket::from_std(sock).map_err(|e| anyhow::anyhow!("tokio UDP socket: {e}"))
 }
 
 fn build_discover(xid: u32, mac: &[u8; 6]) -> Vec<u8> {
@@ -275,29 +275,37 @@ fn encode_msg(msg: &Message) -> Vec<u8> {
     buf
 }
 
-fn send_broadcast(sock: &std::net::UdpSocket, payload: &[u8]) -> anyhow::Result<()> {
+async fn send_broadcast(sock: &tokio::net::UdpSocket, payload: &[u8]) -> anyhow::Result<()> {
     let dst = SocketAddrV4::new(Ipv4Addr::BROADCAST, SERVER_PORT);
     sock.send_to(payload, dst)
+        .await
         .map_err(|e| anyhow::anyhow!("send DHCP: {e}"))?;
     Ok(())
 }
 
 /// Wait up to `timeout` for a DHCP reply matching `xid` and `msg_type`.
-fn recv_with_timeout(
-    sock: &std::net::UdpSocket,
+async fn recv_with_timeout(
+    sock: &tokio::net::UdpSocket,
     xid: u32,
     msg_type: MessageType,
     timeout: Duration,
 ) -> anyhow::Result<Message> {
-    let deadline = std::time::Instant::now() + timeout;
+    let deadline = tokio::time::Instant::now() + timeout;
     let mut buf = vec![0u8; 576];
 
     loop {
-        if std::time::Instant::now() > deadline {
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
             anyhow::bail!("DHCP timeout waiting for {msg_type:?}");
         }
-        match sock.recv_from(&mut buf) {
-            Ok((n, _)) => {
+        let remaining = deadline.saturating_duration_since(now);
+        match tokio::time::timeout(
+            remaining.min(Duration::from_secs(1)),
+            sock.recv_from(&mut buf),
+        )
+        .await
+        {
+            Ok(Ok((n, _))) => {
                 if let Ok(msg) = Message::decode(&mut dhcproto::decoder::Decoder::new(&buf[..n])) {
                     if msg.xid() != xid {
                         continue;
@@ -311,16 +319,17 @@ fn recv_with_timeout(
                     }
                 }
             }
-            Err(ref e)
+            Ok(Err(ref e))
                 if e.kind() == std::io::ErrorKind::WouldBlock
                     || e.kind() == std::io::ErrorKind::TimedOut =>
             {
                 continue;
             }
-            Err(e) => {
+            Ok(Err(e)) => {
                 warn!("DHCP recv error: {e}");
                 continue;
             }
+            Err(_) => continue,
         }
     }
 }

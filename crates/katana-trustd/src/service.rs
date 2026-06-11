@@ -3,6 +3,7 @@
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, SystemTime};
 
 use tokio::sync::{broadcast, RwLock};
 use tonic::{Request, Response, Status};
@@ -58,6 +59,67 @@ impl TrustdServiceImpl {
             reload_tx,
         })
     }
+
+    pub fn spawn_disk_reload_watcher(&self) {
+        let pki_dir = self.pki_dir.clone();
+        let ca_cert_pem = Arc::clone(&self.ca_cert_pem);
+        let ca_key_pem = Arc::clone(&self.ca_key_pem);
+        let reload_tx = self.reload_tx.clone();
+
+        tokio::spawn(async move {
+            let ca_cert_path = pki_dir.join("ca.crt");
+            let ca_key_path = pki_dir.join("ca.key");
+            let marker_path = PathBuf::from("/run/katana/tls-reload");
+            let mut last_seen = max_mtime(&[&ca_cert_path, &ca_key_path, &marker_path]).await;
+            let mut interval = tokio::time::interval(Duration::from_secs(2));
+            interval.tick().await;
+
+            loop {
+                interval.tick().await;
+                let current = max_mtime(&[&ca_cert_path, &ca_key_path, &marker_path]).await;
+                if current <= last_seen {
+                    continue;
+                }
+                last_seen = current;
+
+                match load_ca_pair(&ca_cert_path, &ca_key_path).await {
+                    Ok((cert, key)) => {
+                        *ca_cert_pem.write().await = cert;
+                        *ca_key_pem.write().await = key;
+                        let _ = reload_tx.send(CertReloadEvent {
+                            cert_name: "ca".into(),
+                            not_after_unix: 0,
+                        });
+                        info!("trustd: CA key material hot-reloaded from disk");
+                    }
+                    Err(error) => {
+                        warn!(%error, "trustd: rejected CA reload from disk");
+                    }
+                }
+            }
+        });
+    }
+}
+
+async fn load_ca_pair(ca_cert_path: &Path, ca_key_path: &Path) -> anyhow::Result<(String, String)> {
+    let cert = tokio::fs::read_to_string(ca_cert_path).await?;
+    let key = tokio::fs::read_to_string(ca_key_path).await?;
+    if cert.trim().is_empty() || key.trim().is_empty() {
+        anyhow::bail!("CA certificate or key is empty");
+    }
+    Ok((cert, key))
+}
+
+async fn max_mtime(paths: &[&Path]) -> SystemTime {
+    let mut max = SystemTime::UNIX_EPOCH;
+    for path in paths {
+        if let Ok(meta) = tokio::fs::metadata(path).await {
+            if let Ok(modified) = meta.modified() {
+                max = max.max(modified);
+            }
+        }
+    }
+    max
 }
 
 #[tonic::async_trait]

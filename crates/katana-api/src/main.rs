@@ -14,13 +14,14 @@ mod services;
 mod tls_watch;
 mod upgrade;
 
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio_stream::wrappers::TcpListenerStream;
-use tonic::transport::{Identity, Server, ServerTlsConfig};
+use tonic::transport::Server;
 use tracing::info;
 
 use katana_proto::attestation::attestation_service_server::AttestationServiceServer;
@@ -56,7 +57,16 @@ async fn main() -> anyhow::Result<()> {
     let cfg = config::ApiConfig::load("/etc/katana/api.yaml")
         .map_err(|e| anyhow::anyhow!("config: {e}"))?;
 
-    info!(bind = %cfg.bind_addr, "configuration loaded");
+    let external_bind_addr = wildcard_bind_addr(cfg.bind_addr);
+    if external_bind_addr != cfg.bind_addr {
+        tracing::warn!(
+            configured = %cfg.bind_addr,
+            effective = %external_bind_addr,
+            "configured katana-api bind address targets a scoped interface; forcing wildcard bind for link-flap resilience"
+        );
+    }
+
+    info!(bind = %external_bind_addr, "configuration loaded");
 
     // ── Resolve data root (dev override via KATANA_DATA_DIR) ───────────
     let data_root = std::env::var("KATANA_DATA_DIR")
@@ -86,7 +96,7 @@ async fn main() -> anyhow::Result<()> {
         tracing::warn!("dev mode active (katana.dev=1 or KATANA_DEV=1) — no mTLS");
         None
     } else {
-        build_tls_config(&cfg).await?
+        Some(build_tls_server_config(&cfg).await?)
     };
 
     // ── Auth interceptor ─────────────────────────────────────────────────
@@ -408,16 +418,8 @@ async fn main() -> anyhow::Result<()> {
     };
 
     // ── External TCP server (public services, mTLS interceptor) ──────────
-    let external_fut = {
-        let mut builder = Server::builder();
-
-        if let Some(tls_config) = tls {
-            builder = builder
-                .tls_config(tls_config)
-                .map_err(|e| anyhow::anyhow!("tls config: {e}"))?;
-        }
-
-        builder
+    let external_fut = async move {
+        let builder = Server::builder()
             .concurrency_limit_per_connection(cfg.max_concurrent_streams as usize)
             .add_service(MachineServiceServer::with_interceptor(
                 machine_impl,
@@ -454,10 +456,27 @@ async fn main() -> anyhow::Result<()> {
             .add_service(SecretServiceServer::with_interceptor(
                 secret_impl,
                 auth_interceptor,
-            ))
-            .serve_with_shutdown(cfg.bind_addr, async move {
-                shutdown_rx2.changed().await.ok();
-            })
+            ));
+
+        if let Some(tls_config) = tls {
+            let listener = tokio::net::TcpListener::bind(external_bind_addr)
+                .await
+                .map_err(|e| anyhow::anyhow!("external bind {external_bind_addr}: {e}"))?;
+            let incoming = tls_watch::TlsIncoming::new(listener, tls_config);
+            builder
+                .serve_with_incoming_shutdown(incoming, async move {
+                    shutdown_rx2.changed().await.ok();
+                })
+                .await
+                .map_err(|e| anyhow::anyhow!("external TLS server: {e}"))
+        } else {
+            builder
+                .serve_with_shutdown(external_bind_addr, async move {
+                    shutdown_rx2.changed().await.ok();
+                })
+                .await
+                .map_err(|e| anyhow::anyhow!("external server: {e}"))
+        }
     };
 
     // Run all three servers concurrently.
@@ -467,11 +486,7 @@ async fn main() -> anyhow::Result<()> {
                 .await
                 .map_err(|e| anyhow::anyhow!("internal server: {e}"))
         },
-        async {
-            external_fut
-                .await
-                .map_err(|e| anyhow::anyhow!("external server: {e}"))
-        },
+        async { external_fut.await },
         async {
             maintenance_handle
                 .await
@@ -524,20 +539,21 @@ async fn spawn_maintenance_server(
         .await
         .map_err(|e| anyhow::anyhow!("maintenance bind {discovery_addr}: {e}"))?;
     let incoming = TcpListenerStream::new(listener);
-    let tls_cert = tokio::fs::read(pki_dir.join("server.crt"))
-        .await
-        .map_err(|e| anyhow::anyhow!("maintenance TLS certificate is required: {e}"))?;
-    let tls_key = tokio::fs::read(pki_dir.join("server.key"))
-        .await
-        .map_err(|e| anyhow::anyhow!("maintenance TLS key is required: {e}"))?;
     let tls_addr: std::net::SocketAddr = "[::]:50001"
         .parse()
         .map_err(|e| anyhow::anyhow!("invalid maintenance TLS address: {e}"))?;
     let tls_listener = tokio::net::TcpListener::bind(tls_addr)
         .await
         .map_err(|e| anyhow::anyhow!("maintenance TLS bind {tls_addr}: {e}"))?;
-    let tls_incoming = TcpListenerStream::new(tls_listener);
-    let tls_config = ServerTlsConfig::new().identity(Identity::from_pem(tls_cert, tls_key));
+    let tls_config = tls_watch::build_reloadable_server_config(tls_watch::TlsIncomingConfig {
+        cert_path: pki_dir.join("server.crt"),
+        key_path: pki_dir.join("server.key"),
+        client_ca_path: None,
+        require_client_auth: false,
+        reload_marker_path: Some(PathBuf::from("/run/katana/tls-reload")),
+    })
+    .await?;
+    let tls_incoming = tls_watch::TlsIncoming::new(tls_listener, tls_config);
 
     info!(
         addr = "[::]:50000",
@@ -556,8 +572,6 @@ async fn spawn_maintenance_server(
                 discovery_shutdown.changed().await.ok();
             });
         let secure = Server::builder()
-            .tls_config(tls_config)
-            .map_err(|e| anyhow::anyhow!("maintenance TLS config: {e}"))?
             .add_service(MaintenanceServiceServer::new(tls_impl))
             .serve_with_incoming_shutdown(tls_incoming, async move {
                 shutdown_rx.changed().await.ok();
@@ -568,9 +582,10 @@ async fn spawn_maintenance_server(
     }))
 }
 
-/// Load TLS certificates and build ServerTlsConfig.
-/// Returns None if cert files don't exist (development mode).
-async fn build_tls_config(cfg: &config::ApiConfig) -> anyhow::Result<Option<ServerTlsConfig>> {
+/// Load TLS certificates and build a hot-reloadable rustls server config.
+async fn build_tls_server_config(
+    cfg: &config::ApiConfig,
+) -> anyhow::Result<Arc<tls_watch::ReloadingServerConfig>> {
     let cert_path = &cfg.tls_cert_path;
     let key_path = &cfg.tls_key_path;
     let ca_path = &cfg.ca_cert_path;
@@ -587,26 +602,26 @@ async fn build_tls_config(cfg: &config::ApiConfig) -> anyhow::Result<Option<Serv
         ));
     }
 
-    let cert_pem = tokio::fs::read(cert_path)
-        .await
-        .map_err(|e| anyhow::anyhow!("read {}: {e}", cert_path.display()))?;
-
-    let key_pem = tokio::fs::read(key_path)
-        .await
-        .map_err(|e| anyhow::anyhow!("read {}: {e}", key_path.display()))?;
-
-    let identity = Identity::from_pem(cert_pem, key_pem);
-
-    let mut tls_config = ServerTlsConfig::new().identity(identity);
-
-    if ca_path.exists() {
-        let ca_pem = tokio::fs::read(ca_path)
-            .await
-            .map_err(|e| anyhow::anyhow!("read {}: {e}", ca_path.display()))?;
-        let client_ca = tonic::transport::Certificate::from_pem(ca_pem);
-        tls_config = tls_config.client_ca_root(client_ca);
-        info!("mTLS enabled with client CA verification");
+    if !ca_path.exists() {
+        return Err(anyhow::anyhow!(
+            "client CA not found ({}) — mTLS client verification is required outside dev mode",
+            ca_path.display()
+        ));
     }
 
-    Ok(Some(tls_config))
+    tls_watch::build_reloadable_server_config(tls_watch::TlsIncomingConfig {
+        cert_path: cert_path.clone(),
+        key_path: key_path.clone(),
+        client_ca_path: Some(ca_path.clone()),
+        require_client_auth: true,
+        reload_marker_path: Some(PathBuf::from("/run/katana/tls-reload")),
+    })
+    .await
+}
+
+fn wildcard_bind_addr(addr: SocketAddr) -> SocketAddr {
+    match addr {
+        SocketAddr::V4(v4) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), v4.port()),
+        SocketAddr::V6(v6) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), v6.port()),
+    }
 }

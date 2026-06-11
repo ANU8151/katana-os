@@ -30,6 +30,7 @@ hex = "0.4"
 zeroize = { workspace = true }
 uuid = { workspace = true }
 tokio-stream = { version = "0.1", features = ["net"] }
+tokio-rustls = "0.26"
 async-stream = "0.3"
 futures = { workspace = true }
 rustls = { workspace = true }

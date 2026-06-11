@@ -318,7 +318,7 @@ fn process_netlink_messages(registry: &Registry, buf: &[u8]) -> Vec<(String, u32
     const RTM_DELADDR: u16 = 21;
     const IFLA_IFNAME: u16 = 3;
     const IFLA_OPERSTATE: u16 = 16;
-    const IF_OPER_UP: u8 = 6;
+    const IFF_RUNNING: u32 = 0x40;
     const IFF_LOWER_UP: u32 = 0x10000;
     const NLMSG_HDRLEN: usize = 16;
     const IFINFOMSG_LEN: usize = 16;
@@ -367,6 +367,7 @@ fn process_netlink_messages(registry: &Registry, buf: &[u8]) -> Vec<(String, u32
                 .map(u32::from_ne_bytes)
                 .unwrap_or(0);
             let is_admin_up = (ifi_flags & 0x1) != 0; // IFF_UP
+            let running = (ifi_flags & IFF_RUNNING) != 0;
             let lower_up = (ifi_flags & IFF_LOWER_UP) != 0;
 
             let (mut iface_name, mut operstate) = (String::new(), 0u8);
@@ -408,7 +409,18 @@ fn process_netlink_messages(registry: &Registry, buf: &[u8]) -> Vec<(String, u32
                     LinkStatus::Up { ref iface } if iface == &iface_name
                 );
 
-                let carrier_up = operstate == IF_OPER_UP || lower_up;
+                let sysfs_carrier = sysfs_iface_carrier_up(&iface_name);
+                let carrier_up = is_admin_up && running && lower_up;
+                info!(
+                    iface = %iface_name,
+                    admin_up = is_admin_up,
+                    iff_running = running,
+                    iff_lower_up = lower_up,
+                    operstate,
+                    sysfs_carrier = ?sysfs_carrier,
+                    carrier_up,
+                    "NetworkLinkController: RTM_NEWLINK carrier flags mapped"
+                );
 
                 if nlmsg_type == RTM_DELLINK || !carrier_up {
                     let current_down = matches!(
@@ -416,7 +428,15 @@ fn process_netlink_messages(registry: &Registry, buf: &[u8]) -> Vec<(String, u32
                         LinkStatus::Down { ref iface } if iface == &iface_name
                     );
                     if current_up || !current_down {
-                        warn!(iface = %iface_name, "NetworkLinkController: physical NIC link DOWN");
+                        warn!(
+                            iface = %iface_name,
+                            admin_up = is_admin_up,
+                            iff_running = running,
+                            iff_lower_up = lower_up,
+                            operstate,
+                            sysfs_carrier = ?sysfs_carrier,
+                            "NetworkLinkController: physical NIC carrier DOWN"
+                        );
                         let _ = registry.link.send(LinkStatus::Down {
                             iface: iface_name.clone(),
                         });
@@ -428,7 +448,15 @@ fn process_netlink_messages(registry: &Registry, buf: &[u8]) -> Vec<(String, u32
                         to_bring_up.push((iface_name.clone(), ifi_index));
                     }
                 } else if carrier_up && !current_up {
-                    info!(iface = %iface_name, "NetworkLinkController: physical NIC operstate UP");
+                    info!(
+                        iface = %iface_name,
+                        admin_up = is_admin_up,
+                        iff_running = running,
+                        iff_lower_up = lower_up,
+                        operstate,
+                        sysfs_carrier = ?sysfs_carrier,
+                        "NetworkLinkController: physical NIC carrier UP"
+                    );
                     let _ = registry.link.send(LinkStatus::Up { iface: iface_name });
                     registry.notify();
                 }
@@ -499,17 +527,25 @@ pub(crate) fn sysfs_any_link_up() -> Option<String> {
         if is_virtual_iface(&name) {
             continue;
         }
-        let oper_up = std::fs::read_to_string(entry.path().join("operstate"))
-            .map(|s| s.trim() == "up")
-            .unwrap_or(false);
-        let carrier_up = std::fs::read_to_string(entry.path().join("carrier"))
-            .map(|s| s.trim() == "1")
-            .unwrap_or(false);
-        if oper_up || carrier_up {
+        let oper_up = sysfs_iface_operstate_up(&name);
+        let carrier_up = sysfs_iface_carrier_up(&name).unwrap_or(false);
+        if oper_up && carrier_up {
             return Some(name);
         }
     }
     None
+}
+
+fn sysfs_iface_operstate_up(iface: &str) -> bool {
+    std::fs::read_to_string(format!("/sys/class/net/{iface}/operstate"))
+        .map(|s| s.trim() == "up")
+        .unwrap_or(false)
+}
+
+fn sysfs_iface_carrier_up(iface: &str) -> Option<bool> {
+    std::fs::read_to_string(format!("/sys/class/net/{iface}/carrier"))
+        .ok()
+        .map(|s| s.trim() == "1")
 }
 
 /// Return `true` for loopback and well-known virtual interface types that

@@ -793,11 +793,15 @@ impl ServiceReconciler {
 
         match pki::refresh().await {
             Ok(()) => {
-                self.request_restart("katana-trustd");
-                self.request_restart("katana-api");
+                if let Err(error) = std::fs::write(
+                    "/run/katana/tls-reload",
+                    format!("{}\n", chrono::Utc::now().to_rfc3339()),
+                ) {
+                    warn!(%error, "ServiceReconciler: failed to write TLS reload marker");
+                }
                 let _ = std::fs::remove_file("/run/katana/network-degraded");
                 self.registry.notify();
-                info!("ServiceReconciler: PKI refreshed; trustd/api hot-restart queued");
+                info!("ServiceReconciler: PKI refreshed; trustd/api will hot-reload TLS in memory");
             }
             Err(error) => {
                 runfs::write_secure("network-degraded", "1");
@@ -848,6 +852,17 @@ impl ServiceReconciler {
                 ServiceState::Running { pid } => pid,
                 _ => continue,
             };
+            if is_tls_hot_reload_service(name)
+                && unmet.iter().any(|dep| dep.starts_with("network:"))
+            {
+                warn!(
+                    service = name,
+                    pid,
+                    unmet = ?unmet,
+                    "ServiceReconciler: network dependency changed; keeping service alive for TLS hot-reload"
+                );
+                continue;
+            }
 
             warn!(
                 service = name,
@@ -1826,6 +1841,10 @@ fn unescape_proc_mount_field(field: &str) -> String {
         .replace("\\011", "\t")
         .replace("\\012", "\n")
         .replace("\\134", "\\")
+}
+
+fn is_tls_hot_reload_service(name: &str) -> bool {
+    matches!(name, "katana-api" | "katana-trustd")
 }
 
 #[cfg(test)]
