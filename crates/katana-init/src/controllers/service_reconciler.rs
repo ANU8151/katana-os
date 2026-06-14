@@ -1114,50 +1114,17 @@ impl ServiceReconciler {
             .services
             .iter()
             .map(|s| {
-                let (state_str, phase, pid) = match &s.state {
-                    ServiceState::Pending => (
-                        "pending".into(),
-                        crate::resources::ResourcePhase::Pending,
-                        0u32,
-                    ),
-                    ServiceState::Running { pid } => (
-                        "running".into(),
-                        crate::resources::ResourcePhase::Running,
-                        *pid,
-                    ),
-                    ServiceState::Restarting { attempt, .. } => (
-                        format!("restarting(attempt={attempt})"),
-                        crate::resources::ResourcePhase::Reconciling,
-                        0,
-                    ),
-                    ServiceState::Stopped { .. } => (
-                        "stopped".into(),
-                        crate::resources::ResourcePhase::Stopped,
-                        0,
-                    ),
-                    ServiceState::Failed { reason } => (
-                        format!("failed: {reason}"),
-                        crate::resources::ResourcePhase::Failed,
-                        0,
-                    ),
-                };
                 let details = serde_json::json!({
                     "name": s.entry.name,
-                    "state": state_str,
-                    "pid": pid,
+                    "state": s.state.to_string(),
                     "restart_count": s.restart_attempt,
                     "health": "unknown"
                 });
-                resources.push(
-                    crate::resources::MachineResource::service(
-                        s.entry.name,
-                        phase,
-                        details.clone(),
-                    )
-                    .with_controller_owner("ServiceController")
-                    .with_spec(service_spec(s.entry))
-                    .with_dependencies(service_dependencies(s.entry)),
-                );
+                resources.push(ServiceController::resource(
+                    s.entry,
+                    &s.state,
+                    s.restart_attempt,
+                ));
                 details
             })
             .collect();
@@ -1196,85 +1163,6 @@ impl ServiceReconciler {
                 let _ = std::fs::remove_file(entry.path());
             }
         }
-    }
-}
-
-fn service_spec(entry: ServiceEntry) -> serde_json::Value {
-    serde_json::json!({
-        "binary": entry.bin_path,
-        "args": entry.args,
-        "restart_policy": restart_policy_label(entry.restart_policy),
-        "depends_on": entry.depends_on,
-        "network_deps": entry.network_deps.iter().map(|dep| network_dep_label(*dep)).collect::<Vec<_>>(),
-        "health_check": health_check_spec(entry.health_check),
-        "health_timeout_ms": entry.health_timeout.as_millis(),
-    })
-}
-
-fn service_dependencies(entry: ServiceEntry) -> Vec<crate::resources::ResourceDependency> {
-    let mut deps = entry
-        .depends_on
-        .iter()
-        .map(|service| {
-            crate::resources::dependency(
-                crate::resources::ResourceKind::Service,
-                *service,
-                crate::resources::ResourcePhase::Running,
-            )
-        })
-        .collect::<Vec<_>>();
-
-    for dep in entry.network_deps {
-        match dep {
-            NetworkDep::LinkUp => deps.push(crate::resources::dependency(
-                crate::resources::ResourceKind::RuntimeStatus,
-                "network-link",
-                crate::resources::ResourcePhase::Running,
-            )),
-            NetworkDep::AddressAssigned => deps.push(crate::resources::dependency(
-                crate::resources::ResourceKind::NetworkAddress,
-                "primary",
-                crate::resources::ResourcePhase::Running,
-            )),
-            NetworkDep::Connected => deps.push(crate::resources::dependency(
-                crate::resources::ResourceKind::RuntimeStatus,
-                "connectivity",
-                crate::resources::ResourcePhase::Running,
-            )),
-        }
-    }
-
-    deps
-}
-
-fn restart_policy_label(policy: RestartPolicy) -> &'static str {
-    match policy {
-        RestartPolicy::Always => "always",
-        RestartPolicy::OnFailure => "on_failure",
-        RestartPolicy::Never => "never",
-    }
-}
-
-fn network_dep_label(dep: NetworkDep) -> &'static str {
-    match dep {
-        NetworkDep::LinkUp => "link_up",
-        NetworkDep::AddressAssigned => "address_assigned",
-        NetworkDep::Connected => "connected",
-    }
-}
-
-fn health_check_spec(health_check: Option<HealthCheckKind>) -> serde_json::Value {
-    match health_check {
-        Some(HealthCheckKind::UnixSocket { path }) => {
-            serde_json::json!({ "kind": "unix_socket", "path": path })
-        }
-        Some(HealthCheckKind::Tcp { addr }) => {
-            serde_json::json!({ "kind": "tcp", "addr": addr })
-        }
-        Some(HealthCheckKind::Paths { paths }) => {
-            serde_json::json!({ "kind": "paths", "paths": paths })
-        }
-        None => serde_json::json!({ "kind": "none" }),
     }
 }
 

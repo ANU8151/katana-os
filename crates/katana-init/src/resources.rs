@@ -462,11 +462,16 @@ fn next_event_sequence() -> u64 {
 }
 
 fn read_max_event_sequence() -> Option<u64> {
-    let contents = std::fs::read_to_string(MACHINE_RESOURCE_EVENTS_PATH).ok()?;
-    contents
-        .lines()
-        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-        .filter_map(|event| event.get("sequence").and_then(serde_json::Value::as_u64))
+    resource_event_journal_paths()
+        .into_iter()
+        .filter_map(|path| std::fs::read_to_string(path).ok())
+        .flat_map(|contents| {
+            contents
+                .lines()
+                .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+                .filter_map(|event| event.get("sequence").and_then(serde_json::Value::as_u64))
+                .collect::<Vec<_>>()
+        })
         .max()
 }
 
@@ -500,6 +505,11 @@ fn rotate_resource_event_journal_if_needed() {
     }
     let rotated = format!("{MACHINE_RESOURCE_EVENTS_PATH}.1");
     let _ = std::fs::rename(MACHINE_RESOURCE_EVENTS_PATH, rotated);
+}
+
+fn resource_event_journal_paths() -> [&'static str; 2] {
+    const ROTATED: &str = "/run/katana/machine-resource-events.jsonl.1";
+    [ROTATED, MACHINE_RESOURCE_EVENTS_PATH]
 }
 
 pub fn dependency(

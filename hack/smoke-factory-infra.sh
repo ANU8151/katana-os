@@ -24,15 +24,21 @@ done
 }
 
 auth_args=""
-curl_auth=""
 if [ -n "${FACTORY_TOKEN}" ]; then
     auth_args="--token ${FACTORY_TOKEN}"
-    curl_auth="-H authorization: Bearer ${FACTORY_TOKEN}"
 fi
 
+factory_get() {
+    path="$1"
+    if [ -n "${FACTORY_TOKEN}" ]; then
+        curl -fsS -H "authorization: Bearer ${FACTORY_TOKEN}" "${FACTORY_URL}${path}"
+    else
+        curl -fsS "${FACTORY_URL}${path}"
+    fi
+}
+
 echo "==> Probing factory readiness"
-# shellcheck disable=SC2086
-curl -fsS ${curl_auth} "${FACTORY_URL}/readyz" | jq -e '
+factory_get "/readyz" | jq -e '
   .status == "ready"
   and (.shared_artifact_store | type == "boolean")
   and (.artifact_cache_backends | type == "array")
@@ -40,8 +46,7 @@ curl -fsS ${curl_auth} "${FACTORY_URL}/readyz" | jq -e '
   and (.cosign_oci_verification | type == "boolean")' >/dev/null
 
 echo "==> Probing factory catalog and channel ${CHANNEL}"
-# shellcheck disable=SC2086
-curl -fsS ${curl_auth} "${FACTORY_URL}/api/v1/catalog" | jq -e --arg channel "${CHANNEL}" '
+factory_get "/api/v1/catalog" | jq -e --arg channel "${CHANNEL}" '
   .api_version == "v1"
   and (.supply_chain.artifact_cache_backends | type == "array")
   and (.channels[]? | select(.name == $channel) | .version | length > 0)' >/dev/null

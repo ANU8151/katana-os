@@ -7,7 +7,9 @@
 
 use std::time::Duration;
 
-use crate::services::RestartPolicy;
+use crate::health::HealthCheckKind;
+use crate::resources::{self, MachineResource, ResourceDependency, ResourceKind, ResourcePhase};
+use crate::services::{NetworkDep, RestartPolicy, ServiceEntry, ServiceState};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ExitDecision {
@@ -39,9 +41,121 @@ impl ServiceController {
             ExitDecision::Stop
         }
     }
+
+    pub(super) fn resource(
+        entry: ServiceEntry,
+        state: &ServiceState,
+        restart_count: u32,
+    ) -> MachineResource {
+        let (state_str, phase, pid) = match state {
+            ServiceState::Pending => ("pending".into(), ResourcePhase::Pending, 0u32),
+            ServiceState::Running { pid } => ("running".into(), ResourcePhase::Running, *pid),
+            ServiceState::Restarting { attempt, .. } => (
+                format!("restarting(attempt={attempt})"),
+                ResourcePhase::Reconciling,
+                0,
+            ),
+            ServiceState::Stopped { exit_code } => (
+                format!("stopped(code={exit_code:?})"),
+                ResourcePhase::Stopped,
+                0,
+            ),
+            ServiceState::Failed { reason } => {
+                (format!("failed: {reason}"), ResourcePhase::Failed, 0)
+            }
+        };
+
+        let details = serde_json::json!({
+            "name": entry.name,
+            "state": state_str,
+            "pid": pid,
+            "restart_count": restart_count,
+            "health": "unknown"
+        });
+
+        MachineResource::service(entry.name, phase, details)
+            .with_controller_owner("ServiceController")
+            .with_spec(service_spec(entry))
+            .with_dependencies(service_dependencies(entry))
+    }
 }
 
 pub(super) fn restart_backoff(attempt: u32) -> Duration {
     let secs = 1u64.checked_shl(attempt.min(4)).unwrap_or(30).min(30);
     Duration::from_secs(secs)
+}
+
+fn service_spec(entry: ServiceEntry) -> serde_json::Value {
+    serde_json::json!({
+        "binary": entry.bin_path,
+        "args": entry.args,
+        "restart_policy": restart_policy_label(entry.restart_policy),
+        "depends_on": entry.depends_on,
+        "network_deps": entry.network_deps.iter().map(|dep| network_dep_label(*dep)).collect::<Vec<_>>(),
+        "health_check": health_check_spec(entry.health_check),
+        "health_timeout_ms": entry.health_timeout.as_millis(),
+    })
+}
+
+fn service_dependencies(entry: ServiceEntry) -> Vec<ResourceDependency> {
+    let mut deps = entry
+        .depends_on
+        .iter()
+        .map(|service| {
+            resources::dependency(ResourceKind::Service, *service, ResourcePhase::Running)
+        })
+        .collect::<Vec<_>>();
+
+    for dep in entry.network_deps {
+        match dep {
+            NetworkDep::LinkUp => deps.push(resources::dependency(
+                ResourceKind::RuntimeStatus,
+                "network-link",
+                ResourcePhase::Running,
+            )),
+            NetworkDep::AddressAssigned => deps.push(resources::dependency(
+                ResourceKind::NetworkAddress,
+                "primary",
+                ResourcePhase::Running,
+            )),
+            NetworkDep::Connected => deps.push(resources::dependency(
+                ResourceKind::RuntimeStatus,
+                "connectivity",
+                ResourcePhase::Running,
+            )),
+        }
+    }
+
+    deps
+}
+
+fn restart_policy_label(policy: RestartPolicy) -> &'static str {
+    match policy {
+        RestartPolicy::Always => "always",
+        RestartPolicy::OnFailure => "on_failure",
+        RestartPolicy::Never => "never",
+    }
+}
+
+fn network_dep_label(dep: NetworkDep) -> &'static str {
+    match dep {
+        NetworkDep::LinkUp => "link_up",
+        NetworkDep::AddressAssigned => "address_assigned",
+        NetworkDep::Connected => "connected",
+    }
+}
+
+fn health_check_spec(health_check: Option<HealthCheckKind>) -> serde_json::Value {
+    match health_check {
+        Some(HealthCheckKind::UnixSocket { path }) => {
+            serde_json::json!({ "kind": "unix_socket", "path": path })
+        }
+        Some(HealthCheckKind::Tcp { addr }) => {
+            serde_json::json!({ "kind": "tcp", "addr": addr })
+        }
+        Some(HealthCheckKind::Paths { paths }) => {
+            serde_json::json!({ "kind": "paths", "paths": paths })
+        }
+        None => serde_json::json!({ "kind": "none" }),
+    }
 }

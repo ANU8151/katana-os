@@ -19,6 +19,7 @@ use katana_tenant::TenantManager;
 
 const MACHINE_RESOURCES_PATH: &str = "/run/katana/machine-resources.json";
 const MACHINE_RESOURCE_EVENTS_PATH: &str = "/run/katana/machine-resource-events.jsonl";
+const MACHINE_RESOURCE_EVENTS_ROTATED_PATH: &str = "/run/katana/machine-resource-events.jsonl.1";
 
 pub struct ResourceServiceImpl {
     scheduler: Arc<ResourceScheduler>,
@@ -593,11 +594,9 @@ fn load_machine_resource_journal(
     if !namespace_filter.is_empty() {
         return Vec::new();
     }
-    let Ok(data) = std::fs::read_to_string(MACHINE_RESOURCE_EVENTS_PATH) else {
-        return Vec::new();
-    };
-    data.lines()
-        .filter_map(|line| serde_json::from_str::<MachineResourceJournalEvent>(line).ok())
+    resource_event_journal_lines()
+        .into_iter()
+        .filter_map(|line| serde_json::from_str::<MachineResourceJournalEvent>(&line).ok())
         .filter(|event| event.sequence > resume_after_sequence)
         .filter(|event| {
             kind.is_empty()
@@ -606,6 +605,17 @@ fn load_machine_resource_journal(
         })
         .filter_map(machine_resource_journal_event_to_proto)
         .collect()
+}
+
+fn resource_event_journal_lines() -> Vec<String> {
+    [
+        MACHINE_RESOURCE_EVENTS_ROTATED_PATH,
+        MACHINE_RESOURCE_EVENTS_PATH,
+    ]
+    .into_iter()
+    .filter_map(|path| std::fs::read_to_string(path).ok())
+    .flat_map(|data| data.lines().map(str::to_string).collect::<Vec<_>>())
+    .collect()
 }
 
 fn machine_resource_journal_event_to_proto(

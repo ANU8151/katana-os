@@ -103,7 +103,7 @@ pub fn seal_to_handle(key_material: &[u8], handle: u32) -> anyhow::Result<()> {
         "-c",
         path_str(&primary_ctx)?,
     ]))?;
-    run_tpm2(CommandSpec::new("tpm2_create").args([
+    let mut create = CommandSpec::new("tpm2_create").args([
         "-C",
         path_str(&primary_ctx)?,
         "-i",
@@ -112,7 +112,11 @@ pub fn seal_to_handle(key_material: &[u8], handle: u32) -> anyhow::Result<()> {
         path_str(&pub_file)?,
         "-r",
         path_str(&priv_file)?,
-    ]))?;
+    ]);
+    if let Some(policy_file) = configured_policy_file()? {
+        create = create.args(["-L", path_str(&policy_file)?]);
+    }
+    run_tpm2(create)?;
     run_tpm2(CommandSpec::new("tpm2_load").args([
         "-C",
         path_str(&primary_ctx)?,
@@ -156,7 +160,7 @@ pub fn seal_to_object_files(
         "-c",
         path_str(&primary_ctx)?,
     ]))?;
-    run_tpm2(CommandSpec::new("tpm2_create").args([
+    let mut create = CommandSpec::new("tpm2_create").args([
         "-C",
         path_str(&primary_ctx)?,
         "-i",
@@ -165,7 +169,11 @@ pub fn seal_to_object_files(
         path_str(&tmp_pub)?,
         "-r",
         path_str(&tmp_priv)?,
-    ]))?;
+    ]);
+    if let Some(policy_file) = configured_policy_file()? {
+        create = create.args(["-L", path_str(&policy_file)?]);
+    }
+    run_tpm2(create)?;
 
     if let Some(parent) = public_path.parent() {
         std::fs::create_dir_all(parent)?;
@@ -303,28 +311,42 @@ fn configured_handle() -> anyhow::Result<Option<u32>> {
     Ok(Some(u32::from_str_radix(value, 16)?))
 }
 
-struct CommandSpec<'a> {
-    cmd: &'a str,
-    args: Vec<&'a str>,
+fn configured_policy_file() -> anyhow::Result<Option<PathBuf>> {
+    let Ok(path) = std::env::var("KATANA_TPM_SEAL_POLICY_FILE") else {
+        return Ok(None);
+    };
+    let path = PathBuf::from(path);
+    if !path.is_file() {
+        anyhow::bail!(
+            "KATANA_TPM_SEAL_POLICY_FILE does not exist or is not a file: {}",
+            path.display()
+        );
+    }
+    Ok(Some(path))
 }
 
-impl<'a> CommandSpec<'a> {
-    fn new(cmd: &'a str) -> Self {
+struct CommandSpec {
+    cmd: String,
+    args: Vec<String>,
+}
+
+impl CommandSpec {
+    fn new(cmd: &str) -> Self {
         Self {
-            cmd,
+            cmd: cmd.to_string(),
             args: Vec::new(),
         }
     }
 
-    fn args<const N: usize>(mut self, args: [&'a str; N]) -> Self {
-        self.args.extend(args);
+    fn args<const N: usize>(mut self, args: [&str; N]) -> Self {
+        self.args.extend(args.into_iter().map(str::to_string));
         self
     }
 }
 
-fn run_tpm2(spec: CommandSpec<'_>) -> anyhow::Result<()> {
-    let output = Command::new(spec.cmd)
-        .args(spec.args)
+fn run_tpm2(spec: CommandSpec) -> anyhow::Result<()> {
+    let output = Command::new(&spec.cmd)
+        .args(&spec.args)
         .output()
         .map_err(|error| anyhow::anyhow!("spawn {}: {error}", spec.cmd))?;
     if !output.status.success() {

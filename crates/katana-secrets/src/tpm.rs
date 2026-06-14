@@ -1,7 +1,7 @@
 //! TPM2 operations for the secrets crate.
 //!
-//! Uses tpm2-tools CLI commands — no FFI.
-//! When TPM is not available, falls back to file-based storage.
+//! Uses the canonical Katana TPM backend.
+//! File-based fallback is allowed only for explicit debug/development use.
 
 use std::path::{Path, PathBuf};
 
@@ -26,6 +26,10 @@ pub fn seal_secret(
     let priv_path = secret_dir.join(format!("{name}.priv"));
 
     if !cfg.tpm_enabled {
+        ensure_insecure_fallback_allowed().map_err(|reason| SecretsError::SealFailed {
+            secret: format!("{tenant}/{name}"),
+            reason,
+        })?;
         // File-based fallback: store sealed blob directly.
         std::fs::write(&pub_path, b"unsealed")?;
         std::fs::write(&priv_path, data)?;
@@ -62,6 +66,10 @@ pub fn seal_secret(
 /// Unseal secret data from TPM2 key files.
 pub fn unseal_secret(pub_path: &Path, priv_path: &Path, cfg: &SecretsConfig) -> Result<Vec<u8>> {
     if !cfg.tpm_enabled {
+        ensure_insecure_fallback_allowed().map_err(|reason| SecretsError::UnsealFailed {
+            secret: priv_path.display().to_string(),
+            reason,
+        })?;
         // File-based fallback: read directly.
         let data = std::fs::read(priv_path).map_err(|e| SecretsError::UnsealFailed {
             secret: priv_path.display().to_string(),
@@ -106,4 +114,17 @@ pub fn verify_tpm2_quote(
 
 pub fn is_tpm_available() -> bool {
     katana_crypto::tpm::is_tpm_available()
+}
+
+fn ensure_insecure_fallback_allowed() -> std::result::Result<(), String> {
+    if std::env::var("KATANA_TPM_INSECURE_SOFTWARE_SEAL").as_deref() == Ok("1")
+        || std::env::var("KATANA_IMAGE_VARIANT").as_deref() == Ok("debug")
+        || std::env::var("KATANA_IMAGE_VARIANT").as_deref() == Ok("dev")
+    {
+        return Ok(());
+    }
+    Err(
+        "TPM-backed secret sealing is disabled; set KATANA_TPM_INSECURE_SOFTWARE_SEAL=1 only for debug/dev images"
+            .into(),
+    )
 }
