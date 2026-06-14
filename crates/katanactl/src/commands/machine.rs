@@ -85,7 +85,19 @@ struct TpmQuotePolicy {
     #[serde(default)]
     ak_public_sha256: Option<String>,
     #[serde(default)]
+    pcr_derivation: Option<TpmPcrDerivation>,
+    #[serde(default)]
     pcr_sha256_values: std::collections::BTreeMap<u32, String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct TpmPcrDerivation {
+    schema_version: String,
+    source: String,
+    replay_required: bool,
+    factory_bound: bool,
+    eventlog_bound: bool,
+    notes: Vec<String>,
 }
 
 impl TpmQuotePolicy {
@@ -104,6 +116,8 @@ impl TpmQuotePolicy {
             .as_ref()
             .map(factory_lock_measurement_matrix)
             .unwrap_or_default();
+        let eventlog_bound = eventlog_sha256.is_some();
+        let factory_bound = !expected_measurements.is_empty();
 
         Self {
             schema_version: default_tpm_policy_schema(),
@@ -116,6 +130,17 @@ impl TpmQuotePolicy {
             expected_measurements,
             eventlog_sha256,
             ak_public_sha256: digest_optional_pem(&bundle.ak_public_pem),
+            pcr_derivation: Some(TpmPcrDerivation {
+                schema_version: "katana.io/tpm-pcr-derivation/v1alpha1".into(),
+                source: "quote-baseline-with-factory-lock-context".into(),
+                replay_required: true,
+                factory_bound,
+                eventlog_bound,
+                notes: vec![
+                    "PCR values are captured from this quote baseline".into(),
+                    "Production verification should replay TPM eventlog entries against factory lock digests".into(),
+                ],
+            }),
             pcr_sha256_values: bundle.pcr_sha256_values.clone(),
         }
     }
@@ -2918,6 +2943,7 @@ fn verify_tpm_quote_policy(
     verify_tpm_policy_factory_binding(&policy)?;
     verify_tpm_policy_eventlog_binding(&policy, eventlog_path)?;
     verify_tpm_policy_ak_binding(bundle, &policy)?;
+    verify_tpm_policy_pcr_derivation(&policy)?;
     for (pcr, expected) in &policy.pcr_sha256_values {
         let Some(actual) = bundle.pcr_sha256_values.get(pcr) else {
             return Err(KatanaError::Other(format!(
@@ -2930,6 +2956,32 @@ fn verify_tpm_quote_policy(
                 expected, actual
             )));
         }
+    }
+    Ok(())
+}
+
+fn verify_tpm_policy_pcr_derivation(policy: &TpmQuotePolicy) -> Result<()> {
+    let Some(derivation) = policy.pcr_derivation.as_ref() else {
+        return Err(KatanaError::Other(
+            "TPM quote policy must include pcr_derivation metadata".into(),
+        ));
+    };
+    if derivation.schema_version != "katana.io/tpm-pcr-derivation/v1alpha1" {
+        return Err(KatanaError::Other(format!(
+            "unsupported TPM PCR derivation schema: {}",
+            derivation.schema_version
+        )));
+    }
+    if policy.factory_lock.is_some() && !derivation.factory_bound {
+        return Err(KatanaError::Other(
+            "TPM PCR derivation must be marked factory_bound when factory_lock is present".into(),
+        ));
+    }
+    if policy.eventlog_sha256.is_some() && !derivation.eventlog_bound {
+        return Err(KatanaError::Other(
+            "TPM PCR derivation must be marked eventlog_bound when eventlog_sha256 is present"
+                .into(),
+        ));
     }
     Ok(())
 }
@@ -3586,6 +3638,7 @@ mod tests {
             expected_measurements: Default::default(),
             eventlog_sha256: None,
             ak_public_sha256: None,
+            pcr_derivation: None,
             pcr_sha256_values: pcrs,
         };
 
@@ -3615,6 +3668,7 @@ mod tests {
             expected_measurements: Default::default(),
             eventlog_sha256: None,
             ak_public_sha256: None,
+            pcr_derivation: None,
             pcr_sha256_values: pcrs,
         };
 
@@ -3656,6 +3710,7 @@ mod tests {
             expected_measurements: Default::default(),
             eventlog_sha256: Some(file_sha256_hex(eventlog.to_str().unwrap()).unwrap()),
             ak_public_sha256: None,
+            pcr_derivation: Some(test_pcr_derivation(false, true)),
             pcr_sha256_values: pcrs,
         };
         let path = std::env::temp_dir().join(format!(
@@ -3704,6 +3759,7 @@ mod tests {
             expected_measurements: Default::default(),
             eventlog_sha256: None,
             ak_public_sha256: Some(bytes_sha256_hex(b"ak-two")),
+            pcr_derivation: Some(test_pcr_derivation(false, false)),
             pcr_sha256_values: pcrs,
         };
         let path = std::env::temp_dir().join(format!(
@@ -3716,5 +3772,16 @@ mod tests {
 
         let _ = std::fs::remove_file(path);
         assert!(result.is_err());
+    }
+
+    fn test_pcr_derivation(factory_bound: bool, eventlog_bound: bool) -> TpmPcrDerivation {
+        TpmPcrDerivation {
+            schema_version: "katana.io/tpm-pcr-derivation/v1alpha1".into(),
+            source: "test".into(),
+            replay_required: true,
+            factory_bound,
+            eventlog_bound,
+            notes: Vec::new(),
+        }
     }
 }

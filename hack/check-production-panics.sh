@@ -20,8 +20,7 @@ matches="$(rg -n '\b(unwrap|expect|panic!)\b' ${paths} \
 # a module-local #[cfg(test)] block; production daemon paths should not grow new
 # unchecked abort points.
 filtered="$(printf '%s\n' "${matches}" \
-    | grep -v 'crates/katana-init/src/controllers/service_reconciler.rs:1805:.*expect("state mount")' \
-    | grep -v 'crates/katana-init/src/controllers/service_reconciler.rs:1815:.*expect("state mount")' \
+    | grep -v 'crates/katana-init/src/controllers/service_reconciler.rs:.*expect("state mount")' \
     || true)"
 
 if [ -n "${filtered}" ]; then

@@ -69,6 +69,15 @@ pub(super) struct ReconcileRequest {
 #[derive(Debug, Default)]
 pub(super) struct ServiceController;
 
+#[derive(Debug, Default)]
+pub(super) struct ServiceControllerRunner;
+
+impl ServiceControllerRunner {
+    pub(super) fn reconcile(&self, request: ReconcileRequest) -> ReconcileAction {
+        ServiceController::reconcile_action(&request.state, request.deps_healthy, request.now)
+    }
+}
+
 impl ServiceController {
     pub(super) fn exit_decision(
         restart_policy: RestartPolicy,

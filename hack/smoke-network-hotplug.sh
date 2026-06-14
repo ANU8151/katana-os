@@ -5,11 +5,19 @@ HOST_IF="${HOST_IF:-kt-hotplug-host}"
 NODE_IF="${NODE_IF:-kt-hotplug-node}"
 VLAN_IF="${NODE_IF}.42"
 STATE_FILE="${STATE_FILE:-/tmp/katana-network-hotplug-state.json}"
+KATANA_NETWORK_BIN="${KATANA_NETWORK_BIN:-target/debug/katana-network}"
+NETWORK_DAEMON_LOG="${NETWORK_DAEMON_LOG:-/tmp/katana-network-hotplug-daemon.log}"
+network_pid=""
 
 cleanup() {
+    if [ -n "${network_pid}" ]; then
+        kill "${network_pid}" >/dev/null 2>&1 || true
+        wait "${network_pid}" >/dev/null 2>&1 || true
+    fi
     ip link del "${VLAN_IF}" >/dev/null 2>&1 || true
     ip link del "${HOST_IF}" >/dev/null 2>&1 || true
     rm -f "${STATE_FILE}"
+    rm -f "${NETWORK_DAEMON_LOG}"
 }
 trap cleanup EXIT INT TERM
 
@@ -39,6 +47,22 @@ ip link add "${HOST_IF}" type veth peer name "${NODE_IF}"
 ip link set "${HOST_IF}" up
 ip link set "${NODE_IF}" up
 
+if [ "${RUN_KATANA_NETWORK_DAEMON:-0}" = "1" ]; then
+    echo "==> Starting katana-network daemon for integration smoke"
+    [ -x "${KATANA_NETWORK_BIN}" ] || {
+        echo "katana-network binary not executable: ${KATANA_NETWORK_BIN}" >&2
+        exit 1
+    }
+    KATANA_NETWORK_TEST_IFACE="${NODE_IF}" "${KATANA_NETWORK_BIN}" >"${NETWORK_DAEMON_LOG}" 2>&1 &
+    network_pid="$!"
+    sleep 2
+    kill -0 "${network_pid}" >/dev/null 2>&1 || {
+        echo "katana-network exited during integration smoke" >&2
+        cat "${NETWORK_DAEMON_LOG}" >&2 || true
+        exit 1
+    }
+fi
+
 carrier_path="/sys/class/net/${NODE_IF}/carrier"
 test -r "${carrier_path}"
 
@@ -62,6 +86,14 @@ cat > "${STATE_FILE}" <<EOF
 {"interface":"${NODE_IF}","carrier":true,"connected":true,"addresses":["192.0.2.10/24"]}
 EOF
 jq -e '.interface == "'"${NODE_IF}"'" and .carrier == true and .connected == true and (.addresses | length) > 0' "${STATE_FILE}" >/dev/null
+
+if [ -n "${network_pid}" ]; then
+    kill -0 "${network_pid}" >/dev/null 2>&1 || {
+        echo "katana-network exited after carrier flap" >&2
+        cat "${NETWORK_DAEMON_LOG}" >&2 || true
+        exit 1
+    }
+fi
 
 echo "==> Verifying static address apply/revert primitives"
 ip addr add 192.0.2.10/24 dev "${NODE_IF}"

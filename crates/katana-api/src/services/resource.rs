@@ -20,6 +20,7 @@ use katana_tenant::TenantManager;
 const MACHINE_RESOURCES_PATH: &str = "/run/katana/machine-resources.json";
 const MACHINE_RESOURCE_EVENTS_PATH: &str = "/run/katana/machine-resource-events.jsonl";
 const MACHINE_RESOURCE_EVENTS_ROTATED_PATH: &str = "/run/katana/machine-resource-events.jsonl.1";
+const MACHINE_RESOURCE_EVENTS_STATE_PATH: &str = "/run/katana/machine-resource-events.state.json";
 
 pub struct ResourceServiceImpl {
     scheduler: Arc<ResourceScheduler>,
@@ -745,7 +746,7 @@ fn query_machine_resources(kind: &str, id: &str) -> Option<Vec<Resource>> {
         return None;
     }
 
-    let resources = load_machine_resource_snapshot()
+    let mut resources = load_machine_resource_snapshot()
         .into_iter()
         .filter(|resource| {
             requested.is_empty()
@@ -754,8 +755,47 @@ fn query_machine_resources(kind: &str, id: &str) -> Option<Vec<Resource>> {
         })
         .filter(|resource| id.is_empty() || resource.name == id)
         .map(machine_resource_to_proto)
-        .collect();
+        .collect::<Vec<_>>();
+
+    if (requested.is_empty() || requested == "resourceeventstore")
+        && (id.is_empty() || id == "current")
+    {
+        if let Some(store) = resource_event_store_resource() {
+            resources.push(store);
+        }
+    }
     Some(resources)
+}
+
+fn resource_event_store_resource() -> Option<Resource> {
+    let state = std::fs::read_to_string(MACHINE_RESOURCE_EVENTS_STATE_PATH)
+        .ok()
+        .and_then(|data| serde_json::from_str::<serde_json::Value>(&data).ok())?;
+    let generation = state
+        .get("current_sequence")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or_default();
+    Some(Resource {
+        r#type: "ResourceEventStore".into(),
+        id: "current".into(),
+        name: "current".into(),
+        phase: "Running".into(),
+        spec_json: serde_json::json!({
+            "spec": {
+                "backend": "bounded-jsonl",
+                "resume_token_prefix": "machine-resource-events:",
+            },
+            "status": state,
+            "metadata": {
+                "generation": generation,
+                "controller_owner": "ResourceEventJournal",
+            }
+        })
+        .to_string(),
+        namespace: String::new(),
+        generation,
+        labels: std::collections::HashMap::new(),
+    })
 }
 
 fn machine_resource_to_proto(resource: MachineResourceSnapshot) -> Resource {
@@ -847,6 +887,7 @@ fn is_machine_resource_kind(kind: &str) -> bool {
             | "factoryartifact"
             | "upgradehealthpolicy"
             | "extensionstatus"
+            | "resourceeventstore"
     )
 }
 
@@ -870,6 +911,9 @@ fn normalize_resource_kind(kind: &str) -> &str {
             "upgradehealthpolicy"
         }
         "ExtensionStatus" | "extension_status" | "extensionstatus" => "extensionstatus",
+        "ResourceEventStore" | "resource_event_store" | "resourceeventstore" => {
+            "resourceeventstore"
+        }
         other => other,
     }
 }
@@ -891,6 +935,7 @@ fn resource_kind_label(kind: &str) -> &'static str {
         "factoryartifact" => "FactoryArtifact",
         "upgradehealthpolicy" => "UpgradeHealthPolicy",
         "extensionstatus" => "ExtensionStatus",
+        "resourceeventstore" => "ResourceEventStore",
         _ => "Unknown",
     }
 }
@@ -965,9 +1010,14 @@ mod tests {
             normalize_resource_kind("BootMeasurement"),
             "bootmeasurement"
         );
+        assert_eq!(
+            normalize_resource_kind("ResourceEventStore"),
+            "resourceeventstore"
+        );
         assert!(is_machine_resource_kind("MachineResource"));
         assert!(is_machine_resource_kind("BootMeasurement"));
         assert!(is_machine_resource_kind("Service"));
+        assert!(is_machine_resource_kind("ResourceEventStore"));
         assert!(!is_machine_resource_kind("Workload"));
     }
 

@@ -14,8 +14,8 @@ use tracing::{error, info, warn};
 
 use crate::controllers::machine_resource_controllers::reconcile_typed_resources;
 use crate::controllers::service_controller::{
-    ControlDecision, DependencyDecision, ExitDecision, ReconcileAction, ServiceController,
-    ServiceSignal,
+    ControlDecision, DependencyDecision, ExitDecision, ReconcileAction, ReconcileRequest,
+    ServiceController, ServiceControllerRunner, ServiceSignal,
 };
 use crate::event_log::{EventKind, EventRingBuffer, ServiceHistoryEvent};
 use crate::health::HealthCheckKind;
@@ -256,6 +256,7 @@ pub struct ServiceReconciler {
     registry: Arc<Registry>,
     dev_mode: bool,
     resource_store: crate::resources::ResourceStore,
+    service_runner: ServiceControllerRunner,
     last_network_ip: String,
     /// Guard for `add_extension_services` — the call leaks strings to
     /// `'static`, so it must be one-shot.
@@ -325,6 +326,7 @@ impl ServiceReconciler {
             registry,
             dev_mode,
             resource_store: crate::resources::ResourceStore::default(),
+            service_runner: ServiceControllerRunner,
             last_network_ip: String::new(),
             extensions_loaded: false,
         }
@@ -968,7 +970,12 @@ impl ServiceReconciler {
             let net_deps_ok = self.unmet_network_deps(net_deps).is_empty();
             let deps_healthy = svc_deps_ok && net_deps_ok;
 
-            match ServiceController::reconcile_action(&self.services[i].state, deps_healthy, now) {
+            let request = ReconcileRequest {
+                state: self.services[i].state.clone(),
+                deps_healthy,
+                now,
+            };
+            match self.service_runner.reconcile(request) {
                 ReconcileAction::Spawn => {}
                 ReconcileAction::WaitForDependencies => {
                     warn!(
