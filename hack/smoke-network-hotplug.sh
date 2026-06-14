@@ -61,11 +61,25 @@ ip -6 addr show dev "${NODE_IF}" | grep -q "2001:db8:42::10/64"
 ip addr del 192.0.2.10/24 dev "${NODE_IF}"
 ip -6 addr del 2001:db8:42::10/64 dev "${NODE_IF}"
 
+echo "==> Verifying route metric, policy rule, and VIP apply/revert primitives"
+ip addr add 192.0.2.20/24 dev "${NODE_IF}"
+ip addr add 192.0.2.21/32 dev "${NODE_IF}"
+ip route add 203.0.113.0/24 dev "${NODE_IF}" metric 42
+ip route show 203.0.113.0/24 | grep -q "metric 42"
+ip rule add from 192.0.2.20/32 table 100 priority 1000
+ip rule show | grep -q "from 192.0.2.20 lookup 100"
+ip rule del from 192.0.2.20/32 table 100 priority 1000
+ip route del 203.0.113.0/24 dev "${NODE_IF}" metric 42
+ip addr del 192.0.2.21/32 dev "${NODE_IF}"
+ip addr del 192.0.2.20/24 dev "${NODE_IF}"
+
 echo "==> Verifying VLAN create/apply/revert primitives"
 ip link add link "${NODE_IF}" name "${VLAN_IF}" type vlan id 42
 ip link set "${VLAN_IF}" up
 ip addr add 198.51.100.10/24 dev "${VLAN_IF}"
 ip addr show dev "${VLAN_IF}" | grep -q "198.51.100.10/24"
+ip -6 addr add 2001:db8:100::10/64 dev "${VLAN_IF}"
+ip -6 addr show dev "${VLAN_IF}" | grep -q "2001:db8:100::10/64"
 ip link del "${VLAN_IF}"
 
 echo "==> Verifying declarative static network schema"

@@ -9,6 +9,7 @@ CHANNEL="${CHANNEL:-stable}"
 FORMAT="${FORMAT:-iso}"
 OUTPUT="${OUTPUT:-katana-${CHANNEL}.${FORMAT}}"
 BUILD="${BUILD:-0}"
+REQUIRE_COSIGN="${REQUIRE_COSIGN:-0}"
 
 for command in curl jq; do
     command -v "${command}" >/dev/null 2>&1 || {
@@ -38,12 +39,17 @@ factory_get() {
 }
 
 echo "==> Probing factory readiness"
-factory_get "/readyz" | jq -e '
+factory_get "/readyz" | jq -e --arg require_cosign "${REQUIRE_COSIGN}" '
   .status == "ready"
   and (.shared_artifact_store | type == "boolean")
   and (.artifact_cache_backends | type == "array")
+  and ((.artifact_cache_backends | length) > 0)
   and (.cosign_blob_signing | type == "boolean")
-  and (.cosign_oci_verification | type == "boolean")' >/dev/null
+  and (.cosign_oci_verification | type == "boolean")
+  and (
+    $require_cosign != "1"
+    or (.cosign_blob_signing == true or .cosign_oci_verification == true)
+  )' >/dev/null
 
 echo "==> Probing factory catalog and channel ${CHANNEL}"
 factory_get "/api/v1/catalog" | jq -e --arg channel "${CHANNEL}" '
@@ -61,7 +67,10 @@ echo "==> Probing artifact metadata for ${SCHEMATIC_ID}:${CHANNEL}/${FORMAT}"
 # shellcheck disable=SC2086
 "${KATANACTL}" --format json factory artifact "${SCHEMATIC_ID}" "${CHANNEL}" "${FORMAT}" \
     --factory "${FACTORY_URL}" ${auth_args} | jq -e \
-    --arg channel "${CHANNEL}" '.channel == $channel and (.version | length > 0)' >/dev/null
+    --arg channel "${CHANNEL}" '
+      .channel == $channel
+      and (.version | length > 0)
+      and (.digest == null or (.digest | startswith("sha256:")))' >/dev/null
 
 if [ "${BUILD}" = "1" ]; then
     echo "==> Building/downloading ${FORMAT} for channel ${CHANNEL}"

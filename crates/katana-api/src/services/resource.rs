@@ -588,6 +588,8 @@ struct MachineResourceRef {
 struct MachineResourceJournalEvent {
     #[serde(default)]
     sequence: u64,
+    #[serde(default)]
+    resume_token: String,
     event_type: String,
     kind: String,
     name: String,
@@ -664,6 +666,7 @@ fn machine_resource_journal_event_to_proto(
         event.generation,
         event.controller_owner.clone(),
         &event.observed_at,
+        &event.resume_token,
     );
     let old_resource = event.previous.as_ref().map(|previous| {
         journal_resource_to_proto(
@@ -673,6 +676,7 @@ fn machine_resource_journal_event_to_proto(
             previous.generation,
             event.controller_owner,
             &event.observed_at,
+            &event.resume_token,
         )
     });
     Some(ResourceEvent {
@@ -690,6 +694,7 @@ fn journal_resource_to_proto(
     generation: u64,
     controller_owner: Option<String>,
     observed_at: &str,
+    resume_token: &str,
 ) -> Resource {
     Resource {
         r#type: resource_kind_label(kind).to_string(),
@@ -701,6 +706,7 @@ fn journal_resource_to_proto(
                 "generation": generation,
                 "controller_owner": controller_owner,
                 "observed_at": observed_at,
+                "resume_token": resume_token,
                 "replayed_from": "machine-resource-events.jsonl",
             }
         })

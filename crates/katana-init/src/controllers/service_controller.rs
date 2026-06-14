@@ -7,6 +7,8 @@
 
 use std::time::Duration;
 
+use chrono::{DateTime, Utc};
+
 use crate::health::HealthCheckKind;
 use crate::resources::{self, MachineResource, ResourceDependency, ResourceKind, ResourcePhase};
 use crate::services::{NetworkDep, RestartPolicy, ServiceEntry, ServiceState};
@@ -17,10 +19,28 @@ pub(super) enum ExitDecision {
     Stop,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum DependencyDecision {
     KeepAlive,
-    Restart { delay: Duration },
+    Restart {
+        next_state: ServiceState,
+        delay: Duration,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ServiceSignal {
+    Terminate,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum ControlDecision {
+    Noop,
+    Transition {
+        next_state: ServiceState,
+        signal: Option<ServiceSignal>,
+        abort_health: bool,
+    },
 }
 
 #[derive(Debug, Default)]
@@ -52,6 +72,7 @@ impl ServiceController {
         entry: ServiceEntry,
         unmet: &[String],
         restart_attempt: u32,
+        now: DateTime<Utc>,
     ) -> DependencyDecision {
         if is_tls_hot_reload_service(entry.name)
             && unmet.iter().any(|dep| dep.starts_with("network:"))
@@ -59,9 +80,53 @@ impl ServiceController {
             return DependencyDecision::KeepAlive;
         }
 
+        let delay = restart_backoff(restart_attempt);
         DependencyDecision::Restart {
-            delay: restart_backoff(restart_attempt),
+            next_state: ServiceState::Restarting {
+                attempt: restart_attempt,
+                next_restart_at: now + chrono::Duration::from_std(delay).unwrap_or_default(),
+            },
+            delay,
         }
+    }
+
+    pub(super) fn restart_request(state: &ServiceState) -> ControlDecision {
+        if matches!(state, ServiceState::Running { .. }) {
+            return ControlDecision::Transition {
+                next_state: state.clone(),
+                signal: Some(ServiceSignal::Terminate),
+                abort_health: false,
+            };
+        }
+        ControlDecision::Noop
+    }
+
+    pub(super) fn stop_request(state: &ServiceState) -> ControlDecision {
+        if matches!(state, ServiceState::Running { .. }) {
+            return ControlDecision::Transition {
+                next_state: ServiceState::Stopped { exit_code: None },
+                signal: Some(ServiceSignal::Terminate),
+                abort_health: true,
+            };
+        }
+        ControlDecision::Noop
+    }
+
+    pub(super) fn start_request(state: &ServiceState, now: DateTime<Utc>) -> ControlDecision {
+        if matches!(
+            state,
+            ServiceState::Stopped { .. } | ServiceState::Failed { .. }
+        ) {
+            return ControlDecision::Transition {
+                next_state: ServiceState::Restarting {
+                    attempt: 0,
+                    next_restart_at: now,
+                },
+                signal: None,
+                abort_health: false,
+            };
+        }
+        ControlDecision::Noop
     }
 
     pub(super) fn resource(

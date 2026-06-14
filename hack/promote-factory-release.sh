@@ -9,6 +9,8 @@ VERSION="${VERSION:-}"
 CHANNEL="${CHANNEL:-stable}"
 AUDIT_LOG="${AUDIT_LOG:-build/dist/factory-release-audit.jsonl}"
 MANIFEST="${MANIFEST:-build/dist/factory-release-manifest.json}"
+ALLOW_MISSING_DIGEST="${ALLOW_MISSING_DIGEST:-0}"
+REQUIRE_COSIGN="${REQUIRE_COSIGN:-1}"
 
 for command in curl jq date; do
     command -v "${command}" >/dev/null 2>&1 || {
@@ -49,13 +51,21 @@ factory_get() {
 
 echo "==> Checking factory readiness"
 ready="$(factory_get "/readyz")"
-echo "${ready}" | jq -e '.status == "ready"' >/dev/null
+echo "${ready}" | jq -e --arg require_cosign "${REQUIRE_COSIGN}" '
+  .status == "ready"
+  and (.artifact_cache_backends | type == "array")
+  and ((.artifact_cache_backends | length) > 0)
+  and (
+    $require_cosign != "1"
+    or (.cosign_blob_signing == true or .cosign_oci_verification == true)
+  )' >/dev/null
 
 echo "==> Checking factory catalog"
 catalog="$(factory_get "/api/v1/catalog")"
 echo "${catalog}" | jq -e --arg version "${VERSION}" '
   (.versions[]? == $version)
-  and (.supply_chain.artifact_cache_backends | type == "array")' >/dev/null
+  and (.supply_chain.artifact_cache_backends | type == "array")
+  and ((.supply_chain.artifact_cache_backends | length) > 0)' >/dev/null
 
 mkdir -p "$(dirname "${AUDIT_LOG}")"
 mkdir -p "$(dirname "${MANIFEST}")"
@@ -75,6 +85,9 @@ for format in iso uki raw installer-oci; do
       and .schematic_id == $schematic_id
       and .format == $format
       and (.digest == null or (.digest | startswith("sha256:")))' >/dev/null
+    if [ "${ALLOW_MISSING_DIGEST}" != "1" ]; then
+        echo "${metadata}" | jq -e '.digest | startswith("sha256:")' >/dev/null
+    fi
     jq -c \
         --arg promoted_at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
         --arg channel "${CHANNEL}" \

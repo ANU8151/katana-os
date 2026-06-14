@@ -436,8 +436,10 @@ fn resource_event_json(
     resource: &MachineResource,
     previous: Option<&MachineResource>,
 ) -> serde_json::Value {
+    let sequence = next_event_sequence();
     serde_json::json!({
-        "sequence": next_event_sequence(),
+        "sequence": sequence,
+        "resume_token": format!("machine-resource-events:{sequence}"),
         "observed_at": Utc::now(),
         "event_type": event_type,
         "kind": resource.kind,

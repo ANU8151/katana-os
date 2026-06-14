@@ -13,7 +13,9 @@ use tokio::task::JoinHandle;
 use tracing::{error, info, warn};
 
 use crate::controllers::machine_resource_controllers::reconcile_typed_resources;
-use crate::controllers::service_controller::{DependencyDecision, ExitDecision, ServiceController};
+use crate::controllers::service_controller::{
+    ControlDecision, DependencyDecision, ExitDecision, ServiceController, ServiceSignal,
+};
 use crate::event_log::{EventKind, EventRingBuffer, ServiceHistoryEvent};
 use crate::health::HealthCheckKind;
 use crate::reaper;
@@ -143,6 +145,39 @@ impl ManagedService {
 impl Drop for ManagedService {
     fn drop(&mut self) {
         self.abort_health();
+    }
+}
+
+fn apply_control_decision(
+    svc: &mut ManagedService,
+    decision: ControlDecision,
+    service_name: &str,
+    message: &'static str,
+) {
+    let ControlDecision::Transition {
+        next_state,
+        signal,
+        abort_health,
+    } = decision
+    else {
+        return;
+    };
+
+    let pid = match svc.state {
+        ServiceState::Running { pid } => Some(pid),
+        _ => None,
+    };
+    svc.state = next_state;
+    if abort_health {
+        svc.abort_health();
+    }
+
+    if let (Some(ServiceSignal::Terminate), Some(pid)) = (signal, pid) {
+        info!(service = service_name, pid, "{message}");
+        let _ =
+            nix::sys::signal::kill(Pid::from_raw(pid as i32), nix::sys::signal::Signal::SIGTERM);
+    } else {
+        info!(service = service_name, "{message}");
     }
 }
 
@@ -411,12 +446,12 @@ impl ServiceReconciler {
     pub fn request_restart(&mut self, name: &str) {
         for svc in &mut self.services {
             if svc.entry.name == name {
-                if let ServiceState::Running { pid } = svc.state {
-                    info!(service = name, pid, "restart requested via control socket");
-                    let _ = nix::sys::signal::kill(
-                        Pid::from_raw(pid as i32),
-                        nix::sys::signal::Signal::SIGTERM,
-                    );
+                let old = svc.state.clone();
+                let decision = ServiceController::restart_request(&old);
+                apply_control_decision(svc, decision, name, "restart requested via control socket");
+                if svc.state != old {
+                    let new = svc.state.clone();
+                    self.emit_event(name, old, new);
                 }
                 return;
             }
@@ -425,50 +460,35 @@ impl ServiceReconciler {
     }
 
     pub fn request_stop(&mut self, name: &str) {
-        let mut transition: Option<(ServiceState, ServiceState, u32)> = None;
         for svc in &mut self.services {
             if svc.entry.name == name {
-                if let ServiceState::Running { pid } = svc.state {
-                    let old = svc.state.clone();
-                    svc.state = ServiceState::Stopped { exit_code: None };
-                    transition = Some((old, svc.state.clone(), pid));
-                    // Permanent stop — release the health-watcher so it
-                    // doesn't keep probing a dead endpoint.
-                    svc.abort_health();
+                let old = svc.state.clone();
+                let decision = ServiceController::stop_request(&old);
+                apply_control_decision(svc, decision, name, "stop requested via control socket");
+                if svc.state != old {
+                    let new = svc.state.clone();
+                    self.emit_event(name, old, new);
                 }
-                break;
+                return;
             }
         }
-        if let Some((old, new, pid)) = transition {
-            self.emit_event(name, old, new);
-            let _ = nix::sys::signal::kill(
-                Pid::from_raw(pid as i32),
-                nix::sys::signal::Signal::SIGTERM,
-            );
-        }
+        warn!(service = name, "request_stop: service not found");
     }
 
     pub fn request_start(&mut self, name: &str) {
-        let mut transition: Option<(ServiceState, ServiceState)> = None;
         for svc in &mut self.services {
             if svc.entry.name == name {
-                if matches!(
-                    svc.state,
-                    ServiceState::Stopped { .. } | ServiceState::Failed { .. }
-                ) {
-                    let old = svc.state.clone();
-                    svc.state = ServiceState::Restarting {
-                        attempt: 0,
-                        next_restart_at: Utc::now(),
-                    };
-                    transition = Some((old, svc.state.clone()));
+                let old = svc.state.clone();
+                let decision = ServiceController::start_request(&old, Utc::now());
+                apply_control_decision(svc, decision, name, "start requested via control socket");
+                if svc.state != old {
+                    let new = svc.state.clone();
+                    self.emit_event(name, old, new);
                 }
-                break;
+                return;
             }
         }
-        if let Some((old, new)) = transition {
-            self.emit_event(name, old, new);
-        }
+        warn!(service = name, "request_start: service not found");
     }
 
     pub fn sigterm_all(&mut self) {
@@ -866,8 +886,9 @@ impl ServiceReconciler {
                 self.services[i].entry,
                 &unmet,
                 self.services[i].restart_attempt,
+                now,
             );
-            let DependencyDecision::Restart { delay } = decision else {
+            let DependencyDecision::Restart { next_state, delay } = decision else {
                 warn!(
                     service = name,
                     pid,
@@ -881,6 +902,7 @@ impl ServiceReconciler {
                 service = name,
                 pid,
                 unmet = ?unmet,
+                delay_secs = delay.as_secs(),
                 "ServiceReconciler: dependency violated — terminating service"
             );
 
@@ -890,10 +912,7 @@ impl ServiceReconciler {
             );
 
             let old = self.services[i].state.clone();
-            self.services[i].state = ServiceState::Restarting {
-                attempt: self.services[i].restart_attempt,
-                next_restart_at: now + chrono::Duration::from_std(delay).unwrap_or_default(),
-            };
+            self.services[i].state = next_state;
             self.emit_event(name, old, self.services[i].state.clone());
         }
     }
