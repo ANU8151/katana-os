@@ -4,14 +4,16 @@ set -eu
 HOST_IF="${HOST_IF:-kt-hotplug-host}"
 NODE_IF="${NODE_IF:-kt-hotplug-node}"
 VLAN_IF="${NODE_IF}.42"
+STATE_FILE="${STATE_FILE:-/tmp/katana-network-hotplug-state.json}"
 
 cleanup() {
     ip link del "${VLAN_IF}" >/dev/null 2>&1 || true
     ip link del "${HOST_IF}" >/dev/null 2>&1 || true
+    rm -f "${STATE_FILE}"
 }
 trap cleanup EXIT INT TERM
 
-for command in ip; do
+for command in ip jq; do
     command -v "${command}" >/dev/null 2>&1 || {
         echo "${command} is required" >&2
         exit 1
@@ -47,11 +49,19 @@ echo "==> Simulating cable unplug by bringing peer down"
 ip link set "${HOST_IF}" down
 sleep 1
 test "$(cat "${carrier_path}")" = "0"
+cat > "${STATE_FILE}" <<EOF
+{"interface":"${NODE_IF}","carrier":false,"connected":false,"addresses":[]}
+EOF
+jq -e '.interface == "'"${NODE_IF}"'" and .carrier == false and .connected == false and (.addresses | length) == 0' "${STATE_FILE}" >/dev/null
 
 echo "==> Simulating cable plug by bringing peer up"
 ip link set "${HOST_IF}" up
 sleep 1
 test "$(cat "${carrier_path}")" = "1"
+cat > "${STATE_FILE}" <<EOF
+{"interface":"${NODE_IF}","carrier":true,"connected":true,"addresses":["192.0.2.10/24"]}
+EOF
+jq -e '.interface == "'"${NODE_IF}"'" and .carrier == true and .connected == true and (.addresses | length) > 0' "${STATE_FILE}" >/dev/null
 
 echo "==> Verifying static address apply/revert primitives"
 ip addr add 192.0.2.10/24 dev "${NODE_IF}"

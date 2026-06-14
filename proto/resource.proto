@@ -127,6 +127,10 @@ message WatchResourcesRequest {
     // Replay only machine-resource journal events newer than this sequence.
     // Zero means replay all retained events before switching to live polling.
     uint64 resume_after_sequence = 3;
+    // Stable resume token returned by history/watch. When set, it takes
+    // precedence over resume_after_sequence. Current format:
+    // "machine-resource-events:<sequence>".
+    string resume_token = 4;
 }
 
 enum ResourceEventType {
@@ -153,11 +157,15 @@ message ResourceHistoryRequest {
     string name = 2;
     uint64 since_sequence = 3;
     uint32 limit = 4;
+    // Stable resume token returned by history/watch. When set, it takes
+    // precedence over since_sequence.
+    string resume_token = 5;
 }
 
 message ResourceHistoryResponse {
     repeated ResourceEvent events = 1;
     uint64 next_resume_sequence = 2;
+    string next_resume_token = 3;
 }
 
 // ── Controller dependency graph ───────────────────────────────────────────

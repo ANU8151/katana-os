@@ -79,6 +79,8 @@ struct TpmQuotePolicy {
     #[serde(default)]
     expected_factory_digests: std::collections::BTreeMap<String, String>,
     #[serde(default)]
+    expected_measurements: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
     eventlog_sha256: Option<String>,
     #[serde(default)]
     pcr_sha256_values: std::collections::BTreeMap<u32, String>,
@@ -96,6 +98,10 @@ impl TpmQuotePolicy {
             .as_ref()
             .map(factory_lock_digest_matrix)
             .unwrap_or_default();
+        let expected_measurements = factory_lock
+            .as_ref()
+            .map(factory_lock_measurement_matrix)
+            .unwrap_or_default();
 
         Self {
             schema_version: default_tpm_policy_schema(),
@@ -105,6 +111,7 @@ impl TpmQuotePolicy {
             factory_schematic: config.and_then(|config| config.machine.factory.schematic.clone()),
             factory_lock,
             expected_factory_digests,
+            expected_measurements,
             eventlog_sha256,
             pcr_sha256_values: bundle.pcr_sha256_values.clone(),
         }
@@ -130,6 +137,15 @@ fn factory_lock_digest_matrix(
         }
     }
     digests
+}
+
+fn factory_lock_measurement_matrix(
+    lock: &FactoryLockSpec,
+) -> std::collections::BTreeMap<String, String> {
+    factory_lock_digest_matrix(lock)
+        .into_iter()
+        .map(|(name, digest)| (format!("factory-lock:{name}"), digest))
+        .collect()
 }
 
 fn default_tpm_policy_schema() -> String {
@@ -2959,6 +2975,11 @@ fn verify_tpm_policy_factory_binding(policy: &TpmQuotePolicy) -> Result<()> {
                 .into(),
         ));
     }
+    if policy.expected_measurements.is_empty() {
+        return Err(KatanaError::Other(
+            "TPM quote policy must include expected_measurements derived from factory_lock".into(),
+        ));
+    }
     for (name, digest) in expected {
         let Some(actual) = policy.expected_factory_digests.get(&name) else {
             return Err(KatanaError::Other(format!(
@@ -2968,6 +2989,17 @@ fn verify_tpm_policy_factory_binding(policy: &TpmQuotePolicy) -> Result<()> {
         if !actual.eq_ignore_ascii_case(&digest) {
             return Err(KatanaError::Other(format!(
                 "TPM quote policy factory digest mismatch for {name}: expected {digest} got {actual}"
+            )));
+        }
+        let measurement_name = format!("factory-lock:{name}");
+        let Some(measured) = policy.expected_measurements.get(&measurement_name) else {
+            return Err(KatanaError::Other(format!(
+                "TPM quote policy missing expected measurement for {measurement_name}"
+            )));
+        };
+        if !measured.eq_ignore_ascii_case(&digest) {
+            return Err(KatanaError::Other(format!(
+                "TPM quote policy measurement mismatch for {measurement_name}: expected {digest} got {measured}"
             )));
         }
     }
@@ -3493,6 +3525,13 @@ mod tests {
                 .cloned(),
             Some(format!("sha256:{}", "b".repeat(64)))
         );
+        assert_eq!(
+            policy
+                .expected_measurements
+                .get("factory-lock:boot_assets_manifest")
+                .cloned(),
+            Some(format!("sha256:{}", "b".repeat(64)))
+        );
     }
 
     #[test]
@@ -3510,6 +3549,35 @@ mod tests {
                 ..Default::default()
             }),
             expected_factory_digests: Default::default(),
+            expected_measurements: Default::default(),
+            eventlog_sha256: None,
+            pcr_sha256_values: pcrs,
+        };
+
+        let result = verify_tpm_policy_factory_binding(&policy);
+
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn tpm_quote_policy_requires_factory_measurements() {
+        let mut pcrs = std::collections::BTreeMap::new();
+        pcrs.insert(7, "aa".repeat(32));
+        let digest = format!("sha256:{}", "b".repeat(64));
+        let mut expected_factory_digests = std::collections::BTreeMap::new();
+        expected_factory_digests.insert("boot_assets_manifest".into(), digest.clone());
+        let policy = TpmQuotePolicy {
+            schema_version: default_tpm_policy_schema(),
+            bank: default_tpm_policy_bank(),
+            source: None,
+            verifier_hint: None,
+            factory_schematic: None,
+            factory_lock: Some(FactoryLockSpec {
+                boot_assets_digest: Some(digest),
+                ..Default::default()
+            }),
+            expected_factory_digests,
+            expected_measurements: Default::default(),
             eventlog_sha256: None,
             pcr_sha256_values: pcrs,
         };
@@ -3549,6 +3617,7 @@ mod tests {
             factory_schematic: None,
             factory_lock: None,
             expected_factory_digests: Default::default(),
+            expected_measurements: Default::default(),
             eventlog_sha256: Some(file_sha256_hex(eventlog.to_str().unwrap()).unwrap()),
             pcr_sha256_values: pcrs,
         };

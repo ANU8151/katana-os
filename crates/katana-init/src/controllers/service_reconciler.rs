@@ -14,7 +14,7 @@ use tracing::{error, info, warn};
 
 use crate::controllers::machine_resource_controllers::reconcile_typed_resources;
 use crate::controllers::service_controller::{
-    ControlDecision, DependencyDecision, ExitDecision, RestartDecision, ServiceController,
+    ControlDecision, DependencyDecision, ExitDecision, ReconcileAction, ServiceController,
     ServiceSignal,
 };
 use crate::event_log::{EventKind, EventRingBuffer, ServiceHistoryEvent};
@@ -968,16 +968,16 @@ impl ServiceReconciler {
             let net_deps_ok = self.unmet_network_deps(net_deps).is_empty();
             let deps_healthy = svc_deps_ok && net_deps_ok;
 
-            match ServiceController::restart_decision(&self.services[i].state, deps_healthy, now) {
-                RestartDecision::Spawn => {}
-                RestartDecision::WaitingForDependencies => {
+            match ServiceController::reconcile_action(&self.services[i].state, deps_healthy, now) {
+                ReconcileAction::Spawn => {}
+                ReconcileAction::WaitForDependencies => {
                     warn!(
                         service = name,
                         "deferring restart — dependencies not yet healthy"
                     );
                     continue;
                 }
-                RestartDecision::NotRestarting | RestartDecision::WaitingForTimer => continue,
+                ReconcileAction::None | ReconcileAction::WaitForTimer => continue,
             }
 
             info!("restarting service={name} attempt={attempt}");

@@ -26,6 +26,9 @@ pub struct WatchArgs {
     /// Replay machine-resource events newer than this durable sequence
     #[arg(long, default_value_t = 0)]
     pub resume_after_sequence: u64,
+    /// Replay from a stable resume token, e.g. machine-resource-events:42
+    #[arg(long, default_value = "")]
+    pub resume_token: String,
 }
 
 #[derive(Args, Debug)]
@@ -37,6 +40,9 @@ pub struct HistoryArgs {
     /// Replay events newer than this sequence
     #[arg(long, default_value_t = 0)]
     pub since_sequence: u64,
+    /// Replay from a stable resume token, e.g. machine-resource-events:42
+    #[arg(long, default_value = "")]
+    pub resume_token: String,
     /// Maximum events to return
     #[arg(long, default_value_t = 256)]
     pub limit: u32,
@@ -212,6 +218,7 @@ pub async fn handle_watch(args: WatchArgs, client: &mut KatanaClient) -> Result<
         kind: args.kind.clone(),
         namespace: args.namespace.clone(),
         resume_after_sequence: args.resume_after_sequence,
+        resume_token: args.resume_token.clone(),
     };
 
     let mut stream = client
@@ -289,6 +296,7 @@ pub async fn handle_history(
             name: args.name.unwrap_or_default(),
             since_sequence: args.since_sequence,
             limit: args.limit,
+            resume_token: args.resume_token,
         })
         .await
         .map_err(KatanaError::from)?
@@ -340,6 +348,7 @@ pub async fn handle_history(
                 "{}",
                 serde_json::to_string_pretty(&serde_json::json!({
                     "next_resume_sequence": resp.next_resume_sequence,
+                    "next_resume_token": resp.next_resume_token,
                     "events": events,
                 }))
                 .unwrap_or_default()
@@ -361,6 +370,7 @@ pub async fn handle_history(
             }
             println!("{table}");
             println!("next resume sequence: {}", resp.next_resume_sequence);
+            println!("next resume token: {}", resp.next_resume_token);
         }
     }
 

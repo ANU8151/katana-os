@@ -12,7 +12,7 @@ MANIFEST="${MANIFEST:-build/dist/factory-release-manifest.json}"
 ALLOW_MISSING_DIGEST="${ALLOW_MISSING_DIGEST:-0}"
 REQUIRE_COSIGN="${REQUIRE_COSIGN:-1}"
 
-for command in curl jq date; do
+for command in curl jq date sha256sum; do
     command -v "${command}" >/dev/null 2>&1 || {
         echo "${command} is required" >&2
         exit 1
@@ -114,7 +114,17 @@ jq -s \
     }' \
     "${manifest_items}" > "${MANIFEST}.tmp"
 mv "${MANIFEST}.tmp" "${MANIFEST}"
+manifest_digest="$(sha256sum "${MANIFEST}" | awk '{print "sha256:" $1}')"
+
+jq -e '
+  (.artifacts | length) == 4
+  and ([.artifacts[].format] | sort) == ["installer-oci", "iso", "raw", "uki"]
+  and ([.artifacts[].digest] | all(. != null and startswith("sha256:")))
+' "${MANIFEST}" >/dev/null
+
+printf '%s\n' "${manifest_digest}" > "${MANIFEST}.sha256"
 
 echo "factory release promotion preflight passed"
 echo "audit log: ${AUDIT_LOG}"
 echo "manifest: ${MANIFEST}"
+echo "manifest digest: ${manifest_digest}"

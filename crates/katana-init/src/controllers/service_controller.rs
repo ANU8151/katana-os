@@ -51,6 +51,14 @@ pub(super) enum RestartDecision {
     Spawn,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ReconcileAction {
+    None,
+    WaitForTimer,
+    WaitForDependencies,
+    Spawn,
+}
+
 #[derive(Debug, Default)]
 pub(super) struct ServiceController;
 
@@ -156,6 +164,19 @@ impl ServiceController {
             return RestartDecision::WaitingForDependencies;
         }
         RestartDecision::Spawn
+    }
+
+    pub(super) fn reconcile_action(
+        state: &ServiceState,
+        deps_healthy: bool,
+        now: DateTime<Utc>,
+    ) -> ReconcileAction {
+        match Self::restart_decision(state, deps_healthy, now) {
+            RestartDecision::NotRestarting => ReconcileAction::None,
+            RestartDecision::WaitingForTimer => ReconcileAction::WaitForTimer,
+            RestartDecision::WaitingForDependencies => ReconcileAction::WaitForDependencies,
+            RestartDecision::Spawn => ReconcileAction::Spawn,
+        }
     }
 
     pub(super) fn resource(

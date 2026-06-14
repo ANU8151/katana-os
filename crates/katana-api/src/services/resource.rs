@@ -344,7 +344,8 @@ impl ResourceService for ResourceServiceImpl {
         let req = request.into_inner();
         let kind = req.kind.clone();
         let namespace_filter = req.namespace.clone();
-        let resume_after_sequence = req.resume_after_sequence;
+        let resume_after_sequence = parse_machine_resource_resume_token(&req.resume_token)
+            .unwrap_or(req.resume_after_sequence);
 
         if kind.is_empty() {
             return Ok(Response::new(machine_resource_watch_stream(
@@ -424,12 +425,14 @@ impl ResourceService for ResourceServiceImpl {
         request: Request<ResourceHistoryRequest>,
     ) -> Result<Response<ResourceHistoryResponse>, Status> {
         let req = request.into_inner();
+        let resume_after_sequence =
+            parse_machine_resource_resume_token(&req.resume_token).unwrap_or(req.since_sequence);
         let limit = if req.limit == 0 {
             256
         } else {
             req.limit.min(2048)
         } as usize;
-        let mut events = load_machine_resource_journal(&req.kind, "", req.since_sequence)
+        let mut events = load_machine_resource_journal(&req.kind, "", resume_after_sequence)
             .into_iter()
             .filter(|event| {
                 req.name.trim().is_empty()
@@ -442,10 +445,12 @@ impl ResourceService for ResourceServiceImpl {
         let next_resume_sequence = events
             .last()
             .map(|event| event.sequence)
-            .unwrap_or(req.since_sequence);
+            .unwrap_or(resume_after_sequence);
+        let next_resume_token = machine_resource_resume_token(next_resume_sequence);
         Ok(Response::new(ResourceHistoryResponse {
             events: std::mem::take(&mut events),
             next_resume_sequence,
+            next_resume_token,
         }))
     }
 }
@@ -643,6 +648,16 @@ fn load_machine_resource_journal(
         })
         .filter_map(machine_resource_journal_event_to_proto)
         .collect()
+}
+
+fn parse_machine_resource_resume_token(token: &str) -> Option<u64> {
+    token
+        .strip_prefix("machine-resource-events:")
+        .and_then(|sequence| sequence.parse::<u64>().ok())
+}
+
+fn machine_resource_resume_token(sequence: u64) -> String {
+    format!("machine-resource-events:{sequence}")
 }
 
 fn resource_event_journal_lines() -> Vec<String> {
