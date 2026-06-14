@@ -13,7 +13,7 @@ use tokio::task::JoinHandle;
 use tracing::{error, info, warn};
 
 use crate::controllers::machine_resource_controllers::reconcile_typed_resources;
-use crate::controllers::service_controller::{restart_backoff, ExitDecision, ServiceController};
+use crate::controllers::service_controller::{DependencyDecision, ExitDecision, ServiceController};
 use crate::event_log::{EventKind, EventRingBuffer, ServiceHistoryEvent};
 use crate::health::HealthCheckKind;
 use crate::reaper;
@@ -862,17 +862,20 @@ impl ServiceReconciler {
                 ServiceState::Running { pid } => pid,
                 _ => continue,
             };
-            if is_tls_hot_reload_service(name)
-                && unmet.iter().any(|dep| dep.starts_with("network:"))
-            {
+            let decision = ServiceController::dependency_decision(
+                self.services[i].entry,
+                &unmet,
+                self.services[i].restart_attempt,
+            );
+            let DependencyDecision::Restart { delay } = decision else {
                 warn!(
                     service = name,
                     pid,
                     unmet = ?unmet,
-                    "ServiceReconciler: network dependency changed; keeping service alive for TLS hot-reload"
+                    "ServiceController: dependency changed; keeping service alive"
                 );
                 continue;
-            }
+            };
 
             warn!(
                 service = name,
@@ -889,9 +892,7 @@ impl ServiceReconciler {
             let old = self.services[i].state.clone();
             self.services[i].state = ServiceState::Restarting {
                 attempt: self.services[i].restart_attempt,
-                next_restart_at: now
-                    + chrono::Duration::from_std(restart_backoff(self.services[i].restart_attempt))
-                        .unwrap_or_default(),
+                next_restart_at: now + chrono::Duration::from_std(delay).unwrap_or_default(),
             };
             self.emit_event(name, old, self.services[i].state.clone());
         }
@@ -1773,10 +1774,6 @@ fn unescape_proc_mount_field(field: &str) -> String {
         .replace("\\011", "\t")
         .replace("\\012", "\n")
         .replace("\\134", "\\")
-}
-
-fn is_tls_hot_reload_service(name: &str) -> bool {
-    matches!(name, "katana-api" | "katana-trustd")
 }
 
 #[cfg(test)]

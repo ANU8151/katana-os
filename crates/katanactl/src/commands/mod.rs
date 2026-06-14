@@ -91,6 +91,9 @@ pub enum Command {
     /// Watch resources of a kind for live changes (COSI-style streaming)
     Watch(get::WatchArgs),
 
+    /// Replay retained resource history from the node event journal
+    History(get::HistoryArgs),
+
     /// Inspect internal system structure (controller dependency graph, etc.)
     #[command(subcommand)]
     Inspect(inspect::InspectCmd),

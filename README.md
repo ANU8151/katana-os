@@ -752,6 +752,7 @@ Bearer auth is accepted through `--token` or `KATANA_FACTORY_AUTH_TOKEN`.
 |---|---|
 | `get <Kind>` | Get resources from the controller ResourceStore or PID1 machine graph (`MachineResource`, `Service`, `NetworkAddress`, `StateDisk`, …) |
 | `watch <Kind>` | Watch live resource changes via streaming RPC |
+| `history <Kind> [name] [--since-sequence N] [--limit N]` | Replay retained resource events from the node journal and print the next resume sequence |
 
 ### `inspect` — Internal structure
 

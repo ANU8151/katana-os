@@ -8,6 +8,7 @@ SCHEMATIC_ID="${SCHEMATIC_ID:-}"
 VERSION="${VERSION:-}"
 CHANNEL="${CHANNEL:-stable}"
 AUDIT_LOG="${AUDIT_LOG:-build/dist/factory-release-audit.jsonl}"
+MANIFEST="${MANIFEST:-build/dist/factory-release-manifest.json}"
 
 for command in curl jq date; do
     command -v "${command}" >/dev/null 2>&1 || {
@@ -57,6 +58,9 @@ echo "${catalog}" | jq -e --arg version "${VERSION}" '
   and (.supply_chain.artifact_cache_backends | type == "array")' >/dev/null
 
 mkdir -p "$(dirname "${AUDIT_LOG}")"
+mkdir -p "$(dirname "${MANIFEST}")"
+manifest_items="$(mktemp)"
+trap 'rm -f "${manifest_items}"' EXIT INT TERM
 
 for format in iso uki raw installer-oci; do
     echo "==> Resolving ${format} for ${SCHEMATIC_ID}:${VERSION}"
@@ -78,7 +82,26 @@ for format in iso uki raw installer-oci; do
         <<EOF >> "${AUDIT_LOG}"
 ${metadata}
 EOF
+    printf '%s\n' "${metadata}" >> "${manifest_items}"
 done
+
+jq -s \
+    --arg schema_version "katana.io/factory-release-promotion/v1alpha1" \
+    --arg promoted_at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+    --arg channel "${CHANNEL}" \
+    --arg schematic_id "${SCHEMATIC_ID}" \
+    --arg version "${VERSION}" \
+    '{
+        schema_version: $schema_version,
+        promoted_at: $promoted_at,
+        channel: $channel,
+        schematic_id: $schematic_id,
+        version: $version,
+        artifacts: .
+    }' \
+    "${manifest_items}" > "${MANIFEST}.tmp"
+mv "${MANIFEST}.tmp" "${MANIFEST}"
 
 echo "factory release promotion preflight passed"
 echo "audit log: ${AUDIT_LOG}"
+echo "manifest: ${MANIFEST}"

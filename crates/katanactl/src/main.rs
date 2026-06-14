@@ -265,6 +265,7 @@ async fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
         Command::Secret(cmd) => commands::secret::handle(cmd, &mut ikc, fmt).await?,
         Command::Get(args) => commands::get::handle(args, &mut ikc, fmt).await?,
         Command::Watch(args) => commands::get::handle_watch(args, &mut ikc).await?,
+        Command::History(args) => commands::get::handle_history(args, &mut ikc, fmt).await?,
         Command::Inspect(cmd) => commands::inspect::handle(cmd, &mut ikc, fmt).await?,
         Command::Compose(cmd) => commands::compose::handle(cmd, &mut ikc).await?,
         Command::Tui => tui::run(&mut ikc, endpoint_label).await?,

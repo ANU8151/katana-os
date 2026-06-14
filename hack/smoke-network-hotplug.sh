@@ -3,8 +3,10 @@ set -eu
 
 HOST_IF="${HOST_IF:-kt-hotplug-host}"
 NODE_IF="${NODE_IF:-kt-hotplug-node}"
+VLAN_IF="${NODE_IF}.42"
 
 cleanup() {
+    ip link del "${VLAN_IF}" >/dev/null 2>&1 || true
     ip link del "${HOST_IF}" >/dev/null 2>&1 || true
 }
 trap cleanup EXIT INT TERM
@@ -50,6 +52,21 @@ echo "==> Simulating cable plug by bringing peer up"
 ip link set "${HOST_IF}" up
 sleep 1
 test "$(cat "${carrier_path}")" = "1"
+
+echo "==> Verifying static address apply/revert primitives"
+ip addr add 192.0.2.10/24 dev "${NODE_IF}"
+ip -6 addr add 2001:db8:42::10/64 dev "${NODE_IF}"
+ip addr show dev "${NODE_IF}" | grep -q "192.0.2.10/24"
+ip -6 addr show dev "${NODE_IF}" | grep -q "2001:db8:42::10/64"
+ip addr del 192.0.2.10/24 dev "${NODE_IF}"
+ip -6 addr del 2001:db8:42::10/64 dev "${NODE_IF}"
+
+echo "==> Verifying VLAN create/apply/revert primitives"
+ip link add link "${NODE_IF}" name "${VLAN_IF}" type vlan id 42
+ip link set "${VLAN_IF}" up
+ip addr add 198.51.100.10/24 dev "${VLAN_IF}"
+ip addr show dev "${VLAN_IF}" | grep -q "198.51.100.10/24"
+ip link del "${VLAN_IF}"
 
 echo "==> Verifying declarative static network schema"
 if [ "${SKIP_CARGO_TEST:-0}" != "1" ]; then

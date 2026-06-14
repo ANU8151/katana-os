@@ -13,6 +13,8 @@ service ResourceService {
     rpc InspectDependencies (InspectDepsRequest) returns (InspectDepsResponse);
     // Watch resources of a given type for changes (COSI-style watch).
     rpc WatchResources (WatchResourcesRequest) returns (stream ResourceEvent);
+    // Replay retained per-resource history from the durable event journal.
+    rpc GetResourceHistory (ResourceHistoryRequest) returns (ResourceHistoryResponse);
 }
 
 // ── Node resources ───────────────────────────────────────────────────────────
@@ -141,6 +143,18 @@ message ResourceEvent {
     // Monotonic machine-resource journal sequence when replayed from durable
     // PID1 history. Zero for legacy live controller events.
     uint64 sequence = 4;
+}
+
+message ResourceHistoryRequest {
+    string kind = 1;
+    string name = 2;
+    uint64 since_sequence = 3;
+    uint32 limit = 4;
+}
+
+message ResourceHistoryResponse {
+    repeated ResourceEvent events = 1;
+    uint64 next_resume_sequence = 2;
 }
 
 // ── Controller dependency graph ───────────────────────────────────────────

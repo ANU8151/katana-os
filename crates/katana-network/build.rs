@@ -2,14 +2,22 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 fn main() {
-    let out_dir = std::env::var("OUT_DIR").expect("OUT_DIR not set");
+    if let Err(error) = run() {
+        eprintln!("katana-network build error: {error}");
+        std::process::exit(1);
+    }
+}
+
+fn run() -> Result<(), String> {
+    let out_dir = std::env::var("OUT_DIR").map_err(|error| format!("OUT_DIR not set: {error}"))?;
     let ebpf_out = Path::new(&out_dir).join("katana-network-ebpf");
 
     println!("cargo:rerun-if-changed=ebpf/src/");
     println!("cargo:rerun-if-changed=ebpf/Cargo.toml");
     println!("cargo:rerun-if-changed=ebpf/target/bpfel-unknown-none/release/katana-network-ebpf");
 
-    let manifest_dir = std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR not set");
+    let manifest_dir = std::env::var("CARGO_MANIFEST_DIR")
+        .map_err(|error| format!("CARGO_MANIFEST_DIR not set: {error}"))?;
     let ebpf_dir = Path::new(&manifest_dir).join("ebpf");
     let prebuilt = ebpf_dir
         .join("target")
@@ -22,17 +30,25 @@ fn main() {
         && prebuilt.metadata().map(|m| m.len()).unwrap_or(0) > 0
         && !source_newer_than_prebuilt(&src_dir, &prebuilt)
     {
-        std::fs::copy(&prebuilt, &ebpf_out).expect("copy ebpf binary");
-        return;
+        std::fs::copy(&prebuilt, &ebpf_out)
+            .map_err(|error| format!("copy prebuilt eBPF binary: {error}"))?;
+        return Ok(());
     }
 
+    let manifest_path = ebpf_dir.join("Cargo.toml");
+    let manifest_path = manifest_path.to_str().ok_or_else(|| {
+        format!(
+            "eBPF Cargo.toml path is not UTF-8: {}",
+            manifest_path.display()
+        )
+    })?;
     let llvm_lib = home_dir().join(".rustup/toolchains/nightly-x86_64-unknown-linux-gnu/lib");
     let status = Command::new("cargo")
         .args([
             "+nightly",
             "build",
             "--manifest-path",
-            ebpf_dir.join("Cargo.toml").to_str().unwrap(),
+            manifest_path,
             "--target",
             "bpfel-unknown-none",
             "-Z",
@@ -56,14 +72,14 @@ fn main() {
                 && prebuilt.exists()
                 && prebuilt.metadata().map(|m| m.len()).unwrap_or(0) > 0 =>
         {
-            std::fs::copy(&prebuilt, &ebpf_out).expect("copy ebpf binary after build");
+            std::fs::copy(&prebuilt, &ebpf_out)
+                .map_err(|error| format!("copy eBPF binary after build: {error}"))?;
+            Ok(())
         }
-        Ok(status) => {
-            panic!("eBPF connection tracing failed to compile successfully: cargo exited with {status}");
-        }
-        Err(e) => {
-            panic!("failed to execute eBPF build command: {e}");
-        }
+        Ok(status) => Err(format!(
+            "eBPF connection tracing failed to compile successfully: cargo exited with {status}"
+        )),
+        Err(error) => Err(format!("failed to execute eBPF build command: {error}")),
     }
 }
 

@@ -10,7 +10,7 @@ use tracing::{info, warn};
 ///
 /// On `KEY_POWER` (code 116) press (value == 1):
 ///   1. Logs the event via `tracing::info!` → KmsgLayer → `/dev/kmsg`.
-///   2. Syncs disks and calls `LINUX_REBOOT_CMD_POWER_OFF`.
+///   2. Queues PID1's normal graceful power-off path.
 pub fn spawn() {
     // evdev 0.13 has no tokio feature, so we cannot use into_event_stream().
     // spawn_blocking hands the closure to tokio's dedicated blocking thread pool,
@@ -101,12 +101,8 @@ fn drain_stale_events(dev: &mut evdev::Device, path: &str) {
 }
 
 fn handle_power_press() {
-    info!("PowerController: KEY_POWER pressed — syncing and powering off");
+    info!("PowerController: KEY_POWER pressed — queued graceful power-off");
     crate::runfs::write_secure("poweroff-requested", "1");
-    unsafe {
-        libc::sync();
-        libc::reboot(libc::LINUX_REBOOT_CMD_POWER_OFF);
-    }
 }
 
 /// Scan `/dev/input/event*` and return the path and device for the first entry

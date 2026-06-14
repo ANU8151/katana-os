@@ -415,6 +415,36 @@ impl ResourceService for ResourceServiceImpl {
 
         Ok(Response::new(Box::pin(stream)))
     }
+
+    async fn get_resource_history(
+        &self,
+        request: Request<ResourceHistoryRequest>,
+    ) -> Result<Response<ResourceHistoryResponse>, Status> {
+        let req = request.into_inner();
+        let limit = if req.limit == 0 {
+            256
+        } else {
+            req.limit.min(2048)
+        } as usize;
+        let mut events = load_machine_resource_journal(&req.kind, "", req.since_sequence)
+            .into_iter()
+            .filter(|event| {
+                req.name.trim().is_empty()
+                    || event.resource.as_ref().is_some_and(|resource| {
+                        resource.name == req.name || resource.id == req.name
+                    })
+            })
+            .take(limit)
+            .collect::<Vec<_>>();
+        let next_resume_sequence = events
+            .last()
+            .map(|event| event.sequence)
+            .unwrap_or(req.since_sequence);
+        Ok(Response::new(ResourceHistoryResponse {
+            events: std::mem::take(&mut events),
+            next_resume_sequence,
+        }))
+    }
 }
 
 fn machine_resource_watch_stream(

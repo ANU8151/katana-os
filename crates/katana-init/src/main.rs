@@ -583,7 +583,7 @@ async fn run() -> anyhow::Result<()> {
         anyhow::anyhow!("katana-network: {e}")
     })?);
 
-    // PowerController: /dev/input/event* → KEY_POWER → sync + ACPI power-off.
+    // PowerController: /dev/input/event* -> KEY_POWER -> graceful PID1 power-off.
     // Runs on a dedicated OS thread; evdev reads are blocking.
     controllers::power::spawn();
 
@@ -732,7 +732,6 @@ async fn run() -> anyhow::Result<()> {
     kmsg("step 9: reached — entering service reconciler");
 
     // ── 10. Run reconciler + OS signals ────────────────────────────────────
-    let mut poweroff_requested = false;
     let reboot_triggered = tokio::select! {
         result = reconciler.run() => {
             if let Err(e) = result {
@@ -755,8 +754,8 @@ async fn run() -> anyhow::Result<()> {
                 error!(error = %e, "Ctrl+Alt+Delete signal handler failed");
                 false
             } else {
-                info!("Ctrl+Alt+Delete received — syncing and rebooting");
-                do_reboot()
+                info!("Ctrl+Alt+Delete received — initiating graceful power-off");
+                false
             }
         }
         _ = watch_reboot_after_apply() => {
@@ -772,7 +771,6 @@ async fn run() -> anyhow::Result<()> {
         }
         _ = watch_poweroff_requested() => {
             info!("power button pressed — initiating graceful power-off");
-            poweroff_requested = true;
             false
         }
         disk = watch_install_pending() => {
@@ -907,11 +905,7 @@ async fn run() -> anyhow::Result<()> {
     nix::unistd::sync();
     info!("Katana init shutdown complete");
 
-    if poweroff_requested {
-        info!("executing ACPI power-off (LINUX_REBOOT_CMD_POWER_OFF)");
-        unsafe { libc::reboot(libc::LINUX_REBOOT_CMD_POWER_OFF) };
-    }
-    Ok(())
+    do_poweroff();
 }
 
 // ── Signal watchers ───────────────────────────────────────────────────────────
@@ -958,10 +952,6 @@ async fn watch_ctrl_alt_delete() -> anyhow::Result<()> {
     let mut sigint =
         signal(SignalKind::interrupt()).map_err(|e| anyhow::anyhow!("SIGINT handler: {e}"))?;
     sigint.recv().await;
-    unsafe {
-        libc::sync();
-        libc::reboot(libc::LINUX_REBOOT_CMD_RESTART);
-    }
     Ok(())
 }
 
@@ -1091,6 +1081,32 @@ fn do_reboot() -> ! {
     }
 
     // If somehow we reach here, spin — do not exit PID 1 (kernel panic).
+    loop {
+        std::thread::sleep(std::time::Duration::from_secs(1));
+    }
+}
+
+/// Flush pending writes and ask ACPI to power the machine off.
+///
+/// This is the common terminal path for dashboard shutdown, SIGTERM,
+/// Ctrl+Alt+Del, and the physical power button.  Keeping the syscall here
+/// ensures services are stopped and filesystems are torn down by PID1 before
+/// power is removed.
+fn do_poweroff() -> ! {
+    nix::unistd::sync();
+
+    let rc = unsafe { libc::reboot(libc::LINUX_REBOOT_CMD_POWER_OFF) };
+    if rc < 0 {
+        let errno = std::io::Error::last_os_error();
+        let msg =
+            format!("<3>katana-machine: poweroff(2) failed ({errno}) - trying halt fallback\n");
+        if let Ok(mut f) = std::fs::OpenOptions::new().write(true).open("/dev/kmsg") {
+            use std::io::Write as _;
+            let _ = f.write_all(msg.as_bytes());
+        }
+        let _ = unsafe { libc::reboot(libc::LINUX_REBOOT_CMD_HALT) };
+    }
+
     loop {
         std::thread::sleep(std::time::Duration::from_secs(1));
     }

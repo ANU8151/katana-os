@@ -6,7 +6,7 @@ use crate::client::KatanaClient;
 use crate::error::{KatanaError, Result};
 use crate::output::{self, OutputFormat, Printable};
 
-use katana_proto::resource::{GetResourceRequest, WatchResourcesRequest};
+use katana_proto::resource::{GetResourceRequest, ResourceHistoryRequest, WatchResourcesRequest};
 
 #[derive(Args, Debug)]
 pub struct GetArgs {
@@ -28,12 +28,28 @@ pub struct WatchArgs {
     pub resume_after_sequence: u64,
 }
 
+#[derive(Args, Debug)]
+pub struct HistoryArgs {
+    /// Resource kind to replay (e.g. Service, NetworkAddress, MachineResource)
+    pub kind: String,
+    /// Optional resource name/id
+    pub name: Option<String>,
+    /// Replay events newer than this sequence
+    #[arg(long, default_value_t = 0)]
+    pub since_sequence: u64,
+    /// Maximum events to return
+    #[arg(long, default_value_t = 256)]
+    pub limit: u32,
+}
+
 #[derive(Subcommand, Debug)]
 pub enum GetCmd {
     /// Get resources by type
     Get(GetArgs),
     /// Watch resources of a kind for live changes
     Watch(WatchArgs),
+    /// Replay retained resource history
+    History(HistoryArgs),
 }
 
 #[derive(Debug, Serialize)]
@@ -249,6 +265,91 @@ pub async fn handle_watch(args: WatchArgs, client: &mut KatanaClient) -> Result<
             Err(e) => {
                 return Err(KatanaError::from(e));
             }
+        }
+    }
+
+    Ok(())
+}
+
+pub async fn handle_history(
+    args: HistoryArgs,
+    client: &mut KatanaClient,
+    fmt: OutputFormat,
+) -> Result<()> {
+    let resp = client
+        .resource
+        .get_resource_history(ResourceHistoryRequest {
+            kind: args.kind,
+            name: args.name.unwrap_or_default(),
+            since_sequence: args.since_sequence,
+            limit: args.limit,
+        })
+        .await
+        .map_err(KatanaError::from)?
+        .into_inner();
+
+    #[derive(Debug, Serialize)]
+    struct HistoryEvent {
+        sequence: u64,
+        event_type: String,
+        resource_type: String,
+        name: String,
+        phase: String,
+        generation: u64,
+    }
+
+    let events = resp
+        .events
+        .into_iter()
+        .filter_map(|event| {
+            let resource = event.resource?;
+            Some(HistoryEvent {
+                sequence: event.sequence,
+                event_type: match event.event_type {
+                    t if t == katana_proto::resource::ResourceEventType::ResourceCreated as i32 => {
+                        "created".into()
+                    }
+                    t if t == katana_proto::resource::ResourceEventType::ResourceUpdated as i32 => {
+                        "updated".into()
+                    }
+                    t if t == katana_proto::resource::ResourceEventType::ResourceDeleted as i32 => {
+                        "deleted".into()
+                    }
+                    _ => "unknown".into(),
+                },
+                resource_type: resource.r#type,
+                name: resource.name,
+                phase: resource.phase,
+                generation: resource.generation,
+            })
+        })
+        .collect::<Vec<_>>();
+
+    match fmt {
+        OutputFormat::Json => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "next_resume_sequence": resp.next_resume_sequence,
+                    "events": events,
+                }))
+                .unwrap_or_default()
+            );
+        }
+        _ => {
+            let mut table = output::styled_table(&["SEQ", "EVENT", "TYPE", "NAME", "PHASE", "GEN"]);
+            for event in events {
+                table.add_row(vec![
+                    comfy_table::Cell::new(event.sequence),
+                    comfy_table::Cell::new(event.event_type),
+                    comfy_table::Cell::new(event.resource_type),
+                    comfy_table::Cell::new(event.name),
+                    output::state_cell(&event.phase),
+                    comfy_table::Cell::new(event.generation),
+                ]);
+            }
+            println!("{table}");
+            println!("next resume sequence: {}", resp.next_resume_sequence);
         }
     }
 

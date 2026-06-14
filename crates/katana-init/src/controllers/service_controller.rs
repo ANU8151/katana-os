@@ -17,6 +17,12 @@ pub(super) enum ExitDecision {
     Stop,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum DependencyDecision {
+    KeepAlive,
+    Restart { delay: Duration },
+}
+
 #[derive(Debug, Default)]
 pub(super) struct ServiceController;
 
@@ -39,6 +45,22 @@ impl ServiceController {
             }
         } else {
             ExitDecision::Stop
+        }
+    }
+
+    pub(super) fn dependency_decision(
+        entry: ServiceEntry,
+        unmet: &[String],
+        restart_attempt: u32,
+    ) -> DependencyDecision {
+        if is_tls_hot_reload_service(entry.name)
+            && unmet.iter().any(|dep| dep.starts_with("network:"))
+        {
+            return DependencyDecision::KeepAlive;
+        }
+
+        DependencyDecision::Restart {
+            delay: restart_backoff(restart_attempt),
         }
     }
 
@@ -78,6 +100,10 @@ impl ServiceController {
             .with_spec(service_spec(entry))
             .with_dependencies(service_dependencies(entry))
     }
+}
+
+fn is_tls_hot_reload_service(name: &str) -> bool {
+    matches!(name, "katana-api" | "katana-trustd")
 }
 
 pub(super) fn restart_backoff(attempt: u32) -> Duration {
