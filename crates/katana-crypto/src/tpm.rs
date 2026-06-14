@@ -9,6 +9,7 @@ pub struct SealedKey {
     blob: Vec<u8>,
     handle: Option<u32>,
     software_fallback: bool,
+    policy_file: Option<PathBuf>,
 }
 
 impl SealedKey {
@@ -29,6 +30,7 @@ impl SealedKey {
                 blob: Vec::new(),
                 handle: Some(handle),
                 software_fallback: false,
+                policy_file: configured_policy_file()?,
             });
         }
 
@@ -43,6 +45,7 @@ impl SealedKey {
                 blob,
                 handle: None,
                 software_fallback: true,
+                policy_file: None,
             });
         }
 
@@ -72,6 +75,17 @@ impl SealedKey {
 
     pub fn is_tpm_bound(&self) -> bool {
         self.handle.is_some() && !self.software_fallback
+    }
+
+    pub fn metadata(&self) -> serde_json::Value {
+        serde_json::json!({
+            "schema_version": "katana.io/sealed-key/v1alpha1",
+            "backend": if self.is_tpm_bound() { "tpm2" } else { "software-fallback" },
+            "tpm_bound": self.is_tpm_bound(),
+            "handle": self.handle.map(|handle| format!("0x{handle:08x}")),
+            "policy_file": self.policy_file.as_ref().map(|path| path.display().to_string()),
+            "software_fallback": self.software_fallback,
+        })
     }
 }
 

@@ -110,6 +110,7 @@ jq -s \
         channel: $channel,
         schematic_id: $schematic_id,
         version: $version,
+        artifact_formats: ["iso", "uki", "raw", "installer-oci"],
         artifacts: .
     }' \
     "${manifest_items}" > "${MANIFEST}.tmp"
@@ -123,6 +124,10 @@ jq -e '
 ' "${MANIFEST}" >/dev/null
 
 printf '%s\n' "${manifest_digest}" > "${MANIFEST}.sha256"
+jq --arg manifest_digest "${manifest_digest}" \
+    '. + {payload_digest: $manifest_digest}' \
+    "${MANIFEST}" > "${MANIFEST}.tmp"
+mv "${MANIFEST}.tmp" "${MANIFEST}"
 
 echo "factory release promotion preflight passed"
 echo "audit log: ${AUDIT_LOG}"

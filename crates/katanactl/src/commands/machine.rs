@@ -83,6 +83,8 @@ struct TpmQuotePolicy {
     #[serde(default)]
     eventlog_sha256: Option<String>,
     #[serde(default)]
+    ak_public_sha256: Option<String>,
+    #[serde(default)]
     pcr_sha256_values: std::collections::BTreeMap<u32, String>,
 }
 
@@ -113,6 +115,7 @@ impl TpmQuotePolicy {
             expected_factory_digests,
             expected_measurements,
             eventlog_sha256,
+            ak_public_sha256: digest_optional_pem(&bundle.ak_public_pem),
             pcr_sha256_values: bundle.pcr_sha256_values.clone(),
         }
     }
@@ -2914,6 +2917,7 @@ fn verify_tpm_quote_policy(
     }
     verify_tpm_policy_factory_binding(&policy)?;
     verify_tpm_policy_eventlog_binding(&policy, eventlog_path)?;
+    verify_tpm_policy_ak_binding(bundle, &policy)?;
     for (pcr, expected) in &policy.pcr_sha256_values {
         let Some(actual) = bundle.pcr_sha256_values.get(pcr) else {
             return Err(KatanaError::Other(format!(
@@ -2926,6 +2930,24 @@ fn verify_tpm_quote_policy(
                 expected, actual
             )));
         }
+    }
+    Ok(())
+}
+
+fn verify_tpm_policy_ak_binding(bundle: &TpmQuoteBundle, policy: &TpmQuotePolicy) -> Result<()> {
+    let Some(expected) = policy.ak_public_sha256.as_deref() else {
+        return Ok(());
+    };
+    let Some(actual) = digest_optional_pem(&bundle.ak_public_pem) else {
+        return Err(KatanaError::Other(
+            "TPM quote policy is bound to an AK public key, but quote bundle has no AK public key"
+                .into(),
+        ));
+    };
+    if !actual.eq_ignore_ascii_case(expected) {
+        return Err(KatanaError::Other(format!(
+            "TPM AK public key digest mismatch: expected {expected} got {actual}"
+        )));
     }
     Ok(())
 }
@@ -2951,12 +2973,24 @@ fn verify_tpm_policy_eventlog_binding(
     Ok(())
 }
 
-fn file_sha256_hex(path: &str) -> Result<String> {
+fn digest_optional_pem(pem: &str) -> Option<String> {
+    let trimmed = pem.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(bytes_sha256_hex(trimmed.as_bytes()))
+}
+
+fn bytes_sha256_hex(bytes: &[u8]) -> String {
     use sha2::{Digest, Sha256};
-    let bytes = std::fs::read(path)?;
     let mut hasher = Sha256::new();
     hasher.update(bytes);
-    Ok(format!("sha256:{:x}", hasher.finalize()))
+    format!("sha256:{:x}", hasher.finalize())
+}
+
+fn file_sha256_hex(path: &str) -> Result<String> {
+    let bytes = std::fs::read(path)?;
+    Ok(bytes_sha256_hex(&bytes))
 }
 
 fn verify_tpm_policy_factory_binding(policy: &TpmQuotePolicy) -> Result<()> {
@@ -3551,6 +3585,7 @@ mod tests {
             expected_factory_digests: Default::default(),
             expected_measurements: Default::default(),
             eventlog_sha256: None,
+            ak_public_sha256: None,
             pcr_sha256_values: pcrs,
         };
 
@@ -3579,6 +3614,7 @@ mod tests {
             expected_factory_digests,
             expected_measurements: Default::default(),
             eventlog_sha256: None,
+            ak_public_sha256: None,
             pcr_sha256_values: pcrs,
         };
 
@@ -3619,6 +3655,7 @@ mod tests {
             expected_factory_digests: Default::default(),
             expected_measurements: Default::default(),
             eventlog_sha256: Some(file_sha256_hex(eventlog.to_str().unwrap()).unwrap()),
+            ak_public_sha256: None,
             pcr_sha256_values: pcrs,
         };
         let path = std::env::temp_dir().join(format!(
@@ -3637,5 +3674,47 @@ mod tests {
         let _ = std::fs::remove_file(eventlog);
         assert!(ok.is_ok());
         assert!(missing_eventlog.is_err());
+    }
+
+    #[test]
+    fn tpm_quote_policy_rejects_ak_public_mismatch() {
+        let mut pcrs = std::collections::BTreeMap::new();
+        pcrs.insert(7, "aa".repeat(32));
+        let bundle = TpmQuoteBundle {
+            schema_version: "katana.io/tpm-quote-bundle/v1alpha1",
+            bank: "sha256".into(),
+            pcrs: vec![7],
+            nonce_hex: "00".into(),
+            quote_blob_hex: String::new(),
+            signature_hex: String::new(),
+            pcr_digest_hex: String::new(),
+            pcr_sha256_values: pcrs.clone(),
+            ak_public_pem: "ak-one".into(),
+            ak_cert_pem: String::new(),
+            verifier_hint: "ak".into(),
+        };
+        let policy = TpmQuotePolicy {
+            schema_version: default_tpm_policy_schema(),
+            bank: default_tpm_policy_bank(),
+            source: None,
+            verifier_hint: None,
+            factory_schematic: None,
+            factory_lock: None,
+            expected_factory_digests: Default::default(),
+            expected_measurements: Default::default(),
+            eventlog_sha256: None,
+            ak_public_sha256: Some(bytes_sha256_hex(b"ak-two")),
+            pcr_sha256_values: pcrs,
+        };
+        let path = std::env::temp_dir().join(format!(
+            "katanactl-ak-policy-test-{}.json",
+            std::process::id()
+        ));
+        std::fs::write(&path, serde_json::to_string(&policy).unwrap()).unwrap();
+
+        let result = verify_tpm_quote_policy(&bundle, path.to_str().unwrap(), None);
+
+        let _ = std::fs::remove_file(path);
+        assert!(result.is_err());
     }
 }

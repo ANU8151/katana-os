@@ -8,6 +8,7 @@ use serde_json::Value;
 use tokio::sync::{watch, RwLock};
 
 const MACHINE_RESOURCE_EVENTS_PATH: &str = "/run/katana/machine-resource-events.jsonl";
+const MACHINE_RESOURCE_EVENTS_STATE_PATH: &str = "/run/katana/machine-resource-events.state.json";
 const MAX_EVENT_JOURNAL_BYTES: u64 = 2 * 1024 * 1024;
 static EVENT_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
@@ -496,6 +497,7 @@ fn append_resource_events(events: &[serde_json::Value]) {
             let _ = file.write_all(b"\n");
         }
     }
+    write_resource_event_journal_state();
 }
 
 fn rotate_resource_event_journal_if_needed() {
@@ -512,6 +514,38 @@ fn rotate_resource_event_journal_if_needed() {
 fn resource_event_journal_paths() -> [&'static str; 2] {
     const ROTATED: &str = "/run/katana/machine-resource-events.jsonl.1";
     [ROTATED, MACHINE_RESOURCE_EVENTS_PATH]
+}
+
+fn write_resource_event_journal_state() {
+    let sequence = EVENT_SEQUENCE.load(Ordering::Relaxed);
+    let active_bytes = std::fs::metadata(MACHINE_RESOURCE_EVENTS_PATH)
+        .map(|meta| meta.len())
+        .unwrap_or(0);
+    let rotated_bytes = std::fs::metadata("/run/katana/machine-resource-events.jsonl.1")
+        .map(|meta| meta.len())
+        .unwrap_or(0);
+    let state = serde_json::json!({
+        "schema_version": "katana.io/resource-event-journal/v1alpha1",
+        "backend": "bounded-jsonl",
+        "active_path": MACHINE_RESOURCE_EVENTS_PATH,
+        "rotated_path": "/run/katana/machine-resource-events.jsonl.1",
+        "max_active_bytes": MAX_EVENT_JOURNAL_BYTES,
+        "active_bytes": active_bytes,
+        "rotated_bytes": rotated_bytes,
+        "current_sequence": sequence,
+        "resume_token_prefix": "machine-resource-events:",
+        "updated_at": Utc::now(),
+    });
+    let Ok(json) = serde_json::to_vec_pretty(&state) else {
+        return;
+    };
+    let tmp = format!(
+        "/run/katana/.machine-resource-events.state.json.{}.tmp",
+        std::process::id()
+    );
+    if std::fs::write(&tmp, json).is_ok() {
+        let _ = std::fs::rename(tmp, MACHINE_RESOURCE_EVENTS_STATE_PATH);
+    }
 }
 
 pub fn dependency(

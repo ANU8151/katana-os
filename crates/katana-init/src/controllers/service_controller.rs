@@ -59,6 +59,13 @@ pub(super) enum ReconcileAction {
     Spawn,
 }
 
+#[derive(Debug, Clone)]
+pub(super) struct ReconcileRequest {
+    pub state: ServiceState,
+    pub deps_healthy: bool,
+    pub now: DateTime<Utc>,
+}
+
 #[derive(Debug, Default)]
 pub(super) struct ServiceController;
 
@@ -171,7 +178,15 @@ impl ServiceController {
         deps_healthy: bool,
         now: DateTime<Utc>,
     ) -> ReconcileAction {
-        match Self::restart_decision(state, deps_healthy, now) {
+        Self::reconcile(ReconcileRequest {
+            state: state.clone(),
+            deps_healthy,
+            now,
+        })
+    }
+
+    pub(super) fn reconcile(request: ReconcileRequest) -> ReconcileAction {
+        match Self::restart_decision(&request.state, request.deps_healthy, request.now) {
             RestartDecision::NotRestarting => ReconcileAction::None,
             RestartDecision::WaitingForTimer => ReconcileAction::WaitForTimer,
             RestartDecision::WaitingForDependencies => ReconcileAction::WaitForDependencies,

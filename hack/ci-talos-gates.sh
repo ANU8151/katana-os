@@ -23,6 +23,7 @@ echo "==> shell smoke syntax"
 for script in \
     build/audit-rootfs.sh \
     hack/check-artifact-hygiene.sh \
+    hack/check-production-panics.sh \
     hack/provision-tpm-ak.sh \
     hack/promote-factory-release.sh \
     hack/smoke-network-hotplug.sh \
@@ -33,6 +34,9 @@ done
 
 echo "==> artifact hygiene"
 sh hack/check-artifact-hygiene.sh
+
+echo "==> production panic hardening"
+sh hack/check-production-panics.sh
 
 if [ -z "${ROOTFS_DIR}" ] && [ -d "${BUILD_DIR}/iso-rootfs" ]; then
     ROOTFS_DIR="${BUILD_DIR}/iso-rootfs"
