@@ -238,8 +238,13 @@ pub async fn handle_watch(args: WatchArgs, client: &mut KatanaClient) -> Result<
                     } else {
                         format!(" seq={}", event.sequence)
                     };
+                    let resume_token = if event.resume_token.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" token={}", event.resume_token)
+                    };
                     println!(
-                        "{:<8} {}/{} phase={} gen={}{}",
+                        "{:<8} {}/{} phase={} gen={}{}{}",
                         event_label,
                         if r.namespace.is_empty() {
                             "cluster".to_string()
@@ -249,7 +254,8 @@ pub async fn handle_watch(args: WatchArgs, client: &mut KatanaClient) -> Result<
                         r.name,
                         r.phase,
                         r.generation,
-                        sequence
+                        sequence,
+                        resume_token
                     );
                     if event.old_resource.is_some() {
                         if let Some(old) = event.old_resource {
@@ -296,6 +302,8 @@ pub async fn handle_history(
         name: String,
         phase: String,
         generation: u64,
+        #[serde(skip_serializing_if = "String::is_empty")]
+        resume_token: String,
     }
 
     let events = resp
@@ -321,6 +329,7 @@ pub async fn handle_history(
                 name: resource.name,
                 phase: resource.phase,
                 generation: resource.generation,
+                resume_token: event.resume_token,
             })
         })
         .collect::<Vec<_>>();
@@ -337,7 +346,8 @@ pub async fn handle_history(
             );
         }
         _ => {
-            let mut table = output::styled_table(&["SEQ", "EVENT", "TYPE", "NAME", "PHASE", "GEN"]);
+            let mut table =
+                output::styled_table(&["SEQ", "EVENT", "TYPE", "NAME", "PHASE", "GEN", "TOKEN"]);
             for event in events {
                 table.add_row(vec![
                     comfy_table::Cell::new(event.sequence),
@@ -346,6 +356,7 @@ pub async fn handle_history(
                     comfy_table::Cell::new(event.name),
                     output::state_cell(&event.phase),
                     comfy_table::Cell::new(event.generation),
+                    comfy_table::Cell::new(event.resume_token),
                 ]);
             }
             println!("{table}");

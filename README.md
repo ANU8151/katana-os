@@ -574,7 +574,7 @@ All commands support `--format table|json|yaml` (`-f`) unless marked *local* (no
 | `machine service-stop <svc>` | Stop a supervised service for this boot only |
 | `machine service-restart <svc>` | Restart a supervised service for this boot only |
 | `machine security` | Show security status (TPM, SecureBoot, mTLS) |
-| `machine quote --nonce-hex HEX [--pcrs 0,2,4,7,9,10] [--output katana-tpm-quote.json] [--ak-public ak.pub]` | Request a machine TPM2 quote and optionally verify it locally with `tpm2_checkquote` |
+| `machine quote --nonce-hex HEX [--pcrs 0,2,4,7,9,10] [--output katana-tpm-quote.json] [--ak-public ak.pub] [--eventlog binary_bios_measurements]` | Request a machine TPM2 quote and optionally verify it locally with `tpm2_checkquote`; generated policies can bind to an eventlog digest |
 | `machine diagnostics` | Run system diagnostics |
 | `machine boot-status` | Show A/B slot boot status |
 | `machine sbom` | Show software bill of materials and installed system extensions |

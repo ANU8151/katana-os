@@ -79,6 +79,8 @@ struct TpmQuotePolicy {
     #[serde(default)]
     expected_factory_digests: std::collections::BTreeMap<String, String>,
     #[serde(default)]
+    eventlog_sha256: Option<String>,
+    #[serde(default)]
     pcr_sha256_values: std::collections::BTreeMap<u32, String>,
 }
 
@@ -87,6 +89,7 @@ impl TpmQuotePolicy {
         bundle: &TpmQuoteBundle,
         source: Option<String>,
         config: Option<&MachineConfig>,
+        eventlog_sha256: Option<String>,
     ) -> Self {
         let factory_lock = config.and_then(|config| config.machine.factory.lock.clone());
         let expected_factory_digests = factory_lock
@@ -102,6 +105,7 @@ impl TpmQuotePolicy {
             factory_schematic: config.and_then(|config| config.machine.factory.schematic.clone()),
             factory_lock,
             expected_factory_digests,
+            eventlog_sha256,
             pcr_sha256_values: bundle.pcr_sha256_values.clone(),
         }
     }
@@ -399,6 +403,10 @@ pub enum MachineCmd {
         /// MachineConfig used to enrich --policy-output with factory lock metadata.
         #[arg(long)]
         policy_machine_config: Option<String>,
+
+        /// Optional TPM eventlog path to bind into generated policy metadata.
+        #[arg(long)]
+        eventlog: Option<String>,
     },
 
     /// Run health diagnostics checks
@@ -1877,6 +1885,7 @@ pub async fn handle(cmd: MachineCmd, client: &mut KatanaClient, fmt: OutputForma
             policy,
             policy_output,
             policy_machine_config,
+            eventlog,
         } => {
             let resp = client
                 .machine
@@ -1898,7 +1907,7 @@ pub async fn handle(cmd: MachineCmd, client: &mut KatanaClient, fmt: OutputForma
                 false
             };
             let policy_verified = if let Some(policy) = policy {
-                verify_tpm_quote_policy(&bundle, &policy)?;
+                verify_tpm_quote_policy(&bundle, &policy, eventlog.as_deref())?;
                 true
             } else {
                 false
@@ -1921,6 +1930,13 @@ pub async fn handle(cmd: MachineCmd, client: &mut KatanaClient, fmt: OutputForma
                     &bundle,
                     Some(format!("quote:{output}")),
                     loaded_policy_config.as_ref(),
+                    eventlog
+                        .as_deref()
+                        .map(file_sha256_hex)
+                        .transpose()
+                        .map_err(|error| {
+                            KatanaError::Other(format!("hash TPM eventlog: {error}"))
+                        })?,
                 );
                 let json = serde_json::to_string_pretty(&baseline)
                     .map_err(|error| KatanaError::Other(error.to_string()))?;
@@ -2855,7 +2871,11 @@ fn verify_tpm_quote_bundle(bundle: &TpmQuoteBundle, ak_public: &str) -> Result<b
     )))
 }
 
-fn verify_tpm_quote_policy(bundle: &TpmQuoteBundle, policy_path: &str) -> Result<()> {
+fn verify_tpm_quote_policy(
+    bundle: &TpmQuoteBundle,
+    policy_path: &str,
+    eventlog_path: Option<&str>,
+) -> Result<()> {
     let data = std::fs::read_to_string(policy_path)?;
     let policy: TpmQuotePolicy =
         serde_json::from_str(&data).map_err(|error| KatanaError::Other(error.to_string()))?;
@@ -2877,6 +2897,7 @@ fn verify_tpm_quote_policy(bundle: &TpmQuoteBundle, policy_path: &str) -> Result
         ));
     }
     verify_tpm_policy_factory_binding(&policy)?;
+    verify_tpm_policy_eventlog_binding(&policy, eventlog_path)?;
     for (pcr, expected) in &policy.pcr_sha256_values {
         let Some(actual) = bundle.pcr_sha256_values.get(pcr) else {
             return Err(KatanaError::Other(format!(
@@ -2891,6 +2912,35 @@ fn verify_tpm_quote_policy(bundle: &TpmQuoteBundle, policy_path: &str) -> Result
         }
     }
     Ok(())
+}
+
+fn verify_tpm_policy_eventlog_binding(
+    policy: &TpmQuotePolicy,
+    eventlog_path: Option<&str>,
+) -> Result<()> {
+    let Some(expected) = policy.eventlog_sha256.as_deref() else {
+        return Ok(());
+    };
+    let Some(path) = eventlog_path else {
+        return Err(KatanaError::Other(
+            "TPM quote policy is bound to an eventlog digest; pass --eventlog".into(),
+        ));
+    };
+    let actual = file_sha256_hex(path)?;
+    if !actual.eq_ignore_ascii_case(expected) {
+        return Err(KatanaError::Other(format!(
+            "TPM eventlog digest mismatch: expected {expected} got {actual}"
+        )));
+    }
+    Ok(())
+}
+
+fn file_sha256_hex(path: &str) -> Result<String> {
+    use sha2::{Digest, Sha256};
+    let bytes = std::fs::read(path)?;
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    Ok(format!("sha256:{:x}", hasher.finalize()))
 }
 
 fn verify_tpm_policy_factory_binding(policy: &TpmQuotePolicy) -> Result<()> {
@@ -3364,7 +3414,7 @@ mod tests {
         )
         .unwrap();
 
-        let result = verify_tpm_quote_policy(&bundle, policy.to_str().unwrap());
+        let result = verify_tpm_quote_policy(&bundle, policy.to_str().unwrap(), None);
         let _ = std::fs::remove_file(policy);
         assert!(result.is_err());
     }
@@ -3386,14 +3436,14 @@ mod tests {
             ak_cert_pem: String::new(),
             verifier_hint: "factory-lock".into(),
         };
-        let policy = TpmQuotePolicy::from_bundle(&bundle, Some("quote:test".into()), None);
+        let policy = TpmQuotePolicy::from_bundle(&bundle, Some("quote:test".into()), None, None);
         let path = std::env::temp_dir().join(format!(
             "katanactl-policy-baseline-test-{}.json",
             std::process::id()
         ));
         std::fs::write(&path, serde_json::to_string(&policy).unwrap()).unwrap();
 
-        let result = verify_tpm_quote_policy(&bundle, path.to_str().unwrap());
+        let result = verify_tpm_quote_policy(&bundle, path.to_str().unwrap(), None);
         let _ = std::fs::remove_file(path);
         assert!(result.is_ok());
     }
@@ -3425,7 +3475,8 @@ mod tests {
             ..Default::default()
         });
 
-        let policy = TpmQuotePolicy::from_bundle(&bundle, Some("quote:test".into()), Some(&config));
+        let policy =
+            TpmQuotePolicy::from_bundle(&bundle, Some("quote:test".into()), Some(&config), None);
 
         assert_eq!(
             policy.factory_schematic.and_then(|schematic| schematic.id),
@@ -3459,11 +3510,63 @@ mod tests {
                 ..Default::default()
             }),
             expected_factory_digests: Default::default(),
+            eventlog_sha256: None,
             pcr_sha256_values: pcrs,
         };
 
         let result = verify_tpm_policy_factory_binding(&policy);
 
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn tpm_quote_policy_checks_eventlog_digest_when_bound() {
+        let mut pcrs = std::collections::BTreeMap::new();
+        pcrs.insert(7, "aa".repeat(32));
+        let bundle = TpmQuoteBundle {
+            schema_version: "katana.io/tpm-quote-bundle/v1alpha1",
+            bank: "sha256".into(),
+            pcrs: vec![7],
+            nonce_hex: "00".into(),
+            quote_blob_hex: String::new(),
+            signature_hex: String::new(),
+            pcr_digest_hex: String::new(),
+            pcr_sha256_values: pcrs.clone(),
+            ak_public_pem: String::new(),
+            ak_cert_pem: String::new(),
+            verifier_hint: "eventlog".into(),
+        };
+        let eventlog = std::env::temp_dir().join(format!(
+            "katanactl-eventlog-test-{}.bin",
+            std::process::id()
+        ));
+        std::fs::write(&eventlog, b"eventlog").unwrap();
+        let policy = TpmQuotePolicy {
+            schema_version: default_tpm_policy_schema(),
+            bank: default_tpm_policy_bank(),
+            source: None,
+            verifier_hint: None,
+            factory_schematic: None,
+            factory_lock: None,
+            expected_factory_digests: Default::default(),
+            eventlog_sha256: Some(file_sha256_hex(eventlog.to_str().unwrap()).unwrap()),
+            pcr_sha256_values: pcrs,
+        };
+        let path = std::env::temp_dir().join(format!(
+            "katanactl-eventlog-policy-test-{}.json",
+            std::process::id()
+        ));
+        std::fs::write(&path, serde_json::to_string(&policy).unwrap()).unwrap();
+
+        let ok = verify_tpm_quote_policy(
+            &bundle,
+            path.to_str().unwrap(),
+            Some(eventlog.to_str().unwrap()),
+        );
+        let missing_eventlog = verify_tpm_quote_policy(&bundle, path.to_str().unwrap(), None);
+        let _ = std::fs::remove_file(path);
+        let _ = std::fs::remove_file(eventlog);
+        assert!(ok.is_ok());
+        assert!(missing_eventlog.is_err());
     }
 }

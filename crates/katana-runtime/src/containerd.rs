@@ -88,13 +88,16 @@ impl ContainerdClient {
         }
     }
 
-    fn with_ns<T>(&self, payload: T) -> Request<T> {
+    fn with_ns<T>(&self, payload: T) -> Result<Request<T>> {
         let mut req = Request::new(payload);
-        req.metadata_mut().insert(
-            NS_HEADER,
-            self.namespace.parse().expect("namespace is ASCII"),
-        );
-        req
+        let namespace = self.namespace.parse().map_err(|error| {
+            KatanaRuntimeError::ContainerdApi(format!(
+                "invalid containerd namespace metadata '{}': {error}",
+                self.namespace
+            ))
+        })?;
+        req.metadata_mut().insert(NS_HEADER, namespace);
+        Ok(req)
     }
 
     /// Ensure an image is available in containerd.
@@ -106,7 +109,7 @@ impl ContainerdClient {
         let mut client = ImagesClient::new(self.channel.clone());
         let req = self.with_ns(GetImageRequest {
             name: image_ref.to_string(),
-        });
+        })?;
         match client.get(req).await {
             Ok(_) => {
                 info!(image = image_ref, "image present in containerd");
@@ -150,7 +153,7 @@ impl ContainerdClient {
         let image = images
             .get(self.with_ns(GetImageRequest {
                 name: image_ref.to_string(),
-            }))
+            })?)
             .await
             .map_err(|s| KatanaRuntimeError::ContainerdApi(s.to_string()))?
             .into_inner()
@@ -240,7 +243,7 @@ impl ContainerdClient {
         let info = client
             .info(self.with_ns(ContentInfoRequest {
                 digest: digest.to_string(),
-            }))
+            })?)
             .await
             .map_err(|s| KatanaRuntimeError::ContainerdApi(format!("content info {digest}: {s}")))?
             .into_inner()
@@ -255,7 +258,7 @@ impl ContainerdClient {
                 digest: digest.to_string(),
                 offset: 0,
                 size,
-            }))
+            })?)
             .await
             .map_err(|s| KatanaRuntimeError::ContainerdApi(format!("content read {digest}: {s}")))?
             .into_inner();
@@ -288,7 +291,7 @@ impl ContainerdClient {
             .remove(self.with_ns(RemoveSnapshotRequest {
                 snapshotter: SNAPSHOTTER.to_string(),
                 key: container_id.to_string(),
-            }))
+            })?)
             .await;
 
         // Prepare writable snapshot.
@@ -298,7 +301,7 @@ impl ContainerdClient {
                 key: container_id.to_string(),
                 parent,
                 labels: HashMap::new(),
-            }))
+            })?)
             .await
             .map_err(|s| KatanaRuntimeError::ContainerdApi(format!("snapshot prepare: {s}")))?;
 
@@ -307,7 +310,7 @@ impl ContainerdClient {
             .mounts(self.with_ns(MountsRequest {
                 snapshotter: SNAPSHOTTER.to_string(),
                 key: container_id.to_string(),
-            }))
+            })?)
             .await
             .map_err(|s| KatanaRuntimeError::ContainerdApi(format!("snapshot mounts: {s}")))?
             .into_inner()
@@ -352,7 +355,7 @@ impl ContainerdClient {
         client
             .create(self.with_ns(CreateContainerRequest {
                 container: Some(container),
-            }))
+            })?)
             .await
             .map_err(|s| {
                 KatanaRuntimeError::ContainerdApi(format!("create container {id}: {s}"))
@@ -374,7 +377,7 @@ impl ContainerdClient {
                 container_id: container_id.to_string(),
                 rootfs,
                 ..Default::default()
-            }))
+            })?)
             .await
             .map_err(|s| {
                 KatanaRuntimeError::ContainerdApi(format!("create task {container_id}: {s}"))
@@ -392,7 +395,7 @@ impl ContainerdClient {
             .start(self.with_ns(StartRequest {
                 container_id: container_id.to_string(),
                 exec_id: String::new(),
-            }))
+            })?)
             .await
             .map_err(|s| {
                 KatanaRuntimeError::ContainerdApi(format!("start task {container_id}: {s}"))
@@ -409,7 +412,7 @@ impl ContainerdClient {
             .get(self.with_ns(containerd_client::services::v1::GetRequest {
                 container_id: container_id.to_string(),
                 exec_id: String::new(),
-            }))
+            })?)
             .await;
 
         match resp {
@@ -439,7 +442,7 @@ impl ContainerdClient {
                 exec_id: String::new(),
                 signal: 15, // SIGTERM
                 all: true,
-            }))
+            })?)
             .await
             .map_err(|s| KatanaRuntimeError::ContainerdApi(s.to_string()))?;
         Ok(())
@@ -451,7 +454,7 @@ impl ContainerdClient {
         client
             .delete(self.with_ns(DeleteTaskRequest {
                 container_id: container_id.to_string(),
-            }))
+            })?)
             .await
             .map_err(|s| KatanaRuntimeError::ContainerdApi(s.to_string()))?;
         Ok(())
@@ -464,7 +467,7 @@ impl ContainerdClient {
             .remove(self.with_ns(RemoveSnapshotRequest {
                 snapshotter: SNAPSHOTTER.to_string(),
                 key: key.to_string(),
-            }))
+            })?)
             .await
             .map_err(|s| KatanaRuntimeError::ContainerdApi(s.to_string()))?;
         Ok(())
@@ -474,7 +477,7 @@ impl ContainerdClient {
     pub async fn delete_container(&self, id: &str) -> Result<()> {
         let mut client = ContainersClient::new(self.channel.clone());
         client
-            .delete(self.with_ns(DeleteContainerRequest { id: id.to_string() }))
+            .delete(self.with_ns(DeleteContainerRequest { id: id.to_string() })?)
             .await
             .map_err(|s| KatanaRuntimeError::ContainerdApi(s.to_string()))?;
         Ok(())

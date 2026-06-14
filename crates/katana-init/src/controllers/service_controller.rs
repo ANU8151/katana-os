@@ -43,6 +43,14 @@ pub(super) enum ControlDecision {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RestartDecision {
+    NotRestarting,
+    WaitingForTimer,
+    WaitingForDependencies,
+    Spawn,
+}
+
 #[derive(Debug, Default)]
 pub(super) struct ServiceController;
 
@@ -127,6 +135,27 @@ impl ServiceController {
             };
         }
         ControlDecision::Noop
+    }
+
+    pub(super) fn restart_decision(
+        state: &ServiceState,
+        deps_healthy: bool,
+        now: DateTime<Utc>,
+    ) -> RestartDecision {
+        let ServiceState::Restarting {
+            next_restart_at, ..
+        } = state
+        else {
+            return RestartDecision::NotRestarting;
+        };
+
+        if *next_restart_at > now {
+            return RestartDecision::WaitingForTimer;
+        }
+        if !deps_healthy {
+            return RestartDecision::WaitingForDependencies;
+        }
+        RestartDecision::Spawn
     }
 
     pub(super) fn resource(

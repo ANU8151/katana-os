@@ -143,6 +143,9 @@ message ResourceEvent {
     // Monotonic machine-resource journal sequence when replayed from durable
     // PID1 history. Zero for legacy live controller events.
     uint64 sequence = 4;
+    // Stable resume token for durable watches/history. Empty for legacy live
+    // controller events that have no persisted journal identity.
+    string resume_token = 5;
 }
 
 message ResourceHistoryRequest {

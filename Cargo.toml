@@ -103,6 +103,7 @@ ed25519-dalek = { version = "2.1", features = ["rand_core"] }
 
 # Fast hashing / KDF
 blake3 = "1.5"
+sha2 = "0.10"
 
 # Hidden password input
 rpassword = "5.0"

@@ -383,6 +383,7 @@ impl ResourceService for ResourceServiceImpl {
                                     resource: Some(entry_to_proto_ref(e)),
                                     old_resource: None,
                                     sequence: 0,
+                                    resume_token: String::new(),
                                 }
                             }
                             katana_controller::ResourceEvent::Updated { old, new } => {
@@ -391,6 +392,7 @@ impl ResourceService for ResourceServiceImpl {
                                     resource: Some(entry_to_proto_ref(new)),
                                     old_resource: Some(entry_to_proto_ref(old)),
                                     sequence: 0,
+                                    resume_token: String::new(),
                                 }
                             }
                             katana_controller::ResourceEvent::Deleted(e) => {
@@ -399,6 +401,7 @@ impl ResourceService for ResourceServiceImpl {
                                     resource: Some(entry_to_proto_ref(e)),
                                     old_resource: None,
                                     sequence: 0,
+                                    resume_token: String::new(),
                                 }
                             }
                         };
@@ -476,6 +479,7 @@ fn machine_resource_watch_stream(
                         resource: Some(resource.clone()),
                         old_resource: None,
                         sequence: 0,
+                        resume_token: String::new(),
                     }),
                     Some(old)
                         if old.phase != resource.phase
@@ -487,6 +491,7 @@ fn machine_resource_watch_stream(
                             resource: Some(resource.clone()),
                             old_resource: Some(old.clone()),
                             sequence: 0,
+                            resume_token: String::new(),
                         })
                     }
                     Some(_) => None,
@@ -505,6 +510,7 @@ fn machine_resource_watch_stream(
                         resource: Some(old),
                         old_resource: None,
                         sequence: 0,
+                        resume_token: String::new(),
                     });
                 }
             }
@@ -684,6 +690,7 @@ fn machine_resource_journal_event_to_proto(
         resource: Some(resource),
         old_resource,
         sequence: event.sequence,
+        resume_token: event.resume_token,
     })
 }
 

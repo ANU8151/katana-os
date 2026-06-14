@@ -14,7 +14,8 @@ use tracing::{error, info, warn};
 
 use crate::controllers::machine_resource_controllers::reconcile_typed_resources;
 use crate::controllers::service_controller::{
-    ControlDecision, DependencyDecision, ExitDecision, ServiceController, ServiceSignal,
+    ControlDecision, DependencyDecision, ExitDecision, RestartDecision, ServiceController,
+    ServiceSignal,
 };
 use crate::event_log::{EventKind, EventRingBuffer, ServiceHistoryEvent};
 use crate::health::HealthCheckKind;
@@ -951,14 +952,6 @@ impl ServiceReconciler {
         let now = Utc::now();
 
         for i in 0..self.services.len() {
-            let ready = matches!(
-                &self.services[i].state,
-                ServiceState::Restarting { next_restart_at, .. } if *next_restart_at <= now
-            );
-            if !ready {
-                continue;
-            }
-
             let name = self.services[i].entry.name;
             let attempt = self.services[i].restart_attempt;
             let deps = self.services[i].entry.depends_on;
@@ -973,13 +966,18 @@ impl ServiceReconciler {
                     .all(|d| !registered.contains(d) || *hs.get(*d).unwrap_or(&false))
             };
             let net_deps_ok = self.unmet_network_deps(net_deps).is_empty();
+            let deps_healthy = svc_deps_ok && net_deps_ok;
 
-            if !svc_deps_ok || !net_deps_ok {
-                warn!(
-                    service = name,
-                    "deferring restart — dependencies not yet healthy"
-                );
-                continue;
+            match ServiceController::restart_decision(&self.services[i].state, deps_healthy, now) {
+                RestartDecision::Spawn => {}
+                RestartDecision::WaitingForDependencies => {
+                    warn!(
+                        service = name,
+                        "deferring restart — dependencies not yet healthy"
+                    );
+                    continue;
+                }
+                RestartDecision::NotRestarting | RestartDecision::WaitingForTimer => continue,
             }
 
             info!("restarting service={name} attempt={attempt}");
