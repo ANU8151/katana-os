@@ -15,6 +15,10 @@ on:
         description: Run TPM quote smoke on a TPM-capable runner
         required: false
         default: "false"
+      run_network_daemon_smoke:
+        description: Run katana-network daemon smoke with veth carrier flaps
+        required: false
+        default: "false"
   pull_request:
     branches:
       - main
@@ -257,6 +261,12 @@ jobs:
           cargo check -p katana-network
           cargo test -p katana-common validates_static_interface_config
           sudo SKIP_CARGO_TEST=1 hack/smoke-network-hotplug.sh
+
+      - name: Optional katana-network daemon hotplug smoke
+        if: github.event_name == 'workflow_dispatch' && inputs.run_network_daemon_smoke == 'true'
+        run: |
+          cargo build -p katana-network
+          sudo SKIP_CARGO_TEST=1 RUN_KATANA_NETWORK_DAEMON=1 KATANA_NETWORK_BIN=target/debug/katana-network hack/smoke-network-hotplug.sh
 
       - name: Factory same-schematic artifact matrix contract
         run: |

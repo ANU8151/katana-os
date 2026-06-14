@@ -770,16 +770,36 @@ fn query_machine_resources(kind: &str, id: &str) -> Option<Vec<Resource>> {
 fn resource_event_store_resource() -> Option<Resource> {
     let state = std::fs::read_to_string(MACHINE_RESOURCE_EVENTS_STATE_PATH)
         .ok()
-        .and_then(|data| serde_json::from_str::<serde_json::Value>(&data).ok())?;
+        .and_then(|data| serde_json::from_str::<serde_json::Value>(&data).ok())
+        .unwrap_or_else(|| {
+            serde_json::json!({
+                "schema_version": "katana.io/resource-event-journal/v1alpha1",
+                "backend": "bounded-jsonl",
+                "state": "not_initialized",
+                "active_path": MACHINE_RESOURCE_EVENTS_PATH,
+                "rotated_path": MACHINE_RESOURCE_EVENTS_ROTATED_PATH,
+                "current_sequence": 0,
+                "resume_token_prefix": "machine-resource-events:",
+            })
+        });
     let generation = state
         .get("current_sequence")
         .and_then(serde_json::Value::as_u64)
         .unwrap_or_default();
+    let phase = if state
+        .get("state")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|state| state == "not_initialized")
+    {
+        "Degraded"
+    } else {
+        "Running"
+    };
     Some(Resource {
         r#type: "ResourceEventStore".into(),
         id: "current".into(),
         name: "current".into(),
-        phase: "Running".into(),
+        phase: phase.into(),
         spec_json: serde_json::json!({
             "spec": {
                 "backend": "bounded-jsonl",

@@ -14,8 +14,8 @@ use tracing::{error, info, warn};
 
 use crate::controllers::machine_resource_controllers::reconcile_typed_resources;
 use crate::controllers::service_controller::{
-    ControlDecision, DependencyDecision, ExitDecision, ReconcileAction, ReconcileRequest,
-    ServiceController, ServiceControllerRunner, ServiceSignal,
+    ControlDecision, DependencyDecision, ExitDecision, HealthWatchPlan, ReconcileAction,
+    ReconcileRequest, ServiceController, ServiceControllerRunner, ServiceSignal,
 };
 use crate::event_log::{EventKind, EventRingBuffer, ServiceHistoryEvent};
 use crate::health::HealthCheckKind;
@@ -576,12 +576,13 @@ impl ServiceReconciler {
         if self.services[i].health_handle.is_some() {
             return;
         }
-        let Some(hc) = self.services[i].entry.health_check else {
+        let Some(plan) = self
+            .service_runner
+            .health_watch_plan(self.services[i].entry)
+        else {
             return;
         };
-        let timeout = self.services[i].entry.health_timeout;
-        let name = self.services[i].entry.name;
-        let handle = self.spawn_health_watcher(name, hc, timeout);
+        let handle = self.spawn_health_watcher(plan);
         self.services[i].health_handle = Some(handle);
     }
 
@@ -638,26 +639,21 @@ impl ServiceReconciler {
     /// `registry.service_health`, and calls `registry.notify()` on any
     /// state transition.  Returns the `JoinHandle` so the caller can `abort()`
     /// it when the service is permanently stopped.
-    fn spawn_health_watcher(
-        &self,
-        name: &'static str,
-        hc: HealthCheckKind,
-        timeout: Duration,
-    ) -> JoinHandle<()> {
+    fn spawn_health_watcher(&self, plan: HealthWatchPlan) -> JoinHandle<()> {
         let health = Arc::clone(&self.registry.service_health);
         let registry = Arc::clone(&self.registry);
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_secs(5));
             loop {
                 interval.tick().await;
-                let is_healthy = hc.check(timeout).await.is_ok();
-                let old = *health.read().await.get(name).unwrap_or(&false);
-                health.write().await.insert(name, is_healthy);
+                let is_healthy = plan.check.check(plan.timeout).await.is_ok();
+                let old = *health.read().await.get(plan.name).unwrap_or(&false);
+                health.write().await.insert(plan.name, is_healthy);
                 if is_healthy != old {
                     if is_healthy {
-                        info!(service = name, "health check OK");
+                        info!(service = plan.name, "health check OK");
                     } else {
-                        warn!(service = name, "health check FAILED");
+                        warn!(service = plan.name, "health check FAILED");
                     }
                     registry.notify();
                 }
@@ -667,8 +663,9 @@ impl ServiceReconciler {
 
     async fn spawn_service(&mut self, idx: usize) {
         let svc = &self.services[idx];
-        let name = svc.entry.name;
-        let bin = svc.entry.bin_path;
+        let plan = self.service_runner.spawn_plan(svc.entry);
+        let name = plan.name;
+        let bin = plan.bin_path;
 
         // Pre-check: if the binary does not exist on disk, skip the service
         // gracefully rather than letting Command::new() fail at spawn time.
@@ -697,7 +694,7 @@ impl ServiceReconciler {
             return;
         }
 
-        if name == "containerd" {
+        if plan.prepare_containerd_config {
             if let Err(e) = ensure_containerd_config() {
                 let old = self.services[idx].state.clone();
                 let reason = format!("containerd config failed: {e}");
@@ -713,7 +710,7 @@ impl ServiceReconciler {
         info!("spawning service={name} bin={bin}");
 
         let result = Command::new(bin)
-            .args(svc.entry.args)
+            .args(plan.args)
             .env("PATH", "/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())

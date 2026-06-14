@@ -66,6 +66,21 @@ pub(super) struct ReconcileRequest {
     pub now: DateTime<Utc>,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(super) struct ServiceSpawnPlan {
+    pub name: &'static str,
+    pub bin_path: &'static str,
+    pub args: &'static [&'static str],
+    pub prepare_containerd_config: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(super) struct HealthWatchPlan {
+    pub name: &'static str,
+    pub check: HealthCheckKind,
+    pub timeout: Duration,
+}
+
 #[derive(Debug, Default)]
 pub(super) struct ServiceController;
 
@@ -75,6 +90,14 @@ pub(super) struct ServiceControllerRunner;
 impl ServiceControllerRunner {
     pub(super) fn reconcile(&self, request: ReconcileRequest) -> ReconcileAction {
         ServiceController::reconcile_action(&request.state, request.deps_healthy, request.now)
+    }
+
+    pub(super) fn spawn_plan(&self, entry: ServiceEntry) -> ServiceSpawnPlan {
+        ServiceController::spawn_plan(entry)
+    }
+
+    pub(super) fn health_watch_plan(&self, entry: ServiceEntry) -> Option<HealthWatchPlan> {
+        ServiceController::health_watch_plan(entry)
     }
 }
 
@@ -201,6 +224,23 @@ impl ServiceController {
             RestartDecision::WaitingForDependencies => ReconcileAction::WaitForDependencies,
             RestartDecision::Spawn => ReconcileAction::Spawn,
         }
+    }
+
+    pub(super) fn spawn_plan(entry: ServiceEntry) -> ServiceSpawnPlan {
+        ServiceSpawnPlan {
+            name: entry.name,
+            bin_path: entry.bin_path,
+            args: entry.args,
+            prepare_containerd_config: entry.name == "containerd",
+        }
+    }
+
+    pub(super) fn health_watch_plan(entry: ServiceEntry) -> Option<HealthWatchPlan> {
+        entry.health_check.map(|check| HealthWatchPlan {
+            name: entry.name,
+            check,
+            timeout: entry.health_timeout,
+        })
     }
 
     pub(super) fn resource(

@@ -87,6 +87,8 @@ struct TpmQuotePolicy {
     #[serde(default)]
     pcr_derivation: Option<TpmPcrDerivation>,
     #[serde(default)]
+    eventlog_replay: Option<TpmEventlogReplay>,
+    #[serde(default)]
     pcr_sha256_values: std::collections::BTreeMap<u32, String>,
 }
 
@@ -98,6 +100,14 @@ struct TpmPcrDerivation {
     factory_bound: bool,
     eventlog_bound: bool,
     notes: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct TpmEventlogReplay {
+    schema_version: String,
+    mode: String,
+    sha256: String,
+    size_bytes: u64,
 }
 
 impl TpmQuotePolicy {
@@ -141,8 +151,23 @@ impl TpmQuotePolicy {
                     "Production verification should replay TPM eventlog entries against factory lock digests".into(),
                 ],
             }),
+            eventlog_replay: None,
             pcr_sha256_values: bundle.pcr_sha256_values.clone(),
         }
+    }
+
+    fn with_eventlog_replay(mut self, eventlog_path: Option<&str>) -> Result<Self> {
+        let Some(path) = eventlog_path else {
+            return Ok(self);
+        };
+        let metadata = std::fs::metadata(path)?;
+        self.eventlog_replay = Some(TpmEventlogReplay {
+            schema_version: "katana.io/tpm-eventlog-replay/v1alpha1".into(),
+            mode: "digest-only-until-binary-replay-parser".into(),
+            sha256: file_sha256_hex(path)?,
+            size_bytes: metadata.len(),
+        });
+        Ok(self)
     }
 }
 
@@ -1981,7 +2006,11 @@ pub async fn handle(cmd: MachineCmd, client: &mut KatanaClient, fmt: OutputForma
                         .map_err(|error| {
                             KatanaError::Other(format!("hash TPM eventlog: {error}"))
                         })?,
-                );
+                )
+                .with_eventlog_replay(eventlog.as_deref())
+                .map_err(|error| {
+                    KatanaError::Other(format!("prepare TPM eventlog replay context: {error}"))
+                })?;
                 let json = serde_json::to_string_pretty(&baseline)
                     .map_err(|error| KatanaError::Other(error.to_string()))?;
                 std::fs::write(&policy_output, json)?;
@@ -2942,6 +2971,7 @@ fn verify_tpm_quote_policy(
     }
     verify_tpm_policy_factory_binding(&policy)?;
     verify_tpm_policy_eventlog_binding(&policy, eventlog_path)?;
+    verify_tpm_policy_eventlog_replay(&policy, eventlog_path)?;
     verify_tpm_policy_ak_binding(bundle, &policy)?;
     verify_tpm_policy_pcr_derivation(&policy)?;
     for (pcr, expected) in &policy.pcr_sha256_values {
@@ -2982,6 +3012,41 @@ fn verify_tpm_policy_pcr_derivation(policy: &TpmQuotePolicy) -> Result<()> {
             "TPM PCR derivation must be marked eventlog_bound when eventlog_sha256 is present"
                 .into(),
         ));
+    }
+    Ok(())
+}
+
+fn verify_tpm_policy_eventlog_replay(
+    policy: &TpmQuotePolicy,
+    eventlog_path: Option<&str>,
+) -> Result<()> {
+    let Some(replay) = policy.eventlog_replay.as_ref() else {
+        return Ok(());
+    };
+    if replay.schema_version != "katana.io/tpm-eventlog-replay/v1alpha1" {
+        return Err(KatanaError::Other(format!(
+            "unsupported TPM eventlog replay schema: {}",
+            replay.schema_version
+        )));
+    }
+    let Some(path) = eventlog_path else {
+        return Err(KatanaError::Other(
+            "TPM quote policy includes eventlog_replay; pass --eventlog".into(),
+        ));
+    };
+    let actual_hash = file_sha256_hex(path)?;
+    let actual_size = std::fs::metadata(path)?.len();
+    if !actual_hash.eq_ignore_ascii_case(&replay.sha256) {
+        return Err(KatanaError::Other(format!(
+            "TPM eventlog replay digest mismatch: expected {} got {}",
+            replay.sha256, actual_hash
+        )));
+    }
+    if actual_size != replay.size_bytes {
+        return Err(KatanaError::Other(format!(
+            "TPM eventlog replay size mismatch: expected {} got {}",
+            replay.size_bytes, actual_size
+        )));
     }
     Ok(())
 }
@@ -3639,6 +3704,7 @@ mod tests {
             eventlog_sha256: None,
             ak_public_sha256: None,
             pcr_derivation: None,
+            eventlog_replay: None,
             pcr_sha256_values: pcrs,
         };
 
@@ -3669,6 +3735,7 @@ mod tests {
             eventlog_sha256: None,
             ak_public_sha256: None,
             pcr_derivation: None,
+            eventlog_replay: None,
             pcr_sha256_values: pcrs,
         };
 
@@ -3711,6 +3778,7 @@ mod tests {
             eventlog_sha256: Some(file_sha256_hex(eventlog.to_str().unwrap()).unwrap()),
             ak_public_sha256: None,
             pcr_derivation: Some(test_pcr_derivation(false, true)),
+            eventlog_replay: Some(test_eventlog_replay(eventlog.to_str().unwrap())),
             pcr_sha256_values: pcrs,
         };
         let path = std::env::temp_dir().join(format!(
@@ -3760,6 +3828,7 @@ mod tests {
             eventlog_sha256: None,
             ak_public_sha256: Some(bytes_sha256_hex(b"ak-two")),
             pcr_derivation: Some(test_pcr_derivation(false, false)),
+            eventlog_replay: None,
             pcr_sha256_values: pcrs,
         };
         let path = std::env::temp_dir().join(format!(
@@ -3782,6 +3851,15 @@ mod tests {
             factory_bound,
             eventlog_bound,
             notes: Vec::new(),
+        }
+    }
+
+    fn test_eventlog_replay(path: &str) -> TpmEventlogReplay {
+        TpmEventlogReplay {
+            schema_version: "katana.io/tpm-eventlog-replay/v1alpha1".into(),
+            mode: "test".into(),
+            sha256: file_sha256_hex(path).unwrap(),
+            size_bytes: std::fs::metadata(path).unwrap().len(),
         }
     }
 }
