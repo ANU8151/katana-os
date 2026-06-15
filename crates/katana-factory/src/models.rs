@@ -136,6 +136,7 @@ pub struct FactorySupplyChain {
     pub ed25519_attestations: bool,
     pub cosign_blob_signing: bool,
     pub cosign_oci_verification: bool,
+    pub immutable_promotion_api: bool,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
@@ -171,6 +172,44 @@ pub struct ArtifactMetadata {
     pub artifacts: Vec<ArtifactEndpoint>,
     pub cached: bool,
     pub verified: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct PromoteReleaseRequest {
+    pub channel: String,
+    pub version: String,
+    pub schematic_id: String,
+    #[serde(default)]
+    pub formats: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PromotionArtifact {
+    pub format: String,
+    pub digest: String,
+    pub download_url: String,
+    pub cached: bool,
+    pub verified: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PromotionSourceIntegrity {
+    pub catalog_sha256: String,
+    pub readyz_sha256: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PromoteReleaseResponse {
+    pub schema_version: &'static str,
+    pub transaction_id: String,
+    pub promotion_state: &'static str,
+    pub channel: String,
+    pub version: String,
+    pub schematic_id: String,
+    pub artifact_matrix_digest: String,
+    pub manifest_digest: String,
+    pub source_integrity: PromotionSourceIntegrity,
+    pub artifacts: Vec<PromotionArtifact>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]

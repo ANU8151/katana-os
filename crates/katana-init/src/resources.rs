@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
@@ -13,6 +14,7 @@ const MACHINE_RESOURCE_EVENTS_INDEX_PATH: &str = "/run/katana/machine-resource-e
 const MAX_EVENT_JOURNAL_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_EVENT_JOURNAL_FILES: u64 = 2;
 const RESUME_TOKEN_PREFIX: &str = "machine-resource-events:";
+const PERSISTENT_EVENT_STORE_ENV: &str = "KATANA_RESOURCE_EVENT_STORE_DIR";
 static EVENT_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Serialize)]
@@ -500,6 +502,7 @@ fn append_resource_events(events: &[serde_json::Value]) {
             let _ = file.write_all(b"\n");
         }
     }
+    mirror_resource_events(events);
     write_resource_event_history_index();
     write_resource_event_journal_state();
 }
@@ -531,6 +534,12 @@ fn write_resource_event_journal_state() {
     let state = serde_json::json!({
         "schema_version": "katana.io/resource-event-journal/v1alpha1",
         "backend": "bounded-jsonl",
+        "persistent_mirror": persistent_event_store_dir().map(|dir| serde_json::json!({
+            "path": dir.display().to_string(),
+            "active_path": dir.join("machine-resource-events.jsonl").display().to_string(),
+            "state_path": dir.join("machine-resource-events.state.json").display().to_string(),
+            "history_index_path": dir.join("machine-resource-events.index.json").display().to_string(),
+        })),
         "durability": {
             "mode": "tmpfs_journal",
             "ordering": "monotonic_sequence",
@@ -564,7 +573,12 @@ fn write_resource_event_journal_state() {
         std::process::id()
     );
     if std::fs::write(&tmp, json).is_ok() {
-        let _ = std::fs::rename(tmp, MACHINE_RESOURCE_EVENTS_STATE_PATH);
+        if std::fs::rename(&tmp, MACHINE_RESOURCE_EVENTS_STATE_PATH).is_ok() {
+            mirror_file_to_persistent_store(
+                Path::new(MACHINE_RESOURCE_EVENTS_STATE_PATH),
+                "machine-resource-events.state.json",
+            );
+        }
     }
 }
 
@@ -634,7 +648,56 @@ fn write_resource_event_history_index() {
         std::process::id()
     );
     if std::fs::write(&tmp, json).is_ok() {
-        let _ = std::fs::rename(tmp, MACHINE_RESOURCE_EVENTS_INDEX_PATH);
+        if std::fs::rename(&tmp, MACHINE_RESOURCE_EVENTS_INDEX_PATH).is_ok() {
+            mirror_file_to_persistent_store(
+                Path::new(MACHINE_RESOURCE_EVENTS_INDEX_PATH),
+                "machine-resource-events.index.json",
+            );
+        }
+    }
+}
+
+fn persistent_event_store_dir() -> Option<PathBuf> {
+    std::env::var(PERSISTENT_EVENT_STORE_ENV)
+        .ok()
+        .map(|value| PathBuf::from(value.trim()))
+        .filter(|path| !path.as_os_str().is_empty())
+}
+
+fn mirror_resource_events(events: &[serde_json::Value]) {
+    let Some(dir) = persistent_event_store_dir() else {
+        return;
+    };
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let path = dir.join("machine-resource-events.jsonl");
+    let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    else {
+        return;
+    };
+    for event in events {
+        if serde_json::to_writer(&mut file, event).is_ok() {
+            use std::io::Write;
+            let _ = file.write_all(b"\n");
+        }
+    }
+}
+
+fn mirror_file_to_persistent_store(source: &Path, filename: &str) {
+    let Some(dir) = persistent_event_store_dir() else {
+        return;
+    };
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let destination = dir.join(filename);
+    let tmp = dir.join(format!(".{filename}.{}.tmp", std::process::id()));
+    if std::fs::copy(source, &tmp).is_ok() {
+        let _ = std::fs::rename(tmp, destination);
     }
 }
 

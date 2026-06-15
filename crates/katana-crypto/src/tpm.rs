@@ -12,6 +12,64 @@ pub struct SealedKey {
     policy_file: Option<PathBuf>,
 }
 
+/// Production lifecycle contract for TPM-bound FDE/secrets material.
+///
+/// This is intentionally represented as JSON so storage, secrets, support
+/// bundles, and release checks can share one stable policy surface without
+/// exposing sealed key bytes.
+pub fn fde_lifecycle_policy() -> serde_json::Value {
+    let ak_registry = std::env::var("KATANA_TPM_AK_REGISTRY")
+        .unwrap_or_else(|_| "/var/lib/katana/tpm/ak-registry.json".into());
+    let seal_policy = std::env::var("KATANA_TPM_SEAL_POLICY_FILE").ok();
+    let pcr_bound = seal_policy.is_some();
+    let rotation_generation = std::env::var("KATANA_TPM_KEY_ROTATION_GENERATION")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(0);
+    serde_json::json!({
+        "schema_version": "katana.io/tpm-fde-lifecycle/v1alpha1",
+        "backend": "tpm2",
+        "ak_registry": ak_registry,
+        "seal_policy_file": seal_policy,
+        "seal_handle": configured_handle().ok().flatten().map(|handle| format!("0x{handle:08x}")),
+        "pcr_bound": pcr_bound,
+        "rotation": {
+            "generation": rotation_generation,
+            "required_for_generation_mismatch": true,
+        },
+        "recovery": {
+            "operator_recovery_required": true,
+            "plaintext_fallback_allowed": std::env::var("KATANA_TPM_INSECURE_SOFTWARE_SEAL").as_deref() == Ok("1"),
+        },
+    })
+}
+
+pub fn validate_fde_lifecycle_policy() -> anyhow::Result<()> {
+    if !is_tpm_available() {
+        anyhow::bail!("TPM/FDE lifecycle requires /dev/tpm0 or /dev/tpmrm0");
+    }
+    let Some(_handle) = configured_handle()? else {
+        anyhow::bail!("TPM/FDE lifecycle requires KATANA_TPM_SEAL_HANDLE");
+    };
+    let Some(policy_file) = configured_policy_file()? else {
+        anyhow::bail!("TPM/FDE lifecycle requires KATANA_TPM_SEAL_POLICY_FILE for PCR binding");
+    };
+    let ak_registry = std::env::var("KATANA_TPM_AK_REGISTRY")
+        .unwrap_or_else(|_| "/var/lib/katana/tpm/ak-registry.json".into());
+    if !Path::new(&ak_registry).is_file() {
+        anyhow::bail!("TPM/FDE lifecycle requires AK registry: {ak_registry}");
+    }
+    if std::env::var("KATANA_TPM_INSECURE_SOFTWARE_SEAL").as_deref() == Ok("1") {
+        anyhow::bail!("TPM/FDE lifecycle forbids insecure software seal fallback in production");
+    }
+    info!(
+        policy_file = %policy_file.display(),
+        ak_registry,
+        "TPM/FDE lifecycle policy validated"
+    );
+    Ok(())
+}
+
 impl SealedKey {
     /// Seal raw key material using the canonical TPM2 path.
     ///

@@ -44,6 +44,12 @@ history index when changing PID1 resource publication. New watch behavior
 should prefer direct event wakeups or cursor-backed replay over polling-only
 snapshot loops.
 
+When durable resource history is required, use the
+`KATANA_RESOURCE_EVENT_STORE_DIR` persistent mirror contract rather than
+inventing another resource event path. The live `/run/katana` journal remains
+the fast current-boot stream; persistent mirrors are for release validation,
+support evidence, and post-reboot diagnostics.
+
 Keep PID1 machine resource controllers in explicit controller modules rather
 than embedding them in service supervisor code. `ServiceController`,
 `MachineConfigController`, `NetworkStatusController`, `PKIIdentityController`,
@@ -91,6 +97,10 @@ transaction ID, resolved immutable version, source readiness/catalog digests,
 artifact matrix digest, and final manifest digest. Release jobs should run the
 artifact provenance hygiene gate from a clean checkout so local `build/_build`,
 `build/_factory`, or `build/dist` outputs cannot influence published media.
+Factory services should keep `/api/v1/releases/promotions` aligned with
+`hack/promote-factory-release.sh`; both must require concrete versions and a
+complete verified artifact matrix before any channel transaction is considered
+ready.
 
 Install and upgrade code must verify signed installer manifests against the
 MachineConfig factory/install contract before writing disks: schematic ID,
@@ -136,6 +146,11 @@ TPM/FDE code must use the canonical TPM backend and must not silently fall back
 to plaintext software sealing in production. Software fallback is only allowed
 behind an explicit insecure development opt-in, and sealed records should carry
 enough metadata to distinguish TPM-bound material from fallback material.
+Production TPM/FDE lifecycle checks should flow through
+`katana_crypto::tpm::fde_lifecycle_policy` and
+`katana_crypto::tpm::validate_fde_lifecycle_policy`: AK registry, PCR-bound seal
+policy, seal handle, rotation generation, and recovery state belong in one
+canonical policy surface.
 `katanactl machine quote --policy-output` may create a baseline PCR policy, but
 release verification must still bind that policy to factory lock and boot asset
 digests before trusting a node.

@@ -26,7 +26,8 @@ use jobs::{BuildJob, JobStore};
 use models::{
     ArtifactEndpoint, ArtifactMetadata, BootAssetsManifest, BootModel, BuildImageResponse,
     CreateSchematicResponse, Customization, FactoryCatalog, FactoryChannel, FactorySupplyChain,
-    OfficialExtension, OfficialOverlay, Schematic, SchematicContract, SchematicResponse,
+    OfficialExtension, OfficialOverlay, PromoteReleaseRequest, PromoteReleaseResponse,
+    PromotionArtifact, PromotionSourceIntegrity, Schematic, SchematicContract, SchematicResponse,
 };
 use policy::SecurityPolicy;
 use serde::Deserialize;
@@ -121,6 +122,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
         .route("/api/v1/catalog", get(catalog))
+        .route("/api/v1/releases/promotions", post(promote_release))
         .route("/versions", get(list_versions))
         .route(
             "/version/:version/extensions/official",
@@ -753,6 +755,7 @@ async fn readyz(State(state): State<AppState>) -> Result<Json<serde_json::Value>
         "cosign_blob_signing": env_present("KATANA_FACTORY_COSIGN_SIGNING_KEY"),
         "cosign_oci_verification": env_present("KATANA_FACTORY_COSIGN_PUBLIC_KEY"),
         "durable_job_store": state.jobs.configured(),
+        "immutable_promotion_api": true,
     })))
 }
 
@@ -786,6 +789,7 @@ async fn catalog(State(state): State<AppState>) -> Result<Json<FactoryCatalog>, 
             ed25519_attestations: env_present("KATANA_FACTORY_SIGNING_KEY_HEX"),
             cosign_blob_signing: env_present("KATANA_FACTORY_COSIGN_SIGNING_KEY"),
             cosign_oci_verification: env_present("KATANA_FACTORY_COSIGN_PUBLIC_KEY"),
+            immutable_promotion_api: true,
         },
     }))
 }
@@ -987,6 +991,106 @@ async fn get_artifact_metadata(
         cached,
         verified,
     }))
+}
+
+async fn promote_release(
+    State(state): State<AppState>,
+    Json(request): Json<PromoteReleaseRequest>,
+) -> Result<Json<PromoteReleaseResponse>, FactoryError> {
+    catalog::validate_version(&request.channel)
+        .map_err(|error| FactoryError::bad_request(error.message))?;
+    catalog::validate_version(&request.version)
+        .map_err(|error| FactoryError::bad_request(error.message))?;
+    validate_schematic_id(&request.schematic_id)?;
+    let _schematic = lookup_schematic(&state, &request.schematic_id).await?;
+    let versions = catalog::versions()
+        .await
+        .map_err(|error| FactoryError::unavailable(error.message))?;
+    if !versions.iter().any(|version| version == &request.version) {
+        return Err(FactoryError::bad_request(format!(
+            "version {} is not in factory catalog",
+            request.version
+        )));
+    }
+
+    let formats = if request.formats.is_empty() {
+        vec![
+            "iso".to_string(),
+            "uki".to_string(),
+            "raw".to_string(),
+            "installer-oci".to_string(),
+        ]
+    } else {
+        request.formats.clone()
+    };
+    for format in &formats {
+        validate_format(format)?;
+    }
+
+    let ready = readyz(State(state.clone())).await?.0;
+    let catalog = catalog(State(state.clone())).await?.0;
+    let ready_sha256 = json_sha256(&ready)?;
+    let catalog_sha256 = json_sha256(&catalog)?;
+
+    let mut artifacts = Vec::new();
+    for format in formats {
+        let response =
+            build_artifact_cached(&state, &request.schematic_id, &request.version, &format)
+                .await
+                .map_err(|error| FactoryError::internal(error.message))?;
+        let path = FsPath::new(&response.artifact_path);
+        builder::verify_factory_artifact(path)
+            .await
+            .map_err(|error| FactoryError::internal(error.message))?;
+        artifacts.push(PromotionArtifact {
+            format: format.clone(),
+            digest: file_sha256(path).await?,
+            download_url: format!(
+                "/api/v1/image/{}/{}/{}",
+                request.schematic_id, request.version, format
+            ),
+            cached: true,
+            verified: true,
+        });
+    }
+    artifacts.sort_unstable_by(|left, right| left.format.cmp(&right.format));
+
+    let matrix_payload = serde_json::to_vec(&artifacts)
+        .map_err(|error| FactoryError::internal(format!("serialize artifact matrix: {error}")))?;
+    let artifact_matrix_digest = format!("sha256:{}", hex_sha256(&matrix_payload));
+    let transaction_id = format!(
+        "sha256:{}",
+        hex_sha256(
+            format!(
+                "{}:{}:{}:{}",
+                request.channel, request.version, request.schematic_id, artifact_matrix_digest
+            )
+            .as_bytes(),
+        )
+    );
+    let response = PromoteReleaseResponse {
+        schema_version: "katana.io/factory-release-promotion/v1alpha1",
+        transaction_id,
+        promotion_state: "ready_for_immutable_channel_transaction",
+        channel: request.channel,
+        version: request.version,
+        schematic_id: request.schematic_id,
+        artifact_matrix_digest,
+        manifest_digest: String::new(),
+        source_integrity: PromotionSourceIntegrity {
+            catalog_sha256,
+            readyz_sha256: ready_sha256,
+        },
+        artifacts,
+    };
+    let manifest_payload = serde_json::to_vec(&response).map_err(|error| {
+        FactoryError::internal(format!("serialize promotion manifest: {error}"))
+    })?;
+    let response = PromoteReleaseResponse {
+        manifest_digest: format!("sha256:{}", hex_sha256(&manifest_payload)),
+        ..response
+    };
+    Ok(Json(response))
 }
 
 async fn get_boot_assets_manifest(
@@ -1655,6 +1759,19 @@ fn hex_sha256(bytes: &[u8]) -> String {
         let _ = write!(&mut out, "{byte:02x}");
     }
     out
+}
+
+fn json_sha256<T: serde::Serialize>(value: &T) -> Result<String, FactoryError> {
+    let bytes = serde_json::to_vec(value)
+        .map_err(|error| FactoryError::internal(format!("serialize JSON digest input: {error}")))?;
+    Ok(format!("sha256:{}", hex_sha256(&bytes)))
+}
+
+async fn file_sha256(path: &FsPath) -> Result<String, FactoryError> {
+    let bytes = tokio::fs::read(path)
+        .await
+        .map_err(|error| FactoryError::internal(format!("read artifact for digest: {error}")))?;
+    Ok(format!("sha256:{}", hex_sha256(&bytes)))
 }
 
 fn is_sha256_hex(id: &str) -> bool {

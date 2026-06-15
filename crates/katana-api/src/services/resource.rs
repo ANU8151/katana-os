@@ -25,6 +25,7 @@ const MACHINE_RESOURCE_EVENTS_PATH: &str = "/run/katana/machine-resource-events.
 const MACHINE_RESOURCE_EVENTS_ROTATED_PATH: &str = "/run/katana/machine-resource-events.jsonl.1";
 const MACHINE_RESOURCE_EVENTS_STATE_PATH: &str = "/run/katana/machine-resource-events.state.json";
 const MACHINE_RESOURCE_EVENTS_INDEX_PATH: &str = "/run/katana/machine-resource-events.index.json";
+const PERSISTENT_EVENT_STORE_ENV: &str = "KATANA_RESOURCE_EVENT_STORE_DIR";
 
 pub struct ResourceServiceImpl {
     scheduler: Arc<ResourceScheduler>,
@@ -893,6 +894,16 @@ fn resource_event_store_resource() -> Option<Resource> {
     let history_index = std::fs::read_to_string(MACHINE_RESOURCE_EVENTS_INDEX_PATH)
         .ok()
         .and_then(|data| serde_json::from_str::<serde_json::Value>(&data).ok());
+    let persistent_mirror = std::env::var(PERSISTENT_EVENT_STORE_ENV)
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .map(|path| {
+            serde_json::json!({
+                "path": path,
+                "configured_by": PERSISTENT_EVENT_STORE_ENV,
+            })
+        });
     let generation = state
         .get("current_sequence")
         .and_then(serde_json::Value::as_u64)
@@ -918,6 +929,7 @@ fn resource_event_store_resource() -> Option<Resource> {
                 "resume_token_contract": "machine-resource-events:<last-seen-sequence>",
                 "watch_mode": "inotify-directory-wakeup-with-cursor-replay",
                 "history_index_path": MACHINE_RESOURCE_EVENTS_INDEX_PATH,
+                "persistent_mirror_env": PERSISTENT_EVENT_STORE_ENV,
                 "compaction_policy": {
                     "strategy": "single_rotation",
                     "retention_scope": "current_boot",
@@ -926,6 +938,7 @@ fn resource_event_store_resource() -> Option<Resource> {
             "status": {
                 "journal": state,
                 "history_index": history_index,
+                "persistent_mirror": persistent_mirror,
             },
             "metadata": {
                 "generation": generation,
