@@ -6,16 +6,15 @@ use nix::sys::wait::{waitpid, WaitPidFlag, WaitStatus};
 use nix::unistd::Pid;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use tokio::io::AsyncBufReadExt;
-use tokio::process::{Child, Command};
+use tokio::process::Child;
 use tokio::sync::broadcast;
 use tokio::task::JoinHandle;
 use tracing::{error, info, warn};
 
 use crate::controllers::machine_resource_controllers::reconcile_typed_resources;
 use crate::controllers::service_controller::{
-    ControlDecision, DependencyDecision, ExitDecision, HealthWatchPlan, ReconcileAction,
-    ReconcileRequest, ServiceController, ServiceControllerRunner, ServiceSignal,
+    ControlDecision, DependencyDecision, ExitDecision, ReconcileAction, ReconcileRequest,
+    ServiceController, ServiceControllerRunner, ServiceSignal,
 };
 use crate::event_log::{EventKind, EventRingBuffer, ServiceHistoryEvent};
 use crate::health::HealthCheckKind;
@@ -193,25 +192,6 @@ fn read_assigned_network_state() -> Option<(String, Option<String>)> {
         return None;
     }
     Some((ip, state.address.gateway))
-}
-
-fn log_service_stderr(service: &'static str, line: &str) {
-    let lowercase = line.to_ascii_lowercase();
-    if lowercase.contains("level=info")
-        || lowercase.contains("\"level\":\"info\"")
-        || lowercase.contains("level=debug")
-        || lowercase.contains("\"level\":\"debug\"")
-    {
-        info!(service, "{}", line);
-    } else if lowercase.contains("level=error")
-        || lowercase.contains("\"level\":\"error\"")
-        || lowercase.contains("level=fatal")
-        || lowercase.contains("\"level\":\"fatal\"")
-    {
-        error!(service, "{}", line);
-    } else {
-        warn!(service, "{}", line);
-    }
 }
 
 // ── ServiceReconciler ─────────────────────────────────────────────────────────
@@ -582,7 +562,9 @@ impl ServiceReconciler {
         else {
             return;
         };
-        let handle = self.spawn_health_watcher(plan);
+        let handle = self
+            .service_runner
+            .spawn_health_watcher(plan, Arc::clone(&self.registry));
         self.services[i].health_handle = Some(handle);
     }
 
@@ -635,32 +617,6 @@ impl ServiceReconciler {
         svc_deps_ok && net_deps_ok
     }
 
-    /// Spawn a health-watcher task: polls `hc` every 5s, updates
-    /// `registry.service_health`, and calls `registry.notify()` on any
-    /// state transition.  Returns the `JoinHandle` so the caller can `abort()`
-    /// it when the service is permanently stopped.
-    fn spawn_health_watcher(&self, plan: HealthWatchPlan) -> JoinHandle<()> {
-        let health = Arc::clone(&self.registry.service_health);
-        let registry = Arc::clone(&self.registry);
-        tokio::spawn(async move {
-            let mut interval = tokio::time::interval(Duration::from_secs(5));
-            loop {
-                interval.tick().await;
-                let is_healthy = plan.check.check(plan.timeout).await.is_ok();
-                let old = *health.read().await.get(plan.name).unwrap_or(&false);
-                health.write().await.insert(plan.name, is_healthy);
-                if is_healthy != old {
-                    if is_healthy {
-                        info!(service = plan.name, "health check OK");
-                    } else {
-                        warn!(service = plan.name, "health check FAILED");
-                    }
-                    registry.notify();
-                }
-            }
-        })
-    }
-
     async fn spawn_service(&mut self, idx: usize) {
         let svc = &self.services[idx];
         let plan = self.service_runner.spawn_plan(svc.entry);
@@ -707,48 +663,17 @@ impl ServiceReconciler {
             }
         }
 
-        info!("spawning service={name} bin={bin}");
-
-        let result = Command::new(bin)
-            .args(plan.args)
-            .env("PATH", "/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn();
-
-        match result {
-            Ok(mut child) => {
-                // Preserve structured child severity even when a daemon logs on stderr.
-                if let Some(stdout) = child.stdout.take() {
-                    let svc_name = name;
-                    tokio::spawn(async move {
-                        let mut lines = tokio::io::BufReader::new(stdout).lines();
-                        while let Ok(Some(line)) = lines.next_line().await {
-                            info!(service = svc_name, "{}", line);
-                        }
-                    });
-                }
-                if let Some(stderr) = child.stderr.take() {
-                    let svc_name = name;
-                    tokio::spawn(async move {
-                        let mut lines = tokio::io::BufReader::new(stderr).lines();
-                        while let Ok(Some(line)) = lines.next_line().await {
-                            log_service_stderr(svc_name, &line);
-                        }
-                    });
-                }
-
-                let pid = child.id().unwrap_or(0);
+        match self.service_runner.spawn_process(plan) {
+            Ok(spawned) => {
                 let old = self.services[idx].state.clone();
-                self.services[idx].child = Some(child);
-                self.services[idx].state = ServiceState::Running { pid };
+                self.services[idx].child = Some(spawned.child);
+                self.services[idx].state = ServiceState::Running { pid: spawned.pid };
                 self.services[idx].restart_attempt = 0;
                 self.services[idx]
                     .event_log
                     .push(ServiceHistoryEvent::new(EventKind::Started));
                 self.emit_event(name, old, self.services[idx].state.clone());
-                info!("running service={name} pid={pid}");
+                info!("running service={name} pid={}", spawned.pid);
                 // Idempotent — re-attaches a watcher only if there isn't one yet.
                 self.ensure_health_watcher(idx);
             }

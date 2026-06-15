@@ -39,6 +39,7 @@ pub async fn run(registry: Arc<Registry>) {
     // Incremented on every link transition. Acquisition tasks capture the
     // generation and self-cancel after debounce if a newer flap arrived.
     let mut link_generation: u64 = 0;
+    let mut rescue_tick = tokio::time::interval(Duration::from_secs(2));
 
     loop {
         tokio::select! {
@@ -159,6 +160,37 @@ pub async fn run(registry: Arc<Registry>) {
                         registry.notify();
                     }
                 }
+            }
+            _ = rescue_tick.tick() => {
+                if acquire_handle.is_some() {
+                    continue;
+                }
+                let LinkStatus::Up { iface } = registry.link.borrow().clone() else {
+                    continue;
+                };
+                if !matches!(&*registry.address.borrow(), AddressStatus::None) {
+                    continue;
+                }
+                if !interface_allows_dhcp(&iface) {
+                    continue;
+                }
+
+                abort_task(&mut renew_handle, "DHCP renewal");
+                active_lease = None;
+                link_generation = link_generation.wrapping_add(1);
+                let generation = link_generation;
+                let registry2 = Arc::clone(&registry);
+                info!(
+                    iface = %iface,
+                    generation,
+                    "DhcpController: link is UP but address is absent — starting rescue DHCP acquisition"
+                );
+                acquire_handle = Some(tokio::spawn(async move {
+                    if !link_is_still_up(&registry2, &iface) {
+                        return None;
+                    }
+                    acquire_loop(registry2, iface).await
+                }));
             }
         }
     }

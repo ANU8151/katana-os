@@ -1,15 +1,22 @@
 //! ServiceController decision layer.
 //!
-//! The current PID1 still owns process handles in `ServiceReconciler`, but the
-//! restart/backoff policy is centralized here so the next step can move process
-//! supervision behind a real typed reconcile queue without changing service
-//! semantics.
+//! The current PID1 still stores process state in `ServiceReconciler`, but the
+//! restart/backoff policy and service process construction are centralized here
+//! so the next step can move process supervision behind a real typed reconcile
+//! queue without changing service semantics.
 
+use std::process::Stdio;
+use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
+use tokio::io::AsyncBufReadExt;
+use tokio::process::{Child, Command};
+use tokio::task::JoinHandle;
+use tracing::{error, info, warn};
 
 use crate::health::HealthCheckKind;
+use crate::registry::Registry;
 use crate::resources::{self, MachineResource, ResourceDependency, ResourceKind, ResourcePhase};
 use crate::services::{NetworkDep, RestartPolicy, ServiceEntry, ServiceState};
 
@@ -81,6 +88,12 @@ pub(super) struct HealthWatchPlan {
     pub timeout: Duration,
 }
 
+#[derive(Debug)]
+pub(super) struct SpawnedService {
+    pub child: Child,
+    pub pid: u32,
+}
+
 #[derive(Debug, Default)]
 pub(super) struct ServiceController;
 
@@ -98,6 +111,51 @@ impl ServiceControllerRunner {
 
     pub(super) fn health_watch_plan(&self, entry: ServiceEntry) -> Option<HealthWatchPlan> {
         ServiceController::health_watch_plan(entry)
+    }
+
+    pub(super) fn spawn_process(&self, plan: ServiceSpawnPlan) -> std::io::Result<SpawnedService> {
+        info!(
+            service = plan.name,
+            bin_path = plan.bin_path,
+            "spawning service process"
+        );
+
+        let mut child = Command::new(plan.bin_path)
+            .args(plan.args)
+            .env("PATH", "/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+
+        attach_output_pipes(plan.name, &mut child);
+        let pid = child.id().unwrap_or(0);
+        Ok(SpawnedService { child, pid })
+    }
+
+    pub(super) fn spawn_health_watcher(
+        &self,
+        plan: HealthWatchPlan,
+        registry: Arc<Registry>,
+    ) -> JoinHandle<()> {
+        let health = Arc::clone(&registry.service_health);
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(5));
+            loop {
+                interval.tick().await;
+                let is_healthy = plan.check.check(plan.timeout).await.is_ok();
+                let old = *health.read().await.get(plan.name).unwrap_or(&false);
+                health.write().await.insert(plan.name, is_healthy);
+                if is_healthy != old {
+                    if is_healthy {
+                        info!(service = plan.name, "health check OK");
+                    } else {
+                        warn!(service = plan.name, "health check FAILED");
+                    }
+                    registry.notify();
+                }
+            }
+        })
     }
 }
 
@@ -332,6 +390,45 @@ fn service_dependencies(entry: ServiceEntry) -> Vec<ResourceDependency> {
     }
 
     deps
+}
+
+fn attach_output_pipes(service: &'static str, child: &mut Child) {
+    if let Some(stdout) = child.stdout.take() {
+        tokio::spawn(async move {
+            let mut lines = tokio::io::BufReader::new(stdout).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                info!(service, "{}", line);
+            }
+        });
+    }
+
+    if let Some(stderr) = child.stderr.take() {
+        tokio::spawn(async move {
+            let mut lines = tokio::io::BufReader::new(stderr).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                log_service_stderr(service, &line);
+            }
+        });
+    }
+}
+
+fn log_service_stderr(service: &'static str, line: &str) {
+    let lowercase = line.to_ascii_lowercase();
+    if lowercase.contains("level=info")
+        || lowercase.contains("\"level\":\"info\"")
+        || lowercase.contains("level=debug")
+        || lowercase.contains("\"level\":\"debug\"")
+    {
+        info!(service, "{}", line);
+    } else if lowercase.contains("level=error")
+        || lowercase.contains("\"level\":\"error\"")
+        || lowercase.contains("level=fatal")
+        || lowercase.contains("\"level\":\"fatal\"")
+    {
+        error!(service, "{}", line);
+    } else {
+        warn!(service, "{}", line);
+    }
 }
 
 fn restart_policy_label(policy: RestartPolicy) -> &'static str {

@@ -44,6 +44,20 @@ pub async fn run(registry: Arc<Registry>) {
         registry.notify();
     }
 
+    // Permanent sysfs safety net.  Some physical drivers emit incomplete or
+    // coalesced RTM_NEWLINK transitions during aggressive cable flaps.  Netlink
+    // remains the primary event source, but this low-frequency poll guarantees
+    // that carrier restoration eventually reaches DhcpController even if the
+    // kernel drops or merges an UP notification.
+    let sysfs_registry = Arc::clone(&registry);
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
+        loop {
+            interval.tick().await;
+            sync_sysfs_link_state(&sysfs_registry);
+        }
+    });
+
     // ── 2. Netlink supervisor loop ────────────────────────────────────────────
     // This loop is intentionally permanent. A clean socket close, a normal I/O
     // error, or even a panic inside one session must only reset the netlink
@@ -410,7 +424,8 @@ fn process_netlink_messages(registry: &Registry, buf: &[u8]) -> Vec<(String, u32
                 );
 
                 let sysfs_carrier = sysfs_iface_carrier_up(&iface_name);
-                let carrier_up = is_admin_up && running && lower_up;
+                let carrier_up =
+                    is_admin_up && ((running && lower_up) || sysfs_carrier == Some(true));
                 info!(
                     iface = %iface_name,
                     admin_up = is_admin_up,

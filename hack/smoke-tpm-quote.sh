@@ -7,6 +7,7 @@ NONCE_HEX="${NONCE_HEX:-}"
 PCRS="${PCRS:-0,2,4,7,9,10}"
 OUTPUT="${OUTPUT:-katana-tpm-quote.json}"
 AK_PUBLIC="${AK_PUBLIC:-/var/lib/katana/tpm/ak.pub}"
+AK_REGISTRY="${AK_REGISTRY:-/var/lib/katana/tpm/ak-registry.json}"
 
 if [ -z "${NONCE_HEX}" ]; then
     if command -v openssl >/dev/null 2>&1; then
@@ -27,6 +28,11 @@ if [ -f "${AK_PUBLIC}" ]; then
     VERIFY_ARGS="--ak-public ${AK_PUBLIC}"
 else
     echo "WARN: AK public key not found at ${AK_PUBLIC}; quote will be issued but not locally verified" >&2
+fi
+if [ -f "${AK_REGISTRY}" ]; then
+    VERIFY_ARGS="${VERIFY_ARGS} --ak-registry ${AK_REGISTRY}"
+else
+    echo "WARN: AK registry not found at ${AK_REGISTRY}; enrollment digest will not be verified" >&2
 fi
 
 echo "==> Requesting TPM quote"

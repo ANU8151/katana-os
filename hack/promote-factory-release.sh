@@ -11,6 +11,7 @@ AUDIT_LOG="${AUDIT_LOG:-build/dist/factory-release-audit.jsonl}"
 MANIFEST="${MANIFEST:-build/dist/factory-release-manifest.json}"
 ALLOW_MISSING_DIGEST="${ALLOW_MISSING_DIGEST:-0}"
 REQUIRE_COSIGN="${REQUIRE_COSIGN:-1}"
+PROMOTION_LOCK_DIR="${PROMOTION_LOCK_DIR:-build/dist/.factory-promotion-locks}"
 
 for command in curl jq date sha256sum; do
     command -v "${command}" >/dev/null 2>&1 || {
@@ -34,6 +35,15 @@ done
     echo "VERSION is required; channels must promote to immutable versions" >&2
     exit 1
 }
+
+mkdir -p "${PROMOTION_LOCK_DIR}"
+lock_name="$(printf '%s-%s' "${CHANNEL}" "${VERSION}" | tr -c 'A-Za-z0-9_.-' '_')"
+lock_dir="${PROMOTION_LOCK_DIR}/${lock_name}.lock"
+if ! mkdir "${lock_dir}" 2>/dev/null; then
+    echo "promotion already in progress for channel=${CHANNEL} version=${VERSION}" >&2
+    exit 1
+fi
+trap 'rm -rf "${lock_dir}" "${manifest_items:-}"' EXIT INT TERM
 
 auth_args=""
 if [ -n "${FACTORY_TOKEN}" ]; then
@@ -70,7 +80,6 @@ echo "${catalog}" | jq -e --arg version "${VERSION}" '
 mkdir -p "$(dirname "${AUDIT_LOG}")"
 mkdir -p "$(dirname "${MANIFEST}")"
 manifest_items="$(mktemp)"
-trap 'rm -f "${manifest_items}"' EXIT INT TERM
 
 for format in iso uki raw installer-oci; do
     echo "==> Resolving ${format} for ${SCHEMATIC_ID}:${VERSION}"

@@ -4,8 +4,12 @@ set -eu
 tracked="$(
     git ls-files \
         'build/_build/*' \
+        'build/_build-current/*' \
         'build/_factory/*' \
         'build/dist/*' \
+        'build/dist-current/*' \
+        'build/iso_root/*' \
+        'build/squashfs-root/*' \
         'build/*.deb' \
         'build/*.log' \
         'build/linux-*' \

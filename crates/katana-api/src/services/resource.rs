@@ -367,6 +367,7 @@ impl ResourceService for ResourceServiceImpl {
         let mut rx = self.store.watch(&kind).await;
 
         let stream = async_stream::stream! {
+            let mut sequence = resume_after_sequence;
             loop {
                 match rx.recv().await {
                     Ok(ctrl_event) => {
@@ -378,14 +379,16 @@ impl ResourceService for ResourceServiceImpl {
                             continue;
                         }
 
+                        sequence = sequence.saturating_add(1);
+                        let resume_token = machine_resource_resume_token(sequence);
                         let proto_event = match &ctrl_event {
                             katana_controller::ResourceEvent::Created(e) => {
                                 ResourceEvent {
                                     event_type: ResourceEventType::ResourceCreated as i32,
                                     resource: Some(entry_to_proto_ref(e)),
                                     old_resource: None,
-                                    sequence: 0,
-                                    resume_token: String::new(),
+                                    sequence,
+                                    resume_token: resume_token.clone(),
                                 }
                             }
                             katana_controller::ResourceEvent::Updated { old, new } => {
@@ -393,8 +396,8 @@ impl ResourceService for ResourceServiceImpl {
                                     event_type: ResourceEventType::ResourceUpdated as i32,
                                     resource: Some(entry_to_proto_ref(new)),
                                     old_resource: Some(entry_to_proto_ref(old)),
-                                    sequence: 0,
-                                    resume_token: String::new(),
+                                    sequence,
+                                    resume_token: resume_token.clone(),
                                 }
                             }
                             katana_controller::ResourceEvent::Deleted(e) => {
@@ -402,8 +405,8 @@ impl ResourceService for ResourceServiceImpl {
                                     event_type: ResourceEventType::ResourceDeleted as i32,
                                     resource: Some(entry_to_proto_ref(e)),
                                     old_resource: None,
-                                    sequence: 0,
-                                    resume_token: String::new(),
+                                    sequence,
+                                    resume_token,
                                 }
                             }
                         };
@@ -467,6 +470,7 @@ fn machine_resource_watch_stream(
         }
 
         let mut previous: HashMap<String, Resource> = HashMap::new();
+        let mut live_sequence = resume_after_sequence;
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
 
         loop {
@@ -480,24 +484,28 @@ fn machine_resource_watch_stream(
                 }
                 let key = format!("{}/{}", resource.r#type, resource.id);
                 let event = match previous.get(&key) {
-                    None => Some(ResourceEvent {
-                        event_type: ResourceEventType::ResourceCreated as i32,
-                        resource: Some(resource.clone()),
-                        old_resource: None,
-                        sequence: 0,
-                        resume_token: String::new(),
-                    }),
+                    None => {
+                        live_sequence = live_sequence.saturating_add(1);
+                        Some(ResourceEvent {
+                            event_type: ResourceEventType::ResourceCreated as i32,
+                            resource: Some(resource.clone()),
+                            old_resource: None,
+                            sequence: live_sequence,
+                            resume_token: machine_resource_resume_token(live_sequence),
+                        })
+                    }
                     Some(old)
                         if old.phase != resource.phase
                             || old.spec_json != resource.spec_json
                             || old.generation != resource.generation =>
                     {
+                        live_sequence = live_sequence.saturating_add(1);
                         Some(ResourceEvent {
                             event_type: ResourceEventType::ResourceUpdated as i32,
                             resource: Some(resource.clone()),
                             old_resource: Some(old.clone()),
-                            sequence: 0,
-                            resume_token: String::new(),
+                            sequence: live_sequence,
+                            resume_token: machine_resource_resume_token(live_sequence),
                         })
                     }
                     Some(_) => None,
@@ -511,12 +519,13 @@ fn machine_resource_watch_stream(
 
             for (key, old) in previous {
                 if !current.contains_key(&key) {
+                    live_sequence = live_sequence.saturating_add(1);
                     yield Ok(ResourceEvent {
                         event_type: ResourceEventType::ResourceDeleted as i32,
                         resource: Some(old),
                         old_resource: None,
-                        sequence: 0,
-                        resume_token: String::new(),
+                        sequence: live_sequence,
+                        resume_token: machine_resource_resume_token(live_sequence),
                     });
                 }
             }

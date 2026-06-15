@@ -495,10 +495,12 @@ Hardware and factory release smoke checks:
 # On a TPM2 node, provision a machine AK for measured-boot quotes.
 sudo hack/provision-tpm-ak.sh
 
-# From an operator machine, request a signed TPM quote and verify with the AK public key.
+# From an operator machine, request a signed TPM quote and verify with the AK public key
+# plus the AK enrollment registry digest.
 KATANACTL=build/dist/katanactl \
 KATANACTL_NODE_ARGS="--context katana-prod" \
 AK_PUBLIC=/var/lib/katana/tpm/ak.pub \
+AK_REGISTRY=/var/lib/katana/tpm/ak-registry.json \
 hack/smoke-tpm-quote.sh
 
 # Against a deployed factory, verify readyz/catalog supply-chain state and channel metadata.
@@ -574,7 +576,7 @@ All commands support `--format table|json|yaml` (`-f`) unless marked *local* (no
 | `machine service-stop <svc>` | Stop a supervised service for this boot only |
 | `machine service-restart <svc>` | Restart a supervised service for this boot only |
 | `machine security` | Show security status (TPM, SecureBoot, mTLS) |
-| `machine quote --nonce-hex HEX [--pcrs 0,2,4,7,9,10] [--output katana-tpm-quote.json] [--ak-public ak.pub] [--eventlog binary_bios_measurements]` | Request a machine TPM2 quote and optionally verify it locally with `tpm2_checkquote`; generated policies can bind to an eventlog digest |
+| `machine quote --nonce-hex HEX [--pcrs 0,2,4,7,9,10] [--output katana-tpm-quote.json] [--ak-public ak.pub] [--ak-registry ak-registry.json] [--eventlog binary_bios_measurements]` | Request a machine TPM2 quote, verify it locally with `tpm2_checkquote`, bind it to an enrolled AK registry, and replay supported SHA256 TPM eventlogs into PCR policy metadata |
 | `machine diagnostics` | Run system diagnostics |
 | `machine boot-status` | Show A/B slot boot status |
 | `machine sbom` | Show software bill of materials and installed system extensions |

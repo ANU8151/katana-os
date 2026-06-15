@@ -108,6 +108,19 @@ struct TpmEventlogReplay {
     mode: String,
     sha256: String,
     size_bytes: u64,
+    #[serde(default)]
+    pcr_sha256_values: std::collections::BTreeMap<u32, String>,
+    #[serde(default)]
+    warning: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct TpmAkRegistry {
+    schema_version: String,
+    #[serde(default, alias = "ak_public_sha256")]
+    public_sha256: String,
+    #[serde(default, alias = "ak_name_sha256")]
+    name_sha256: String,
 }
 
 impl TpmQuotePolicy {
@@ -161,11 +174,27 @@ impl TpmQuotePolicy {
             return Ok(self);
         };
         let metadata = std::fs::metadata(path)?;
+        let replay_result = replay_tpm_eventlog_sha256(path);
+        let (mode, pcr_sha256_values, warning) = match replay_result {
+            Ok(values) if !values.is_empty() => ("tcg-sha256-replay".into(), values, None),
+            Ok(_) => (
+                "digest-only-no-sha256-events".into(),
+                Default::default(),
+                Some("TPM eventlog parsed but contained no SHA256 PCR events".into()),
+            ),
+            Err(error) => (
+                "digest-only-parser-unsupported".into(),
+                Default::default(),
+                Some(error.to_string()),
+            ),
+        };
         self.eventlog_replay = Some(TpmEventlogReplay {
             schema_version: "katana.io/tpm-eventlog-replay/v1alpha1".into(),
-            mode: "digest-only-until-binary-replay-parser".into(),
+            mode,
             sha256: file_sha256_hex(path)?,
             size_bytes: metadata.len(),
+            pcr_sha256_values,
+            warning,
         });
         Ok(self)
     }
@@ -460,6 +489,10 @@ pub enum MachineCmd {
         /// Optional local AK public key path for immediate tpm2_checkquote verification.
         #[arg(long)]
         ak_public: Option<String>,
+
+        /// Optional AK enrollment registry JSON produced by provision-tpm-ak.sh.
+        #[arg(long)]
+        ak_registry: Option<String>,
 
         /// Optional measured-boot policy JSON with expected PCR SHA-256 values.
         #[arg(long)]
@@ -1951,6 +1984,7 @@ pub async fn handle(cmd: MachineCmd, client: &mut KatanaClient, fmt: OutputForma
             pcrs,
             output,
             ak_public,
+            ak_registry,
             policy,
             policy_output,
             policy_machine_config,
@@ -1972,6 +2006,12 @@ pub async fn handle(cmd: MachineCmd, client: &mut KatanaClient, fmt: OutputForma
             std::fs::write(&output, json)?;
             let verified = if let Some(ak_public) = ak_public {
                 verify_tpm_quote_bundle(&bundle, &ak_public)?
+            } else {
+                false
+            };
+            let ak_registry_verified = if let Some(ak_registry) = ak_registry {
+                verify_tpm_ak_registry(&bundle, &ak_registry)?;
+                true
             } else {
                 false
             };
@@ -2027,6 +2067,7 @@ pub async fn handle(cmd: MachineCmd, client: &mut KatanaClient, fmt: OutputForma
                         "pcrs": bundle.pcrs,
                         "nonce_hex": bundle.nonce_hex,
                         "verified": verified,
+                        "ak_registry_verified": ak_registry_verified,
                         "policy_verified": policy_verified,
                         "policy_output": policy_output,
                         "verifier_hint": bundle.verifier_hint,
@@ -2046,6 +2087,14 @@ pub async fn handle(cmd: MachineCmd, client: &mut KatanaClient, fmt: OutputForma
                     table.add_row(vec!["PCRs", &pcrs]);
                     table.add_row(vec!["Nonce", &bundle.nonce_hex]);
                     table.add_row(vec!["Verified locally", verified_label]);
+                    table.add_row(vec![
+                        "AK registry",
+                        if ak_registry_verified {
+                            "yes"
+                        } else {
+                            "not requested"
+                        },
+                    ]);
                     table.add_row(vec![
                         "Policy verified",
                         if policy_verified {
@@ -3048,7 +3097,184 @@ fn verify_tpm_policy_eventlog_replay(
             replay.size_bytes, actual_size
         )));
     }
+    if !replay.pcr_sha256_values.is_empty() {
+        let replayed = replay_tpm_eventlog_sha256(path)?;
+        for (pcr, expected) in &replay.pcr_sha256_values {
+            let Some(actual) = replayed.get(pcr) else {
+                return Err(KatanaError::Other(format!(
+                    "TPM eventlog replay missing PCR {pcr}"
+                )));
+            };
+            if !actual.eq_ignore_ascii_case(expected) {
+                return Err(KatanaError::Other(format!(
+                    "TPM eventlog replay PCR {pcr} changed: expected {expected} got {actual}"
+                )));
+            }
+            let Some(quoted) = policy.pcr_sha256_values.get(pcr) else {
+                return Err(KatanaError::Other(format!(
+                    "TPM quote policy missing replayed PCR {pcr}"
+                )));
+            };
+            if !quoted.eq_ignore_ascii_case(actual) {
+                return Err(KatanaError::Other(format!(
+                    "TPM replayed PCR {pcr} does not match quote baseline: replayed {actual} quote {quoted}"
+                )));
+            }
+        }
+    }
     Ok(())
+}
+
+fn replay_tpm_eventlog_sha256(path: &str) -> Result<std::collections::BTreeMap<u32, String>> {
+    let data = std::fs::read(path)?;
+    replay_tcg_eventlog_sha256(&data)
+}
+
+fn replay_tcg_eventlog_sha256(data: &[u8]) -> Result<std::collections::BTreeMap<u32, String>> {
+    let mut offset = 0usize;
+    let Some(first_pcr) = read_u32_le(data, &mut offset) else {
+        return Ok(Default::default());
+    };
+    let Some(_first_event_type) = read_u32_le(data, &mut offset) else {
+        return Ok(Default::default());
+    };
+    if data.len().saturating_sub(offset) < 20 {
+        return Ok(Default::default());
+    }
+    offset += 20;
+    let Some(first_event_size) = read_u32_le(data, &mut offset) else {
+        return Ok(Default::default());
+    };
+    let event_size = first_event_size as usize;
+    if data.len().saturating_sub(offset) < event_size {
+        return Err(KatanaError::Other(
+            "TPM eventlog first event size exceeds file length".into(),
+        ));
+    }
+    let first_event = &data[offset..offset + event_size];
+    offset += event_size;
+
+    let sha256_digest_size = tcg_spec_sha256_digest_size(first_event).unwrap_or(32);
+    let mut pcrs: std::collections::BTreeMap<u32, [u8; 32]> = Default::default();
+    if first_pcr < 24 {
+        pcrs.entry(first_pcr).or_insert([0u8; 32]);
+    }
+
+    while offset < data.len() {
+        let Some(pcr_index) = read_u32_le(data, &mut offset) else {
+            break;
+        };
+        let Some(_event_type) = read_u32_le(data, &mut offset) else {
+            break;
+        };
+        let Some(digest_count) = read_u32_le(data, &mut offset) else {
+            break;
+        };
+        let mut sha256_digest: Option<Vec<u8>> = None;
+        for _ in 0..digest_count {
+            let Some(algorithm_id) = read_u16_le(data, &mut offset) else {
+                return Err(KatanaError::Other(
+                    "TPM eventlog digest entry truncated before algorithm id".into(),
+                ));
+            };
+            let digest_len = match algorithm_id {
+                0x0004 => 20,                 // TPM_ALG_SHA1
+                0x000B => sha256_digest_size, // TPM_ALG_SHA256
+                0x000C => 48,                 // TPM_ALG_SHA384
+                0x000D => 64,                 // TPM_ALG_SHA512
+                0x0012 => 32,                 // TPM_ALG_SM3_256
+                other => {
+                    return Err(KatanaError::Other(format!(
+                        "unsupported TPM eventlog digest algorithm 0x{other:04x}"
+                    )));
+                }
+            };
+            if data.len().saturating_sub(offset) < digest_len {
+                return Err(KatanaError::Other(
+                    "TPM eventlog digest entry exceeds file length".into(),
+                ));
+            }
+            let digest = &data[offset..offset + digest_len];
+            offset += digest_len;
+            if algorithm_id == 0x000B {
+                sha256_digest = Some(digest.to_vec());
+            }
+        }
+        let Some(event_size) = read_u32_le(data, &mut offset) else {
+            return Err(KatanaError::Other(
+                "TPM eventlog event size missing after digests".into(),
+            ));
+        };
+        let event_size = event_size as usize;
+        if data.len().saturating_sub(offset) < event_size {
+            return Err(KatanaError::Other(
+                "TPM eventlog event payload exceeds file length".into(),
+            ));
+        }
+        offset += event_size;
+
+        if let Some(digest) = sha256_digest {
+            if digest.len() != 32 {
+                return Err(KatanaError::Other(format!(
+                    "TPM SHA256 digest length must be 32 bytes, got {}",
+                    digest.len()
+                )));
+            }
+            let current = pcrs.entry(pcr_index).or_insert([0u8; 32]);
+            let mut material = Vec::with_capacity(64);
+            material.extend_from_slice(current);
+            material.extend_from_slice(&digest);
+            let next = sha256_bytes(&material);
+            *current = next;
+        }
+    }
+
+    Ok(pcrs
+        .into_iter()
+        .map(|(pcr, value)| (pcr, hex_encode(&value)))
+        .collect())
+}
+
+fn tcg_spec_sha256_digest_size(event: &[u8]) -> Option<usize> {
+    if !event.starts_with(b"Spec ID Event03\0") {
+        return None;
+    }
+    let mut offset = 16usize;
+    offset = offset.checked_add(4)?; // platform class
+    offset = offset.checked_add(3)?; // spec version minor/major/errata
+    offset = offset.checked_add(1)?; // uintn size
+    if event.len().saturating_sub(offset) < 4 {
+        return None;
+    }
+    let count = u32::from_le_bytes(event[offset..offset + 4].try_into().ok()?) as usize;
+    offset += 4;
+    for _ in 0..count {
+        if event.len().saturating_sub(offset) < 4 {
+            return None;
+        }
+        let algorithm_id = u16::from_le_bytes(event[offset..offset + 2].try_into().ok()?);
+        let digest_size =
+            u16::from_le_bytes(event[offset + 2..offset + 4].try_into().ok()?) as usize;
+        offset += 4;
+        if algorithm_id == 0x000B {
+            return Some(digest_size);
+        }
+    }
+    None
+}
+
+fn read_u16_le(data: &[u8], offset: &mut usize) -> Option<u16> {
+    let end = offset.checked_add(2)?;
+    let bytes = data.get(*offset..end)?;
+    *offset = end;
+    Some(u16::from_le_bytes(bytes.try_into().ok()?))
+}
+
+fn read_u32_le(data: &[u8], offset: &mut usize) -> Option<u32> {
+    let end = offset.checked_add(4)?;
+    let bytes = data.get(*offset..end)?;
+    *offset = end;
+    Some(u32::from_le_bytes(bytes.try_into().ok()?))
 }
 
 fn verify_tpm_policy_ak_binding(bundle: &TpmQuoteBundle, policy: &TpmQuotePolicy) -> Result<()> {
@@ -3065,6 +3291,41 @@ fn verify_tpm_policy_ak_binding(bundle: &TpmQuoteBundle, policy: &TpmQuotePolicy
         return Err(KatanaError::Other(format!(
             "TPM AK public key digest mismatch: expected {expected} got {actual}"
         )));
+    }
+    Ok(())
+}
+
+fn verify_tpm_ak_registry(bundle: &TpmQuoteBundle, registry_path: &str) -> Result<()> {
+    let registry: TpmAkRegistry =
+        serde_json::from_slice(&std::fs::read(registry_path)?).map_err(|error| {
+            KatanaError::Other(format!("parse AK registry {registry_path}: {error}"))
+        })?;
+    if registry.schema_version != "katana.io/tpm-ak-registry/v1alpha1" {
+        return Err(KatanaError::Other(format!(
+            "unsupported AK registry schema: {}",
+            registry.schema_version
+        )));
+    }
+    if registry.public_sha256.trim().is_empty() {
+        return Err(KatanaError::Other(
+            "AK registry must include public_sha256".into(),
+        ));
+    }
+    let Some(actual) = digest_optional_pem(&bundle.ak_public_pem) else {
+        return Err(KatanaError::Other(
+            "quote bundle has no AK public key to match AK registry".into(),
+        ));
+    };
+    if !actual.eq_ignore_ascii_case(&registry.public_sha256) {
+        return Err(KatanaError::Other(format!(
+            "AK registry public digest mismatch: expected {} got {}",
+            registry.public_sha256, actual
+        )));
+    }
+    if registry.name_sha256.trim().is_empty() {
+        return Err(KatanaError::Other(
+            "AK registry must include name_sha256".into(),
+        ));
     }
     Ok(())
 }
@@ -3091,11 +3352,10 @@ fn verify_tpm_policy_eventlog_binding(
 }
 
 fn digest_optional_pem(pem: &str) -> Option<String> {
-    let trimmed = pem.trim();
-    if trimmed.is_empty() {
+    if pem.trim().is_empty() {
         return None;
     }
-    Some(bytes_sha256_hex(trimmed.as_bytes()))
+    Some(bytes_sha256_hex(pem.as_bytes()))
 }
 
 fn bytes_sha256_hex(bytes: &[u8]) -> String {
@@ -3103,6 +3363,13 @@ fn bytes_sha256_hex(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(bytes);
     format!("sha256:{:x}", hasher.finalize())
+}
+
+fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    hasher.finalize().into()
 }
 
 fn file_sha256_hex(path: &str) -> Result<String> {
@@ -3800,6 +4067,42 @@ mod tests {
     }
 
     #[test]
+    fn tpm_eventlog_replay_extends_sha256_pcr() {
+        let mut log = Vec::new();
+        log.extend_from_slice(&0u32.to_le_bytes());
+        log.extend_from_slice(&3u32.to_le_bytes());
+        log.extend_from_slice(&[0u8; 20]);
+
+        let mut spec = Vec::new();
+        spec.extend_from_slice(b"Spec ID Event03\0");
+        spec.extend_from_slice(&0u32.to_le_bytes());
+        spec.extend_from_slice(&[0, 2, 0]);
+        spec.push(2);
+        spec.extend_from_slice(&1u32.to_le_bytes());
+        spec.extend_from_slice(&0x000Bu16.to_le_bytes());
+        spec.extend_from_slice(&32u16.to_le_bytes());
+        spec.push(0);
+        log.extend_from_slice(&(spec.len() as u32).to_le_bytes());
+        log.extend_from_slice(&spec);
+
+        log.extend_from_slice(&0u32.to_le_bytes());
+        log.extend_from_slice(&0x8000_0000u32.to_le_bytes());
+        log.extend_from_slice(&1u32.to_le_bytes());
+        log.extend_from_slice(&0x000Bu16.to_le_bytes());
+        log.extend_from_slice(&[1u8; 32]);
+        log.extend_from_slice(&0u32.to_le_bytes());
+
+        let replayed = replay_tcg_eventlog_sha256(&log).unwrap();
+        let mut material = Vec::new();
+        material.extend_from_slice(&[0u8; 32]);
+        material.extend_from_slice(&[1u8; 32]);
+        assert_eq!(
+            replayed.get(&0).unwrap(),
+            &hex_encode(&sha256_bytes(&material))
+        );
+    }
+
+    #[test]
     fn tpm_quote_policy_rejects_ak_public_mismatch() {
         let mut pcrs = std::collections::BTreeMap::new();
         pcrs.insert(7, "aa".repeat(32));
@@ -3860,6 +4163,8 @@ mod tests {
             mode: "test".into(),
             sha256: file_sha256_hex(path).unwrap(),
             size_bytes: std::fs::metadata(path).unwrap().len(),
+            pcr_sha256_values: Default::default(),
+            warning: None,
         }
     }
 }
