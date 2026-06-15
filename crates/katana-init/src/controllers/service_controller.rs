@@ -1,15 +1,17 @@
 //! ServiceController decision layer.
 //!
-//! The current PID1 still stores process state in `ServiceReconciler`, but the
-//! restart/backoff policy and service process construction are centralized here
-//! so the next step can move process supervision behind a real typed reconcile
-//! queue without changing service semantics.
+//! The current PID1 still drives the reconcile loop from `ServiceReconciler`,
+//! but process handles, health watcher handles, restart/backoff policy, and
+//! service process construction are centralized here so service supervision can
+//! move behind a typed reconcile queue without changing service semantics.
 
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
+use nix::unistd::Pid;
+use std::process::ExitStatus;
 use tokio::io::AsyncBufReadExt;
 use tokio::process::{Child, Command};
 use tokio::task::JoinHandle;
@@ -38,6 +40,7 @@ pub(super) enum DependencyDecision {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ServiceSignal {
     Terminate,
+    Kill,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -95,6 +98,61 @@ pub(super) struct SpawnedService {
 }
 
 #[derive(Debug, Default)]
+pub(super) struct ServiceRuntime {
+    child: Option<Child>,
+    health_handle: Option<JoinHandle<()>>,
+}
+
+impl ServiceRuntime {
+    fn adopt_child(&mut self, child: Child) -> u32 {
+        let pid = child.id().unwrap_or(0);
+        self.child = Some(child);
+        pid
+    }
+
+    fn install_spawned(&mut self, spawned: SpawnedService) -> u32 {
+        let pid = spawned.pid;
+        self.child = Some(spawned.child);
+        pid
+    }
+
+    pub(super) fn has_health_watcher(&self) -> bool {
+        self.health_handle.is_some()
+    }
+
+    fn install_health_watcher(&mut self, handle: JoinHandle<()>) {
+        self.health_handle = Some(handle);
+    }
+
+    /// Cancel any running health-watcher task and clear its slot.
+    fn abort_health(&mut self) {
+        if let Some(handle) = self.health_handle.take() {
+            handle.abort();
+        }
+    }
+
+    fn try_wait(&mut self) -> std::io::Result<Option<ExitStatus>> {
+        let Some(child) = self.child.as_mut() else {
+            return Ok(None);
+        };
+
+        match child.try_wait()? {
+            Some(status) => {
+                self.child = None;
+                Ok(Some(status))
+            }
+            None => Ok(None),
+        }
+    }
+}
+
+impl Drop for ServiceRuntime {
+    fn drop(&mut self) {
+        self.abort_health();
+    }
+}
+
+#[derive(Debug, Default)]
 pub(super) struct ServiceController;
 
 #[derive(Debug, Default)]
@@ -133,6 +191,30 @@ impl ServiceControllerRunner {
         Ok(SpawnedService { child, pid })
     }
 
+    pub(super) fn adopt_child(&self, runtime: &mut ServiceRuntime, child: Child) -> u32 {
+        runtime.adopt_child(child)
+    }
+
+    pub(super) fn start_process(
+        &self,
+        runtime: &mut ServiceRuntime,
+        plan: ServiceSpawnPlan,
+    ) -> std::io::Result<u32> {
+        let spawned = self.spawn_process(plan)?;
+        Ok(runtime.install_spawned(spawned))
+    }
+
+    pub(super) fn poll_exit(
+        &self,
+        runtime: &mut ServiceRuntime,
+    ) -> std::io::Result<Option<ExitStatus>> {
+        runtime.try_wait()
+    }
+
+    pub(super) fn abort_health(&self, runtime: &mut ServiceRuntime) {
+        runtime.abort_health();
+    }
+
     pub(super) fn spawn_health_watcher(
         &self,
         plan: HealthWatchPlan,
@@ -156,6 +238,27 @@ impl ServiceControllerRunner {
                 }
             }
         })
+    }
+
+    pub(super) fn ensure_health_watcher(
+        &self,
+        runtime: &mut ServiceRuntime,
+        plan: HealthWatchPlan,
+        registry: Arc<Registry>,
+    ) {
+        if runtime.has_health_watcher() {
+            return;
+        }
+        let handle = self.spawn_health_watcher(plan, registry);
+        runtime.install_health_watcher(handle);
+    }
+
+    pub(super) fn send_signal(&self, pid: u32, signal: ServiceSignal) -> nix::Result<()> {
+        let signal = match signal {
+            ServiceSignal::Terminate => nix::sys::signal::Signal::SIGTERM,
+            ServiceSignal::Kill => nix::sys::signal::Signal::SIGKILL,
+        };
+        nix::sys::signal::kill(Pid::from_raw(pid as i32), signal)
     }
 }
 

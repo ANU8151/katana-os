@@ -8,13 +8,12 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use tokio::process::Child;
 use tokio::sync::broadcast;
-use tokio::task::JoinHandle;
 use tracing::{error, info, warn};
 
 use crate::controllers::machine_resource_controllers::reconcile_typed_resources;
 use crate::controllers::service_controller::{
     ControlDecision, DependencyDecision, ExitDecision, ReconcileAction, ReconcileRequest,
-    ServiceController, ServiceControllerRunner, ServiceSignal,
+    ServiceController, ServiceControllerRunner, ServiceRuntime, ServiceSignal,
 };
 use crate::event_log::{EventKind, EventRingBuffer, ServiceHistoryEvent};
 use crate::health::HealthCheckKind;
@@ -112,14 +111,9 @@ pub fn load_extension_services(dir: &str) -> Vec<ExtensionServiceSpec> {
 struct ManagedService {
     entry: ServiceEntry,
     state: ServiceState,
-    child: Option<Child>,
     restart_attempt: u32,
     event_log: EventRingBuffer,
-    /// Handle to the health-watcher task, if one was started.  Aborted when
-    /// the service is permanently stopped (no further restarts) so the watcher
-    /// does not keep probing a dead endpoint and writing stale entries to
-    /// `registry.service_health`.
-    health_handle: Option<JoinHandle<()>>,
+    runtime: ServiceRuntime,
 }
 
 impl ManagedService {
@@ -127,29 +121,16 @@ impl ManagedService {
         Self {
             entry,
             state: ServiceState::Pending,
-            child: None,
             restart_attempt: 0,
             event_log: EventRingBuffer::new(),
-            health_handle: None,
+            runtime: ServiceRuntime::default(),
         }
-    }
-
-    /// Cancel any running health-watcher task and clear its slot.
-    fn abort_health(&mut self) {
-        if let Some(h) = self.health_handle.take() {
-            h.abort();
-        }
-    }
-}
-
-impl Drop for ManagedService {
-    fn drop(&mut self) {
-        self.abort_health();
     }
 }
 
 fn apply_control_decision(
     svc: &mut ManagedService,
+    runner: &ServiceControllerRunner,
     decision: ControlDecision,
     service_name: &str,
     message: &'static str,
@@ -169,13 +150,12 @@ fn apply_control_decision(
     };
     svc.state = next_state;
     if abort_health {
-        svc.abort_health();
+        runner.abort_health(&mut svc.runtime);
     }
 
     if let (Some(ServiceSignal::Terminate), Some(pid)) = (signal, pid) {
         info!(service = service_name, pid, "{message}");
-        let _ =
-            nix::sys::signal::kill(Pid::from_raw(pid as i32), nix::sys::signal::Signal::SIGTERM);
+        let _ = runner.send_signal(pid, ServiceSignal::Terminate);
     } else {
         info!(service = service_name, "{message}");
     }
@@ -358,14 +338,15 @@ impl ServiceReconciler {
     }
 
     pub fn adopt_running_child(&mut self, name: &str, child: Child) {
-        let pid = child.id().unwrap_or(0);
         for idx in 0..self.services.len() {
             if self.services[idx].entry.name != name {
                 continue;
             }
 
             let old = self.services[idx].state.clone();
-            self.services[idx].child = Some(child);
+            let pid = self
+                .service_runner
+                .adopt_child(&mut self.services[idx].runtime, child);
             self.services[idx].state = ServiceState::Running { pid };
             self.services[idx].restart_attempt = 0;
             self.services[idx]
@@ -381,10 +362,7 @@ impl ServiceReconciler {
             return;
         }
 
-        warn!(
-            service = name,
-            pid, "adopt_running_child: service not found"
-        );
+        warn!(service = name, "adopt_running_child: service not found");
     }
 
     #[allow(dead_code)]
@@ -431,7 +409,13 @@ impl ServiceReconciler {
             if svc.entry.name == name {
                 let old = svc.state.clone();
                 let decision = ServiceController::restart_request(&old);
-                apply_control_decision(svc, decision, name, "restart requested via control socket");
+                apply_control_decision(
+                    svc,
+                    &self.service_runner,
+                    decision,
+                    name,
+                    "restart requested via control socket",
+                );
                 if svc.state != old {
                     let new = svc.state.clone();
                     self.emit_event(name, old, new);
@@ -447,7 +431,13 @@ impl ServiceReconciler {
             if svc.entry.name == name {
                 let old = svc.state.clone();
                 let decision = ServiceController::stop_request(&old);
-                apply_control_decision(svc, decision, name, "stop requested via control socket");
+                apply_control_decision(
+                    svc,
+                    &self.service_runner,
+                    decision,
+                    name,
+                    "stop requested via control socket",
+                );
                 if svc.state != old {
                     let new = svc.state.clone();
                     self.emit_event(name, old, new);
@@ -463,7 +453,13 @@ impl ServiceReconciler {
             if svc.entry.name == name {
                 let old = svc.state.clone();
                 let decision = ServiceController::start_request(&old, Utc::now());
-                apply_control_decision(svc, decision, name, "start requested via control socket");
+                apply_control_decision(
+                    svc,
+                    &self.service_runner,
+                    decision,
+                    name,
+                    "start requested via control socket",
+                );
                 if svc.state != old {
                     let new = svc.state.clone();
                     self.emit_event(name, old, new);
@@ -478,15 +474,14 @@ impl ServiceReconciler {
         for svc in &mut self.services {
             if let ServiceState::Running { pid } = svc.state {
                 info!(service = svc.entry.name, pid, "sending SIGTERM");
-                let _ = nix::sys::signal::kill(
-                    Pid::from_raw(pid as i32),
-                    nix::sys::signal::Signal::SIGTERM,
-                );
+                let _ = self
+                    .service_runner
+                    .send_signal(pid, ServiceSignal::Terminate);
             }
             // Stop probing health endpoints during shutdown — services are
             // about to disappear and we don't want their last few cycles
             // overwriting the registry with stale "unhealthy" entries.
-            svc.abort_health();
+            self.service_runner.abort_health(&mut svc.runtime);
         }
     }
 
@@ -494,12 +489,9 @@ impl ServiceReconciler {
         for svc in &mut self.services {
             if let ServiceState::Running { pid } = svc.state {
                 warn!(service = svc.entry.name, pid, "sending SIGKILL");
-                let _ = nix::sys::signal::kill(
-                    Pid::from_raw(pid as i32),
-                    nix::sys::signal::Signal::SIGKILL,
-                );
+                let _ = self.service_runner.send_signal(pid, ServiceSignal::Kill);
             }
-            svc.abort_health();
+            self.service_runner.abort_health(&mut svc.runtime);
         }
     }
 
@@ -553,19 +545,17 @@ impl ServiceReconciler {
     /// outlives child process restarts because it polls the network endpoint,
     /// not the PID.
     fn ensure_health_watcher(&mut self, i: usize) {
-        if self.services[i].health_handle.is_some() {
-            return;
-        }
         let Some(plan) = self
             .service_runner
             .health_watch_plan(self.services[i].entry)
         else {
             return;
         };
-        let handle = self
-            .service_runner
-            .spawn_health_watcher(plan, Arc::clone(&self.registry));
-        self.services[i].health_handle = Some(handle);
+        self.service_runner.ensure_health_watcher(
+            &mut self.services[i].runtime,
+            plan,
+            Arc::clone(&self.registry),
+        );
     }
 
     /// Returns unmet network deps as debug strings, based on katana-network markers.
@@ -636,7 +626,8 @@ impl ServiceReconciler {
             );
             let old = self.services[idx].state.clone();
             self.services[idx].state = ServiceState::Stopped { exit_code: None };
-            self.services[idx].abort_health();
+            self.service_runner
+                .abort_health(&mut self.services[idx].runtime);
             // Mark healthy in the registry so any service that declares
             // `depends_on` this one is not permanently blocked waiting for a
             // health check that will never arrive.
@@ -663,17 +654,19 @@ impl ServiceReconciler {
             }
         }
 
-        match self.service_runner.spawn_process(plan) {
-            Ok(spawned) => {
+        match self
+            .service_runner
+            .start_process(&mut self.services[idx].runtime, plan)
+        {
+            Ok(pid) => {
                 let old = self.services[idx].state.clone();
-                self.services[idx].child = Some(spawned.child);
-                self.services[idx].state = ServiceState::Running { pid: spawned.pid };
+                self.services[idx].state = ServiceState::Running { pid };
                 self.services[idx].restart_attempt = 0;
                 self.services[idx]
                     .event_log
                     .push(ServiceHistoryEvent::new(EventKind::Started));
                 self.emit_event(name, old, self.services[idx].state.clone());
-                info!("running service={name} pid={}", spawned.pid);
+                info!("running service={name} pid={pid}");
                 // Idempotent — re-attaches a watcher only if there isn't one yet.
                 self.ensure_health_watcher(idx);
             }
@@ -686,7 +679,8 @@ impl ServiceReconciler {
                 };
                 // Failed is terminal in the current state machine — release
                 // the watcher.
-                self.services[idx].abort_health();
+                self.service_runner
+                    .abort_health(&mut self.services[idx].runtime);
                 self.emit_event(name, old, ServiceState::Failed { reason });
             }
         }
@@ -831,10 +825,9 @@ impl ServiceReconciler {
                 "ServiceReconciler: dependency violated — terminating service"
             );
 
-            let _ = nix::sys::signal::kill(
-                Pid::from_raw(pid as i32),
-                nix::sys::signal::Signal::SIGTERM,
-            );
+            let _ = self
+                .service_runner
+                .send_signal(pid, ServiceSignal::Terminate);
 
             let old = self.services[i].state.clone();
             self.services[i].state = next_state;
@@ -984,19 +977,15 @@ impl ServiceReconciler {
     fn check_children(&mut self) {
         for i in 0..self.services.len() {
             let svc = &mut self.services[i];
-            let Some(child) = svc.child.as_mut() else {
-                continue;
-            };
             if !matches!(svc.state, ServiceState::Running { .. }) {
                 continue;
             }
 
-            match child.try_wait() {
+            match self.service_runner.poll_exit(&mut svc.runtime) {
                 Ok(Some(status)) => {
                     let code = status.code();
                     let old = svc.state.clone();
                     let name = svc.entry.name;
-                    svc.child = None;
                     info!("service exited service={name} exit_code={code:?}");
 
                     match ServiceController::exit_decision(
@@ -1030,7 +1019,7 @@ impl ServiceReconciler {
                                 }));
                             svc.state = ServiceState::Stopped { exit_code: code };
                             // Permanent stop — release the health-watcher.
-                            svc.abort_health();
+                            self.service_runner.abort_health(&mut svc.runtime);
                         }
                     }
 
