@@ -13,7 +13,8 @@ use tracing::{error, info, warn};
 use crate::controllers::machine_resource_controllers::reconcile_typed_resources;
 use crate::controllers::service_controller::{
     ControlDecision, DependencyDecision, ExitDecision, ReconcileAction, ReconcileRequest,
-    ServiceController, ServiceControllerRunner, ServiceRuntime, ServiceSignal,
+    ServiceController, ServiceControllerRunner, ServiceQueuedAction, ServiceRuntime, ServiceSignal,
+    ServiceStartError, ServiceStartOutcome,
 };
 use crate::event_log::{EventKind, EventRingBuffer, ServiceHistoryEvent};
 use crate::health::HealthCheckKind;
@@ -286,7 +287,7 @@ impl ServiceReconciler {
             registry,
             dev_mode,
             resource_store: crate::resources::ResourceStore::default(),
-            service_runner: ServiceControllerRunner,
+            service_runner: ServiceControllerRunner::default(),
             last_network_ip: String::new(),
             extensions_loaded: false,
         }
@@ -375,6 +376,7 @@ impl ServiceReconciler {
         self.spawn_typed_resource_controller_runtime();
         info!("ServiceReconciler: initial concurrent ready-set launch");
         self.spawn_ready_pending().await;
+        self.drain_service_queue().await;
         info!(
             count = self.services.len(),
             "ServiceReconciler: initial launch complete — entering reconcile loop"
@@ -534,16 +536,16 @@ impl ServiceReconciler {
                 continue;
             }
 
-            self.spawn_service(i).await;
+            self.service_runner.enqueue_start(i);
             self.ensure_health_watcher(i);
         }
     }
 
     /// Start a health-watcher for service `i` if one isn't already running.
-    /// The handle is stored on the ManagedService and aborted when the service
-    /// permanently stops.  Idempotent across restarts: a single watcher
-    /// outlives child process restarts because it polls the network endpoint,
-    /// not the PID.
+    /// The handle is stored in the controller-owned runtime and aborted when
+    /// the service permanently stops. Idempotent across restarts: a single
+    /// watcher outlives child process restarts because it polls the network
+    /// endpoint, not the PID.
     fn ensure_health_watcher(&mut self, i: usize) {
         let Some(plan) = self
             .service_runner
@@ -608,57 +610,37 @@ impl ServiceReconciler {
     }
 
     async fn spawn_service(&mut self, idx: usize) {
-        let svc = &self.services[idx];
-        let plan = self.service_runner.spawn_plan(svc.entry);
-        let name = plan.name;
-        let bin = plan.bin_path;
-
-        // Pre-check: if the binary does not exist on disk, skip the service
-        // gracefully rather than letting Command::new() fail at spawn time.
-        // This allows optional services (e.g. katana-ntpd) to be omitted from a
-        // rootfs image without blocking the rest of the boot sequence or leaving
-        // the service permanently in Failed state.
-        if !std::path::Path::new(bin).exists() {
-            warn!(
-                service = name,
-                bin_path = bin,
-                "optional service binary not found on disk — skipping (not bundled in this image)"
-            );
-            let old = self.services[idx].state.clone();
-            self.services[idx].state = ServiceState::Stopped { exit_code: None };
-            self.service_runner
-                .abort_health(&mut self.services[idx].runtime);
-            // Mark healthy in the registry so any service that declares
-            // `depends_on` this one is not permanently blocked waiting for a
-            // health check that will never arrive.
-            self.registry
-                .service_health
-                .write()
-                .await
-                .insert(name, true);
-            self.registry.notify();
-            self.emit_event(name, old, self.services[idx].state.clone());
-            return;
-        }
-
-        if plan.prepare_containerd_config {
-            if let Err(e) = ensure_containerd_config() {
-                let old = self.services[idx].state.clone();
-                let reason = format!("containerd config failed: {e}");
-                error!(error = %e, "failed to prepare containerd config");
-                self.services[idx].state = ServiceState::Failed {
-                    reason: reason.clone(),
-                };
-                self.emit_event(name, old, ServiceState::Failed { reason });
-                return;
-            }
-        }
-
+        let entry = self.services[idx].entry;
+        let name = entry.name;
         match self
             .service_runner
-            .start_process(&mut self.services[idx].runtime, plan)
+            .start_entry(&mut self.services[idx].runtime, entry)
         {
-            Ok(pid) => {
+            Ok(ServiceStartOutcome::SkippedMissingBinary { bin_path }) => {
+                // Optional services may be omitted from a rootfs image without
+                // blocking the rest of the boot sequence or leaving the service
+                // permanently in Failed state.
+                let old = self.services[idx].state.clone();
+                self.services[idx].state = ServiceState::Stopped { exit_code: None };
+                self.service_runner
+                    .abort_health(&mut self.services[idx].runtime);
+                // Mark healthy in the registry so any service that declares
+                // `depends_on` this one is not permanently blocked waiting for
+                // a health check that will never arrive.
+                self.registry
+                    .service_health
+                    .write()
+                    .await
+                    .insert(name, true);
+                self.registry.notify();
+                self.emit_event(name, old, self.services[idx].state.clone());
+                warn!(
+                    service = name,
+                    bin_path,
+                    "optional service binary not found on disk — skipping (not bundled in this image)"
+                );
+            }
+            Ok(ServiceStartOutcome::Started { pid }) => {
                 let old = self.services[idx].state.clone();
                 self.services[idx].state = ServiceState::Running { pid };
                 self.services[idx].restart_attempt = 0;
@@ -670,10 +652,17 @@ impl ServiceReconciler {
                 // Idempotent — re-attaches a watcher only if there isn't one yet.
                 self.ensure_health_watcher(idx);
             }
-            Err(e) => {
+            Err(error) => {
                 let old = self.services[idx].state.clone();
-                let reason = format!("spawn failed: {e}");
-                error!("failed to spawn service={name} error={e}");
+                let reason = error.to_string();
+                match &error {
+                    ServiceStartError::PrepareConfig(inner) => {
+                        error!(service = name, error = %inner, "failed to prepare service config");
+                    }
+                    ServiceStartError::Spawn(inner) => {
+                        error!(service = name, error = %inner, "failed to spawn service");
+                    }
+                }
                 self.services[idx].state = ServiceState::Failed {
                     reason: reason.clone(),
                 };
@@ -717,8 +706,10 @@ impl ServiceReconciler {
             self.check_network_state_promotion().await;
             self.check_maintenance_exit().await;
             self.spawn_ready_pending().await;
+            self.drain_service_queue().await;
             self.check_dep_violations().await;
             self.handle_restarts().await;
+            self.drain_service_queue().await;
         }
     }
 
@@ -903,7 +894,20 @@ impl ServiceReconciler {
             }
 
             info!("restarting service={name} attempt={attempt}");
-            self.spawn_service(i).await;
+            self.service_runner.enqueue_start(i);
+        }
+    }
+
+    async fn drain_service_queue(&mut self) {
+        while let Some(action) = self.service_runner.pop_action() {
+            match action {
+                ServiceQueuedAction::Start { index } if index < self.services.len() => {
+                    self.spawn_service(index).await;
+                }
+                ServiceQueuedAction::Start { index } => {
+                    warn!(index, "ServiceControllerRunner dropped stale queued action");
+                }
+            }
         }
     }
 
@@ -1737,39 +1741,3 @@ tmpfs /run tmpfs rw,nosuid,nodev 0 0\n";
         assert!(!entry.is_persistent_state());
     }
 }
-
-fn ensure_containerd_config() -> std::io::Result<()> {
-    const CONFIG_PATH: &str = "/etc/containerd/config.toml";
-
-    if std::path::Path::new(CONFIG_PATH).exists() {
-        return Ok(());
-    }
-
-    std::fs::create_dir_all("/etc/containerd")?;
-    std::fs::write(CONFIG_PATH, CONTAINERD_CONFIG)
-}
-
-const CONTAINERD_CONFIG: &str = r#"version = 2
-disabled_plugins = [
-  "io.containerd.grpc.v1.cri",
-  "io.containerd.internal.v1.opt",
-  "io.containerd.snapshotter.v1.aufs",
-  "io.containerd.snapshotter.v1.blockfile",
-  "io.containerd.snapshotter.v1.btrfs",
-  "io.containerd.snapshotter.v1.devmapper",
-  "io.containerd.snapshotter.v1.zfs",
-]
-
-[grpc]
-  address = "/run/containerd/containerd.sock"
-
-[plugins."io.containerd.grpc.v1.cri".containerd]
-  snapshotter = "overlayfs"
-  default_runtime_name = "kata"
-
-[plugins."io.containerd.grpc.v1.cri".containerd.runtimes.kata]
-  runtime_type = "io.containerd.kata.v2"
-
-[plugins."io.containerd.grpc.v1.cri".containerd.runtimes.kata.options]
-  ConfigPath = "/etc/kata-containers/runtime-rs/configuration.toml"
-"#;

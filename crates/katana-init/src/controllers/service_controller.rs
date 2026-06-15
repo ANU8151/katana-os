@@ -5,6 +5,7 @@
 //! service process construction are centralized here so service supervision can
 //! move behind a typed reconcile queue without changing service semantics.
 
+use std::collections::VecDeque;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
@@ -69,6 +70,11 @@ pub(super) enum ReconcileAction {
     Spawn,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ServiceQueuedAction {
+    Start { index: usize },
+}
+
 #[derive(Debug, Clone)]
 pub(super) struct ReconcileRequest {
     pub state: ServiceState,
@@ -96,6 +102,29 @@ pub(super) struct SpawnedService {
     pub child: Child,
     pub pid: u32,
 }
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum ServiceStartOutcome {
+    Started { pid: u32 },
+    SkippedMissingBinary { bin_path: &'static str },
+}
+
+#[derive(Debug)]
+pub(super) enum ServiceStartError {
+    PrepareConfig(std::io::Error),
+    Spawn(std::io::Error),
+}
+
+impl std::fmt::Display for ServiceStartError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::PrepareConfig(error) => write!(f, "containerd config failed: {error}"),
+            Self::Spawn(error) => write!(f, "spawn failed: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for ServiceStartError {}
 
 #[derive(Debug, Default)]
 pub(super) struct ServiceRuntime {
@@ -156,7 +185,9 @@ impl Drop for ServiceRuntime {
 pub(super) struct ServiceController;
 
 #[derive(Debug, Default)]
-pub(super) struct ServiceControllerRunner;
+pub(super) struct ServiceControllerRunner {
+    queue: VecDeque<ServiceQueuedAction>,
+}
 
 impl ServiceControllerRunner {
     pub(super) fn reconcile(&self, request: ReconcileRequest) -> ReconcileAction {
@@ -169,6 +200,21 @@ impl ServiceControllerRunner {
 
     pub(super) fn health_watch_plan(&self, entry: ServiceEntry) -> Option<HealthWatchPlan> {
         ServiceController::health_watch_plan(entry)
+    }
+
+    pub(super) fn enqueue_start(&mut self, index: usize) {
+        if self
+            .queue
+            .iter()
+            .any(|action| matches!(action, ServiceQueuedAction::Start { index: queued } if *queued == index))
+        {
+            return;
+        }
+        self.queue.push_back(ServiceQueuedAction::Start { index });
+    }
+
+    pub(super) fn pop_action(&mut self) -> Option<ServiceQueuedAction> {
+        self.queue.pop_front()
     }
 
     pub(super) fn spawn_process(&self, plan: ServiceSpawnPlan) -> std::io::Result<SpawnedService> {
@@ -202,6 +248,28 @@ impl ServiceControllerRunner {
     ) -> std::io::Result<u32> {
         let spawned = self.spawn_process(plan)?;
         Ok(runtime.install_spawned(spawned))
+    }
+
+    pub(super) fn start_entry(
+        &self,
+        runtime: &mut ServiceRuntime,
+        entry: ServiceEntry,
+    ) -> Result<ServiceStartOutcome, ServiceStartError> {
+        let plan = self.spawn_plan(entry);
+        if !std::path::Path::new(plan.bin_path).exists() {
+            return Ok(ServiceStartOutcome::SkippedMissingBinary {
+                bin_path: plan.bin_path,
+            });
+        }
+
+        if plan.prepare_containerd_config {
+            ensure_containerd_config().map_err(ServiceStartError::PrepareConfig)?;
+        }
+
+        let pid = self
+            .start_process(runtime, plan)
+            .map_err(ServiceStartError::Spawn)?;
+        Ok(ServiceStartOutcome::Started { pid })
     }
 
     pub(super) fn poll_exit(
@@ -564,3 +632,39 @@ fn health_check_spec(health_check: Option<HealthCheckKind>) -> serde_json::Value
         None => serde_json::json!({ "kind": "none" }),
     }
 }
+
+fn ensure_containerd_config() -> std::io::Result<()> {
+    const CONFIG_PATH: &str = "/etc/containerd/config.toml";
+
+    if std::path::Path::new(CONFIG_PATH).exists() {
+        return Ok(());
+    }
+
+    std::fs::create_dir_all("/etc/containerd")?;
+    std::fs::write(CONFIG_PATH, CONTAINERD_CONFIG)
+}
+
+const CONTAINERD_CONFIG: &str = r#"version = 2
+disabled_plugins = [
+  "io.containerd.grpc.v1.cri",
+  "io.containerd.internal.v1.opt",
+  "io.containerd.snapshotter.v1.aufs",
+  "io.containerd.snapshotter.v1.blockfile",
+  "io.containerd.snapshotter.v1.btrfs",
+  "io.containerd.snapshotter.v1.devmapper",
+  "io.containerd.snapshotter.v1.zfs",
+]
+
+[grpc]
+  address = "/run/containerd/containerd.sock"
+
+[plugins."io.containerd.grpc.v1.cri".containerd]
+  snapshotter = "overlayfs"
+  default_runtime_name = "kata"
+
+[plugins."io.containerd.grpc.v1.cri".containerd.runtimes.kata]
+  runtime_type = "io.containerd.kata.v2"
+
+[plugins."io.containerd.grpc.v1.cri".containerd.runtimes.kata.options]
+  ConfigPath = "/etc/kata-containers/runtime-rs/configuration.toml"
+"#;

@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::io::{BufRead, Seek};
 use std::pin::Pin;
 use std::sync::Arc;
 
@@ -465,76 +466,107 @@ fn machine_resource_watch_stream(
     resume_after_sequence: u64,
 ) -> Pin<Box<dyn Stream<Item = Result<ResourceEvent, Status>> + Send>> {
     let stream = async_stream::stream! {
+        let mut last_sequence = resume_after_sequence;
         for event in load_machine_resource_journal(&kind, &namespace_filter, resume_after_sequence) {
+            last_sequence = last_sequence.max(event.sequence);
             yield Ok(event);
         }
 
-        let mut previous: HashMap<String, Resource> = HashMap::new();
-        let mut live_sequence = resume_after_sequence;
-        let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
-
+        let mut cursor = MachineResourceJournalCursor::open(last_sequence);
         loop {
-            interval.tick().await;
-            let resources = query_machine_resources(&kind, "").unwrap_or_default();
-            let mut current = HashMap::new();
-
-            for resource in resources {
-                if !namespace_filter.is_empty() && resource.namespace != namespace_filter {
-                    continue;
-                }
-                let key = format!("{}/{}", resource.r#type, resource.id);
-                let event = match previous.get(&key) {
-                    None => {
-                        live_sequence = live_sequence.saturating_add(1);
-                        Some(ResourceEvent {
-                            event_type: ResourceEventType::ResourceCreated as i32,
-                            resource: Some(resource.clone()),
-                            old_resource: None,
-                            sequence: live_sequence,
-                            resume_token: machine_resource_resume_token(live_sequence),
-                        })
-                    }
-                    Some(old)
-                        if old.phase != resource.phase
-                            || old.spec_json != resource.spec_json
-                            || old.generation != resource.generation =>
-                    {
-                        live_sequence = live_sequence.saturating_add(1);
-                        Some(ResourceEvent {
-                            event_type: ResourceEventType::ResourceUpdated as i32,
-                            resource: Some(resource.clone()),
-                            old_resource: Some(old.clone()),
-                            sequence: live_sequence,
-                            resume_token: machine_resource_resume_token(live_sequence),
-                        })
-                    }
-                    Some(_) => None,
-                };
-
-                current.insert(key, resource);
-                if let Some(event) = event {
+            match cursor.read_next_matching(&kind, &namespace_filter) {
+                Ok(Some(event)) => {
+                    last_sequence = last_sequence.max(event.sequence);
                     yield Ok(event);
                 }
-            }
-
-            for (key, old) in previous {
-                if !current.contains_key(&key) {
-                    live_sequence = live_sequence.saturating_add(1);
-                    yield Ok(ResourceEvent {
-                        event_type: ResourceEventType::ResourceDeleted as i32,
-                        resource: Some(old),
-                        old_resource: None,
-                        sequence: live_sequence,
-                        resume_token: machine_resource_resume_token(live_sequence),
-                    });
+                Ok(None) => {
+                    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "machine resource journal watch read failed");
+                    cursor = MachineResourceJournalCursor::open(last_sequence);
+                    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
                 }
             }
-
-            previous = current;
         }
     };
 
     Box::pin(stream)
+}
+
+struct MachineResourceJournalCursor {
+    active_position: u64,
+    last_sequence: u64,
+}
+
+impl MachineResourceJournalCursor {
+    fn open(last_sequence: u64) -> Self {
+        let active_position = std::fs::metadata(MACHINE_RESOURCE_EVENTS_PATH)
+            .map(|meta| meta.len())
+            .unwrap_or(0);
+        Self {
+            active_position,
+            last_sequence,
+        }
+    }
+
+    fn read_next_matching(
+        &mut self,
+        kind: &str,
+        namespace_filter: &str,
+    ) -> std::io::Result<Option<ResourceEvent>> {
+        if !namespace_filter.is_empty() {
+            return Ok(None);
+        }
+
+        let file = match std::fs::OpenOptions::new()
+            .read(true)
+            .open(MACHINE_RESOURCE_EVENTS_PATH)
+        {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let len = file.metadata()?.len();
+        if len < self.active_position {
+            self.active_position = 0;
+        }
+        if len == self.active_position {
+            return Ok(None);
+        }
+
+        let mut reader = std::io::BufReader::new(file);
+        reader.seek(std::io::SeekFrom::Start(self.active_position))?;
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let read = reader.read_line(&mut line)?;
+            if read == 0 {
+                self.active_position = reader.stream_position()?;
+                return Ok(None);
+            }
+            self.active_position = reader.stream_position()?;
+
+            let Ok(event) = serde_json::from_str::<MachineResourceJournalEvent>(line.trim_end())
+            else {
+                continue;
+            };
+            if event.sequence <= self.last_sequence {
+                continue;
+            }
+            if !kind.is_empty()
+                && normalize_resource_kind(kind) != "machineresource"
+                && normalize_resource_kind(&event.kind) != normalize_resource_kind(kind)
+            {
+                continue;
+            }
+            let Some(proto) = machine_resource_journal_event_to_proto(event) else {
+                continue;
+            };
+            self.last_sequence = proto.sequence;
+            return Ok(Some(proto));
+        }
+    }
 }
 
 fn merge_resources(base: Vec<Resource>, overlay: Vec<Resource>) -> Vec<Resource> {
