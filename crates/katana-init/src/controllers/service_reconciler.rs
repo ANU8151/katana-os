@@ -202,6 +202,226 @@ impl NetworkPkiPromotionController {
     }
 }
 
+struct ControlSocketController;
+
+impl ControlSocketController {
+    fn request_restart(
+        runner: &mut ServiceControllerRunner,
+        name: &str,
+    ) -> Option<ServiceStateTransition> {
+        Self::apply_request(
+            runner,
+            name,
+            ServiceController::restart_request,
+            "restart requested via control socket",
+            "request_restart",
+        )
+    }
+
+    fn request_stop(
+        runner: &mut ServiceControllerRunner,
+        name: &str,
+    ) -> Option<ServiceStateTransition> {
+        Self::apply_request(
+            runner,
+            name,
+            ServiceController::stop_request,
+            "stop requested via control socket",
+            "request_stop",
+        )
+    }
+
+    fn request_start(
+        runner: &mut ServiceControllerRunner,
+        name: &str,
+    ) -> Option<ServiceStateTransition> {
+        Self::apply_request(
+            runner,
+            name,
+            |state| ServiceController::start_request(state, Utc::now()),
+            "start requested via control socket",
+            "request_start",
+        )
+    }
+
+    fn drain(runner: &mut ServiceControllerRunner) -> Vec<ServiceStateTransition> {
+        let ctl_dir = std::path::Path::new("/run/katana/service-ctl");
+        if !ctl_dir.exists() {
+            return Vec::new();
+        }
+
+        let mut transitions = Vec::new();
+        for cmd_name in &["restart", "stop", "start"] {
+            let cmd_dir = ctl_dir.join(cmd_name);
+            if !cmd_dir.exists() {
+                continue;
+            }
+            let Ok(entries) = std::fs::read_dir(&cmd_dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let service_name = entry.file_name().to_string_lossy().to_string();
+                let transition = match *cmd_name {
+                    "restart" => Self::request_restart(runner, &service_name),
+                    "stop" => Self::request_stop(runner, &service_name),
+                    "start" => Self::request_start(runner, &service_name),
+                    _ => None,
+                };
+                if let Some(transition) = transition {
+                    transitions.push(transition);
+                }
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+        transitions
+    }
+
+    fn apply_request(
+        runner: &mut ServiceControllerRunner,
+        name: &str,
+        decision_fn: impl FnOnce(&ServiceState) -> ControlDecision + Copy,
+        message: &'static str,
+        missing_log: &'static str,
+    ) -> Option<ServiceStateTransition> {
+        for service in &mut runner.services {
+            if service.entry.name != name {
+                continue;
+            }
+            let old_state = service.state.clone();
+            let decision = decision_fn(&old_state);
+            apply_control_decision(service, decision, name, message);
+            if service.state == old_state {
+                return None;
+            }
+            return Some(ServiceStateTransition {
+                name: service.entry.name,
+                old_state,
+                new_state: service.state.clone(),
+            });
+        }
+        warn!(service = name, "{missing_log}: service not found");
+        None
+    }
+}
+
+struct ResourcePublisherController {
+    store: crate::resources::ResourceStore,
+}
+
+impl ResourcePublisherController {
+    fn new() -> Self {
+        Self {
+            store: crate::resources::ResourceStore::default(),
+        }
+    }
+
+    fn spawn_typed_resource_controller_runtime(&self) {
+        let store = self.store.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(5));
+            interval.tick().await;
+            loop {
+                let resources = reconcile_typed_resources();
+                store.upsert_many(resources).await;
+                store.publish_snapshot().await;
+                interval.tick().await;
+            }
+        });
+    }
+
+    fn publish_service_snapshot(&self, services: &[ServiceInstance]) {
+        let mut resources = reconcile_typed_resources();
+        let entries: Vec<serde_json::Value> = services
+            .iter()
+            .map(|service| {
+                let details = serde_json::json!({
+                    "name": service.entry.name,
+                    "state": service.state.to_string(),
+                    "restart_count": service.restart_attempt,
+                    "health": "unknown"
+                });
+                resources.push(ServiceController::resource(
+                    service.entry,
+                    &service.state,
+                    service.restart_attempt,
+                ));
+                details
+            })
+            .collect();
+
+        if let Ok(json) = serde_json::to_string(&entries) {
+            let _ = std::fs::write("/run/katana/service-status.json", json);
+        }
+        let store = self.store.clone();
+        tokio::spawn(async move {
+            store.upsert_many(resources).await;
+            store.publish_snapshot().await;
+        });
+    }
+}
+
+struct OrphanReaperController;
+
+impl OrphanReaperController {
+    /// Reap zombie processes that have been reparented to us (PID 1) but are
+    /// **not** managed by the service runner.
+    ///
+    /// This must NEVER call `waitpid(-1)` — that would race with tokio's
+    /// `Child::try_wait()` for managed services and leave them stuck in
+    /// `Running` forever after the kernel hands the exit status to the orphan
+    /// reaper instead of tokio.
+    fn reap(runner: &ServiceControllerRunner) {
+        let owned: std::collections::HashSet<i32> = runner
+            .services
+            .iter()
+            .filter_map(|service| match service.state {
+                ServiceState::Running { pid } => Some(pid as i32),
+                _ => None,
+            })
+            .collect();
+
+        let self_pid = std::process::id() as i32;
+        let Ok(entries) = std::fs::read_dir("/proc") else {
+            return;
+        };
+
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            let Ok(pid) = name_str.parse::<i32>() else {
+                continue;
+            };
+            if owned.contains(&pid) || pid == self_pid {
+                continue;
+            }
+
+            let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+                continue;
+            };
+            let Some(after_comm) = stat.rsplit_once(')').map(|x| x.1) else {
+                continue;
+            };
+            let mut fields = after_comm.split_whitespace();
+            let state = fields.next();
+            let ppid: Option<i32> = fields.next().and_then(|s| s.parse().ok());
+
+            if state != Some("Z") || ppid != Some(self_pid) {
+                continue;
+            }
+
+            match waitpid(Pid::from_raw(pid), Some(WaitPidFlag::WNOHANG)) {
+                Ok(WaitStatus::StillAlive) => {}
+                Ok(status) => {
+                    warn!(pid, status = ?status, "reaped orphaned process");
+                }
+                Err(_) => {}
+            }
+        }
+    }
+}
+
 // ── ServiceReconciler ─────────────────────────────────────────────────────────
 
 /// Declarative service controller.  Replaces the legacy `ServiceManager`.
@@ -240,8 +460,8 @@ pub struct ServiceReconciler {
     reaper_rx: reaper::Receiver,
     stop_requested: bool,
     registry: Arc<Registry>,
-    resource_store: crate::resources::ResourceStore,
     service_runner: ServiceControllerRunner,
+    resource_publisher: ResourcePublisherController,
     network_pki_promotion: NetworkPkiPromotionController,
     /// Guard for `add_extension_services` — the call leaks strings to
     /// `'static`, so it must be one-shot.
@@ -307,8 +527,8 @@ impl ServiceReconciler {
             reaper_rx,
             stop_requested: false,
             registry,
-            resource_store: crate::resources::ResourceStore::default(),
             service_runner: ServiceControllerRunner::new(services, deferred),
+            resource_publisher: ResourcePublisherController::new(),
             network_pki_promotion: NetworkPkiPromotionController::new(dev_mode),
             extensions_loaded: false,
         }
@@ -397,7 +617,8 @@ impl ServiceReconciler {
 
     /// Launch every currently-ready service, then enter the reactive reconcile loop.
     pub async fn run(&mut self) -> anyhow::Result<()> {
-        self.spawn_typed_resource_controller_runtime();
+        self.resource_publisher
+            .spawn_typed_resource_controller_runtime();
         info!("ServiceReconciler: initial concurrent ready-set launch");
         self.spawn_ready_pending().await;
         self.drain_service_queue().await;
@@ -409,73 +630,11 @@ impl ServiceReconciler {
         Ok(())
     }
 
-    fn spawn_typed_resource_controller_runtime(&self) {
-        let store = self.resource_store.clone();
-        tokio::spawn(async move {
-            let mut interval = tokio::time::interval(Duration::from_secs(5));
-            interval.tick().await;
-            loop {
-                let resources = reconcile_typed_resources();
-                store.upsert_many(resources).await;
-                store.publish_snapshot().await;
-                interval.tick().await;
-            }
-        });
-    }
-
     pub fn stop_all(&mut self) {
         self.stop_requested = true;
         // Wake the reconcile loop immediately so shutdown doesn't wait up to
         // 1 s for the next ticker before checking `stop_requested`.
         self.registry.notify();
-    }
-
-    pub fn request_restart(&mut self, name: &str) {
-        for svc in &mut self.service_runner.services {
-            if svc.entry.name == name {
-                let old = svc.state.clone();
-                let decision = ServiceController::restart_request(&old);
-                apply_control_decision(svc, decision, name, "restart requested via control socket");
-                if svc.state != old {
-                    let new = svc.state.clone();
-                    self.emit_event(name, old, new);
-                }
-                return;
-            }
-        }
-        warn!(service = name, "request_restart: service not found");
-    }
-
-    pub fn request_stop(&mut self, name: &str) {
-        for svc in &mut self.service_runner.services {
-            if svc.entry.name == name {
-                let old = svc.state.clone();
-                let decision = ServiceController::stop_request(&old);
-                apply_control_decision(svc, decision, name, "stop requested via control socket");
-                if svc.state != old {
-                    let new = svc.state.clone();
-                    self.emit_event(name, old, new);
-                }
-                return;
-            }
-        }
-        warn!(service = name, "request_stop: service not found");
-    }
-
-    pub fn request_start(&mut self, name: &str) {
-        for svc in &mut self.service_runner.services {
-            if svc.entry.name == name {
-                let old = svc.state.clone();
-                let decision = ServiceController::start_request(&old, Utc::now());
-                apply_control_decision(svc, decision, name, "start requested via control socket");
-                if svc.state != old {
-                    let new = svc.state.clone();
-                    self.emit_event(name, old, new);
-                }
-                return;
-            }
-        }
-        warn!(service = name, "request_start: service not found");
     }
 
     pub fn sigterm_all(&mut self) {
@@ -558,7 +717,7 @@ impl ServiceReconciler {
 
             self.reaper_rx.try_recv();
             self.check_children();
-            self.reap_orphans();
+            OrphanReaperController::reap(&self.service_runner);
             self.drain_control_cmds();
             self.check_network_state_promotion().await;
             self.check_maintenance_exit().await;
@@ -615,74 +774,6 @@ impl ServiceReconciler {
         }
     }
 
-    /// Reap zombie processes that have been reparented to us (PID 1) but are
-    /// **not** managed by the reconciler.
-    ///
-    /// This must NEVER call `waitpid(-1)` — that would race with tokio's
-    /// `Child::try_wait()` for our managed services and leave them stuck in
-    /// `Running` forever after the kernel hands the exit status to the orphan
-    /// reaper instead of tokio.  Instead we walk `/proc/<pid>/stat`, find
-    /// zombies whose parent PID is ours, exclude PIDs we own, and reap each
-    /// individually via `waitpid(<pid>, WNOHANG)`.
-    fn reap_orphans(&self) {
-        let owned: std::collections::HashSet<i32> = self
-            .service_runner
-            .services
-            .iter()
-            .filter_map(|s| match s.state {
-                ServiceState::Running { pid } => Some(pid as i32),
-                _ => None,
-            })
-            .collect();
-
-        let self_pid = std::process::id() as i32;
-        let Ok(entries) = std::fs::read_dir("/proc") else {
-            return;
-        };
-
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            let Some(name_str) = name.to_str() else {
-                continue;
-            };
-            let Ok(pid) = name_str.parse::<i32>() else {
-                continue;
-            };
-            if owned.contains(&pid) || pid == self_pid {
-                continue;
-            }
-
-            // /proc/<pid>/stat format: "pid (comm) state ppid ...".  We only
-            // care about state and ppid.  The comm field can contain spaces
-            // and parens, so split on the LAST ')' to be safe.
-            let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
-                continue;
-            };
-            let Some(after_comm) = stat.rsplit_once(')').map(|x| x.1) else {
-                continue;
-            };
-            let mut fields = after_comm.split_whitespace();
-            let state = fields.next();
-            let ppid: Option<i32> = fields.next().and_then(|s| s.parse().ok());
-
-            if state != Some("Z") {
-                continue;
-            }
-            if ppid != Some(self_pid) {
-                continue;
-            }
-
-            // Reap exactly this PID — never wildcard, never racy.
-            match waitpid(Pid::from_raw(pid), Some(WaitPidFlag::WNOHANG)) {
-                Ok(WaitStatus::StillAlive) => {}
-                Ok(status) => {
-                    warn!(pid, status = ?status, "reaped orphaned process");
-                }
-                Err(_) => {} // ECHILD — already gone, nothing to do
-            }
-        }
-    }
-
     fn check_children(&mut self) {
         for transition in self.service_runner.check_children(self.stop_requested) {
             self.emit_transition(transition);
@@ -705,60 +796,13 @@ impl ServiceReconciler {
     }
 
     fn write_status_snapshot(&self) {
-        let mut resources = reconcile_typed_resources();
-        let entries: Vec<serde_json::Value> = self
-            .service_runner
-            .services
-            .iter()
-            .map(|s| {
-                let details = serde_json::json!({
-                    "name": s.entry.name,
-                    "state": s.state.to_string(),
-                    "restart_count": s.restart_attempt,
-                    "health": "unknown"
-                });
-                resources.push(ServiceController::resource(
-                    s.entry,
-                    &s.state,
-                    s.restart_attempt,
-                ));
-                details
-            })
-            .collect();
-
-        if let Ok(json) = serde_json::to_string(&entries) {
-            let _ = std::fs::write("/run/katana/service-status.json", json);
-        }
-        let store = self.resource_store.clone();
-        tokio::spawn(async move {
-            store.upsert_many(resources).await;
-            store.publish_snapshot().await;
-        });
+        self.resource_publisher
+            .publish_service_snapshot(&self.service_runner.services);
     }
 
     pub(crate) fn drain_control_cmds(&mut self) {
-        let ctl_dir = std::path::Path::new("/run/katana/service-ctl");
-        if !ctl_dir.exists() {
-            return;
-        }
-        for cmd_name in &["restart", "stop", "start"] {
-            let cmd_dir = ctl_dir.join(cmd_name);
-            if !cmd_dir.exists() {
-                continue;
-            }
-            let Ok(entries) = std::fs::read_dir(&cmd_dir) else {
-                continue;
-            };
-            for entry in entries.flatten() {
-                let service_name = entry.file_name().to_string_lossy().to_string();
-                match *cmd_name {
-                    "restart" => self.request_restart(&service_name),
-                    "stop" => self.request_stop(&service_name),
-                    "start" => self.request_start(&service_name),
-                    _ => {}
-                }
-                let _ = std::fs::remove_file(entry.path());
-            }
+        for transition in ControlSocketController::drain(&mut self.service_runner) {
+            self.emit_transition(transition);
         }
     }
 }
