@@ -765,14 +765,26 @@ fn machine_resource_resume_token(sequence: u64) -> String {
 }
 
 fn resource_event_journal_lines() -> Vec<String> {
-    [
-        MACHINE_RESOURCE_EVENTS_ROTATED_PATH,
-        MACHINE_RESOURCE_EVENTS_PATH,
-    ]
-    .into_iter()
-    .filter_map(|path| std::fs::read_to_string(path).ok())
-    .flat_map(|data| data.lines().map(str::to_string).collect::<Vec<_>>())
-    .collect()
+    resource_event_journal_paths()
+        .into_iter()
+        .filter_map(|path| std::fs::read_to_string(path).ok())
+        .flat_map(|data| data.lines().map(str::to_string).collect::<Vec<_>>())
+        .collect()
+}
+
+fn resource_event_journal_paths() -> Vec<std::path::PathBuf> {
+    let mut paths = vec![
+        std::path::PathBuf::from(MACHINE_RESOURCE_EVENTS_ROTATED_PATH),
+        std::path::PathBuf::from(MACHINE_RESOURCE_EVENTS_PATH),
+    ];
+    let run_journal_available = paths.iter().any(|path| path.exists());
+    if !run_journal_available {
+        if let Some(dir) = persistent_event_store_dir() {
+            paths.push(dir.join("machine-resource-events.jsonl.1"));
+            paths.push(dir.join("machine-resource-events.jsonl"));
+        }
+    }
+    paths
 }
 
 fn machine_resource_journal_event_to_proto(
@@ -871,36 +883,42 @@ fn query_machine_resources(kind: &str, id: &str) -> Option<Vec<Resource>> {
 }
 
 fn resource_event_store_resource() -> Option<Resource> {
-    let state = std::fs::read_to_string(MACHINE_RESOURCE_EVENTS_STATE_PATH)
-        .ok()
-        .and_then(|data| serde_json::from_str::<serde_json::Value>(&data).ok())
-        .unwrap_or_else(|| {
-            serde_json::json!({
-                "schema_version": "katana.io/resource-event-journal/v1alpha1",
-                "backend": "bounded-jsonl",
-                "state": "not_initialized",
-                "active_path": MACHINE_RESOURCE_EVENTS_PATH,
-                "rotated_path": MACHINE_RESOURCE_EVENTS_ROTATED_PATH,
-                "history_index_path": MACHINE_RESOURCE_EVENTS_INDEX_PATH,
-                "current_sequence": 0,
-                "resume_token_prefix": "machine-resource-events:",
-                "durability": {
-                    "mode": "tmpfs_journal",
-                    "ordering": "monotonic_sequence",
-                    "watch_contract": "inotify_directory_wakeup_with_cursor_replay",
-                },
-            })
-        });
-    let history_index = std::fs::read_to_string(MACHINE_RESOURCE_EVENTS_INDEX_PATH)
-        .ok()
-        .and_then(|data| serde_json::from_str::<serde_json::Value>(&data).ok());
-    let persistent_mirror = std::env::var(PERSISTENT_EVENT_STORE_ENV)
-        .ok()
-        .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty())
+    let state = read_resource_event_store_file(
+        "machine-resource-events.state.json",
+        MACHINE_RESOURCE_EVENTS_STATE_PATH,
+    )
+    .ok()
+    .and_then(|data| serde_json::from_str::<serde_json::Value>(&data).ok())
+    .unwrap_or_else(|| {
+        serde_json::json!({
+            "schema_version": "katana.io/resource-event-journal/v1alpha1",
+            "backend": "bounded-jsonl",
+            "state": "not_initialized",
+            "active_path": MACHINE_RESOURCE_EVENTS_PATH,
+            "rotated_path": MACHINE_RESOURCE_EVENTS_ROTATED_PATH,
+            "history_index_path": MACHINE_RESOURCE_EVENTS_INDEX_PATH,
+            "current_sequence": 0,
+            "resume_token_prefix": "machine-resource-events:",
+            "durability": {
+                "mode": "tmpfs_journal",
+                "ordering": "monotonic_sequence",
+                "watch_contract": "inotify_directory_wakeup_with_cursor_replay",
+            },
+        })
+    });
+    let history_index = read_resource_event_store_file(
+        "machine-resource-events.index.json",
+        MACHINE_RESOURCE_EVENTS_INDEX_PATH,
+    )
+    .ok()
+    .and_then(|data| serde_json::from_str::<serde_json::Value>(&data).ok());
+    let persistent_mirror = persistent_event_store_dir()
         .map(|path| {
             serde_json::json!({
-                "path": path,
+                "path": path.display().to_string(),
+                "active_path": path.join("machine-resource-events.jsonl").display().to_string(),
+                "state_path": path.join("machine-resource-events.state.json").display().to_string(),
+                "history_index_path": path.join("machine-resource-events.index.json").display().to_string(),
                 "configured_by": PERSISTENT_EVENT_STORE_ENV,
             })
         });
@@ -950,6 +968,21 @@ fn resource_event_store_resource() -> Option<Resource> {
         generation,
         labels: std::collections::HashMap::new(),
     })
+}
+
+fn read_resource_event_store_file(filename: &str, runtime_path: &str) -> std::io::Result<String> {
+    std::fs::read_to_string(runtime_path).or_else(|runtime_error| {
+        persistent_event_store_dir()
+            .map(|dir| std::fs::read_to_string(dir.join(filename)))
+            .unwrap_or(Err(runtime_error))
+    })
+}
+
+fn persistent_event_store_dir() -> Option<std::path::PathBuf> {
+    std::env::var(PERSISTENT_EVENT_STORE_ENV)
+        .ok()
+        .map(|value| std::path::PathBuf::from(value.trim()))
+        .filter(|path| !path.as_os_str().is_empty())
 }
 
 fn machine_resource_to_proto(resource: MachineResourceSnapshot) -> Resource {

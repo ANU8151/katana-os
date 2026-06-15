@@ -518,9 +518,19 @@ fn rotate_resource_event_journal_if_needed() {
     let _ = std::fs::rename(MACHINE_RESOURCE_EVENTS_PATH, rotated);
 }
 
-fn resource_event_journal_paths() -> [&'static str; 2] {
-    const ROTATED: &str = "/run/katana/machine-resource-events.jsonl.1";
-    [ROTATED, MACHINE_RESOURCE_EVENTS_PATH]
+fn resource_event_journal_paths() -> Vec<PathBuf> {
+    let mut paths = vec![
+        PathBuf::from("/run/katana/machine-resource-events.jsonl.1"),
+        PathBuf::from(MACHINE_RESOURCE_EVENTS_PATH),
+    ];
+    let run_journal_available = paths.iter().any(|path| path.exists());
+    if !run_journal_available {
+        if let Some(dir) = persistent_event_store_dir() {
+            paths.push(dir.join("machine-resource-events.jsonl.1"));
+            paths.push(dir.join("machine-resource-events.jsonl"));
+        }
+    }
+    paths
 }
 
 fn write_resource_event_journal_state() {
@@ -541,7 +551,7 @@ fn write_resource_event_journal_state() {
             "history_index_path": dir.join("machine-resource-events.index.json").display().to_string(),
         })),
         "durability": {
-            "mode": "tmpfs_journal",
+            "mode": if persistent_event_store_dir().is_some() { "persistent_mirrored_journal" } else { "tmpfs_journal" },
             "ordering": "monotonic_sequence",
             "write_contract": "append_then_state_manifest",
             "watch_contract": "inotify_directory_wakeup_with_cursor_replay",

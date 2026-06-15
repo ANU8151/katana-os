@@ -123,7 +123,7 @@ pub struct FactoryCatalog {
     pub supply_chain: FactorySupplyChain,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct FactoryChannel {
     pub name: String,
     pub version: String,
@@ -137,6 +137,7 @@ pub struct FactorySupplyChain {
     pub cosign_blob_signing: bool,
     pub cosign_oci_verification: bool,
     pub immutable_promotion_api: bool,
+    pub immutable_channel_state: bool,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
@@ -181,6 +182,8 @@ pub struct PromoteReleaseRequest {
     pub schematic_id: String,
     #[serde(default)]
     pub formats: Vec<String>,
+    #[serde(default)]
+    pub commit: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -203,11 +206,16 @@ pub struct PromoteReleaseResponse {
     pub schema_version: &'static str,
     pub transaction_id: String,
     pub promotion_state: &'static str,
+    pub committed: bool,
     pub channel: String,
     pub version: String,
     pub schematic_id: String,
     pub artifact_matrix_digest: String,
     pub manifest_digest: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub channel_state_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub audit_path: Option<String>,
     pub source_integrity: PromotionSourceIntegrity,
     pub artifacts: Vec<PromotionArtifact>,
 }

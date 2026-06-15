@@ -888,7 +888,7 @@ async fn assemble_installer_bundle(
                 .into_bytes();
         let layout_root = destination
             .parent()
-            .expect("installer output has an artifact directory")
+            .ok_or_else(|| BuildError::new("installer output has no artifact directory"))?
             .join(".factory-layout-work");
         std::fs::create_dir_all(&layout_root)
             .map_err(|e| BuildError::new(format!("create OCI layout work directory: {e}")))?;
@@ -1551,7 +1551,10 @@ fn normalize_initrd_entrypoint_blocking(
     install_static_init_entrypoints(&unpack_dir)?;
     if let Some(status) = extension_status {
         let destination = unpack_dir.join("usr/lib/katana/extensions/installed.json");
-        std::fs::create_dir_all(destination.parent().expect("extension status has parent"))
+        let parent = destination
+            .parent()
+            .ok_or_else(|| BuildError::new("extension status path has no parent"))?;
+        std::fs::create_dir_all(parent)
             .map_err(|e| BuildError::new(format!("create initrd extension status dir: {e}")))?;
         std::fs::copy(status, &destination)
             .map_err(|e| BuildError::new(format!("inject initrd extension status: {e}")))?;
@@ -2038,9 +2041,10 @@ fn workspace_root() -> PathBuf {
             return PathBuf::from(path);
         }
     }
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .ancestors()
-        .nth(2)
-        .expect("katana-factory lives under crates/")
-        .to_path_buf()
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    manifest
+        .parent()
+        .and_then(Path::parent)
+        .map(Path::to_path_buf)
+        .unwrap_or(manifest)
 }

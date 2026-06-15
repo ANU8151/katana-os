@@ -101,6 +101,12 @@ Factory services should keep `/api/v1/releases/promotions` aligned with
 `hack/promote-factory-release.sh`; both must require concrete versions and a
 complete verified artifact matrix before any channel transaction is considered
 ready.
+Promotion commits must remain explicit and transactional: default API behavior
+is dry-run/preflight, while channel pointer mutation requires `commit=true`,
+`KATANA_FACTORY_ENABLE_CHANNEL_MUTATION=1`, and
+`KATANA_FACTORY_CHANNELS_FILE`. Committed promotions should atomically update
+channel state and append an audit event; release automation must not mutate
+channels by accident.
 
 Install and upgrade code must verify signed installer manifests against the
 MachineConfig factory/install contract before writing disks: schematic ID,

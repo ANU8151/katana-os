@@ -168,11 +168,12 @@ fn workspace_root() -> PathBuf {
     std::env::var("KATANA_FACTORY_WORKSPACE_ROOT")
         .map(PathBuf::from)
         .unwrap_or_else(|_| {
-            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .ancestors()
-                .nth(2)
-                .expect("katana-factory lives under crates/")
-                .to_path_buf()
+            let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+            manifest
+                .parent()
+                .and_then(Path::parent)
+                .map(Path::to_path_buf)
+                .unwrap_or(manifest)
         })
 }
 

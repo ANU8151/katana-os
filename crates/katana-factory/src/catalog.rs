@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use oci_distribution::{client::Client, Reference};
 use serde::de::DeserializeOwned;
@@ -48,13 +48,16 @@ pub fn catalog_dir() -> PathBuf {
         .ok()
         .filter(|value| !value.trim().is_empty())
         .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .ancestors()
-                .nth(2)
-                .expect("katana-factory lives under crates/")
-                .join("build/_factory/catalog")
-        })
+        .unwrap_or_else(|| workspace_root().join("build/_factory/catalog"))
+}
+
+fn workspace_root() -> PathBuf {
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    manifest
+        .parent()
+        .and_then(Path::parent)
+        .map(Path::to_path_buf)
+        .unwrap_or(manifest)
 }
 
 async fn read_versioned_catalog<T: DeserializeOwned>(

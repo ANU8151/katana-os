@@ -10,7 +10,12 @@ mod oci_store;
 mod policy;
 mod registry;
 
-use std::{collections::HashMap, net::SocketAddr, path::Path as FsPath, sync::Arc};
+use std::{
+    collections::{BTreeMap, HashMap},
+    net::SocketAddr,
+    path::{Path as FsPath, PathBuf},
+    sync::Arc,
+};
 
 use artifact_store::ArtifactStore;
 use axum::{
@@ -321,11 +326,7 @@ async fn build_local_dist(arguments: &[String]) -> anyhow::Result<()> {
     persist_schematic(&id, &schematic)
         .await
         .map_err(|e| anyhow::anyhow!(e.message))?;
-    let dist = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .ancestors()
-        .nth(2)
-        .expect("katana-factory lives under crates/")
-        .join("build/dist");
+    let dist = workspace_root().join("build/dist");
     tokio::fs::create_dir_all(&dist).await?;
 
     for format in formats {
@@ -756,6 +757,7 @@ async fn readyz(State(state): State<AppState>) -> Result<Json<serde_json::Value>
         "cosign_oci_verification": env_present("KATANA_FACTORY_COSIGN_PUBLIC_KEY"),
         "durable_job_store": state.jobs.configured(),
         "immutable_promotion_api": true,
+        "immutable_channel_state": channel_state_path().is_some(),
     })))
 }
 
@@ -790,6 +792,7 @@ async fn catalog(State(state): State<AppState>) -> Result<Json<FactoryCatalog>, 
             cosign_blob_signing: env_present("KATANA_FACTORY_COSIGN_SIGNING_KEY"),
             cosign_oci_verification: env_present("KATANA_FACTORY_COSIGN_PUBLIC_KEY"),
             immutable_promotion_api: true,
+            immutable_channel_state: channel_state_path().is_some(),
         },
     }))
 }
@@ -1068,15 +1071,19 @@ async fn promote_release(
             .as_bytes(),
         )
     );
+    let commit = request.commit;
     let response = PromoteReleaseResponse {
         schema_version: "katana.io/factory-release-promotion/v1alpha1",
         transaction_id,
         promotion_state: "ready_for_immutable_channel_transaction",
+        committed: false,
         channel: request.channel,
         version: request.version,
         schematic_id: request.schematic_id,
         artifact_matrix_digest,
         manifest_digest: String::new(),
+        channel_state_path: channel_state_path().map(|path| path.display().to_string()),
+        audit_path: channel_audit_path().map(|path| path.display().to_string()),
         source_integrity: PromotionSourceIntegrity {
             catalog_sha256,
             readyz_sha256: ready_sha256,
@@ -1090,6 +1097,7 @@ async fn promote_release(
         manifest_digest: format!("sha256:{}", hex_sha256(&manifest_payload)),
         ..response
     };
+    let response = commit_channel_promotion_if_requested(commit, response).await?;
     Ok(Json(response))
 }
 
@@ -1597,8 +1605,8 @@ async fn registry_response(
 async fn find_installer_blob(id: &str, hex: &str) -> Result<Vec<u8>, FactoryError> {
     let dist = artifact_path(id, "lookup", "installer-oci")
         .parent()
-        .expect("factory artifacts have a parent")
-        .to_path_buf();
+        .map(FsPath::to_path_buf)
+        .ok_or_else(|| FactoryError::internal("factory artifacts have no parent".into()))?;
     let mut entries = tokio::fs::read_dir(dist)
         .await
         .map_err(|error| FactoryError::internal(format!("read installer cache: {error}")))?;
@@ -1726,29 +1734,193 @@ fn release_channels(versions: &[String]) -> Vec<FactoryChannel> {
     channels
 }
 
-fn configured_release_channels() -> Vec<FactoryChannel> {
-    let Ok(value) = std::env::var("KATANA_FACTORY_CHANNELS") else {
-        return Vec::new();
-    };
-    value
-        .split(',')
-        .filter_map(|entry| {
-            let (name, version) = entry.split_once('=')?;
-            let name = name.trim();
-            let version = version.trim();
-            if name.is_empty() || version.is_empty() {
-                return None;
-            }
-            Some(FactoryChannel {
-                name: name.to_string(),
-                version: version.to_string(),
+#[derive(Debug, Default, Deserialize, serde::Serialize)]
+struct ChannelStateFile {
+    #[serde(default = "channel_state_schema_version")]
+    schema_version: String,
+    #[serde(default)]
+    channels: Vec<FactoryChannel>,
+}
+
+fn channel_state_schema_version() -> String {
+    "katana.io/factory-channel-state/v1alpha1".to_string()
+}
+
+fn channel_state_path() -> Option<PathBuf> {
+    std::env::var("KATANA_FACTORY_CHANNELS_FILE")
+        .ok()
+        .map(|value| PathBuf::from(value.trim()))
+        .filter(|path| !path.as_os_str().is_empty())
+}
+
+fn channel_audit_path() -> Option<PathBuf> {
+    std::env::var("KATANA_FACTORY_CHANNEL_AUDIT_LOG")
+        .ok()
+        .map(|value| PathBuf::from(value.trim()))
+        .filter(|path| !path.as_os_str().is_empty())
+        .or_else(|| {
+            channel_state_path().and_then(|path| {
+                path.parent()
+                    .map(|parent| parent.join("factory-channel-promotions.audit.jsonl"))
             })
         })
-        .filter(|channel| {
-            catalog::validate_version(&channel.name).is_ok()
-                && catalog::validate_version(&channel.version).is_ok()
-        })
-        .collect()
+}
+
+fn channel_state_mutation_enabled() -> bool {
+    std::env::var("KATANA_FACTORY_ENABLE_CHANNEL_MUTATION").as_deref() == Ok("1")
+}
+
+fn configured_channel_state() -> Vec<FactoryChannel> {
+    let Some(path) = channel_state_path() else {
+        return Vec::new();
+    };
+    let Ok(data) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    serde_json::from_str::<ChannelStateFile>(&data)
+        .map(|state| state.channels)
+        .unwrap_or_default()
+}
+
+fn configured_release_channels() -> Vec<FactoryChannel> {
+    let mut channels = configured_channel_state();
+    if let Ok(value) = std::env::var("KATANA_FACTORY_CHANNELS") {
+        channels.extend(
+            value
+                .split(',')
+                .filter_map(|entry| {
+                    let (name, version) = entry.split_once('=')?;
+                    let name = name.trim();
+                    let version = version.trim();
+                    if name.is_empty() || version.is_empty() {
+                        return None;
+                    }
+                    Some(FactoryChannel {
+                        name: name.to_string(),
+                        version: version.to_string(),
+                    })
+                })
+                .filter(|channel| {
+                    catalog::validate_version(&channel.name).is_ok()
+                        && catalog::validate_version(&channel.version).is_ok()
+                }),
+        );
+    }
+    let mut by_name = BTreeMap::new();
+    for channel in channels.into_iter().filter(|channel| {
+        catalog::validate_version(&channel.name).is_ok()
+            && catalog::validate_version(&channel.version).is_ok()
+    }) {
+        by_name.insert(channel.name.clone(), channel);
+    }
+    by_name.into_values().collect()
+}
+
+async fn commit_channel_promotion_if_requested(
+    commit: bool,
+    mut response: PromoteReleaseResponse,
+) -> Result<PromoteReleaseResponse, FactoryError> {
+    if !commit {
+        return Ok(response);
+    }
+    if !channel_state_mutation_enabled() {
+        return Err(FactoryError::bad_request(
+            "channel mutation requires KATANA_FACTORY_ENABLE_CHANNEL_MUTATION=1".into(),
+        ));
+    }
+    let state_path = channel_state_path().ok_or_else(|| {
+        FactoryError::bad_request("channel mutation requires KATANA_FACTORY_CHANNELS_FILE".into())
+    })?;
+    write_channel_state_transaction(&state_path, &response).await?;
+    write_channel_promotion_audit(&response).await?;
+    response.committed = true;
+    response.promotion_state = "committed";
+    response.channel_state_path = Some(state_path.display().to_string());
+    response.audit_path = channel_audit_path().map(|path| path.display().to_string());
+    Ok(response)
+}
+
+async fn write_channel_state_transaction(
+    path: &PathBuf,
+    promotion: &PromoteReleaseResponse,
+) -> Result<(), FactoryError> {
+    if let Some(parent) = path.parent() {
+        tokio::fs::create_dir_all(parent).await.map_err(|error| {
+            FactoryError::internal(format!("create channel state dir: {error}"))
+        })?;
+    }
+    let mut by_name: BTreeMap<String, FactoryChannel> = configured_release_channels()
+        .into_iter()
+        .map(|channel| (channel.name.clone(), channel))
+        .collect();
+    by_name.insert(
+        promotion.channel.clone(),
+        FactoryChannel {
+            name: promotion.channel.clone(),
+            version: promotion.version.clone(),
+        },
+    );
+    let state = ChannelStateFile {
+        schema_version: channel_state_schema_version(),
+        channels: by_name.into_values().collect(),
+    };
+    let data = serde_json::to_vec_pretty(&state)
+        .map_err(|error| FactoryError::internal(format!("serialize channel state: {error}")))?;
+    let tmp = path.with_file_name(format!(
+        ".{}.{}.tmp",
+        path.file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("channels.json"),
+        std::process::id()
+    ));
+    tokio::fs::write(&tmp, data)
+        .await
+        .map_err(|error| FactoryError::internal(format!("write channel state tmp: {error}")))?;
+    tokio::fs::rename(&tmp, path)
+        .await
+        .map_err(|error| FactoryError::internal(format!("commit channel state: {error}")))?;
+    Ok(())
+}
+
+async fn write_channel_promotion_audit(
+    promotion: &PromoteReleaseResponse,
+) -> Result<(), FactoryError> {
+    let Some(path) = channel_audit_path() else {
+        return Ok(());
+    };
+    if let Some(parent) = path.parent() {
+        tokio::fs::create_dir_all(parent).await.map_err(|error| {
+            FactoryError::internal(format!("create channel audit dir: {error}"))
+        })?;
+    }
+    let event = serde_json::json!({
+        "schema_version": "katana.io/factory-channel-promotion-audit/v1alpha1",
+        "committed_at_unix": std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_secs())
+            .unwrap_or_default(),
+        "transaction_id": promotion.transaction_id,
+        "channel": promotion.channel,
+        "version": promotion.version,
+        "schematic_id": promotion.schematic_id,
+        "artifact_matrix_digest": promotion.artifact_matrix_digest,
+        "manifest_digest": promotion.manifest_digest,
+        "source_integrity": promotion.source_integrity,
+    });
+    let mut line = serde_json::to_vec(&event)
+        .map_err(|error| FactoryError::internal(format!("serialize channel audit: {error}")))?;
+    line.push(b'\n');
+    use tokio::io::AsyncWriteExt;
+    let mut file = tokio::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .await
+        .map_err(|error| FactoryError::internal(format!("open channel audit log: {error}")))?;
+    file.write_all(&line)
+        .await
+        .map_err(|error| FactoryError::internal(format!("write channel audit log: {error}")))?;
+    Ok(())
 }
 
 fn hex_sha256(bytes: &[u8]) -> String {
@@ -1959,11 +2131,7 @@ fn schematic_dir() -> std::path::PathBuf {
             return std::path::PathBuf::from(path);
         }
     }
-    std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .ancestors()
-        .nth(2)
-        .expect("katana-factory lives under crates/")
-        .join("build/_factory/schematics")
+    workspace_root().join("build/_factory/schematics")
 }
 
 fn artifact_path(id: &str, version: &str, format: &str) -> std::path::PathBuf {
@@ -1983,12 +2151,21 @@ fn artifact_path(id: &str, version: &str, format: &str) -> std::path::PathBuf {
         "secureboot-uki" => format!("katana-custom-{id}-{version}-secureboot.efi"),
         _ => format!("katana-custom-{id}.bin"),
     };
-    std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .ancestors()
-        .nth(2)
-        .expect("katana-factory lives under crates/")
-        .join("build/dist")
-        .join(filename)
+    workspace_root().join("build/dist").join(filename)
+}
+
+fn workspace_root() -> PathBuf {
+    if let Ok(path) = std::env::var("KATANA_FACTORY_WORKSPACE_ROOT") {
+        if !path.trim().is_empty() {
+            return PathBuf::from(path);
+        }
+    }
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    manifest
+        .parent()
+        .and_then(FsPath::parent)
+        .map(FsPath::to_path_buf)
+        .unwrap_or(manifest)
 }
 
 async fn lookup_schematic(state: &AppState, id: &str) -> Result<Schematic, FactoryError> {
