@@ -34,6 +34,7 @@ done
 
 echo "==> artifact hygiene"
 sh hack/check-artifact-hygiene.sh
+REQUIRE_CLEAN_RELEASE_PROVENANCE=1 sh hack/check-artifact-hygiene.sh
 
 echo "==> production panic hardening"
 sh hack/check-production-panics.sh

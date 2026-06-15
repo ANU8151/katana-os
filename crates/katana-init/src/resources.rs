@@ -9,7 +9,10 @@ use tokio::sync::{watch, RwLock};
 
 const MACHINE_RESOURCE_EVENTS_PATH: &str = "/run/katana/machine-resource-events.jsonl";
 const MACHINE_RESOURCE_EVENTS_STATE_PATH: &str = "/run/katana/machine-resource-events.state.json";
+const MACHINE_RESOURCE_EVENTS_INDEX_PATH: &str = "/run/katana/machine-resource-events.index.json";
 const MAX_EVENT_JOURNAL_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_EVENT_JOURNAL_FILES: u64 = 2;
+const RESUME_TOKEN_PREFIX: &str = "machine-resource-events:";
 static EVENT_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Serialize)]
@@ -440,7 +443,7 @@ fn resource_event_json(
     let sequence = next_event_sequence();
     serde_json::json!({
         "sequence": sequence,
-        "resume_token": format!("machine-resource-events:{sequence}"),
+        "resume_token": format!("{RESUME_TOKEN_PREFIX}{sequence}"),
         "observed_at": Utc::now(),
         "event_type": event_type,
         "kind": resource.kind,
@@ -497,6 +500,7 @@ fn append_resource_events(events: &[serde_json::Value]) {
             let _ = file.write_all(b"\n");
         }
     }
+    write_resource_event_history_index();
     write_resource_event_journal_state();
 }
 
@@ -527,13 +531,29 @@ fn write_resource_event_journal_state() {
     let state = serde_json::json!({
         "schema_version": "katana.io/resource-event-journal/v1alpha1",
         "backend": "bounded-jsonl",
+        "durability": {
+            "mode": "tmpfs_journal",
+            "ordering": "monotonic_sequence",
+            "write_contract": "append_then_state_manifest",
+            "watch_contract": "inotify_directory_wakeup_with_cursor_replay",
+            "resume_contract": "clients resume strictly after the sequence encoded in resume_token"
+        },
         "active_path": MACHINE_RESOURCE_EVENTS_PATH,
         "rotated_path": "/run/katana/machine-resource-events.jsonl.1",
+        "history_index_path": MACHINE_RESOURCE_EVENTS_INDEX_PATH,
         "max_active_bytes": MAX_EVENT_JOURNAL_BYTES,
+        "max_journal_files": MAX_EVENT_JOURNAL_FILES,
+        "compaction_policy": {
+            "strategy": "single_rotation",
+            "max_active_bytes": MAX_EVENT_JOURNAL_BYTES,
+            "max_files": MAX_EVENT_JOURNAL_FILES,
+            "retention_scope": "current_boot"
+        },
         "active_bytes": active_bytes,
         "rotated_bytes": rotated_bytes,
         "current_sequence": sequence,
-        "resume_token_prefix": "machine-resource-events:",
+        "resume_token_prefix": RESUME_TOKEN_PREFIX,
+        "resume_token_example": format!("{RESUME_TOKEN_PREFIX}{sequence}"),
         "updated_at": Utc::now(),
     });
     let Ok(json) = serde_json::to_vec_pretty(&state) else {
@@ -545,6 +565,76 @@ fn write_resource_event_journal_state() {
     );
     if std::fs::write(&tmp, json).is_ok() {
         let _ = std::fs::rename(tmp, MACHINE_RESOURCE_EVENTS_STATE_PATH);
+    }
+}
+
+fn write_resource_event_history_index() {
+    let mut by_resource: BTreeMap<String, serde_json::Value> = BTreeMap::new();
+    for path in resource_event_journal_paths() {
+        let Ok(contents) = std::fs::read_to_string(path) else {
+            continue;
+        };
+        for line in contents.lines() {
+            let Ok(event) = serde_json::from_str::<serde_json::Value>(line) else {
+                continue;
+            };
+            let Some(kind) = event.get("kind").and_then(serde_json::Value::as_str) else {
+                continue;
+            };
+            let Some(name) = event.get("name").and_then(serde_json::Value::as_str) else {
+                continue;
+            };
+            let sequence = event
+                .get("sequence")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or_default();
+            let key = format!("{kind}/{name}");
+            let entry = by_resource.entry(key).or_insert_with(|| {
+                serde_json::json!({
+                    "first_sequence": sequence,
+                    "last_sequence": sequence,
+                    "event_count": 0_u64,
+                })
+            });
+            if let Some(object) = entry.as_object_mut() {
+                let first = object
+                    .get("first_sequence")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(sequence)
+                    .min(sequence);
+                let last = object
+                    .get("last_sequence")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(sequence)
+                    .max(sequence);
+                let count = object
+                    .get("event_count")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or_default()
+                    .saturating_add(1);
+                object.insert("first_sequence".into(), serde_json::json!(first));
+                object.insert("last_sequence".into(), serde_json::json!(last));
+                object.insert("event_count".into(), serde_json::json!(count));
+            }
+        }
+    }
+
+    let index = serde_json::json!({
+        "schema_version": "katana.io/resource-event-history-index/v1alpha1",
+        "backend": "bounded-jsonl",
+        "resume_token_prefix": RESUME_TOKEN_PREFIX,
+        "updated_at": Utc::now(),
+        "resources": by_resource,
+    });
+    let Ok(json) = serde_json::to_vec_pretty(&index) else {
+        return;
+    };
+    let tmp = format!(
+        "/run/katana/.machine-resource-events.index.json.{}.tmp",
+        std::process::id()
+    );
+    if std::fs::write(&tmp, json).is_ok() {
+        let _ = std::fs::rename(tmp, MACHINE_RESOURCE_EVENTS_INDEX_PATH);
     }
 }
 

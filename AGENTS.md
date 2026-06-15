@@ -37,6 +37,13 @@ history, and dependencies. When changing the machine resource graph, preserve
 `katanactl get/watch/inspect` compatibility and avoid schema churn unless the
 MachineConfig/resource schema version is also updated.
 
+Machine resource eventing is a compatibility surface. Preserve the
+`machine-resource-events:<sequence>` resume-token contract, the
+`ResourceEventStore/current` resource, the journal state manifest, and the
+history index when changing PID1 resource publication. New watch behavior
+should prefer direct event wakeups or cursor-backed replay over polling-only
+snapshot loops.
+
 Keep PID1 machine resource controllers in explicit controller modules rather
 than embedding them in service supervisor code. `ServiceController`,
 `MachineConfigController`, `NetworkStatusController`, `PKIIdentityController`,
@@ -78,6 +85,12 @@ must be backed by source signing metadata, installer manifest signatures, and
 optional cosign provenance when configured. Do not publish channel aliases,
 CDN redirects, or cache hits that cannot be verified locally against the
 schematic/version/artifact digest contract.
+
+Factory promotion output must be auditable. Promotion manifests should carry a
+transaction ID, resolved immutable version, source readiness/catalog digests,
+artifact matrix digest, and final manifest digest. Release jobs should run the
+artifact provenance hygiene gate from a clean checkout so local `build/_build`,
+`build/_factory`, or `build/dist` outputs cannot influence published media.
 
 Install and upgrade code must verify signed installer manifests against the
 MachineConfig factory/install contract before writing disks: schematic ID,

@@ -61,6 +61,7 @@ factory_get() {
 
 echo "==> Checking factory readiness"
 ready="$(factory_get "/readyz")"
+ready_digest="$(printf '%s' "${ready}" | sha256sum | awk '{print "sha256:" $1}')"
 echo "${ready}" | jq -e --arg require_cosign "${REQUIRE_COSIGN}" '
   .status == "ready"
   and (.artifact_cache_backends | type == "array")
@@ -72,6 +73,7 @@ echo "${ready}" | jq -e --arg require_cosign "${REQUIRE_COSIGN}" '
 
 echo "==> Checking factory catalog"
 catalog="$(factory_get "/api/v1/catalog")"
+catalog_digest="$(printf '%s' "${catalog}" | sha256sum | awk '{print "sha256:" $1}')"
 echo "${catalog}" | jq -e --arg version "${VERSION}" '
   (.versions[]? == $version)
   and (.supply_chain.artifact_cache_backends | type == "array")
@@ -80,6 +82,7 @@ echo "${catalog}" | jq -e --arg version "${VERSION}" '
 mkdir -p "$(dirname "${AUDIT_LOG}")"
 mkdir -p "$(dirname "${MANIFEST}")"
 manifest_items="$(mktemp)"
+transaction_id="$(printf '%s:%s:%s:%s' "${CHANNEL}" "${VERSION}" "${SCHEMATIC_ID}" "${catalog_digest}" | sha256sum | awk '{print "sha256:" $1}')"
 
 for format in iso uki raw installer-oci; do
     echo "==> Resolving ${format} for ${SCHEMATIC_ID}:${VERSION}"
@@ -113,32 +116,70 @@ jq -s \
     --arg channel "${CHANNEL}" \
     --arg schematic_id "${SCHEMATIC_ID}" \
     --arg version "${VERSION}" \
+    --arg transaction_id "${transaction_id}" \
+    --arg ready_digest "${ready_digest}" \
+    --arg catalog_digest "${catalog_digest}" \
     '{
         schema_version: $schema_version,
+        transaction_id: $transaction_id,
+        promotion_state: "preflight_verified",
         promoted_at: $promoted_at,
         channel: $channel,
         schematic_id: $schematic_id,
         version: $version,
+        immutability: {
+            channel_resolved_to_version: true,
+            version_required: true,
+            digest_required: true,
+            artifact_matrix_required: true
+        },
+        source_integrity: {
+            readyz_sha256: $ready_digest,
+            catalog_sha256: $catalog_digest
+        },
         artifact_formats: ["iso", "uki", "raw", "installer-oci"],
         artifacts: .
     }' \
     "${manifest_items}" > "${MANIFEST}.tmp"
 mv "${MANIFEST}.tmp" "${MANIFEST}"
 manifest_digest="$(sha256sum "${MANIFEST}" | awk '{print "sha256:" $1}')"
+artifact_matrix_digest="$(jq -c '[.artifacts[] | {format, digest, schematic_id, version}] | sort_by(.format)' "${MANIFEST}" | sha256sum | awk '{print "sha256:" $1}')"
 
 jq -e '
   (.artifacts | length) == 4
   and ([.artifacts[].format] | sort) == ["installer-oci", "iso", "raw", "uki"]
   and ([.artifacts[].digest] | all(. != null and startswith("sha256:")))
+  and ([.artifacts[].version] | unique | length) == 1
+  and ([.artifacts[].schematic_id] | unique | length) == 1
 ' "${MANIFEST}" >/dev/null
 
 printf '%s\n' "${manifest_digest}" > "${MANIFEST}.sha256"
 jq --arg manifest_digest "${manifest_digest}" \
-    '. + {payload_digest: $manifest_digest}' \
+    --arg artifact_matrix_digest "${artifact_matrix_digest}" \
+    '. + {
+        payload_digest: $manifest_digest,
+        artifact_matrix_digest: $artifact_matrix_digest,
+        promotion_state: "ready_for_immutable_channel_transaction"
+    }' \
     "${MANIFEST}" > "${MANIFEST}.tmp"
 mv "${MANIFEST}.tmp" "${MANIFEST}"
+final_manifest_digest="$(sha256sum "${MANIFEST}" | awk '{print "sha256:" $1}')"
+printf '%s\n' "${final_manifest_digest}" > "${MANIFEST}.sha256"
+
+jq -n -c \
+    --arg observed_at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+    --arg transaction_id "${transaction_id}" \
+    --arg manifest "${MANIFEST}" \
+    --arg final_manifest_digest "${final_manifest_digest}" \
+    '{
+        event: "factory_release_promotion_manifest_ready",
+        observed_at: $observed_at,
+        transaction_id: $transaction_id,
+        manifest: $manifest,
+        manifest_digest: $final_manifest_digest
+    }' >> "${AUDIT_LOG}"
 
 echo "factory release promotion preflight passed"
 echo "audit log: ${AUDIT_LOG}"
 echo "manifest: ${MANIFEST}"
-echo "manifest digest: ${manifest_digest}"
+echo "manifest digest: ${final_manifest_digest}"

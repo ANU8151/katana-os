@@ -268,6 +268,9 @@ jobs:
           cargo test -p katana-factory schematic_contract_exposes_versioned_artifact_matrix
           cargo test -p katana-factory boot_assets_manifest_matches_schematic_contract
 
+      - name: Release artifact provenance hygiene
+        run: REQUIRE_CLEAN_RELEASE_PROVENANCE=1 sh hack/check-artifact-hygiene.sh
+
   tpm-smoke:
     name: TPM quote smoke
     runs-on: self-hosted

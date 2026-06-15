@@ -24,6 +24,7 @@ const MACHINE_RESOURCES_PATH: &str = "/run/katana/machine-resources.json";
 const MACHINE_RESOURCE_EVENTS_PATH: &str = "/run/katana/machine-resource-events.jsonl";
 const MACHINE_RESOURCE_EVENTS_ROTATED_PATH: &str = "/run/katana/machine-resource-events.jsonl.1";
 const MACHINE_RESOURCE_EVENTS_STATE_PATH: &str = "/run/katana/machine-resource-events.state.json";
+const MACHINE_RESOURCE_EVENTS_INDEX_PATH: &str = "/run/katana/machine-resource-events.index.json";
 
 pub struct ResourceServiceImpl {
     scheduler: Arc<ResourceScheduler>,
@@ -879,10 +880,19 @@ fn resource_event_store_resource() -> Option<Resource> {
                 "state": "not_initialized",
                 "active_path": MACHINE_RESOURCE_EVENTS_PATH,
                 "rotated_path": MACHINE_RESOURCE_EVENTS_ROTATED_PATH,
+                "history_index_path": MACHINE_RESOURCE_EVENTS_INDEX_PATH,
                 "current_sequence": 0,
                 "resume_token_prefix": "machine-resource-events:",
+                "durability": {
+                    "mode": "tmpfs_journal",
+                    "ordering": "monotonic_sequence",
+                    "watch_contract": "inotify_directory_wakeup_with_cursor_replay",
+                },
             })
         });
+    let history_index = std::fs::read_to_string(MACHINE_RESOURCE_EVENTS_INDEX_PATH)
+        .ok()
+        .and_then(|data| serde_json::from_str::<serde_json::Value>(&data).ok());
     let generation = state
         .get("current_sequence")
         .and_then(serde_json::Value::as_u64)
@@ -905,8 +915,18 @@ fn resource_event_store_resource() -> Option<Resource> {
             "spec": {
                 "backend": "bounded-jsonl",
                 "resume_token_prefix": "machine-resource-events:",
+                "resume_token_contract": "machine-resource-events:<last-seen-sequence>",
+                "watch_mode": "inotify-directory-wakeup-with-cursor-replay",
+                "history_index_path": MACHINE_RESOURCE_EVENTS_INDEX_PATH,
+                "compaction_policy": {
+                    "strategy": "single_rotation",
+                    "retention_scope": "current_boot",
+                },
             },
-            "status": state,
+            "status": {
+                "journal": state,
+                "history_index": history_index,
+            },
             "metadata": {
                 "generation": generation,
                 "controller_owner": "ResourceEventJournal",
