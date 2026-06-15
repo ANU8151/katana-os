@@ -8,19 +8,18 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use tokio::process::Child;
 use tokio::sync::broadcast;
-use tracing::{error, info, warn};
+use tracing::{info, warn};
 
 use crate::controllers::machine_resource_controllers::reconcile_typed_resources;
 use crate::controllers::service_controller::{
-    ControlDecision, DependencyDecision, ExitDecision, ReconcileAction, ReconcileRequest,
-    ServiceController, ServiceControllerRunner, ServiceQueuedAction, ServiceRuntime, ServiceSignal,
-    ServiceStartError, ServiceStartOutcome,
+    ControlDecision, ServiceController, ServiceControllerRunner, ServiceInstance, ServiceSignal,
+    ServiceStateTransition,
 };
-use crate::event_log::{EventKind, EventRingBuffer, ServiceHistoryEvent};
+use crate::event_log::{EventKind, ServiceHistoryEvent};
 use crate::health::HealthCheckKind;
 use crate::reaper;
 use crate::registry::Registry;
-use crate::services::{NetworkDep, RestartPolicy, ServiceEntry, ServiceEvent, ServiceState};
+use crate::services::{RestartPolicy, ServiceEntry, ServiceEvent, ServiceState};
 use crate::{pki, runfs};
 
 // ── Extension services ────────────────────────────────────────────────────────
@@ -107,31 +106,8 @@ pub fn load_extension_services(dir: &str) -> Vec<ExtensionServiceSpec> {
     specs
 }
 
-// ── Per-service runtime data ──────────────────────────────────────────────────
-
-struct ManagedService {
-    entry: ServiceEntry,
-    state: ServiceState,
-    restart_attempt: u32,
-    event_log: EventRingBuffer,
-    runtime: ServiceRuntime,
-}
-
-impl ManagedService {
-    fn new(entry: ServiceEntry) -> Self {
-        Self {
-            entry,
-            state: ServiceState::Pending,
-            restart_attempt: 0,
-            event_log: EventRingBuffer::new(),
-            runtime: ServiceRuntime::default(),
-        }
-    }
-}
-
 fn apply_control_decision(
-    svc: &mut ManagedService,
-    runner: &ServiceControllerRunner,
+    svc: &mut ServiceInstance,
     decision: ControlDecision,
     service_name: &str,
     message: &'static str,
@@ -151,12 +127,12 @@ fn apply_control_decision(
     };
     svc.state = next_state;
     if abort_health {
-        runner.abort_health(&mut svc.runtime);
+        ServiceControllerRunner::abort_health(&mut svc.runtime);
     }
 
     if let (Some(ServiceSignal::Terminate), Some(pid)) = (signal, pid) {
         info!(service = service_name, pid, "{message}");
-        let _ = runner.send_signal(pid, ServiceSignal::Terminate);
+        let _ = ServiceControllerRunner::send_signal(pid, ServiceSignal::Terminate);
     } else {
         info!(service = service_name, "{message}");
     }
@@ -173,6 +149,57 @@ fn read_assigned_network_state() -> Option<(String, Option<String>)> {
         return None;
     }
     Some((ip, state.address.gateway))
+}
+
+struct NetworkPkiPromotionController {
+    last_network_ip: String,
+    dev_mode: bool,
+}
+
+impl NetworkPkiPromotionController {
+    fn new(dev_mode: bool) -> Self {
+        Self {
+            last_network_ip: String::new(),
+            dev_mode,
+        }
+    }
+
+    async fn reconcile(&mut self, registry: &Registry) {
+        let Some((ip, gateway)) = read_assigned_network_state() else {
+            return;
+        };
+        if ip == self.last_network_ip {
+            return;
+        }
+        self.last_network_ip = ip.clone();
+        info!(
+            ip = %ip,
+            gateway = ?gateway,
+            "NetworkPkiPromotionController: dynamic network address detected — refreshing PKI and promoting control plane"
+        );
+
+        if self.dev_mode {
+            return;
+        }
+
+        match pki::refresh().await {
+            Ok(()) => {
+                if let Err(error) = std::fs::write(
+                    "/run/katana/tls-reload",
+                    format!("{}\n", chrono::Utc::now().to_rfc3339()),
+                ) {
+                    warn!(%error, "NetworkPkiPromotionController: failed to write TLS reload marker");
+                }
+                let _ = std::fs::remove_file("/run/katana/network-degraded");
+                registry.notify();
+                info!("NetworkPkiPromotionController: PKI refreshed; trustd/api will hot-reload TLS in memory");
+            }
+            Err(error) => {
+                runfs::write_secure("network-degraded", "1");
+                warn!(%error, "NetworkPkiPromotionController: PKI refresh after network recovery failed");
+            }
+        }
+    }
 }
 
 // ── ServiceReconciler ─────────────────────────────────────────────────────────
@@ -208,17 +235,14 @@ fn read_assigned_network_state() -> Option<(String, Option<String>)> {
 /// service is SIGTERMed and transitions to `Restarting` — it will not be respawned
 /// until the dep is satisfied again.  This mirrors Talos `machined` behaviour.
 pub struct ServiceReconciler {
-    services: Vec<ManagedService>,
-    deferred: Vec<ManagedService>,
     event_tx: broadcast::Sender<ServiceEvent>,
     _event_rx: broadcast::Receiver<ServiceEvent>,
     reaper_rx: reaper::Receiver,
     stop_requested: bool,
     registry: Arc<Registry>,
-    dev_mode: bool,
     resource_store: crate::resources::ResourceStore,
     service_runner: ServiceControllerRunner,
-    last_network_ip: String,
+    network_pki_promotion: NetworkPkiPromotionController,
     /// Guard for `add_extension_services` — the call leaks strings to
     /// `'static`, so it must be one-shot.
     extensions_loaded: bool,
@@ -267,7 +291,7 @@ impl ServiceReconciler {
                         addr: "[::1]:50001",
                     });
                 }
-                ManagedService::new(entry)
+                ServiceInstance::new(entry)
             })
             .partition(|s| {
                 !maintenance_mode
@@ -278,17 +302,14 @@ impl ServiceReconciler {
             });
 
         Self {
-            services,
-            deferred,
             event_tx,
             _event_rx,
             reaper_rx,
             stop_requested: false,
             registry,
-            dev_mode,
             resource_store: crate::resources::ResourceStore::default(),
-            service_runner: ServiceControllerRunner::default(),
-            last_network_ip: String::new(),
+            service_runner: ServiceControllerRunner::new(services, deferred),
+            network_pki_promotion: NetworkPkiPromotionController::new(dev_mode),
             extensions_loaded: false,
         }
     }
@@ -333,30 +354,33 @@ impl ServiceReconciler {
                 health_check: None,
                 health_timeout: Duration::from_secs(5),
             };
-            self.services.push(ManagedService::new(entry));
+            self.service_runner
+                .services
+                .push(ServiceInstance::new(entry));
             info!(name, bin_path = bin, "extension service registered");
         }
     }
 
     pub fn adopt_running_child(&mut self, name: &str, child: Child) {
-        for idx in 0..self.services.len() {
-            if self.services[idx].entry.name != name {
+        for idx in 0..self.service_runner.services.len() {
+            if self.service_runner.services[idx].entry.name != name {
                 continue;
             }
 
-            let old = self.services[idx].state.clone();
-            let pid = self
-                .service_runner
-                .adopt_child(&mut self.services[idx].runtime, child);
-            self.services[idx].state = ServiceState::Running { pid };
-            self.services[idx].restart_attempt = 0;
-            self.services[idx]
+            let old = self.service_runner.services[idx].state.clone();
+            let pid = ServiceControllerRunner::adopt_child(
+                &mut self.service_runner.services[idx].runtime,
+                child,
+            );
+            self.service_runner.services[idx].state = ServiceState::Running { pid };
+            self.service_runner.services[idx].restart_attempt = 0;
+            self.service_runner.services[idx]
                 .event_log
                 .push(ServiceHistoryEvent::new(EventKind::Started));
             self.emit_event(
-                self.services[idx].entry.name,
+                self.service_runner.services[idx].entry.name,
                 old,
-                self.services[idx].state.clone(),
+                self.service_runner.services[idx].state.clone(),
             );
             info!(service = name, pid, "adopted already-running service");
             self.ensure_health_watcher(idx);
@@ -378,7 +402,7 @@ impl ServiceReconciler {
         self.spawn_ready_pending().await;
         self.drain_service_queue().await;
         info!(
-            count = self.services.len(),
+            count = self.service_runner.services.len(),
             "ServiceReconciler: initial launch complete — entering reconcile loop"
         );
         self.reconcile_loop().await;
@@ -407,17 +431,11 @@ impl ServiceReconciler {
     }
 
     pub fn request_restart(&mut self, name: &str) {
-        for svc in &mut self.services {
+        for svc in &mut self.service_runner.services {
             if svc.entry.name == name {
                 let old = svc.state.clone();
                 let decision = ServiceController::restart_request(&old);
-                apply_control_decision(
-                    svc,
-                    &self.service_runner,
-                    decision,
-                    name,
-                    "restart requested via control socket",
-                );
+                apply_control_decision(svc, decision, name, "restart requested via control socket");
                 if svc.state != old {
                     let new = svc.state.clone();
                     self.emit_event(name, old, new);
@@ -429,17 +447,11 @@ impl ServiceReconciler {
     }
 
     pub fn request_stop(&mut self, name: &str) {
-        for svc in &mut self.services {
+        for svc in &mut self.service_runner.services {
             if svc.entry.name == name {
                 let old = svc.state.clone();
                 let decision = ServiceController::stop_request(&old);
-                apply_control_decision(
-                    svc,
-                    &self.service_runner,
-                    decision,
-                    name,
-                    "stop requested via control socket",
-                );
+                apply_control_decision(svc, decision, name, "stop requested via control socket");
                 if svc.state != old {
                     let new = svc.state.clone();
                     self.emit_event(name, old, new);
@@ -451,17 +463,11 @@ impl ServiceReconciler {
     }
 
     pub fn request_start(&mut self, name: &str) {
-        for svc in &mut self.services {
+        for svc in &mut self.service_runner.services {
             if svc.entry.name == name {
                 let old = svc.state.clone();
                 let decision = ServiceController::start_request(&old, Utc::now());
-                apply_control_decision(
-                    svc,
-                    &self.service_runner,
-                    decision,
-                    name,
-                    "start requested via control socket",
-                );
+                apply_control_decision(svc, decision, name, "start requested via control socket");
                 if svc.state != old {
                     let new = svc.state.clone();
                     self.emit_event(name, old, new);
@@ -473,37 +479,30 @@ impl ServiceReconciler {
     }
 
     pub fn sigterm_all(&mut self) {
-        for svc in &mut self.services {
+        for svc in &mut self.service_runner.services {
             if let ServiceState::Running { pid } = svc.state {
                 info!(service = svc.entry.name, pid, "sending SIGTERM");
-                let _ = self
-                    .service_runner
-                    .send_signal(pid, ServiceSignal::Terminate);
+                let _ = ServiceControllerRunner::send_signal(pid, ServiceSignal::Terminate);
             }
             // Stop probing health endpoints during shutdown — services are
             // about to disappear and we don't want their last few cycles
             // overwriting the registry with stale "unhealthy" entries.
-            self.service_runner.abort_health(&mut svc.runtime);
+            ServiceControllerRunner::abort_health(&mut svc.runtime);
         }
     }
 
     pub fn sigkill_all(&mut self) {
-        for svc in &mut self.services {
+        for svc in &mut self.service_runner.services {
             if let ServiceState::Running { pid } = svc.state {
                 warn!(service = svc.entry.name, pid, "sending SIGKILL");
-                let _ = self.service_runner.send_signal(pid, ServiceSignal::Kill);
+                let _ = ServiceControllerRunner::send_signal(pid, ServiceSignal::Kill);
             }
-            self.service_runner.abort_health(&mut svc.runtime);
+            ServiceControllerRunner::abort_health(&mut svc.runtime);
         }
     }
 
     pub fn all_stopped(&self) -> bool {
-        self.services.iter().all(|s| {
-            matches!(
-                s.state,
-                ServiceState::Stopped { .. } | ServiceState::Failed { .. } | ServiceState::Pending
-            )
-        })
+        self.service_runner.all_stopped()
     }
 
     pub fn poll_children(&mut self) {
@@ -518,27 +517,9 @@ impl ServiceReconciler {
     /// A network-dependent service must never stall unrelated local services.
     /// Remaining pending entries are reconsidered on every registry event/tick.
     async fn spawn_ready_pending(&mut self) {
-        for i in 0..self.services.len() {
-            if matches!(self.services[i].state, ServiceState::Running { .. }) {
-                self.ensure_health_watcher(i);
-                continue;
-            }
-            if !matches!(self.services[i].state, ServiceState::Pending) {
-                continue;
-            }
-            if !self.check_service_deps(i).await {
-                info!(
-                    service = self.services[i].entry.name,
-                    service_deps = ?self.services[i].entry.depends_on,
-                    network_deps = ?self.services[i].entry.network_deps,
-                    "holding pending service until dependencies are healthy"
-                );
-                continue;
-            }
-
-            self.service_runner.enqueue_start(i);
-            self.ensure_health_watcher(i);
-        }
+        self.service_runner
+            .enqueue_ready_pending(Arc::clone(&self.registry))
+            .await;
     }
 
     /// Start a health-watcher for service `i` if one isn't already running.
@@ -547,132 +528,8 @@ impl ServiceReconciler {
     /// watcher outlives child process restarts because it polls the network
     /// endpoint, not the PID.
     fn ensure_health_watcher(&mut self, i: usize) {
-        let Some(plan) = self
-            .service_runner
-            .health_watch_plan(self.services[i].entry)
-        else {
-            return;
-        };
-        self.service_runner.ensure_health_watcher(
-            &mut self.services[i].runtime,
-            plan,
-            Arc::clone(&self.registry),
-        );
-    }
-
-    /// Returns unmet network deps as debug strings, based on katana-network markers.
-    fn unmet_network_deps(&self, network_deps: &[NetworkDep]) -> Vec<&'static str> {
-        network_deps
-            .iter()
-            .filter_map(|dep| match dep {
-                NetworkDep::LinkUp => {
-                    if std::path::Path::new("/run/katana/network/link-up").exists() {
-                        None
-                    } else {
-                        Some("link-up")
-                    }
-                }
-                NetworkDep::AddressAssigned => {
-                    if std::path::Path::new("/run/katana/network/address-assigned").exists() {
-                        None
-                    } else {
-                        Some("address-assigned")
-                    }
-                }
-                NetworkDep::Connected => {
-                    if std::path::Path::new("/run/katana/network/connectivity-connected").exists() {
-                        None
-                    } else {
-                        Some("connected")
-                    }
-                }
-            })
-            .collect()
-    }
-
-    /// Check if all deps for service `i` are currently satisfied (synchronous snapshot).
-    async fn check_service_deps(&self, i: usize) -> bool {
-        let svc = &self.services[i];
-        let registered: std::collections::HashSet<&str> =
-            self.services.iter().map(|s| s.entry.name).collect();
-
-        let hs = self.registry.service_health.read().await;
-        let svc_deps_ok = svc
-            .entry
-            .depends_on
-            .iter()
-            .all(|d| !registered.contains(*d) || *hs.get(*d).unwrap_or(&false));
-        drop(hs);
-
-        let net_deps_ok = self.unmet_network_deps(svc.entry.network_deps).is_empty();
-
-        svc_deps_ok && net_deps_ok
-    }
-
-    async fn spawn_service(&mut self, idx: usize) {
-        let entry = self.services[idx].entry;
-        let name = entry.name;
-        match self
-            .service_runner
-            .start_entry(&mut self.services[idx].runtime, entry)
-        {
-            Ok(ServiceStartOutcome::SkippedMissingBinary { bin_path }) => {
-                // Optional services may be omitted from a rootfs image without
-                // blocking the rest of the boot sequence or leaving the service
-                // permanently in Failed state.
-                let old = self.services[idx].state.clone();
-                self.services[idx].state = ServiceState::Stopped { exit_code: None };
-                self.service_runner
-                    .abort_health(&mut self.services[idx].runtime);
-                // Mark healthy in the registry so any service that declares
-                // `depends_on` this one is not permanently blocked waiting for
-                // a health check that will never arrive.
-                self.registry
-                    .service_health
-                    .write()
-                    .await
-                    .insert(name, true);
-                self.registry.notify();
-                self.emit_event(name, old, self.services[idx].state.clone());
-                warn!(
-                    service = name,
-                    bin_path,
-                    "optional service binary not found on disk — skipping (not bundled in this image)"
-                );
-            }
-            Ok(ServiceStartOutcome::Started { pid }) => {
-                let old = self.services[idx].state.clone();
-                self.services[idx].state = ServiceState::Running { pid };
-                self.services[idx].restart_attempt = 0;
-                self.services[idx]
-                    .event_log
-                    .push(ServiceHistoryEvent::new(EventKind::Started));
-                self.emit_event(name, old, self.services[idx].state.clone());
-                info!("running service={name} pid={pid}");
-                // Idempotent — re-attaches a watcher only if there isn't one yet.
-                self.ensure_health_watcher(idx);
-            }
-            Err(error) => {
-                let old = self.services[idx].state.clone();
-                let reason = error.to_string();
-                match &error {
-                    ServiceStartError::PrepareConfig(inner) => {
-                        error!(service = name, error = %inner, "failed to prepare service config");
-                    }
-                    ServiceStartError::Spawn(inner) => {
-                        error!(service = name, error = %inner, "failed to spawn service");
-                    }
-                }
-                self.services[idx].state = ServiceState::Failed {
-                    reason: reason.clone(),
-                };
-                // Failed is terminal in the current state machine — release
-                // the watcher.
-                self.service_runner
-                    .abort_health(&mut self.services[idx].runtime);
-                self.emit_event(name, old, ServiceState::Failed { reason });
-            }
-        }
+        self.service_runner
+            .ensure_health_watcher_for(i, Arc::clone(&self.registry));
     }
 
     // ── Reconcile loop ────────────────────────────────────────────────────────
@@ -714,40 +571,9 @@ impl ServiceReconciler {
     }
 
     async fn check_network_state_promotion(&mut self) {
-        let Some((ip, gateway)) = read_assigned_network_state() else {
-            return;
-        };
-        if ip == self.last_network_ip {
-            return;
-        }
-        self.last_network_ip = ip.clone();
-        info!(
-            ip = %ip,
-            gateway = ?gateway,
-            "ServiceReconciler: dynamic network address detected — refreshing PKI and promoting control plane"
-        );
-
-        if self.dev_mode {
-            return;
-        }
-
-        match pki::refresh().await {
-            Ok(()) => {
-                if let Err(error) = std::fs::write(
-                    "/run/katana/tls-reload",
-                    format!("{}\n", chrono::Utc::now().to_rfc3339()),
-                ) {
-                    warn!(%error, "ServiceReconciler: failed to write TLS reload marker");
-                }
-                let _ = std::fs::remove_file("/run/katana/network-degraded");
-                self.registry.notify();
-                info!("ServiceReconciler: PKI refreshed; trustd/api will hot-reload TLS in memory");
-            }
-            Err(error) => {
-                runfs::write_secure("network-degraded", "1");
-                warn!(%error, "ServiceReconciler: PKI refresh after network recovery failed");
-            }
-        }
+        self.network_pki_promotion
+            .reconcile(self.registry.as_ref())
+            .await;
     }
 
     /// Detect when a RUNNING service has lost a dependency and transition it back
@@ -758,156 +584,34 @@ impl ServiceReconciler {
     ///   - A service with `NetworkDep::AddressAssigned` running when katana-network
     ///     removes the DHCP readiness marker.
     async fn check_dep_violations(&mut self) {
-        let now = Utc::now();
-        let mut violations: Vec<(usize, Vec<String>)> = Vec::new();
-
-        // Build violation list without holding the loop's borrow.
-        for i in 0..self.services.len() {
-            if !matches!(self.services[i].state, ServiceState::Running { .. }) {
-                continue;
-            }
-            if !self.check_service_deps(i).await {
-                // Collect the specific unmet deps for logging.
-                let mut unmet = Vec::new();
-                {
-                    let hs = self.registry.service_health.read().await;
-                    let registered: std::collections::HashSet<&str> =
-                        self.services.iter().map(|s| s.entry.name).collect();
-                    for d in self.services[i].entry.depends_on {
-                        if registered.contains(d) && !*hs.get(*d).unwrap_or(&false) {
-                            unmet.push(format!("service:{d}"));
-                        }
-                    }
-                }
-                for d in self.unmet_network_deps(self.services[i].entry.network_deps) {
-                    unmet.push(format!("network:{d}"));
-                }
-                violations.push((i, unmet));
-            }
-        }
-
-        for (i, unmet) in violations {
-            let name = self.services[i].entry.name;
-            let pid = match self.services[i].state {
-                ServiceState::Running { pid } => pid,
-                _ => continue,
-            };
-            let decision = ServiceController::dependency_decision(
-                self.services[i].entry,
-                &unmet,
-                self.services[i].restart_attempt,
-                now,
-            );
-            let DependencyDecision::Restart { next_state, delay } = decision else {
-                warn!(
-                    service = name,
-                    pid,
-                    unmet = ?unmet,
-                    "ServiceController: dependency changed; keeping service alive"
-                );
-                continue;
-            };
-
-            warn!(
-                service = name,
-                pid,
-                unmet = ?unmet,
-                delay_secs = delay.as_secs(),
-                "ServiceReconciler: dependency violated — terminating service"
-            );
-
-            let _ = self
-                .service_runner
-                .send_signal(pid, ServiceSignal::Terminate);
-
-            let old = self.services[i].state.clone();
-            self.services[i].state = next_state;
-            self.emit_event(name, old, self.services[i].state.clone());
+        for transition in self
+            .service_runner
+            .check_dependency_violations(Arc::clone(&self.registry))
+            .await
+        {
+            self.emit_transition(transition);
         }
     }
 
     /// If maintenance mode was exited (flag file removed), activate deferred services.
     async fn check_maintenance_exit(&mut self) {
-        if self.deferred.is_empty() {
-            return;
-        }
-        if std::path::Path::new("/run/katana/maintenance").exists() {
-            return;
-        }
-        let count = self.deferred.len();
-        info!(
-            count,
-            "maintenance mode exited — activating deferred services"
-        );
-        let _ = std::fs::remove_file("/run/katana/first-boot");
-        let deferred = std::mem::take(&mut self.deferred);
-        for mut svc in deferred {
-            svc.state = ServiceState::Restarting {
-                attempt: 0,
-                next_restart_at: Utc::now(),
-            };
-            let name = svc.entry.name;
-            info!(service = name, "activating deferred service");
-            self.services.push(svc);
-            // Watcher is attached to the new index; ensure_health_watcher is
-            // idempotent so it's safe to call before the first spawn.
-            let new_idx = self.services.len() - 1;
-            self.ensure_health_watcher(new_idx);
-        }
+        self.service_runner
+            .activate_deferred_if_ready(Arc::clone(&self.registry));
     }
 
     async fn handle_restarts(&mut self) {
-        let now = Utc::now();
-
-        for i in 0..self.services.len() {
-            let name = self.services[i].entry.name;
-            let attempt = self.services[i].restart_attempt;
-            let deps = self.services[i].entry.depends_on;
-            let net_deps = self.services[i].entry.network_deps;
-
-            // Snapshot dep check — never block the reconcile loop.
-            let svc_deps_ok = {
-                let registered: std::collections::HashSet<&str> =
-                    self.services.iter().map(|s| s.entry.name).collect();
-                let hs = self.registry.service_health.read().await;
-                deps.iter()
-                    .all(|d| !registered.contains(d) || *hs.get(*d).unwrap_or(&false))
-            };
-            let net_deps_ok = self.unmet_network_deps(net_deps).is_empty();
-            let deps_healthy = svc_deps_ok && net_deps_ok;
-
-            let request = ReconcileRequest {
-                state: self.services[i].state.clone(),
-                deps_healthy,
-                now,
-            };
-            match self.service_runner.reconcile(request) {
-                ReconcileAction::Spawn => {}
-                ReconcileAction::WaitForDependencies => {
-                    warn!(
-                        service = name,
-                        "deferring restart — dependencies not yet healthy"
-                    );
-                    continue;
-                }
-                ReconcileAction::None | ReconcileAction::WaitForTimer => continue,
-            }
-
-            info!("restarting service={name} attempt={attempt}");
-            self.service_runner.enqueue_start(i);
-        }
+        self.service_runner
+            .handle_restarts(Arc::clone(&self.registry))
+            .await;
     }
 
     async fn drain_service_queue(&mut self) {
-        while let Some(action) = self.service_runner.pop_action() {
-            match action {
-                ServiceQueuedAction::Start { index } if index < self.services.len() => {
-                    self.spawn_service(index).await;
-                }
-                ServiceQueuedAction::Start { index } => {
-                    warn!(index, "ServiceControllerRunner dropped stale queued action");
-                }
-            }
+        for transition in self
+            .service_runner
+            .drain_queue(Arc::clone(&self.registry))
+            .await
+        {
+            self.emit_transition(transition);
         }
     }
 
@@ -922,6 +626,7 @@ impl ServiceReconciler {
     /// individually via `waitpid(<pid>, WNOHANG)`.
     fn reap_orphans(&self) {
         let owned: std::collections::HashSet<i32> = self
+            .service_runner
             .services
             .iter()
             .filter_map(|s| match s.state {
@@ -979,62 +684,13 @@ impl ServiceReconciler {
     }
 
     fn check_children(&mut self) {
-        for i in 0..self.services.len() {
-            let svc = &mut self.services[i];
-            if !matches!(svc.state, ServiceState::Running { .. }) {
-                continue;
-            }
-
-            match self.service_runner.poll_exit(&mut svc.runtime) {
-                Ok(Some(status)) => {
-                    let code = status.code();
-                    let old = svc.state.clone();
-                    let name = svc.entry.name;
-                    info!("service exited service={name} exit_code={code:?}");
-
-                    match ServiceController::exit_decision(
-                        svc.entry.restart_policy,
-                        code,
-                        self.stop_requested,
-                        svc.restart_attempt + 1,
-                    ) {
-                        ExitDecision::Restart { delay } => {
-                            svc.restart_attempt += 1;
-                            let next =
-                                Utc::now() + chrono::Duration::from_std(delay).unwrap_or_default();
-                            svc.event_log
-                                .push(ServiceHistoryEvent::new(EventKind::Restarted {
-                                    attempt: svc.restart_attempt,
-                                }));
-                            svc.state = ServiceState::Restarting {
-                                attempt: svc.restart_attempt,
-                                next_restart_at: next,
-                            };
-                            warn!(
-                                "scheduling restart service={name} attempt={} delay_secs={}",
-                                svc.restart_attempt,
-                                delay.as_secs(),
-                            );
-                        }
-                        ExitDecision::Stop => {
-                            svc.event_log
-                                .push(ServiceHistoryEvent::new(EventKind::Stopped {
-                                    exit_code: code,
-                                }));
-                            svc.state = ServiceState::Stopped { exit_code: code };
-                            // Permanent stop — release the health-watcher.
-                            self.service_runner.abort_health(&mut svc.runtime);
-                        }
-                    }
-
-                    self.emit_event(name, old, self.services[i].state.clone());
-                }
-                Ok(None) => {}
-                Err(e) => {
-                    error!(service = self.services[i].entry.name, error = %e, "try_wait failed")
-                }
-            }
+        for transition in self.service_runner.check_children(self.stop_requested) {
+            self.emit_transition(transition);
         }
+    }
+
+    fn emit_transition(&self, transition: ServiceStateTransition) {
+        self.emit_event(transition.name, transition.old_state, transition.new_state);
     }
 
     fn emit_event(&self, name: &str, old_state: ServiceState, new_state: ServiceState) {
@@ -1051,6 +707,7 @@ impl ServiceReconciler {
     fn write_status_snapshot(&self) {
         let mut resources = reconcile_typed_resources();
         let entries: Vec<serde_json::Value> = self
+            .service_runner
             .services
             .iter()
             .map(|s| {

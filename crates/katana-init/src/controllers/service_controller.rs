@@ -18,6 +18,7 @@ use tokio::process::{Child, Command};
 use tokio::task::JoinHandle;
 use tracing::{error, info, warn};
 
+use crate::event_log::{EventKind, EventRingBuffer, ServiceHistoryEvent};
 use crate::health::HealthCheckKind;
 use crate::registry::Registry;
 use crate::resources::{self, MachineResource, ResourceDependency, ResourceKind, ResourcePhase};
@@ -73,6 +74,33 @@ pub(super) enum ReconcileAction {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ServiceQueuedAction {
     Start { index: usize },
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct ServiceStateTransition {
+    pub name: &'static str,
+    pub old_state: ServiceState,
+    pub new_state: ServiceState,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum ServiceExitKind {
+    Restart { attempt: u32, delay: Duration },
+    Stop { exit_code: Option<i32> },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ServiceExitTransition {
+    pub exit_code: Option<i32>,
+    pub next_state: ServiceState,
+    pub restart_attempt: u32,
+    pub kind: ServiceExitKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum DependencyViolationOutcome {
+    KeepAlive,
+    Restarting { next_state: ServiceState },
 }
 
 #[derive(Debug, Clone)]
@@ -181,25 +209,47 @@ impl Drop for ServiceRuntime {
     }
 }
 
+pub(super) struct ServiceInstance {
+    pub entry: ServiceEntry,
+    pub state: ServiceState,
+    pub restart_attempt: u32,
+    pub event_log: EventRingBuffer,
+    pub runtime: ServiceRuntime,
+}
+
+impl ServiceInstance {
+    pub(super) fn new(entry: ServiceEntry) -> Self {
+        Self {
+            entry,
+            state: ServiceState::Pending,
+            restart_attempt: 0,
+            event_log: EventRingBuffer::new(),
+            runtime: ServiceRuntime::default(),
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 pub(super) struct ServiceController;
 
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub(super) struct ServiceControllerRunner {
     queue: VecDeque<ServiceQueuedAction>,
+    pub(super) services: Vec<ServiceInstance>,
+    pub(super) deferred: Vec<ServiceInstance>,
 }
 
 impl ServiceControllerRunner {
+    pub(super) fn new(services: Vec<ServiceInstance>, deferred: Vec<ServiceInstance>) -> Self {
+        Self {
+            queue: VecDeque::new(),
+            services,
+            deferred,
+        }
+    }
+
     pub(super) fn reconcile(&self, request: ReconcileRequest) -> ReconcileAction {
         ServiceController::reconcile_action(&request.state, request.deps_healthy, request.now)
-    }
-
-    pub(super) fn spawn_plan(&self, entry: ServiceEntry) -> ServiceSpawnPlan {
-        ServiceController::spawn_plan(entry)
-    }
-
-    pub(super) fn health_watch_plan(&self, entry: ServiceEntry) -> Option<HealthWatchPlan> {
-        ServiceController::health_watch_plan(entry)
     }
 
     pub(super) fn enqueue_start(&mut self, index: usize) {
@@ -217,7 +267,376 @@ impl ServiceControllerRunner {
         self.queue.pop_front()
     }
 
-    pub(super) fn spawn_process(&self, plan: ServiceSpawnPlan) -> std::io::Result<SpawnedService> {
+    fn transition(
+        name: &'static str,
+        old_state: ServiceState,
+        new_state: ServiceState,
+    ) -> ServiceStateTransition {
+        ServiceStateTransition {
+            name,
+            old_state,
+            new_state,
+        }
+    }
+
+    pub(super) fn ensure_health_watcher_for(&mut self, index: usize, registry: Arc<Registry>) {
+        let Some(service) = self.services.get_mut(index) else {
+            return;
+        };
+        let Some(plan) = ServiceController::health_watch_plan(service.entry) else {
+            return;
+        };
+        Self::ensure_health_watcher(&mut service.runtime, plan, registry);
+    }
+
+    /// Queue all currently-pending services whose dependencies are satisfied.
+    ///
+    /// This keeps service readiness policy in the controller runner; the PID1
+    /// reconciler only decides when the runner gets a reconcile tick.
+    pub(super) async fn enqueue_ready_pending(&mut self, registry: Arc<Registry>) {
+        for i in 0..self.services.len() {
+            if matches!(self.services[i].state, ServiceState::Running { .. }) {
+                self.ensure_health_watcher_for(i, Arc::clone(&registry));
+                continue;
+            }
+            if !matches!(self.services[i].state, ServiceState::Pending) {
+                continue;
+            }
+            if !self.check_service_deps(i, Arc::clone(&registry)).await {
+                info!(
+                    service = self.services[i].entry.name,
+                    service_deps = ?self.services[i].entry.depends_on,
+                    network_deps = ?self.services[i].entry.network_deps,
+                    "holding pending service until dependencies are healthy"
+                );
+                continue;
+            }
+
+            self.enqueue_start(i);
+            self.ensure_health_watcher_for(i, Arc::clone(&registry));
+        }
+    }
+
+    pub(super) async fn drain_queue(
+        &mut self,
+        registry: Arc<Registry>,
+    ) -> Vec<ServiceStateTransition> {
+        let mut transitions = Vec::new();
+        while let Some(action) = self.pop_action() {
+            match action {
+                ServiceQueuedAction::Start { index } if index < self.services.len() => {
+                    if let Some(transition) = self.start_service(index, Arc::clone(&registry)).await
+                    {
+                        transitions.push(transition);
+                    }
+                }
+                ServiceQueuedAction::Start { index } => {
+                    warn!(index, "ServiceControllerRunner dropped stale queued action");
+                }
+            }
+        }
+        transitions
+    }
+
+    async fn start_service(
+        &mut self,
+        index: usize,
+        registry: Arc<Registry>,
+    ) -> Option<ServiceStateTransition> {
+        let service = self.services.get_mut(index)?;
+        let entry = service.entry;
+        let name = entry.name;
+
+        match Self::start_entry(&mut service.runtime, entry) {
+            Ok(ServiceStartOutcome::SkippedMissingBinary { bin_path }) => {
+                let old = service.state.clone();
+                service.state = ServiceState::Stopped { exit_code: None };
+                Self::abort_health(&mut service.runtime);
+                registry.service_health.write().await.insert(name, true);
+                registry.notify();
+                warn!(
+                    service = name,
+                    bin_path,
+                    "optional service binary not found on disk — skipping (not bundled in this image)"
+                );
+                Some(Self::transition(name, old, service.state.clone()))
+            }
+            Ok(ServiceStartOutcome::Started { pid }) => {
+                let old = service.state.clone();
+                service.state = ServiceState::Running { pid };
+                service.restart_attempt = 0;
+                service
+                    .event_log
+                    .push(ServiceHistoryEvent::new(EventKind::Started));
+                info!("running service={name} pid={pid}");
+                self.ensure_health_watcher_for(index, registry);
+                Some(Self::transition(name, old, ServiceState::Running { pid }))
+            }
+            Err(error) => {
+                let old = service.state.clone();
+                let reason = error.to_string();
+                match &error {
+                    ServiceStartError::PrepareConfig(inner) => {
+                        error!(service = name, error = %inner, "failed to prepare service config");
+                    }
+                    ServiceStartError::Spawn(inner) => {
+                        error!(service = name, error = %inner, "failed to spawn service");
+                    }
+                }
+                service.state = ServiceState::Failed {
+                    reason: reason.clone(),
+                };
+                Self::abort_health(&mut service.runtime);
+                Some(Self::transition(name, old, ServiceState::Failed { reason }))
+            }
+        }
+    }
+
+    pub(super) async fn handle_restarts(&mut self, registry: Arc<Registry>) {
+        let now = Utc::now();
+
+        for i in 0..self.services.len() {
+            let name = self.services[i].entry.name;
+            let attempt = self.services[i].restart_attempt;
+            let deps_healthy = self.check_service_deps(i, Arc::clone(&registry)).await;
+            let request = ReconcileRequest {
+                state: self.services[i].state.clone(),
+                deps_healthy,
+                now,
+            };
+            match self.reconcile(request) {
+                ReconcileAction::Spawn => {}
+                ReconcileAction::WaitForDependencies => {
+                    warn!(
+                        service = name,
+                        "deferring restart — dependencies not yet healthy"
+                    );
+                    continue;
+                }
+                ReconcileAction::None | ReconcileAction::WaitForTimer => continue,
+            }
+
+            info!("restarting service={name} attempt={attempt}");
+            self.enqueue_start(i);
+        }
+    }
+
+    pub(super) async fn check_dependency_violations(
+        &mut self,
+        registry: Arc<Registry>,
+    ) -> Vec<ServiceStateTransition> {
+        let now = Utc::now();
+        let mut violations: Vec<(usize, Vec<String>)> = Vec::new();
+
+        for i in 0..self.services.len() {
+            if !matches!(self.services[i].state, ServiceState::Running { .. }) {
+                continue;
+            }
+            if self.check_service_deps(i, Arc::clone(&registry)).await {
+                continue;
+            }
+
+            let mut unmet = Vec::new();
+            {
+                let hs = registry.service_health.read().await;
+                let registered = self.registered_services();
+                for dep in self.services[i].entry.depends_on {
+                    if registered.contains(dep) && !*hs.get(*dep).unwrap_or(&false) {
+                        unmet.push(format!("service:{dep}"));
+                    }
+                }
+            }
+            for dep in Self::unmet_network_deps(self.services[i].entry.network_deps) {
+                unmet.push(format!("network:{dep}"));
+            }
+            violations.push((i, unmet));
+        }
+
+        let mut transitions = Vec::new();
+        for (i, unmet) in violations {
+            let Some(service) = self.services.get_mut(i) else {
+                continue;
+            };
+            let name = service.entry.name;
+            let pid = match service.state {
+                ServiceState::Running { pid } => pid,
+                _ => continue,
+            };
+            let outcome = Self::handle_dependency_violation(
+                &mut service.runtime,
+                service.entry,
+                &service.state,
+                service.restart_attempt,
+                &unmet,
+                now,
+            );
+            let DependencyViolationOutcome::Restarting { next_state } = outcome else {
+                warn!(
+                    service = name,
+                    pid,
+                    unmet = ?unmet,
+                    "ServiceController: dependency changed; keeping service alive"
+                );
+                continue;
+            };
+
+            warn!(
+                service = name,
+                pid,
+                unmet = ?unmet,
+                "ServiceControllerRunner: dependency violated — terminating service"
+            );
+            let old = service.state.clone();
+            service.state = next_state;
+            transitions.push(Self::transition(name, old, service.state.clone()));
+        }
+
+        transitions
+    }
+
+    pub(super) fn check_children(&mut self, stop_requested: bool) -> Vec<ServiceStateTransition> {
+        let mut transitions = Vec::new();
+        for service in &mut self.services {
+            match Self::poll_exit_transition(
+                &mut service.runtime,
+                service.entry,
+                &service.state,
+                service.restart_attempt,
+                stop_requested,
+            ) {
+                Ok(Some(transition)) => {
+                    let old = service.state.clone();
+                    let name = service.entry.name;
+                    info!(
+                        "service exited service={name} exit_code={:?}",
+                        transition.exit_code
+                    );
+
+                    match &transition.kind {
+                        ServiceExitKind::Restart { attempt, delay } => {
+                            service.event_log.push(ServiceHistoryEvent::new(
+                                EventKind::Restarted { attempt: *attempt },
+                            ));
+                            service.restart_attempt = transition.restart_attempt;
+                            warn!(
+                                "scheduling restart service={name} attempt={} delay_secs={}",
+                                attempt,
+                                delay.as_secs(),
+                            );
+                        }
+                        ServiceExitKind::Stop { exit_code } => {
+                            service
+                                .event_log
+                                .push(ServiceHistoryEvent::new(EventKind::Stopped {
+                                    exit_code: *exit_code,
+                                }));
+                            Self::abort_health(&mut service.runtime);
+                        }
+                    }
+                    service.state = transition.next_state;
+                    transitions.push(Self::transition(name, old, service.state.clone()));
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    error!(service = service.entry.name, %error, "try_wait failed");
+                }
+            }
+        }
+        transitions
+    }
+
+    pub(super) fn activate_deferred_if_ready(&mut self, registry: Arc<Registry>) -> usize {
+        if self.deferred.is_empty() {
+            return 0;
+        }
+        if std::path::Path::new("/run/katana/maintenance").exists() {
+            return 0;
+        }
+
+        let count = self.deferred.len();
+        info!(
+            count,
+            "maintenance mode exited — activating deferred services"
+        );
+        let _ = std::fs::remove_file("/run/katana/first-boot");
+        let deferred = std::mem::take(&mut self.deferred);
+        for mut service in deferred {
+            service.state = ServiceState::Restarting {
+                attempt: 0,
+                next_restart_at: Utc::now(),
+            };
+            let name = service.entry.name;
+            info!(service = name, "activating deferred service");
+            self.services.push(service);
+            let new_idx = self.services.len() - 1;
+            self.ensure_health_watcher_for(new_idx, Arc::clone(&registry));
+        }
+        count
+    }
+
+    pub(super) fn all_stopped(&self) -> bool {
+        self.services.iter().all(|service| {
+            matches!(
+                service.state,
+                ServiceState::Stopped { .. } | ServiceState::Failed { .. } | ServiceState::Pending
+            )
+        })
+    }
+
+    fn registered_services(&self) -> std::collections::HashSet<&'static str> {
+        self.services
+            .iter()
+            .map(|service| service.entry.name)
+            .collect()
+    }
+
+    fn unmet_network_deps(network_deps: &[NetworkDep]) -> Vec<&'static str> {
+        network_deps
+            .iter()
+            .filter_map(|dep| match dep {
+                NetworkDep::LinkUp => {
+                    if std::path::Path::new("/run/katana/network/link-up").exists() {
+                        None
+                    } else {
+                        Some("link-up")
+                    }
+                }
+                NetworkDep::AddressAssigned => {
+                    if std::path::Path::new("/run/katana/network/address-assigned").exists() {
+                        None
+                    } else {
+                        Some("address-assigned")
+                    }
+                }
+                NetworkDep::Connected => {
+                    if std::path::Path::new("/run/katana/network/connectivity-connected").exists() {
+                        None
+                    } else {
+                        Some("connected")
+                    }
+                }
+            })
+            .collect()
+    }
+
+    async fn check_service_deps(&self, index: usize, registry: Arc<Registry>) -> bool {
+        let Some(service) = self.services.get(index) else {
+            return false;
+        };
+        let registered = self.registered_services();
+        let hs = registry.service_health.read().await;
+        let service_deps_ok = service
+            .entry
+            .depends_on
+            .iter()
+            .all(|dep| !registered.contains(*dep) || *hs.get(*dep).unwrap_or(&false));
+        drop(hs);
+
+        let network_deps_ok = Self::unmet_network_deps(service.entry.network_deps).is_empty();
+        service_deps_ok && network_deps_ok
+    }
+
+    pub(super) fn spawn_process(plan: ServiceSpawnPlan) -> std::io::Result<SpawnedService> {
         info!(
             service = plan.name,
             bin_path = plan.bin_path,
@@ -237,25 +656,23 @@ impl ServiceControllerRunner {
         Ok(SpawnedService { child, pid })
     }
 
-    pub(super) fn adopt_child(&self, runtime: &mut ServiceRuntime, child: Child) -> u32 {
+    pub(super) fn adopt_child(runtime: &mut ServiceRuntime, child: Child) -> u32 {
         runtime.adopt_child(child)
     }
 
     pub(super) fn start_process(
-        &self,
         runtime: &mut ServiceRuntime,
         plan: ServiceSpawnPlan,
     ) -> std::io::Result<u32> {
-        let spawned = self.spawn_process(plan)?;
+        let spawned = Self::spawn_process(plan)?;
         Ok(runtime.install_spawned(spawned))
     }
 
     pub(super) fn start_entry(
-        &self,
         runtime: &mut ServiceRuntime,
         entry: ServiceEntry,
     ) -> Result<ServiceStartOutcome, ServiceStartError> {
-        let plan = self.spawn_plan(entry);
+        let plan = ServiceController::spawn_plan(entry);
         if !std::path::Path::new(plan.bin_path).exists() {
             return Ok(ServiceStartOutcome::SkippedMissingBinary {
                 bin_path: plan.bin_path,
@@ -266,25 +683,89 @@ impl ServiceControllerRunner {
             ensure_containerd_config().map_err(ServiceStartError::PrepareConfig)?;
         }
 
-        let pid = self
-            .start_process(runtime, plan)
-            .map_err(ServiceStartError::Spawn)?;
+        let pid = Self::start_process(runtime, plan).map_err(ServiceStartError::Spawn)?;
         Ok(ServiceStartOutcome::Started { pid })
     }
 
-    pub(super) fn poll_exit(
-        &self,
-        runtime: &mut ServiceRuntime,
-    ) -> std::io::Result<Option<ExitStatus>> {
+    pub(super) fn poll_exit(runtime: &mut ServiceRuntime) -> std::io::Result<Option<ExitStatus>> {
         runtime.try_wait()
     }
 
-    pub(super) fn abort_health(&self, runtime: &mut ServiceRuntime) {
+    pub(super) fn poll_exit_transition(
+        runtime: &mut ServiceRuntime,
+        entry: ServiceEntry,
+        state: &ServiceState,
+        restart_attempt: u32,
+        stop_requested: bool,
+    ) -> std::io::Result<Option<ServiceExitTransition>> {
+        if !matches!(state, ServiceState::Running { .. }) {
+            return Ok(None);
+        }
+
+        let Some(status) = Self::poll_exit(runtime)? else {
+            return Ok(None);
+        };
+        let exit_code = status.code();
+        let next_attempt = restart_attempt + 1;
+        let transition = match ServiceController::exit_decision(
+            entry.restart_policy,
+            exit_code,
+            stop_requested,
+            next_attempt,
+        ) {
+            ExitDecision::Restart { delay } => {
+                let next_state = ServiceState::Restarting {
+                    attempt: next_attempt,
+                    next_restart_at: Utc::now()
+                        + chrono::Duration::from_std(delay).unwrap_or_default(),
+                };
+                ServiceExitTransition {
+                    exit_code,
+                    next_state,
+                    restart_attempt: next_attempt,
+                    kind: ServiceExitKind::Restart {
+                        attempt: next_attempt,
+                        delay,
+                    },
+                }
+            }
+            ExitDecision::Stop => ServiceExitTransition {
+                exit_code,
+                next_state: ServiceState::Stopped { exit_code },
+                restart_attempt,
+                kind: ServiceExitKind::Stop { exit_code },
+            },
+        };
+        Ok(Some(transition))
+    }
+
+    pub(super) fn handle_dependency_violation(
+        runtime: &mut ServiceRuntime,
+        entry: ServiceEntry,
+        state: &ServiceState,
+        restart_attempt: u32,
+        unmet: &[String],
+        now: DateTime<Utc>,
+    ) -> DependencyViolationOutcome {
+        let ServiceState::Running { pid } = state else {
+            return DependencyViolationOutcome::KeepAlive;
+        };
+
+        match ServiceController::dependency_decision(entry, unmet, restart_attempt, now) {
+            DependencyDecision::KeepAlive => DependencyViolationOutcome::KeepAlive,
+            DependencyDecision::Restart { next_state, .. } => {
+                let _ = Self::send_signal(*pid, ServiceSignal::Terminate);
+                runtime.abort_health();
+                DependencyViolationOutcome::Restarting { next_state }
+            }
+        }
+    }
+
+    pub(super) fn abort_health(runtime: &mut ServiceRuntime) {
         runtime.abort_health();
     }
 
     pub(super) fn spawn_health_watcher(
-        &self,
         plan: HealthWatchPlan,
         registry: Arc<Registry>,
     ) -> JoinHandle<()> {
@@ -309,7 +790,6 @@ impl ServiceControllerRunner {
     }
 
     pub(super) fn ensure_health_watcher(
-        &self,
         runtime: &mut ServiceRuntime,
         plan: HealthWatchPlan,
         registry: Arc<Registry>,
@@ -317,11 +797,11 @@ impl ServiceControllerRunner {
         if runtime.has_health_watcher() {
             return;
         }
-        let handle = self.spawn_health_watcher(plan, registry);
+        let handle = Self::spawn_health_watcher(plan, registry);
         runtime.install_health_watcher(handle);
     }
 
-    pub(super) fn send_signal(&self, pid: u32, signal: ServiceSignal) -> nix::Result<()> {
+    pub(super) fn send_signal(pid: u32, signal: ServiceSignal) -> nix::Result<()> {
         let signal = match signal {
             ServiceSignal::Terminate => nix::sys::signal::Signal::SIGTERM,
             ServiceSignal::Kill => nix::sys::signal::Signal::SIGKILL,
