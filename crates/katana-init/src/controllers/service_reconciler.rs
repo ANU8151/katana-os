@@ -225,22 +225,80 @@ enum ServiceControlCommand {
     Start(String),
 }
 
+enum Pid1ControllerEvent {
+    RegistryChanged,
+    ServiceLifecycleTick,
+    OrphanReapTick,
+    Control(ServiceControlCommand),
+}
+
+struct Pid1FacadeControllerRuntime;
+
+impl Pid1FacadeControllerRuntime {
+    fn spawn(registry: Arc<Registry>) -> mpsc::Receiver<Pid1ControllerEvent> {
+        let (tx, rx) = mpsc::channel(256);
+        RegistryWatchController::spawn(Arc::clone(&registry), tx.clone());
+        ServiceLifecycleController::spawn(tx.clone());
+        OrphanReaperController::spawn(tx.clone());
+        ControlSocketController::spawn(tx);
+        rx
+    }
+}
+
+struct RegistryWatchController;
+
+impl RegistryWatchController {
+    fn spawn(registry: Arc<Registry>, tx: mpsc::Sender<Pid1ControllerEvent>) {
+        tokio::spawn(async move {
+            let mut gen_rx = registry.health_gen.subscribe();
+            while gen_rx.changed().await.is_ok() {
+                if tx.send(Pid1ControllerEvent::RegistryChanged).await.is_err() {
+                    return;
+                }
+            }
+        });
+    }
+}
+
+struct ServiceLifecycleController;
+
+impl ServiceLifecycleController {
+    fn spawn(tx: mpsc::Sender<Pid1ControllerEvent>) {
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_secs(1));
+            ticker.tick().await;
+            loop {
+                ticker.tick().await;
+                if tx
+                    .send(Pid1ControllerEvent::ServiceLifecycleTick)
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+            }
+        });
+    }
+}
+
 impl ControlSocketController {
-    fn spawn() -> mpsc::Receiver<ServiceControlCommand> {
-        let (tx, rx) = mpsc::channel(128);
+    fn spawn(tx: mpsc::Sender<Pid1ControllerEvent>) {
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(Duration::from_millis(250));
             ticker.tick().await;
             loop {
                 ticker.tick().await;
                 for command in Self::read_commands() {
-                    if tx.send(command).await.is_err() {
+                    if tx
+                        .send(Pid1ControllerEvent::Control(command))
+                        .await
+                        .is_err()
+                    {
                         return;
                     }
                 }
             }
         });
-        rx
     }
 
     fn request_restart(
@@ -412,6 +470,19 @@ impl ResourcePublisherController {
 struct OrphanReaperController;
 
 impl OrphanReaperController {
+    fn spawn(tx: mpsc::Sender<Pid1ControllerEvent>) {
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_secs(1));
+            ticker.tick().await;
+            loop {
+                ticker.tick().await;
+                if tx.send(Pid1ControllerEvent::OrphanReapTick).await.is_err() {
+                    return;
+                }
+            }
+        });
+    }
+
     /// Reap zombie processes that have been reparented to us (PID 1) but are
     /// **not** managed by the service runner.
     ///
@@ -506,7 +577,7 @@ impl OrphanReaperController {
 pub struct ServiceReconciler {
     event_tx: broadcast::Sender<ServiceEvent>,
     _event_rx: broadcast::Receiver<ServiceEvent>,
-    control_rx: mpsc::Receiver<ServiceControlCommand>,
+    controller_rx: mpsc::Receiver<Pid1ControllerEvent>,
     reaper_rx: reaper::Receiver,
     stop_requested: bool,
     registry: Arc<Registry>,
@@ -574,7 +645,7 @@ impl ServiceReconciler {
         Self {
             event_tx,
             _event_rx,
-            control_rx: ControlSocketController::spawn(),
+            controller_rx: Pid1FacadeControllerRuntime::spawn(Arc::clone(&registry)),
             reaper_rx,
             stop_requested: false,
             registry,
@@ -747,37 +818,48 @@ impl ServiceReconciler {
 
     /// The main event-driven loop.
     ///
-    /// Wakes on ANY registry state change or on a 1s ticker (for restart timers,
-    /// child reaping, and katana-network readiness marker checks). No sleep
-    /// inside the loop body — all waiting is done via `tokio::select!`.
+    /// Wakes from the PID1 facade controller runtime. Individual controller
+    /// tasks own registry watches, lifecycle ticks, orphan-reap ticks, and
+    /// control socket polling; this loop consumes their typed events and applies
+    /// the service-controller runner decisions.
     async fn reconcile_loop(&mut self) {
-        let mut gen_rx = self.registry.health_gen.subscribe();
-        let mut ticker = tokio::time::interval(Duration::from_secs(1));
-
-        loop {
-            tokio::select! {
-                // Wake on ANY registry state change.
-                _ = gen_rx.changed() => {}
-                // 1-second tick for restart timers, marker checks, and periodic reaping.
-                _ = ticker.tick() => {}
-            }
-
+        while let Some(event) = self.controller_rx.recv().await {
             if self.stop_requested {
                 info!("ServiceReconciler: stop requested — exiting reconcile loop");
                 break;
             }
 
-            self.reaper_rx.try_recv();
-            self.check_children();
-            OrphanReaperController::reap(&self.service_runner);
-            self.drain_control_cmds();
-            self.check_maintenance_exit().await;
-            self.spawn_ready_pending().await;
-            self.drain_service_queue().await;
-            self.check_dep_violations().await;
-            self.handle_restarts().await;
-            self.drain_service_queue().await;
+            self.handle_controller_event(event).await;
         }
+    }
+
+    async fn handle_controller_event(&mut self, event: Pid1ControllerEvent) {
+        match event {
+            Pid1ControllerEvent::Control(command) => {
+                self.apply_control_command(command);
+                self.reconcile_services().await;
+            }
+            Pid1ControllerEvent::OrphanReapTick => {
+                self.reaper_rx.try_recv();
+                self.check_children();
+                OrphanReaperController::reap(&self.service_runner);
+            }
+            Pid1ControllerEvent::RegistryChanged | Pid1ControllerEvent::ServiceLifecycleTick => {
+                self.reconcile_services().await;
+            }
+        }
+    }
+
+    async fn reconcile_services(&mut self) {
+        self.reaper_rx.try_recv();
+        self.check_children();
+        OrphanReaperController::reap(&self.service_runner);
+        self.check_maintenance_exit().await;
+        self.spawn_ready_pending().await;
+        self.drain_service_queue().await;
+        self.check_dep_violations().await;
+        self.handle_restarts().await;
+        self.drain_service_queue().await;
     }
 
     /// Detect when a RUNNING service has lost a dependency and transition it back
@@ -845,13 +927,10 @@ impl ServiceReconciler {
             .publish_service_snapshot(&self.service_runner.services);
     }
 
-    pub(crate) fn drain_control_cmds(&mut self) {
-        while let Ok(command) = self.control_rx.try_recv() {
-            if let Some(transition) =
-                ControlSocketController::apply(&mut self.service_runner, command)
-            {
-                self.emit_transition(transition);
-            }
+    fn apply_control_command(&mut self, command: ServiceControlCommand) {
+        if let Some(transition) = ControlSocketController::apply(&mut self.service_runner, command)
+        {
+            self.emit_transition(transition);
         }
     }
 }
