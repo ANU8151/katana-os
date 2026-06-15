@@ -7,7 +7,7 @@ use nix::unistd::Pid;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use tokio::process::Child;
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, mpsc};
 use tracing::{info, warn};
 
 use crate::controllers::machine_resource_controllers::reconcile_typed_resources;
@@ -200,11 +200,49 @@ impl NetworkPkiPromotionController {
             }
         }
     }
+
+    fn spawn(dev_mode: bool, registry: Arc<Registry>) {
+        tokio::spawn(async move {
+            let mut controller = Self::new(dev_mode);
+            let mut gen_rx = registry.health_gen.subscribe();
+            let mut ticker = tokio::time::interval(Duration::from_secs(1));
+            loop {
+                tokio::select! {
+                    _ = gen_rx.changed() => {}
+                    _ = ticker.tick() => {}
+                }
+                controller.reconcile(registry.as_ref()).await;
+            }
+        });
+    }
 }
 
 struct ControlSocketController;
 
+enum ServiceControlCommand {
+    Restart(String),
+    Stop(String),
+    Start(String),
+}
+
 impl ControlSocketController {
+    fn spawn() -> mpsc::Receiver<ServiceControlCommand> {
+        let (tx, rx) = mpsc::channel(128);
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_millis(250));
+            ticker.tick().await;
+            loop {
+                ticker.tick().await;
+                for command in Self::read_commands() {
+                    if tx.send(command).await.is_err() {
+                        return;
+                    }
+                }
+            }
+        });
+        rx
+    }
+
     fn request_restart(
         runner: &mut ServiceControllerRunner,
         name: &str,
@@ -244,13 +282,24 @@ impl ControlSocketController {
         )
     }
 
-    fn drain(runner: &mut ServiceControllerRunner) -> Vec<ServiceStateTransition> {
+    fn apply(
+        runner: &mut ServiceControllerRunner,
+        command: ServiceControlCommand,
+    ) -> Option<ServiceStateTransition> {
+        match command {
+            ServiceControlCommand::Restart(name) => Self::request_restart(runner, &name),
+            ServiceControlCommand::Stop(name) => Self::request_stop(runner, &name),
+            ServiceControlCommand::Start(name) => Self::request_start(runner, &name),
+        }
+    }
+
+    fn read_commands() -> Vec<ServiceControlCommand> {
         let ctl_dir = std::path::Path::new("/run/katana/service-ctl");
         if !ctl_dir.exists() {
             return Vec::new();
         }
 
-        let mut transitions = Vec::new();
+        let mut commands = Vec::new();
         for cmd_name in &["restart", "stop", "start"] {
             let cmd_dir = ctl_dir.join(cmd_name);
             if !cmd_dir.exists() {
@@ -261,19 +310,19 @@ impl ControlSocketController {
             };
             for entry in entries.flatten() {
                 let service_name = entry.file_name().to_string_lossy().to_string();
-                let transition = match *cmd_name {
-                    "restart" => Self::request_restart(runner, &service_name),
-                    "stop" => Self::request_stop(runner, &service_name),
-                    "start" => Self::request_start(runner, &service_name),
+                let command = match *cmd_name {
+                    "restart" => Some(ServiceControlCommand::Restart(service_name)),
+                    "stop" => Some(ServiceControlCommand::Stop(service_name)),
+                    "start" => Some(ServiceControlCommand::Start(service_name)),
                     _ => None,
                 };
-                if let Some(transition) = transition {
-                    transitions.push(transition);
+                if let Some(command) = command {
+                    commands.push(command);
                 }
                 let _ = std::fs::remove_file(entry.path());
             }
         }
-        transitions
+        commands
     }
 
     fn apply_request(
@@ -457,12 +506,13 @@ impl OrphanReaperController {
 pub struct ServiceReconciler {
     event_tx: broadcast::Sender<ServiceEvent>,
     _event_rx: broadcast::Receiver<ServiceEvent>,
+    control_rx: mpsc::Receiver<ServiceControlCommand>,
     reaper_rx: reaper::Receiver,
     stop_requested: bool,
     registry: Arc<Registry>,
     service_runner: ServiceControllerRunner,
     resource_publisher: ResourcePublisherController,
-    network_pki_promotion: NetworkPkiPromotionController,
+    dev_mode: bool,
     /// Guard for `add_extension_services` — the call leaks strings to
     /// `'static`, so it must be one-shot.
     extensions_loaded: bool,
@@ -524,12 +574,13 @@ impl ServiceReconciler {
         Self {
             event_tx,
             _event_rx,
+            control_rx: ControlSocketController::spawn(),
             reaper_rx,
             stop_requested: false,
             registry,
             service_runner: ServiceControllerRunner::new(services, deferred),
             resource_publisher: ResourcePublisherController::new(),
-            network_pki_promotion: NetworkPkiPromotionController::new(dev_mode),
+            dev_mode,
             extensions_loaded: false,
         }
     }
@@ -619,6 +670,7 @@ impl ServiceReconciler {
     pub async fn run(&mut self) -> anyhow::Result<()> {
         self.resource_publisher
             .spawn_typed_resource_controller_runtime();
+        NetworkPkiPromotionController::spawn(self.dev_mode, Arc::clone(&self.registry));
         info!("ServiceReconciler: initial concurrent ready-set launch");
         self.spawn_ready_pending().await;
         self.drain_service_queue().await;
@@ -719,7 +771,6 @@ impl ServiceReconciler {
             self.check_children();
             OrphanReaperController::reap(&self.service_runner);
             self.drain_control_cmds();
-            self.check_network_state_promotion().await;
             self.check_maintenance_exit().await;
             self.spawn_ready_pending().await;
             self.drain_service_queue().await;
@@ -727,12 +778,6 @@ impl ServiceReconciler {
             self.handle_restarts().await;
             self.drain_service_queue().await;
         }
-    }
-
-    async fn check_network_state_promotion(&mut self) {
-        self.network_pki_promotion
-            .reconcile(self.registry.as_ref())
-            .await;
     }
 
     /// Detect when a RUNNING service has lost a dependency and transition it back
@@ -801,8 +846,12 @@ impl ServiceReconciler {
     }
 
     pub(crate) fn drain_control_cmds(&mut self) {
-        for transition in ControlSocketController::drain(&mut self.service_runner) {
-            self.emit_transition(transition);
+        while let Ok(command) = self.control_rx.try_recv() {
+            if let Some(transition) =
+                ControlSocketController::apply(&mut self.service_runner, command)
+            {
+                self.emit_transition(transition);
+            }
         }
     }
 }

@@ -47,7 +47,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 
 # Linux syscalls
-nix = { version = "0.29", features = ["fs", "hostname", "mount", "process", "sched", "signal", "net"] }
+nix = { version = "0.29", features = ["fs", "hostname", "mount", "process", "sched", "signal", "net", "inotify"] }
 
 # TUI
 ratatui = "0.29"

@@ -2,8 +2,10 @@ use std::collections::HashMap;
 use std::io::{BufRead, Seek};
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::Mutex;
 
 use futures::Stream;
+use nix::sys::inotify::{AddWatchFlags, InitFlags, Inotify};
 use serde::Deserialize;
 use serde_json::Value;
 use tonic::{Request, Response, Status};
@@ -473,6 +475,7 @@ fn machine_resource_watch_stream(
         }
 
         let mut cursor = MachineResourceJournalCursor::open(last_sequence);
+        let mut journal_watcher = JournalInotifyWatcher::open().ok();
         loop {
             match cursor.read_next_matching(&kind, &namespace_filter) {
                 Ok(Some(event)) => {
@@ -480,18 +483,75 @@ fn machine_resource_watch_stream(
                     yield Ok(event);
                 }
                 Ok(None) => {
-                    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                    if let Some(watcher) = journal_watcher.as_mut() {
+                        if let Err(error) = watcher.wait_for_change().await {
+                            tracing::warn!(%error, "machine resource journal inotify wait failed");
+                            journal_watcher = JournalInotifyWatcher::open().ok();
+                            if journal_watcher.is_none() {
+                                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                            }
+                        }
+                    } else {
+                        journal_watcher = JournalInotifyWatcher::open().ok();
+                        if journal_watcher.is_none() {
+                            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                        }
+                    }
                 }
                 Err(error) => {
                     tracing::warn!(%error, "machine resource journal watch read failed");
                     cursor = MachineResourceJournalCursor::open(last_sequence);
-                    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                    if let Some(watcher) = journal_watcher.as_mut() {
+                        let _ = watcher.wait_for_change().await;
+                    } else {
+                        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                    }
                 }
             }
         }
     };
 
     Box::pin(stream)
+}
+
+struct JournalInotifyWatcher {
+    inotify: Arc<Mutex<Inotify>>,
+}
+
+impl JournalInotifyWatcher {
+    fn open() -> std::io::Result<Self> {
+        let inotify = Inotify::init(InitFlags::IN_CLOEXEC)
+            .map_err(|error| std::io::Error::from_raw_os_error(error as i32))?;
+        inotify
+            .add_watch(
+                "/run/katana",
+                AddWatchFlags::IN_CREATE
+                    | AddWatchFlags::IN_MODIFY
+                    | AddWatchFlags::IN_MOVED_TO
+                    | AddWatchFlags::IN_CLOSE_WRITE
+                    | AddWatchFlags::IN_DELETE_SELF
+                    | AddWatchFlags::IN_MOVE_SELF,
+            )
+            .map_err(|error| std::io::Error::from_raw_os_error(error as i32))?;
+        Ok(Self {
+            inotify: Arc::new(Mutex::new(inotify)),
+        })
+    }
+
+    async fn wait_for_change(&mut self) -> std::io::Result<()> {
+        let inotify = Arc::clone(&self.inotify);
+        tokio::task::spawn_blocking(move || {
+            let guard = inotify
+                .lock()
+                .map_err(|_| std::io::Error::other("inotify lock poisoned"))?;
+            guard
+                .read_events()
+                .map(|_| ())
+                .map_err(|error| std::io::Error::from_raw_os_error(error as i32))
+        })
+        .await
+        .map_err(|error| std::io::Error::other(format!("inotify wait task failed: {error}")))?
+    }
 }
 
 struct MachineResourceJournalCursor {
