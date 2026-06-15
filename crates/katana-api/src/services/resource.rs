@@ -557,17 +557,35 @@ impl JournalInotifyWatcher {
 }
 
 struct MachineResourceJournalCursor {
+    active_path: std::path::PathBuf,
+    rotated_path: std::path::PathBuf,
     active_position: u64,
+    rotated_position: Option<u64>,
     last_sequence: u64,
 }
 
 impl MachineResourceJournalCursor {
     fn open(last_sequence: u64) -> Self {
-        let active_position = std::fs::metadata(MACHINE_RESOURCE_EVENTS_PATH)
+        Self::open_at(
+            std::path::PathBuf::from(MACHINE_RESOURCE_EVENTS_PATH),
+            std::path::PathBuf::from(MACHINE_RESOURCE_EVENTS_ROTATED_PATH),
+            last_sequence,
+        )
+    }
+
+    fn open_at(
+        active_path: std::path::PathBuf,
+        rotated_path: std::path::PathBuf,
+        last_sequence: u64,
+    ) -> Self {
+        let active_position = std::fs::metadata(&active_path)
             .map(|meta| meta.len())
             .unwrap_or(0);
         Self {
+            active_path,
+            rotated_path,
             active_position,
+            rotated_position: None,
             last_sequence,
         }
     }
@@ -581,9 +599,13 @@ impl MachineResourceJournalCursor {
             return Ok(None);
         }
 
+        if let Some(event) = self.read_rotated_tail(kind)? {
+            return Ok(Some(event));
+        }
+
         let file = match std::fs::OpenOptions::new()
             .read(true)
-            .open(MACHINE_RESOURCE_EVENTS_PATH)
+            .open(&self.active_path)
         {
             Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -591,29 +613,75 @@ impl MachineResourceJournalCursor {
         };
         let len = file.metadata()?.len();
         if len < self.active_position {
+            self.rotated_position = Some(self.active_position);
             self.active_position = 0;
+            if let Some(event) = self.read_rotated_tail(kind)? {
+                return Ok(Some(event));
+            }
         }
         if len == self.active_position {
             return Ok(None);
         }
 
+        Self::read_next_matching_from_reader(
+            file,
+            &mut self.active_position,
+            &mut self.last_sequence,
+            kind,
+        )
+    }
+
+    fn read_rotated_tail(&mut self, kind: &str) -> std::io::Result<Option<ResourceEvent>> {
+        let Some(position) = self.rotated_position.as_mut() else {
+            return Ok(None);
+        };
+        let file = match std::fs::OpenOptions::new()
+            .read(true)
+            .open(&self.rotated_path)
+        {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                self.rotated_position = None;
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
+        };
+        let len = file.metadata()?.len();
+        if len <= *position {
+            self.rotated_position = None;
+            return Ok(None);
+        }
+        let result =
+            Self::read_next_matching_from_reader(file, position, &mut self.last_sequence, kind)?;
+        if result.is_none() {
+            self.rotated_position = None;
+        }
+        Ok(result)
+    }
+
+    fn read_next_matching_from_reader(
+        file: std::fs::File,
+        position: &mut u64,
+        last_sequence: &mut u64,
+        kind: &str,
+    ) -> std::io::Result<Option<ResourceEvent>> {
         let mut reader = std::io::BufReader::new(file);
-        reader.seek(std::io::SeekFrom::Start(self.active_position))?;
+        reader.seek(std::io::SeekFrom::Start(*position))?;
         let mut line = String::new();
         loop {
             line.clear();
             let read = reader.read_line(&mut line)?;
             if read == 0 {
-                self.active_position = reader.stream_position()?;
+                *position = reader.stream_position()?;
                 return Ok(None);
             }
-            self.active_position = reader.stream_position()?;
+            *position = reader.stream_position()?;
 
             let Ok(event) = serde_json::from_str::<MachineResourceJournalEvent>(line.trim_end())
             else {
                 continue;
             };
-            if event.sequence <= self.last_sequence {
+            if event.sequence <= *last_sequence {
                 continue;
             }
             if !kind.is_empty()
@@ -625,7 +693,7 @@ impl MachineResourceJournalCursor {
             let Some(proto) = machine_resource_journal_event_to_proto(event) else {
                 continue;
             };
-            self.last_sequence = proto.sequence;
+            *last_sequence = proto.sequence;
             return Ok(Some(proto));
         }
     }
@@ -1230,5 +1298,118 @@ mod tests {
         assert_eq!(merged.len(), 1);
         assert_eq!(merged[0].phase, "Running");
         assert!(merged[0].spec_json.contains("configured"));
+    }
+
+    #[test]
+    fn machine_resource_cursor_replays_rotated_tail_before_new_active() {
+        let dir = match tempfile::tempdir() {
+            Ok(dir) => dir,
+            Err(error) => {
+                assert!(false, "tempdir: {error}");
+                return;
+            }
+        };
+        let active = dir.path().join("machine-resource-events.jsonl");
+        let rotated = dir.path().join("machine-resource-events.jsonl.1");
+        if let Err(error) = std::fs::write(
+            &active,
+            format!(
+                "{}\n",
+                test_journal_event_with_padding(1, "MachineConfig", "current")
+            ),
+        ) {
+            assert!(false, "write initial active: {error}");
+            return;
+        }
+
+        let mut cursor = MachineResourceJournalCursor::open_at(active.clone(), rotated.clone(), 1);
+
+        if let Err(error) = std::fs::write(
+            &active,
+            format!(
+                "{}\n{}\n",
+                test_journal_event_with_padding(1, "MachineConfig", "current"),
+                test_journal_event(2, "NetworkAddress", "primary")
+            ),
+        ) {
+            assert!(false, "write expanded active: {error}");
+            return;
+        }
+        if let Err(error) = std::fs::rename(&active, &rotated) {
+            assert!(false, "rotate journal: {error}");
+            return;
+        }
+        if let Err(error) = std::fs::write(
+            &active,
+            format!("{}\n", test_journal_event(3, "Service", "katana-api")),
+        ) {
+            assert!(false, "write new active: {error}");
+            return;
+        }
+
+        let first = match cursor.read_next_matching("", "") {
+            Ok(Some(event)) => event,
+            Ok(None) => {
+                assert!(false, "rotated event missing");
+                return;
+            }
+            Err(error) => {
+                assert!(false, "read rotated tail: {error}");
+                return;
+            }
+        };
+        assert_eq!(first.sequence, 2);
+        let Some(first_resource) = first.resource.as_ref() else {
+            assert!(false, "first event has no resource");
+            return;
+        };
+        assert_eq!(first_resource.r#type, "NetworkAddress");
+
+        let second = match cursor.read_next_matching("", "") {
+            Ok(Some(event)) => event,
+            Ok(None) => {
+                assert!(false, "active event missing");
+                return;
+            }
+            Err(error) => {
+                assert!(false, "read new active: {error}");
+                return;
+            }
+        };
+        assert_eq!(second.sequence, 3);
+        let Some(second_resource) = second.resource.as_ref() else {
+            assert!(false, "second event has no resource");
+            return;
+        };
+        assert_eq!(second_resource.r#type, "Service");
+    }
+
+    fn test_journal_event(sequence: u64, kind: &str, name: &str) -> String {
+        serde_json::json!({
+            "sequence": sequence,
+            "resume_token": format!("machine-resource-events:{sequence}"),
+            "event_type": "updated",
+            "kind": kind,
+            "name": name,
+            "phase": "Running",
+            "generation": sequence,
+            "observed_at": "2026-06-16T00:00:00Z"
+        })
+        .to_string()
+    }
+
+    fn test_journal_event_with_padding(sequence: u64, kind: &str, name: &str) -> String {
+        let mut value = serde_json::json!({
+            "sequence": sequence,
+            "resume_token": format!("machine-resource-events:{sequence}"),
+            "event_type": "updated",
+            "kind": kind,
+            "name": name,
+            "phase": "Running",
+            "generation": sequence,
+            "observed_at": "2026-06-16T00:00:00Z"
+        });
+        value["padding"] = serde_json::json!("x".repeat(4096));
+        value.to_string()
     }
 }
