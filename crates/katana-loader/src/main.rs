@@ -15,7 +15,7 @@
 
 use std::ffi::CString;
 use std::fs;
-use std::io::Write as _;
+use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::os::unix::io::AsRawFd as _;
 use std::path::Path;
 
@@ -235,11 +235,11 @@ struct LiveIsoPayload {
     params: String,
 }
 
-fn mount_iso9660(source: &str, target: &str) -> std::io::Result<()> {
+fn mount_read_only(source: &str, target: &str, filesystem: &str) -> std::io::Result<()> {
     fs::create_dir_all(target)?;
     let source = cstring(source)?;
     let target = cstring(target)?;
-    let fstype = cstring("iso9660")?;
+    let fstype = cstring(filesystem)?;
     let rc = unsafe {
         libc::mount(
             source.as_ptr(),
@@ -255,6 +255,100 @@ fn mount_iso9660(source: &str, target: &str) -> std::io::Result<()> {
     Ok(())
 }
 
+fn read_device_bytes(device: &str, offset: u64, output: &mut [u8]) -> std::io::Result<()> {
+    let mut input = fs::File::open(device)?;
+    input.seek(SeekFrom::Start(offset))?;
+    input.read_exact(output)
+}
+
+fn has_iso9660_signature(device: &str) -> bool {
+    let mut signature = [0_u8; 5];
+    read_device_bytes(device, 32_769, &mut signature).is_ok() && signature == *b"CD001"
+}
+
+fn has_fat_signature(device: &str) -> bool {
+    let mut sector = [0_u8; 512];
+    if read_device_bytes(device, 0, &mut sector).is_err() || sector[510..512] != [0x55, 0xaa] {
+        return false;
+    }
+    sector[54..62].starts_with(b"FAT") || sector[82..90].starts_with(b"FAT")
+}
+
+fn candidate_filesystems(device: &str) -> Vec<&'static str> {
+    let mut filesystems = Vec::with_capacity(2);
+    if has_iso9660_signature(device) {
+        filesystems.push("iso9660");
+    }
+    if has_fat_signature(device) {
+        filesystems.push("vfat");
+    }
+    filesystems
+}
+
+fn parse_block_device_numbers(value: &str) -> std::io::Result<(u64, u64)> {
+    let (major, minor) = value.trim().split_once(':').ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("invalid sysfs block device number {value:?}"),
+        )
+    })?;
+    let major = major.parse::<u64>().map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("invalid block major number {major:?}"),
+        )
+    })?;
+    let minor = minor.parse::<u64>().map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("invalid block minor number {minor:?}"),
+        )
+    })?;
+    Ok((major, minor))
+}
+
+/// Materialize a block-device node directly from sysfs when devtmpfs has not
+/// populated it yet. The stage-1 initrd intentionally has no udev daemon, and
+/// physical USB storage can finish probing immediately before `/init` starts.
+fn ensure_block_device_node(name: &str) -> std::io::Result<String> {
+    if name.is_empty()
+        || !name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("invalid sysfs block device name {name:?}"),
+        ));
+    }
+
+    let device_path = format!("/dev/{name}");
+    if Path::new(&device_path).exists() {
+        return Ok(device_path);
+    }
+
+    let numbers = fs::read_to_string(format!("/sys/class/block/{name}/dev"))?;
+    let (major, minor) = parse_block_device_numbers(&numbers)?;
+    let path = cstring(&device_path)?;
+    let rc = unsafe {
+        libc::mknod(
+            path.as_ptr(),
+            libc::S_IFBLK | 0o600,
+            libc::makedev(major as _, minor as _),
+        )
+    };
+    if rc < 0 {
+        let error = std::io::Error::last_os_error();
+        if !Path::new(&device_path).exists() {
+            return Err(error);
+        }
+    }
+    log(&format!(
+        "created late block device node {device_path} ({major}:{minor})"
+    ));
+    Ok(device_path)
+}
+
 fn live_iso_candidates() -> Vec<String> {
     let Ok(entries) = fs::read_dir("/sys/class/block") else {
         return Vec::new();
@@ -268,7 +362,15 @@ fn live_iso_candidates() -> Vec<String> {
                 && !name.starts_with("ram")
                 && !name.starts_with("zram")
         })
-        .map(|name| format!("/dev/{name}"))
+        .filter_map(|name| match ensure_block_device_node(&name) {
+            Ok(path) => Some(path),
+            Err(error) => {
+                log(&format!(
+                    "skipping live-media candidate {name}: cannot create device node: {error}"
+                ));
+                None
+            }
+        })
         .collect::<Vec<_>>();
     devices.sort_by_key(|path| {
         if path.starts_with("/dev/sr") {
@@ -289,28 +391,32 @@ fn locate_live_iso_payload() -> std::io::Result<LiveIsoPayload> {
     let mut last_error = None;
     for _ in 0..50 {
         for device in live_iso_candidates() {
-            match mount_iso9660(&device, MOUNTPOINT) {
-                Ok(()) => {
-                    let rootfs = format!("{MOUNTPOINT}/katana/rootfs.squashfs");
-                    let verity = format!("{MOUNTPOINT}/katana/rootfs.squashfs.verity");
-                    let params = format!("{MOUNTPOINT}/katana/verity.params");
-                    if Path::new(&rootfs).is_file()
-                        && Path::new(&verity).is_file()
-                        && Path::new(&params).is_file()
-                    {
-                        log(&format!("live ISO payload discovered on {device}"));
-                        return Ok(LiveIsoPayload {
-                            rootfs,
-                            verity,
-                            params,
-                        });
+            for filesystem in candidate_filesystems(&device) {
+                match mount_read_only(&device, MOUNTPOINT, filesystem) {
+                    Ok(()) => {
+                        let rootfs = format!("{MOUNTPOINT}/katana/rootfs.squashfs");
+                        let verity = format!("{MOUNTPOINT}/katana/rootfs.squashfs.verity");
+                        let params = format!("{MOUNTPOINT}/katana/verity.params");
+                        if Path::new(&rootfs).is_file()
+                            && Path::new(&verity).is_file()
+                            && Path::new(&params).is_file()
+                        {
+                            log(&format!(
+                                "live boot payload discovered on {device} ({filesystem})"
+                            ));
+                            return Ok(LiveIsoPayload {
+                                rootfs,
+                                verity,
+                                params,
+                            });
+                        }
+                        let target = cstring(MOUNTPOINT)?;
+                        unsafe {
+                            libc::umount(target.as_ptr());
+                        }
                     }
-                    let target = cstring(MOUNTPOINT)?;
-                    unsafe {
-                        libc::umount(target.as_ptr());
-                    }
+                    Err(error) => last_error = Some(error),
                 }
-                Err(error) => last_error = Some(error),
             }
         }
         unsafe { libc::usleep(100_000) };
@@ -991,4 +1097,33 @@ fn main() {
     // 10. switch_root — replaces this process; must be the final instruction.
     log(&format!("switch_root -> /mnt/root {real_init}"));
     switch_root("/mnt/root", real_init, install_payload.as_deref());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{candidate_filesystems, parse_block_device_numbers};
+
+    #[test]
+    fn parses_sysfs_block_device_numbers() {
+        assert_eq!(parse_block_device_numbers("8:17\n").unwrap(), (8, 17));
+        assert!(parse_block_device_numbers("8").is_err());
+        assert!(parse_block_device_numbers("disk:1").is_err());
+    }
+
+    #[test]
+    fn detects_iso9660_and_fat_boot_media_signatures() {
+        let dir = tempfile::tempdir().unwrap();
+        let iso = dir.path().join("iso.img");
+        let mut iso_bytes = vec![0_u8; 32_774];
+        iso_bytes[32_769..32_774].copy_from_slice(b"CD001");
+        std::fs::write(&iso, iso_bytes).unwrap();
+        assert_eq!(candidate_filesystems(iso.to_str().unwrap()), ["iso9660"]);
+
+        let fat = dir.path().join("fat.img");
+        let mut fat_bytes = [0_u8; 512];
+        fat_bytes[82..90].copy_from_slice(b"FAT32   ");
+        fat_bytes[510..512].copy_from_slice(&[0x55, 0xaa]);
+        std::fs::write(&fat, fat_bytes).unwrap();
+        assert_eq!(candidate_filesystems(fat.to_str().unwrap()), ["vfat"]);
+    }
 }

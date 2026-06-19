@@ -333,6 +333,22 @@ fn applet_from_argv0() -> Applet {
     }
 }
 
+/// Keep PID 1 alive after an unrecoverable top-level error.
+///
+/// Returning from `main` as PID 1 makes the kernel panic with "Attempted to
+/// kill init", which hides the original userspace failure behind a kernel
+/// backtrace. Write the actual cause through the early-console path and park
+/// PID 1 so the machine remains diagnosable.
+fn hold_pid1_in_fatal_state(message: &str) -> ! {
+    let message = format!("FATAL: {message}; PID 1 will remain alive for diagnostics");
+    kmsg(&message);
+    eprintln!("katana-machine: {message}");
+
+    loop {
+        std::thread::sleep(std::time::Duration::from_secs(60));
+    }
+}
+
 fn main() -> anyhow::Result<()> {
     std::panic::set_hook(Box::new(|info| {
         println!("\n\n========================================");
@@ -351,11 +367,20 @@ fn main() -> anyhow::Result<()> {
         }
     }));
 
-    let runtime = tokio::runtime::Builder::new_multi_thread()
+    let applet = applet_from_argv0();
+    let pid1_machine = applet == Applet::Machine && nix::unistd::getpid().as_raw() == 1;
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
-        .build()?;
-    runtime.block_on(async {
-        match applet_from_argv0() {
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(error) if pid1_machine => {
+            hold_pid1_in_fatal_state(&format!("failed to create async runtime: {error}"))
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let result = runtime.block_on(async {
+        match applet {
             Applet::Machine => run().await,
             Applet::Dashboard => katana_dashboard::run_dashboard_standalone().await,
             // Linux convention: `shutdown` stops the machine cleanly, while
@@ -363,7 +388,18 @@ fn main() -> anyhow::Result<()> {
             Applet::Shutdown => send_machine_control_command("shutdown").await,
             Applet::Poweroff => send_machine_control_command("poweroff").await,
         }
-    })
+    });
+
+    if pid1_machine {
+        match result {
+            Ok(()) => hold_pid1_in_fatal_state("machine controller returned unexpectedly"),
+            Err(error) => {
+                hold_pid1_in_fatal_state(&format!("machine controller failed: {error:#}"))
+            }
+        }
+    }
+
+    result
 }
 
 async fn send_machine_control_command(command: &str) -> anyhow::Result<()> {
@@ -608,10 +644,18 @@ async fn run() -> anyhow::Result<()> {
     info!("katana-machine: network stack delegated to katana-network service");
     let registry = Registry::new();
 
-    let mut katana_network_child = Some(spawn_katana_network().map_err(|e| {
-        error!(error = %e, "failed to spawn katana-network");
-        anyhow::anyhow!("katana-network: {e}")
-    })?);
+    let mut katana_network_child = match spawn_katana_network() {
+        Ok(child) => Some(child),
+        Err(error) => {
+            let message = format!(
+                "ERROR: failed to spawn katana-network: {error}; ServiceReconciler will retry"
+            );
+            kmsg(&message);
+            error!(error = %error, "failed to spawn katana-network; continuing in degraded mode");
+            runfs::write_secure("network-spawn-error", error.to_string());
+            None
+        }
+    };
 
     // PowerController: /dev/input/event* -> KEY_POWER -> graceful PID1 power-off.
     // Runs on a dedicated OS thread; evdev reads are blocking.
