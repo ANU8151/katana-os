@@ -459,6 +459,12 @@ fn read_ext4_label(device: &str) -> Option<String> {
 
 fn try_read_ext4_label(device: &str) -> std::io::Result<Option<String>> {
     let mut f = fs::File::open(device)?;
+    f.seek(SeekFrom::Start(1080))?;
+    let mut magic = [0u8; 2];
+    f.read_exact(&mut magic)?;
+    if u16::from_le_bytes(magic) != 0xEF53 {
+        return Ok(None);
+    }
     f.seek(SeekFrom::Start(1144))?;
     let mut label = [0u8; 16];
     f.read_exact(&mut label)?;
@@ -659,7 +665,7 @@ fn early_block_discovery_enabled() -> bool {
 /// Resolution order (mirrors Talos Linux's block device resolution):
 ///   1. Kernel cmdline `katana.state=<dev>` — explicit override
 ///   2. `/dev/disk/by-label/KATANA_STATE` symlink — if udev is running
-///   3. Opt-in recovery only: `/sys/block/` enumeration:
+///   3. `/sys/block/` enumeration:
 ///      a. ext4 label "KATANA_STATE" read directly from superblock
 ///      b. GPT partition named "KATANA_STATE" on any disk
 ///   4. Opt-in recovery only: virtio blank-disk fallback
@@ -699,19 +705,10 @@ fn detect_state_device() -> std::io::Result<Option<String>> {
         }
     }
 
-    if !early_block_discovery_enabled() {
-        info!(
-            target: "mounts",
-            "STATE not explicitly selected at early boot; controller discovery will reconcile it later"
-        );
-        return Ok(None);
-    }
-    warn!(
-        target: "mounts",
-        "katana.storage.early-discovery=1: PID 1 raw block discovery compatibility mode enabled"
-    );
-
     // 3. Enumerate /sys/block/ — hardware-agnostic, no udev, no hardcoded paths.
+    // Reading existing ext4 labels and GPT names is non-destructive and is
+    // required before udev-style symlinks exist. The blank-disk fallback below
+    // remains explicitly opt-in so PID 1 never claims an arbitrary disk.
     let candidates = try_enumerate_storage_devices()?;
     let mut virtio_fallback: Option<String> = None;
 
@@ -755,12 +752,22 @@ fn detect_state_device() -> std::io::Result<Option<String>> {
     // 4. Virtio blank-disk fallback for QEMU bootstrap (no label/GPT yet).
     // Restricted to virtio to avoid accidentally claiming a SATA/NVMe drive
     // on real hardware.
-    if let Some(dev) = virtio_fallback {
-        info!(target: "mounts", device = %dev, "STATE device fallback (blank virtio disk)");
-        return Ok(Some(dev));
+    let blank_fallback_enabled = early_block_discovery_enabled();
+    if blank_fallback_enabled {
+        if let Some(dev) = virtio_fallback {
+            info!(target: "mounts", device = %dev, "STATE device fallback (blank virtio disk)");
+            return Ok(Some(dev));
+        }
     }
 
     Ok(None)
+}
+
+/// Probe whether a persistent STATE device has settled without attempting to
+/// format, unlock, or mount it. PID 1 uses this during the bounded early-boot
+/// storage grace period before invoking the mutating mount path.
+pub fn state_device_available() -> std::io::Result<bool> {
+    detect_state_device().map(|device| device.is_some())
 }
 
 /// Locate the operational writable-data partition. Unlike STATE, there is no
