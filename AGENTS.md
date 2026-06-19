@@ -166,6 +166,14 @@ builds turn unchecked `unwrap()`/`expect()` calls into SIGABRT with little
 diagnostic context, so initrd/PID1 boot paths should return errors or call the
 structured fatal logger instead of panicking.
 
+Keep the live-boot UKI small. The UKI initrd should contain only
+`katana-loader`, verity metadata, mount points, and explicitly boot-critical
+wired-NIC firmware. Store `rootfs.squashfs` and its verity tree once under the
+ISO `/katana` payload and let `katana-loader` discover the ISO9660 medium.
+Never add vendor-wide firmware directories such as all of `intel/` to the
+initrd; list exact device-family paths in `build/firmware.list`. Initrd
+transforms must accept legacy gzip inputs but emit zstd for fast decompression.
+
 `katanactl` is an operator utility, not an OS runtime binary. `factory-dist`
 should rebuild it as a standalone `build/dist/katanactl` artifact for local
 operator convenience, but ISO/rootfs builders must not copy it into production

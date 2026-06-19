@@ -26,7 +26,7 @@ Katana OS is a Talos Linux-inspired immutable operating system designed for runn
 | `katana-network` | Network daemon: NIC link, DHCP, connectivity controllers |
 | `katana-pki` | PKI oneshot binary: CA + leaf cert generation on boot |
 | `katana-dashboard` | Standalone TUI daemon — 5-tab Ratatui UI on VGA console |
-| `katana-loader` | Stage-1 initrd: dm-verity verify + squashfs mount + switch_root |
+| `katana-loader` | Small stage-1 initrd: discover live ISO/installed slots, dm-verity verify, squashfs mount, switch_root |
 | `katana-installer` | Signed OCI installer: verified A/B disk installation and upgrades |
 | `katana-bootloader` | A/B slot management (GRUB grubenv / sd-boot) |
 | `katana-gateway` | eBPF network gateway (XDP/TC) and L7 proxy |
@@ -243,7 +243,7 @@ katanactl CLI ──gRPC/mTLS──► katana-api ──► manager crates ─�
 ```
 
 **Boot sequence:**
-1. GRUB → kernel + initrd → `katana-loader` (dm-verity verify, squashfs mount, switch_root)
+1. Firmware/GRUB → kernel + small zstd initrd → `katana-loader`; live media supplies `/katana/rootfs.squashfs` plus its verity tree, while installed systems use A/B slot partitions.
 2. `katana-machine` (PID 1): mounts proc/sys/dev/cgroup, STATE disk (LUKS2), scans PCI for NIC/storage drivers
 3. Spawns `katana-dashboard` (TUI on VGA console) and `katana-network` daemon early
 4. `katana-network` continuously reconciles link/DHCP/connectivity state and writes `/run/katana/network-state.json` plus readiness markers

@@ -80,6 +80,19 @@ fn build_hybrid_iso_blocking(
     reset_dir(&iso_root)?;
     create_dir(&efi_boot_dir)?;
     create_dir(&efi_linux_dir)?;
+    create_dir(&katana_dir)?;
+    copy_file(
+        build_dir.join("rootfs.squashfs"),
+        katana_dir.join("rootfs.squashfs"),
+    )?;
+    copy_file(
+        build_dir.join("rootfs.squashfs.verity"),
+        katana_dir.join("rootfs.squashfs.verity"),
+    )?;
+    copy_file(
+        build_dir.join("verity.params"),
+        katana_dir.join("verity.params"),
+    )?;
 
     build_uki(
         &kernel_path,
@@ -95,7 +108,6 @@ fn build_hybrid_iso_blocking(
         bootloader_path = signed_bootloader;
         let certificate = std::env::var("KATANA_FACTORY_SECUREBOOT_SIGNING_CERT")
             .map_err(|_| BuildError::new("KATANA_FACTORY_SECUREBOOT_SIGNING_CERT is required"))?;
-        create_dir(&katana_dir)?;
         copy_file(certificate, katana_dir.join("secureboot-signing-cert.pem"))?;
     }
 

@@ -2,7 +2,7 @@
 # Katana OS — Talos-style hybrid ISO image (BIOS + EFI)
 #
 # Architecture:
-#   Stage 1: mini-initrd (cpio.gz) — loop/squashfs module loading + switch_root
+#   Stage 1: mini-initrd (cpio.zst) — ISO discovery, dm-verity + switch_root
 #   Stage 2: squashfs rootfs       — full Katana system (immutable, dm-verity signed)
 #
 # Usage:
@@ -36,6 +36,7 @@ KERNEL="${5:-}"
 # IK_DEV_ISO=1 → GRUB defaults to DEV MODE (no mTLS, for testing).
 # Production ISOs always boot Slot-A by default.
 IK_DEV_ISO="${IK_DEV_ISO:-0}"
+KATANA_IMAGE_VARIANT="${KATANA_IMAGE_VARIANT:-production}"
 
 # Resolve relative paths to absolute so subshell cd doesn't break them.
 mkdir -p "${BUILD_DIR}" "${OUTPUT_DIR}"
@@ -43,7 +44,8 @@ BUILD_DIR="$(cd "${BUILD_DIR}" && pwd)"
 OUTPUT_DIR="$(cd "${OUTPUT_DIR}" && pwd)"
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 
-CARGO_RELEASE="${WORKSPACE_ROOT}/target/${RUST_TARGET}/release"
+CARGO_TARGET_ROOT="${CARGO_TARGET_DIR:-${WORKSPACE_ROOT}/target}"
+CARGO_RELEASE="${CARGO_TARGET_ROOT}/${RUST_TARGET}/release"
 ISO_ROOT="${BUILD_DIR}/iso-root"
 ROOTFS_DIR="${BUILD_DIR}/iso-rootfs"
 MINI_INITRD_DIR="${BUILD_DIR}/mini-initrd"
@@ -985,7 +987,7 @@ done
 # glibc exists.  A dynamically linked build gives error -8 (ENOEXEC).
 # Hardcode the musl target path regardless of RUST_TARGET so we never
 # accidentally embed a glibc debug binary.
-_MUSL_BIN="${WORKSPACE_ROOT}/target/x86_64-unknown-linux-musl/release/katana-loader"
+_MUSL_BIN="${CARGO_TARGET_ROOT}/x86_64-unknown-linux-musl/release/katana-loader"
 if [ ! -f "${_MUSL_BIN}" ]; then
     echo "FATAL: static musl binary not found: ${_MUSL_BIN}" >&2
     echo "       Run: cargo build --release --target x86_64-unknown-linux-musl -p katana-loader" >&2
@@ -1213,9 +1215,9 @@ echo "  dm-verity hash image:  $(du -sh "${VERITY_IMG}" | awk '{print $1}')"
 
 # ── Step E: Build mini-initrd ─────────────────────────────────────────────────
 #
-# Talos-style: rootfs.squashfs is embedded directly in this initrd (cpio.gz).
-# The /init script mounts it via losetup — no device scanning, no Phase 1/2.
-# Boot works identically on USB, optical, QEMU virtio, or any other medium.
+# Talos-style: the UKI carries a small zstd initrd while rootfs.squashfs and its
+# verity tree remain on the ISO filesystem. The loader discovers the live media,
+# attaches payload files through loop devices, and switch_roots into dm-verity.
 #
 #   1. Mounts proc/sys/dev
 #   2. Loads loop + squashfs kernel modules
@@ -1246,17 +1248,16 @@ chmod +x "${MINI_INITRD_DIR}/usr/local/bin/katana-loader"
 ( cd "${MINI_INITRD_DIR}" && ln -sf usr/local/bin/katana-loader init )
 echo "  /init -> usr/local/bin/katana-loader ($(du -sh "${MINI_INITRD_DIR}/usr/local/bin/katana-loader" | awk '{print $1}'))"
 
-# Embed rootfs.squashfs + verity hash tree + params (Talos-style: all in initrd).
-echo "==> Embedding rootfs.squashfs + dm-verity into mini-initrd..."
-cp "${SQUASHFS}" "${MINI_INITRD_DIR}/rootfs.squashfs"
-cp "${VERITY_IMG}" "${MINI_INITRD_DIR}/rootfs.squashfs.verity"
+# Keep only verity metadata in the UKI initrd. The large immutable payloads are
+# stored once on the ISO filesystem under /katana and discovered by the loader.
+echo "==> Staging dm-verity metadata into mini-initrd..."
 # verity.params: "data_blocks hash_start root_hash salt" — read by katana-loader.
 printf '%s %s %s %s\n' \
     "${VERITY_DATA_BLOCKS}" "${VERITY_HASH_START}" \
     "${VERITY_ROOT_HASH}" "${VERITY_SALT}" \
     > "${MINI_INITRD_DIR}/verity.params"
-echo "  rootfs.squashfs:       $(du -sh "${MINI_INITRD_DIR}/rootfs.squashfs" | awk '{print $1}')"
-echo "  rootfs.squashfs.verity: $(du -sh "${MINI_INITRD_DIR}/rootfs.squashfs.verity" | awk '{print $1}')"
+echo "  rootfs.squashfs:       external ISO payload"
+echo "  rootfs.squashfs.verity: external ISO payload"
 echo "  verity.params:         ${VERITY_DATA_BLOCKS} blocks / root=$(printf '%s' "${VERITY_ROOT_HASH}" | cut -c1-16)..."
 
 # ── Kernel modules into initrd ────────────────────────────────────────────────
@@ -1284,14 +1285,17 @@ if [ ! -L "${MINI_INITRD_DIR}/init" ]; then
 fi
 echo "  staging OK: /init -> $(readlink "${MINI_INITRD_DIR}/init")"
 
-# Build the cpio archive exactly as specified — inside the staging dir so
-# paths are relative, null-delimited so filenames with spaces/newlines are
-# safe, gzip-9 for maximum kernel compatibility (no zstd dependency).
-echo "==> Packing mini-initrd (cpio | gzip)..."
-( cd "${MINI_INITRD_DIR}" && find . -print0 | cpio --null -H newc -o | gzip -9 > "${INITRD}" )
+# Build the cpio archive inside the staging dir so paths are relative and
+# null-delimited. zstd level 3 keeps decompression fast on physical boot media;
+# the kernel has CONFIG_RD_ZSTD=y and the build already requires zstd.
+echo "==> Packing mini-initrd (cpio | zstd)..."
+INITRD_TMP="${INITRD}.tmp.$$"
+rm -f "${INITRD_TMP}"
+( cd "${MINI_INITRD_DIR}" && find . -print0 | cpio --null -H newc -o | zstd -T0 -3 -q -o "${INITRD_TMP}" )
+mv -f "${INITRD_TMP}" "${INITRD}"
 
 # Verify the binary is present in the resulting archive.
-if ! zcat "${INITRD}" 2>/dev/null | cpio -t --quiet 2>/dev/null | grep -q "usr/local/bin/katana-loader"; then
+if ! zstd -dc "${INITRD}" 2>/dev/null | cpio -t --quiet 2>/dev/null | grep -q "usr/local/bin/katana-loader"; then
     echo "FATAL: katana-loader absent from final initrd archive — aborting" >&2
     exit 1
 fi
@@ -1430,6 +1434,9 @@ if [ "${UKI_BUILT}" = true ] && [ "${KATANA_LEGACY_ISO_RECIPE:-0}" != "1" ]; the
         mkdir -p "${CANONICAL_STAGE}"
         cp "${KERNEL}" "${CANONICAL_STAGE}/vmlinuz"
         cp "${INITRD}" "${CANONICAL_STAGE}/initrd"
+        cp "${SQUASHFS}" "${CANONICAL_STAGE}/rootfs.squashfs"
+        cp "${VERITY_IMG}" "${CANONICAL_STAGE}/rootfs.squashfs.verity"
+        cp "${MINI_INITRD_DIR}/verity.params" "${CANONICAL_STAGE}/verity.params"
         cp "${_CANON_SDBOOT}" "${CANONICAL_STAGE}/systemd-bootx64.efi"
         cp "${EFISTUB}" "${CANONICAL_STAGE}/linuxx64.efi.stub"
         printf '%s\n' "${BASE_OPTS}" > "${CANONICAL_STAGE}/uki.cmdline"
@@ -1511,7 +1518,11 @@ mkdir -p "${ISO_ROOT}/boot/grub"
 
 cp "${KERNEL}"   "${ISO_ROOT}/boot/vmlinuz"
 cp "${INITRD}"   "${ISO_ROOT}/boot/katana.initrd"
-# rootfs.squashfs is embedded inside katana.initrd (Talos-style) — not a separate file.
+mkdir -p "${ISO_ROOT}/katana"
+cp "${SQUASHFS}" "${ISO_ROOT}/katana/rootfs.squashfs"
+cp "${VERITY_IMG}" "${ISO_ROOT}/katana/rootfs.squashfs.verity"
+cp "${MINI_INITRD_DIR}/verity.params" "${ISO_ROOT}/katana/verity.params"
+echo "  external payload: /katana/rootfs.squashfs + dm-verity tree"
 
 # GRUB config — used for the BIOS El Torito path and grub-mkrescue fallback.
 # GRUB cmdline mirrors BASE_OPTS (earlycon + loglevel=7) — verity hash appended below.

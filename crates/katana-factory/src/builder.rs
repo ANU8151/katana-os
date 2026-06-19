@@ -1189,6 +1189,8 @@ async fn assemble_iso(
 ) -> Result<PathBuf, BuildError> {
     let kernel_src = find_asset(asset_dir, &["vmlinuz", "kernel", "bzImage"]).await?;
     let rootfs_src = find_asset(asset_dir, &["rootfs.squashfs"]).await?;
+    let verity_src = find_asset(asset_dir, &["rootfs.squashfs.verity"]).await?;
+    let verity_params_src = find_asset(asset_dir, &["verity.params"]).await?;
     let bootloader_src = resolve_systemd_bootloader(asset_dir).await?;
     let uki_stub_src = resolve_uki_stub(asset_dir).await?;
     let build_dir = work_dir.join("iso-build");
@@ -1202,6 +1204,12 @@ async fn assemble_iso(
     tokio::fs::copy(&rootfs_src, build_dir.join("rootfs.squashfs"))
         .await
         .map_err(|e| BuildError::new(format!("stage build/rootfs.squashfs for ISO: {e}")))?;
+    tokio::fs::copy(&verity_src, build_dir.join("rootfs.squashfs.verity"))
+        .await
+        .map_err(|e| BuildError::new(format!("stage build/rootfs verity for ISO: {e}")))?;
+    tokio::fs::copy(&verity_params_src, build_dir.join("verity.params"))
+        .await
+        .map_err(|e| BuildError::new(format!("stage build/verity.params for ISO: {e}")))?;
     tokio::fs::copy(&bootloader_src, build_dir.join("systemd-bootx64.efi"))
         .await
         .map_err(|e| BuildError::new(format!("stage build/systemd-bootx64.efi for ISO: {e}")))?;
@@ -1423,16 +1431,16 @@ fn repack_initrd_with_config(
     info!(
         base = %base_initrd.display(),
         unpack_dir = %unpack_dir.display(),
-        "extracting base initrd via zcat | cpio -idm"
+        "extracting base initrd via gzip/zstd auto-detect | cpio -idm"
     );
 
     let extract = std::process::Command::new("sh")
         .arg("-c")
-        .arg("zcat \"$INITRD\" | cpio -idm 2>&1")
+        .arg("(zstd -tq \"$INITRD\" 2>/dev/null && zstd -dc \"$INITRD\" || gzip -dc \"$INITRD\") | cpio -idm 2>&1")
         .env("INITRD", base_initrd)
         .current_dir(&unpack_dir)
         .output()
-        .map_err(|e| BuildError::new(format!("execute zcat | cpio: {e}")))?;
+        .map_err(|e| BuildError::new(format!("execute initrd decompressor | cpio: {e}")))?;
     if !extract.status.success() {
         return Err(BuildError::new(format!(
             "initrd extraction failed (exit {}): {}",
@@ -1450,16 +1458,16 @@ fn repack_initrd_with_config(
 
     info!(
         output = %output_path.display(),
-        "repacking unified initrd via find | cpio -o -H newc | gzip -9"
+        "repacking unified initrd via find | cpio -o -H newc | zstd"
     );
 
     let repack = std::process::Command::new("sh")
         .arg("-c")
-        .arg("find . | cpio -o -H newc | gzip -9 > \"$OUT\"")
+        .arg("find . -print0 | cpio --null -o -H newc | zstd -T0 -3 -q -o \"$OUT\"")
         .env("OUT", output_path)
         .current_dir(&unpack_dir)
         .output()
-        .map_err(|e| BuildError::new(format!("execute find | cpio | gzip: {e}")))?;
+        .map_err(|e| BuildError::new(format!("execute find | cpio | zstd: {e}")))?;
     if !repack.status.success() {
         return Err(BuildError::new(format!(
             "initrd repack failed (exit {}): {}",
@@ -1531,11 +1539,15 @@ fn normalize_initrd_entrypoint_blocking(
 
     let extract = std::process::Command::new("sh")
         .arg("-c")
-        .arg("zcat \"$INITRD\" | cpio -idm 2>&1")
+        .arg("(zstd -tq \"$INITRD\" 2>/dev/null && zstd -dc \"$INITRD\" || gzip -dc \"$INITRD\") | cpio -idm 2>&1")
         .env("INITRD", initrd_path)
         .current_dir(&unpack_dir)
         .output()
-        .map_err(|e| BuildError::new(format!("execute zcat | cpio for initrd check: {e}")))?;
+        .map_err(|e| {
+            BuildError::new(format!(
+                "execute initrd decompressor | cpio for initrd check: {e}"
+            ))
+        })?;
     if !extract.status.success() {
         return Err(BuildError::new(format!(
             "initrd entrypoint extraction failed (exit {}): {}",
@@ -1562,12 +1574,12 @@ fn normalize_initrd_entrypoint_blocking(
 
     let repack = std::process::Command::new("sh")
         .arg("-c")
-        .arg("find . | cpio -o -H newc | gzip -9 > \"$OUT\"")
+        .arg("find . -print0 | cpio --null -o -H newc | zstd -T0 -3 -q -o \"$OUT\"")
         .env("OUT", &normalized_initrd)
         .current_dir(&unpack_dir)
         .output()
         .map_err(|e| {
-            BuildError::new(format!("execute find | cpio | gzip for initrd check: {e}"))
+            BuildError::new(format!("execute find | cpio | zstd for initrd check: {e}"))
         })?;
     if !repack.status.success() {
         return Err(BuildError::new(format!(
@@ -1770,7 +1782,7 @@ fn verify_static_init_binary(path: &Path) -> Result<(), BuildError> {
 fn verify_initrd_entrypoint_archive(initrd_path: &Path) -> Result<(), BuildError> {
     let listing = std::process::Command::new("sh")
         .arg("-c")
-        .arg("zcat \"$INITRD\" | cpio -t --quiet")
+        .arg("(zstd -tq \"$INITRD\" 2>/dev/null && zstd -dc \"$INITRD\" || gzip -dc \"$INITRD\") | cpio -t --quiet")
         .env("INITRD", initrd_path)
         .output()
         .map_err(|e| BuildError::new(format!("execute initrd archive listing: {e}")))?;

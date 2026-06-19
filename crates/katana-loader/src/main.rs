@@ -3,7 +3,7 @@
 //! Compiled as a static musl binary; replaces the busybox shell script.
 //! Responsibilities (in order):
 //!   1. Mount pseudo-filesystems (proc / sysfs / devtmpfs / devpts)
-//!   2. Set up loop devices: loop0 = rootfs.squashfs, loop1 = rootfs.squashfs.verity
+//!   2. Discover live ISO payloads (or installed slot devices) and set up loop devices
 //!   3. Create dm-verity device /dev/mapper/katana-rootfs via DM ioctls
 //!   4. Create /dev/kvm node if missing
 //!   5. Bring loopback interface up
@@ -208,8 +208,8 @@ struct VerityParams {
     salt: String,
 }
 
-fn read_verity_params() -> std::io::Result<VerityParams> {
-    let s = fs::read_to_string("/verity.params")?;
+fn read_verity_params(path: &str) -> std::io::Result<VerityParams> {
+    let s = fs::read_to_string(path)?;
     let parts: Vec<&str> = s.split_whitespace().collect();
     if parts.len() < 4 {
         return Err(std::io::Error::new(
@@ -227,6 +227,100 @@ fn read_verity_params() -> std::io::Result<VerityParams> {
         root_hash: parts[2].to_string(),
         salt: parts[3].to_string(),
     })
+}
+
+struct LiveIsoPayload {
+    rootfs: String,
+    verity: String,
+    params: String,
+}
+
+fn mount_iso9660(source: &str, target: &str) -> std::io::Result<()> {
+    fs::create_dir_all(target)?;
+    let source = cstring(source)?;
+    let target = cstring(target)?;
+    let fstype = cstring("iso9660")?;
+    let rc = unsafe {
+        libc::mount(
+            source.as_ptr(),
+            target.as_ptr(),
+            fstype.as_ptr(),
+            libc::MS_RDONLY | libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC,
+            std::ptr::null(),
+        )
+    };
+    if rc < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn live_iso_candidates() -> Vec<String> {
+    let Ok(entries) = fs::read_dir("/sys/class/block") else {
+        return Vec::new();
+    };
+    let mut devices = entries
+        .flatten()
+        .filter_map(|entry| entry.file_name().to_str().map(str::to_string))
+        .filter(|name| {
+            !name.starts_with("loop")
+                && !name.starts_with("dm-")
+                && !name.starts_with("ram")
+                && !name.starts_with("zram")
+        })
+        .map(|name| format!("/dev/{name}"))
+        .collect::<Vec<_>>();
+    devices.sort_by_key(|path| {
+        if path.starts_with("/dev/sr") {
+            0
+        } else if path.starts_with("/dev/sd") {
+            1
+        } else if path.starts_with("/dev/vd") {
+            2
+        } else {
+            3
+        }
+    });
+    devices
+}
+
+fn locate_live_iso_payload() -> std::io::Result<LiveIsoPayload> {
+    const MOUNTPOINT: &str = "/mnt/katana-boot-media";
+    let mut last_error = None;
+    for _ in 0..50 {
+        for device in live_iso_candidates() {
+            match mount_iso9660(&device, MOUNTPOINT) {
+                Ok(()) => {
+                    let rootfs = format!("{MOUNTPOINT}/katana/rootfs.squashfs");
+                    let verity = format!("{MOUNTPOINT}/katana/rootfs.squashfs.verity");
+                    let params = format!("{MOUNTPOINT}/katana/verity.params");
+                    if Path::new(&rootfs).is_file()
+                        && Path::new(&verity).is_file()
+                        && Path::new(&params).is_file()
+                    {
+                        log(&format!("live ISO payload discovered on {device}"));
+                        return Ok(LiveIsoPayload {
+                            rootfs,
+                            verity,
+                            params,
+                        });
+                    }
+                    let target = cstring(MOUNTPOINT)?;
+                    unsafe {
+                        libc::umount(target.as_ptr());
+                    }
+                }
+                Err(error) => last_error = Some(error),
+            }
+        }
+        unsafe { libc::usleep(100_000) };
+    }
+    Err(last_error.unwrap_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "no ISO9660 Katana boot payload found",
+        )
+    }))
 }
 
 /// Verify the cmdline root hash matches the embedded params (tamper detection).
@@ -464,8 +558,7 @@ fn loopback_up() {
     }
 }
 
-fn preserve_rootfs_payload(newroot: &str) {
-    let src = "/rootfs.squashfs";
+fn preserve_rootfs_payload(newroot: &str, src: &str) {
     if !std::path::Path::new(src).exists() {
         return;
     }
@@ -518,8 +611,10 @@ fn preserve_rootfs_payload(newroot: &str) {
 
 // ── switch_root ───────────────────────────────────────────────────────────────
 
-fn switch_root(newroot: &str, init: &str) -> ! {
-    preserve_rootfs_payload(newroot);
+fn switch_root(newroot: &str, init: &str, install_payload: Option<&str>) -> ! {
+    if let Some(install_payload) = install_payload {
+        preserve_rootfs_payload(newroot, install_payload);
+    }
 
     // Step 1: move each pseudo-fs into the new root so katana-init has
     // /dev/console, /proc/cmdline, /sys, /run from the very first instruction.
@@ -774,9 +869,10 @@ fn main() {
     //     them with dm-verity before mounting the mapped device.
     //
     //   ISO-boot (default, no katana.squashfs= block device):
-    //     The squashfs is embedded in this initrd as /rootfs.squashfs.
-    //     Set up two loop devices and a dm-verity target before mounting.
+    //     Discover /katana/rootfs.squashfs and its verity tree on the live ISO.
+    //     Legacy images with an embedded payload remain supported.
 
+    let install_payload;
     if let Some(squashfs_dev) = cmdline_squashfs_dev() {
         // ── Disk-boot path ────────────────────────────────────────────────────
         let (hash_dev, params) = match cmdline_disk_verity_params() {
@@ -798,12 +894,28 @@ fn main() {
             ));
         }
         log("rootfs mounted from /dev/mapper/katana-rootfs (verified disk-boot)");
+        install_payload = None;
     } else {
         // ── ISO-boot path (dm-verity) ─────────────────────────────────────────
-        // Parse verity params embedded in initrd.
-        let params = match read_verity_params() {
+        let payload = if Path::new("/rootfs.squashfs").is_file()
+            && Path::new("/rootfs.squashfs.verity").is_file()
+        {
+            log("using legacy rootfs payload embedded in initrd");
+            LiveIsoPayload {
+                rootfs: "/rootfs.squashfs".to_string(),
+                verity: "/rootfs.squashfs.verity".to_string(),
+                params: "/verity.params".to_string(),
+            }
+        } else {
+            match locate_live_iso_payload() {
+                Ok(payload) => payload,
+                Err(e) => fatal(&format!("locate external live ISO payload: {e}")),
+            }
+        };
+
+        let params = match read_verity_params(&payload.params) {
             Ok(p) => p,
-            Err(e) => fatal(&format!("read /verity.params: {e}")),
+            Err(e) => fatal(&format!("read {}: {e}", payload.params)),
         };
 
         // Verify cmdline root hash matches embedded params (tamper detection).
@@ -825,11 +937,11 @@ fn main() {
 
         // Attach loop devices: loop0 = squashfs data, loop1 = hash tree.
         log("mounting rootfs.squashfs via dm-verity...");
-        let data_loop = match losetup("/rootfs.squashfs") {
+        let data_loop = match losetup(&payload.rootfs) {
             Ok(p) => p,
             Err(e) => fatal(&format!("losetup squashfs: {e}")),
         };
-        let hash_loop = match losetup("/rootfs.squashfs.verity") {
+        let hash_loop = match losetup(&payload.verity) {
             Ok(p) => p,
             Err(e) => fatal(&format!("losetup verity: {e}")),
         };
@@ -846,6 +958,7 @@ fn main() {
             fatal(&format!("mount squashfs: {e}"));
         }
         log("rootfs mounted (dm-verity verified)");
+        install_payload = Some(payload.rootfs);
     }
 
     // 7. Sanity check — both boot modes must land here with the rootfs mounted.
@@ -877,5 +990,5 @@ fn main() {
 
     // 10. switch_root — replaces this process; must be the final instruction.
     log(&format!("switch_root -> /mnt/root {real_init}"));
-    switch_root("/mnt/root", real_init);
+    switch_root("/mnt/root", real_init, install_payload.as_deref());
 }
