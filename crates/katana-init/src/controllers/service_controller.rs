@@ -5,7 +5,7 @@
 //! service process construction are centralized here so service supervision can
 //! move behind a typed reconcile queue without changing service semantics.
 
-use std::collections::VecDeque;
+use std::collections::HashSet;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
@@ -15,6 +15,7 @@ use nix::unistd::Pid;
 use std::process::ExitStatus;
 use tokio::io::AsyncBufReadExt;
 use tokio::process::{Child, Command};
+use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tracing::{error, info, warn};
 
@@ -234,15 +235,20 @@ pub(super) struct ServiceController;
 
 #[derive(Default)]
 pub(super) struct ServiceControllerRunner {
-    queue: VecDeque<ServiceQueuedAction>,
+    queue_tx: Option<mpsc::Sender<ServiceQueuedAction>>,
+    queued_starts: HashSet<usize>,
+    queue_rx: Option<mpsc::Receiver<ServiceQueuedAction>>,
     pub(super) services: Vec<ServiceInstance>,
     pub(super) deferred: Vec<ServiceInstance>,
 }
 
 impl ServiceControllerRunner {
     pub(super) fn new(services: Vec<ServiceInstance>, deferred: Vec<ServiceInstance>) -> Self {
+        let (queue_tx, queue_rx) = mpsc::channel(256);
         Self {
-            queue: VecDeque::new(),
+            queue_tx: Some(queue_tx),
+            queued_starts: HashSet::new(),
+            queue_rx: Some(queue_rx),
             services,
             deferred,
         }
@@ -253,18 +259,22 @@ impl ServiceControllerRunner {
     }
 
     pub(super) fn enqueue_start(&mut self, index: usize) {
-        if self
-            .queue
-            .iter()
-            .any(|action| matches!(action, ServiceQueuedAction::Start { index: queued } if *queued == index))
-        {
+        if !self.queued_starts.insert(index) {
             return;
         }
-        self.queue.push_back(ServiceQueuedAction::Start { index });
+        let Some(tx) = self.queue_tx.as_ref() else {
+            self.queued_starts.remove(&index);
+            warn!(index, "ServiceControllerRunner queue sender is unavailable");
+            return;
+        };
+        if let Err(error) = tx.try_send(ServiceQueuedAction::Start { index }) {
+            self.queued_starts.remove(&index);
+            warn!(index, %error, "ServiceControllerRunner failed to enqueue service action");
+        }
     }
 
-    pub(super) fn pop_action(&mut self) -> Option<ServiceQueuedAction> {
-        self.queue.pop_front()
+    pub(super) fn take_queue_receiver(&mut self) -> Option<mpsc::Receiver<ServiceQueuedAction>> {
+        self.queue_rx.take()
     }
 
     fn transition(
@@ -317,25 +327,22 @@ impl ServiceControllerRunner {
         }
     }
 
-    pub(super) async fn drain_queue(
+    pub(super) async fn handle_queued_action(
         &mut self,
+        action: ServiceQueuedAction,
         registry: Arc<Registry>,
-    ) -> Vec<ServiceStateTransition> {
-        let mut transitions = Vec::new();
-        while let Some(action) = self.pop_action() {
-            match action {
-                ServiceQueuedAction::Start { index } if index < self.services.len() => {
-                    if let Some(transition) = self.start_service(index, Arc::clone(&registry)).await
-                    {
-                        transitions.push(transition);
-                    }
-                }
-                ServiceQueuedAction::Start { index } => {
-                    warn!(index, "ServiceControllerRunner dropped stale queued action");
-                }
+    ) -> Option<ServiceStateTransition> {
+        match action {
+            ServiceQueuedAction::Start { index } if index < self.services.len() => {
+                self.queued_starts.remove(&index);
+                self.start_service(index, registry).await
+            }
+            ServiceQueuedAction::Start { index } => {
+                self.queued_starts.remove(&index);
+                warn!(index, "ServiceControllerRunner dropped stale queued action");
+                None
             }
         }
-        transitions
     }
 
     async fn start_service(
@@ -347,7 +354,7 @@ impl ServiceControllerRunner {
         let entry = service.entry;
         let name = entry.name;
 
-        match Self::start_entry(&mut service.runtime, entry) {
+        match Self::start_entry(&mut service.runtime, entry).await {
             Ok(ServiceStartOutcome::SkippedMissingBinary { bin_path }) => {
                 let old = service.state.clone();
                 service.state = ServiceState::Stopped { exit_code: None };
@@ -668,19 +675,24 @@ impl ServiceControllerRunner {
         Ok(runtime.install_spawned(spawned))
     }
 
-    pub(super) fn start_entry(
+    pub(super) async fn start_entry(
         runtime: &mut ServiceRuntime,
         entry: ServiceEntry,
     ) -> Result<ServiceStartOutcome, ServiceStartError> {
         let plan = ServiceController::spawn_plan(entry);
-        if !std::path::Path::new(plan.bin_path).exists() {
+        let exists = tokio::fs::try_exists(plan.bin_path)
+            .await
+            .map_err(ServiceStartError::Spawn)?;
+        if !exists {
             return Ok(ServiceStartOutcome::SkippedMissingBinary {
                 bin_path: plan.bin_path,
             });
         }
 
         if plan.prepare_containerd_config {
-            ensure_containerd_config().map_err(ServiceStartError::PrepareConfig)?;
+            ensure_containerd_config()
+                .await
+                .map_err(ServiceStartError::PrepareConfig)?;
         }
 
         let pid = Self::start_process(runtime, plan).map_err(ServiceStartError::Spawn)?;
@@ -1113,15 +1125,15 @@ fn health_check_spec(health_check: Option<HealthCheckKind>) -> serde_json::Value
     }
 }
 
-fn ensure_containerd_config() -> std::io::Result<()> {
+async fn ensure_containerd_config() -> std::io::Result<()> {
     const CONFIG_PATH: &str = "/etc/containerd/config.toml";
 
-    if std::path::Path::new(CONFIG_PATH).exists() {
+    if tokio::fs::try_exists(CONFIG_PATH).await? {
         return Ok(());
     }
 
-    std::fs::create_dir_all("/etc/containerd")?;
-    std::fs::write(CONFIG_PATH, CONTAINERD_CONFIG)
+    tokio::fs::create_dir_all("/etc/containerd").await?;
+    tokio::fs::write(CONFIG_PATH, CONTAINERD_CONFIG).await
 }
 
 const CONTAINERD_CONFIG: &str = r#"version = 2

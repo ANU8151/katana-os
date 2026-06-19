@@ -12,8 +12,8 @@ use tracing::{info, warn};
 
 use crate::controllers::machine_resource_controllers::reconcile_typed_resources;
 use crate::controllers::service_controller::{
-    ControlDecision, ServiceController, ServiceControllerRunner, ServiceInstance, ServiceSignal,
-    ServiceStateTransition,
+    ControlDecision, ServiceController, ServiceControllerRunner, ServiceInstance,
+    ServiceQueuedAction, ServiceSignal, ServiceStateTransition,
 };
 use crate::event_log::{EventKind, ServiceHistoryEvent};
 use crate::health::HealthCheckKind;
@@ -229,17 +229,28 @@ enum Pid1ControllerEvent {
     RegistryChanged,
     ServiceLifecycleTick,
     OrphanReapTick,
+    ServiceQueueAction(ServiceQueuedAction),
     Control(ServiceControlCommand),
 }
 
 struct Pid1FacadeControllerRuntime;
 
 impl Pid1FacadeControllerRuntime {
-    fn spawn(registry: Arc<Registry>) -> mpsc::Receiver<Pid1ControllerEvent> {
+    fn spawn(
+        registry: Arc<Registry>,
+        service_queue_rx: Option<mpsc::Receiver<ServiceQueuedAction>>,
+    ) -> mpsc::Receiver<Pid1ControllerEvent> {
         let (tx, rx) = mpsc::channel(256);
         RegistryWatchController::spawn(Arc::clone(&registry), tx.clone());
         ServiceLifecycleController::spawn(tx.clone());
         OrphanReaperController::spawn(tx.clone());
+        if let Some(service_queue_rx) = service_queue_rx {
+            ServiceQueueController::spawn(service_queue_rx, tx.clone());
+        } else {
+            warn!(
+                "ServiceQueueController: queue receiver unavailable; service starts will not run"
+            );
+        }
         ControlSocketController::spawn(tx);
         rx
     }
@@ -271,6 +282,24 @@ impl ServiceLifecycleController {
                 ticker.tick().await;
                 if tx
                     .send(Pid1ControllerEvent::ServiceLifecycleTick)
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+            }
+        });
+    }
+}
+
+struct ServiceQueueController;
+
+impl ServiceQueueController {
+    fn spawn(mut rx: mpsc::Receiver<ServiceQueuedAction>, tx: mpsc::Sender<Pid1ControllerEvent>) {
+        tokio::spawn(async move {
+            while let Some(action) = rx.recv().await {
+                if tx
+                    .send(Pid1ControllerEvent::ServiceQueueAction(action))
                     .await
                     .is_err()
                 {
@@ -642,14 +671,20 @@ impl ServiceReconciler {
                     )
             });
 
+        let mut service_runner = ServiceControllerRunner::new(services, deferred);
+        let service_queue_rx = service_runner.take_queue_receiver();
+
         Self {
             event_tx,
             _event_rx,
-            controller_rx: Pid1FacadeControllerRuntime::spawn(Arc::clone(&registry)),
+            controller_rx: Pid1FacadeControllerRuntime::spawn(
+                Arc::clone(&registry),
+                service_queue_rx,
+            ),
             reaper_rx,
             stop_requested: false,
             registry,
-            service_runner: ServiceControllerRunner::new(services, deferred),
+            service_runner,
             resource_publisher: ResourcePublisherController::new(),
             dev_mode,
             extensions_loaded: false,
@@ -744,7 +779,6 @@ impl ServiceReconciler {
         NetworkPkiPromotionController::spawn(self.dev_mode, Arc::clone(&self.registry));
         info!("ServiceReconciler: initial concurrent ready-set launch");
         self.spawn_ready_pending().await;
-        self.drain_service_queue().await;
         info!(
             count = self.service_runner.services.len(),
             "ServiceReconciler: initial launch complete — entering reconcile loop"
@@ -835,6 +869,9 @@ impl ServiceReconciler {
 
     async fn handle_controller_event(&mut self, event: Pid1ControllerEvent) {
         match event {
+            Pid1ControllerEvent::ServiceQueueAction(action) => {
+                self.apply_service_queue_action(action).await;
+            }
             Pid1ControllerEvent::Control(command) => {
                 self.apply_control_command(command);
                 self.reconcile_services().await;
@@ -856,10 +893,8 @@ impl ServiceReconciler {
         OrphanReaperController::reap(&self.service_runner);
         self.check_maintenance_exit().await;
         self.spawn_ready_pending().await;
-        self.drain_service_queue().await;
         self.check_dep_violations().await;
         self.handle_restarts().await;
-        self.drain_service_queue().await;
     }
 
     /// Detect when a RUNNING service has lost a dependency and transition it back
@@ -891,10 +926,10 @@ impl ServiceReconciler {
             .await;
     }
 
-    async fn drain_service_queue(&mut self) {
-        for transition in self
+    async fn apply_service_queue_action(&mut self, action: ServiceQueuedAction) {
+        if let Some(transition) = self
             .service_runner
-            .drain_queue(Arc::clone(&self.registry))
+            .handle_queued_action(action, Arc::clone(&self.registry))
             .await
         {
             self.emit_transition(transition);
