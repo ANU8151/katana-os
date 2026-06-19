@@ -1,7 +1,8 @@
 use std::fs;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::symlink;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use nix::mount::{mount, MsFlags};
 use thiserror::Error;
@@ -763,11 +764,67 @@ fn detect_state_device() -> std::io::Result<Option<String>> {
     Ok(None)
 }
 
-/// Probe whether a persistent STATE device has settled without attempting to
-/// format, unlock, or mount it. PID 1 uses this during the bounded early-boot
-/// storage grace period before invoking the mutating mount path.
-pub fn state_device_available() -> std::io::Result<bool> {
-    detect_state_device().map(|device| device.is_some())
+fn emit_state_retry_telemetry() {
+    let message = "STATE partition not settled yet, retrying...";
+    tracing::trace!(target: "mounts", "{message}");
+    let line = format!("<5>katana-machine: {message}\n");
+    for destination in ["/dev/kmsg", "/dev/ttyS0"] {
+        if let Ok(mut output) = fs::OpenOptions::new().write(true).open(destination) {
+            let _ = output.write_all(line.as_bytes());
+        }
+    }
+}
+
+fn wait_for_state_device_with<F>(
+    timeout: Duration,
+    interval: Duration,
+    mut probe: F,
+) -> std::io::Result<Option<PathBuf>>
+where
+    F: FnMut() -> std::io::Result<Option<PathBuf>>,
+{
+    let deadline = Instant::now() + timeout;
+    let mut retry_logged = false;
+
+    loop {
+        let probe_error = match probe() {
+            Ok(Some(device)) => {
+                if retry_logged {
+                    info!(target: "mounts", device = %device.display(), "STATE partition settled during early-boot discovery window");
+                }
+                return Ok(Some(device));
+            }
+            Ok(None) => None,
+            Err(error) => Some(error),
+        };
+
+        if !retry_logged {
+            emit_state_retry_telemetry();
+            retry_logged = true;
+        }
+
+        let now = Instant::now();
+        if now >= deadline {
+            if let Some(error) = probe_error {
+                return Err(error);
+            }
+            warn!(target: "mounts", timeout_ms = timeout.as_millis(), "STATE partition did not settle before discovery timeout");
+            return Ok(None);
+        }
+        std::thread::sleep(interval.min(deadline - now));
+    }
+}
+
+/// Resolve a persistent STATE device during a bounded physical-storage settle
+/// window. This function intentionally blocks and must run through an awaited
+/// `tokio::task::spawn_blocking` handle in PID 1.
+pub fn wait_for_state_device(
+    timeout: Duration,
+    interval: Duration,
+) -> std::io::Result<Option<PathBuf>> {
+    wait_for_state_device_with(timeout, interval, || {
+        detect_state_device().map(|device| device.map(PathBuf::from))
+    })
 }
 
 /// Locate the operational writable-data partition. Unlike STATE, there is no
@@ -1017,7 +1074,17 @@ fn format_ext4(device: &str) -> bool {
 /// Returns `true` if the partition was successfully mounted, `false` if no
 /// device was found or mounting failed (boot continues in ephemeral mode).
 pub fn mount_state() -> bool {
-    match std::panic::catch_unwind(mount_state_inner) {
+    mount_state_catching(None)
+}
+
+/// Mount a STATE device already resolved by the awaited early-boot discovery
+/// task. Using the returned path avoids a second discovery race.
+pub fn mount_state_device(device: &Path) -> bool {
+    mount_state_catching(Some(device.to_string_lossy().into_owned()))
+}
+
+fn mount_state_catching(device: Option<String>) -> bool {
+    match std::panic::catch_unwind(|| mount_state_inner(device)) {
         Ok(mounted) => mounted,
         Err(payload) => {
             let msg = if let Some(s) = payload.downcast_ref::<&str>() {
@@ -1037,25 +1104,28 @@ pub fn mount_state() -> bool {
     }
 }
 
-fn mount_state_inner() -> bool {
-    let raw_device = match detect_state_device() {
-        Ok(Some(device)) => device,
-        Ok(None) => {
-            warn!(
-                target: "mounts",
-                "no STATE partition found — /var/lib/katana is ephemeral \
-                 (create one with: make -C build state-disk)"
-            );
-            return false;
-        }
-        Err(e) => {
-            warn!(
-                target: "mounts",
-                error = %e,
-                "STATE device discovery failed — continuing in ephemeral mode"
-            );
-            return false;
-        }
+fn mount_state_inner(resolved_device: Option<String>) -> bool {
+    let raw_device = match resolved_device {
+        Some(device) => device,
+        None => match detect_state_device() {
+            Ok(Some(device)) => device,
+            Ok(None) => {
+                warn!(
+                    target: "mounts",
+                    "no STATE partition found — /var/lib/katana is ephemeral \
+                     (create one with: make -C build state-disk)"
+                );
+                return false;
+            }
+            Err(e) => {
+                warn!(
+                    target: "mounts",
+                    error = %e,
+                    "STATE device discovery failed — continuing in ephemeral mode"
+                );
+                return false;
+            }
+        },
     };
 
     if is_mounted(STATE_MOUNT) {
@@ -1455,5 +1525,38 @@ pub fn teardown() {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{wait_for_state_device_with, Duration, PathBuf};
+
+    #[test]
+    fn state_settle_worker_returns_late_partition_path() -> std::io::Result<()> {
+        let mut probes = 0;
+        let settled =
+            wait_for_state_device_with(Duration::from_secs(1), Duration::from_millis(1), || {
+                probes += 1;
+                Ok((probes >= 3).then(|| PathBuf::from("/dev/test-state")))
+            })?;
+
+        assert_eq!(settled, Some(PathBuf::from("/dev/test-state")));
+        assert_eq!(probes, 3);
+        Ok(())
+    }
+
+    #[test]
+    fn state_settle_worker_stops_at_bounded_timeout() -> std::io::Result<()> {
+        let mut probes = 0;
+        let settled =
+            wait_for_state_device_with(Duration::from_millis(5), Duration::from_millis(1), || {
+                probes += 1;
+                Ok(None)
+            })?;
+
+        assert_eq!(settled, None);
+        assert!(probes >= 2);
+        Ok(())
     }
 }

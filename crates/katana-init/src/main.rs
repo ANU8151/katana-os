@@ -33,7 +33,7 @@ mod watchdog;
 use std::sync::Arc;
 
 use serde::Deserialize;
-use tracing::{error, info, trace, warn};
+use tracing::{error, info, warn};
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::EnvFilter;
@@ -128,61 +128,18 @@ fn kmsg(msg: &str) {
     }
 }
 
-async fn wait_for_state_partition_settle() -> bool {
-    wait_for_state_partition_settle_with(
-        std::time::Duration::from_secs(STATE_SETTLE_TIMEOUT_SECS),
-        std::time::Duration::from_millis(STATE_SETTLE_INTERVAL_MS),
-        || async {
-            tokio::task::spawn_blocking(mounts::state_device_available)
-                .await
-                .map_err(std::io::Error::other)?
-        },
-    )
-    .await
-}
+async fn wait_for_state_partition_settle() -> anyhow::Result<Option<std::path::PathBuf>> {
+    let handle = tokio::task::spawn_blocking(|| {
+        mounts::wait_for_state_device(
+            std::time::Duration::from_secs(STATE_SETTLE_TIMEOUT_SECS),
+            std::time::Duration::from_millis(STATE_SETTLE_INTERVAL_MS),
+        )
+    });
 
-async fn wait_for_state_partition_settle_with<F, Fut>(
-    timeout: std::time::Duration,
-    interval: std::time::Duration,
-    mut probe: F,
-) -> bool
-where
-    F: FnMut() -> Fut,
-    Fut: std::future::Future<Output = std::io::Result<bool>>,
-{
-    let deadline = tokio::time::Instant::now() + timeout;
-    let mut retry_logged = false;
-
-    loop {
-        match probe().await {
-            Ok(true) => {
-                if retry_logged {
-                    info!("STATE partition settled during early-boot discovery window");
-                }
-                return true;
-            }
-            Ok(false) => {}
-            Err(error) => {
-                trace!(error = %error, "STATE partition probe failed during settle window");
-            }
-        }
-
-        if !retry_logged {
-            kmsg("STATE partition not settled yet, retrying...");
-            trace!("STATE partition not settled yet, retrying...");
-            retry_logged = true;
-        }
-
-        let now = tokio::time::Instant::now();
-        if now >= deadline {
-            warn!(
-                timeout_ms = timeout.as_millis(),
-                "STATE partition did not settle before discovery timeout"
-            );
-            return false;
-        }
-        tokio::time::sleep(interval.min(deadline - now)).await;
-    }
+    handle
+        .await
+        .map_err(|error| anyhow::anyhow!("STATE storage probe thread failed: {error}"))?
+        .map_err(Into::into)
 }
 
 fn generate_bootstrap_token() -> anyhow::Result<String> {
@@ -491,25 +448,37 @@ async fn run() -> anyhow::Result<()> {
         return Err(e.into());
     }
     kmsg("step 3: mounts complete");
+
+    // ── 4. Resolve STATE partition (/var/lib/katana) ───────────────────────
+    // This is deliberately awaited before any later mount or service work.
+    // The compact stage-1 initrd can reach PID 1 before asynchronous physical
+    // storage enumeration has registered the final partition device node.
+    kmsg("step 4: locating STATE partition");
+    let state_partition = match wait_for_state_partition_settle().await {
+        Ok(partition) => partition,
+        Err(error) => {
+            kmsg(&format!("STATE storage discovery failed: {error}"));
+            error!(error = %error, "STATE storage discovery task failed");
+            return Err(error);
+        }
+    };
+
     ensure_kvm_device();
     if let Err(e) = mounts::setup_kata_config_overlay() {
-        error!(error = %e, "failed to establish writable Kata configuration overlay");
-        return Err(e.into());
+        warn!(error = %e, "writable Kata configuration overlay unavailable — runtime will reconcile in degraded mode");
     }
 
-    // Show progress while persistent storage discovery continues.
+    // Show progress before STATE mount/install and the remaining boot phases.
     if let Err(e) = spawn_katana_dashboard() {
         warn!(error = %e, "failed to spawn early-boot dashboard");
     }
 
-    // ── 4. Mount STATE partition (/var/lib/katana) ─────────────────────────
-    kmsg("step 4: locating STATE partition");
-    // StorageController: ensure the full writable dir tree exists before any
-    // service controller attempts to start. Physical SCSI/SATA/USB discovery
-    // can finish after the small stage-1 initrd reaches PID 1, so wait for a
-    // bounded settle window before deciding that no persistent STATE exists.
-    let state_device_settled = wait_for_state_partition_settle().await;
-    if !state_device_settled || !mounts::mount_state() {
+    // StorageController: mount the exact path returned by the awaited probe;
+    // do not race a second discovery pass against late device registration.
+    let state_mounted = state_partition
+        .as_deref()
+        .is_some_and(mounts::mount_state_device);
+    if !state_mounted {
         seq.transition(sequencer::Phase::Install);
         let early_cmdline = std::fs::read_to_string("/proc/cmdline").unwrap_or_default();
         let install_disk = early_cmdline
@@ -1379,9 +1348,7 @@ fn bootloader_slot(slot: &str) -> Option<katana_bootloader::Slot> {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
-
-    use super::{parse_assigned_ip_marker, wait_for_state_partition_settle_with};
+    use super::parse_assigned_ip_marker;
 
     #[test]
     fn parses_assigned_ip_from_network_marker() {
@@ -1400,39 +1367,5 @@ mod tests {
             parse_assigned_ip_marker(old),
             parse_assigned_ip_marker(rewritten)
         );
-    }
-
-    #[tokio::test]
-    async fn state_settle_retries_until_late_partition_appears() {
-        let mut probes = 0;
-        let settled = wait_for_state_partition_settle_with(
-            Duration::from_secs(1),
-            Duration::from_millis(1),
-            || {
-                probes += 1;
-                std::future::ready(Ok(probes >= 3))
-            },
-        )
-        .await;
-
-        assert!(settled);
-        assert_eq!(probes, 3);
-    }
-
-    #[tokio::test]
-    async fn state_settle_stops_at_bounded_timeout() {
-        let mut probes = 0;
-        let settled = wait_for_state_partition_settle_with(
-            Duration::from_millis(5),
-            Duration::from_millis(1),
-            || {
-                probes += 1;
-                std::future::ready(Ok(false))
-            },
-        )
-        .await;
-
-        assert!(!settled);
-        assert!(probes >= 2);
     }
 }
