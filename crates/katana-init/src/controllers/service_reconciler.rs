@@ -10,6 +10,7 @@ use tokio::process::Child;
 use tokio::sync::{broadcast, mpsc};
 use tracing::{info, warn};
 
+use crate::control::ServiceControlCommand;
 use crate::controllers::machine_resource_controllers::reconcile_typed_resources;
 use crate::controllers::service_controller::{
     ControlDecision, ServiceController, ServiceControllerRunner, ServiceInstance,
@@ -217,13 +218,7 @@ impl NetworkPkiPromotionController {
     }
 }
 
-struct ControlSocketController;
-
-enum ServiceControlCommand {
-    Restart(String),
-    Stop(String),
-    Start(String),
-}
+struct ServiceControlController;
 
 enum Pid1ControllerEvent {
     RegistryChanged,
@@ -239,6 +234,7 @@ impl Pid1FacadeControllerRuntime {
     fn spawn(
         registry: Arc<Registry>,
         service_queue_rx: Option<mpsc::Receiver<ServiceQueuedAction>>,
+        service_control_rx: mpsc::Receiver<ServiceControlCommand>,
     ) -> mpsc::Receiver<Pid1ControllerEvent> {
         let (tx, rx) = mpsc::channel(256);
         RegistryWatchController::spawn(Arc::clone(&registry), tx.clone());
@@ -251,7 +247,7 @@ impl Pid1FacadeControllerRuntime {
                 "ServiceQueueController: queue receiver unavailable; service starts will not run"
             );
         }
-        ControlSocketController::spawn(tx);
+        ServiceControlController::spawn(service_control_rx, tx);
         rx
     }
 }
@@ -310,21 +306,16 @@ impl ServiceQueueController {
     }
 }
 
-impl ControlSocketController {
-    fn spawn(tx: mpsc::Sender<Pid1ControllerEvent>) {
+impl ServiceControlController {
+    fn spawn(mut rx: mpsc::Receiver<ServiceControlCommand>, tx: mpsc::Sender<Pid1ControllerEvent>) {
         tokio::spawn(async move {
-            let mut ticker = tokio::time::interval(Duration::from_millis(250));
-            ticker.tick().await;
-            loop {
-                ticker.tick().await;
-                for command in Self::read_commands() {
-                    if tx
-                        .send(Pid1ControllerEvent::Control(command))
-                        .await
-                        .is_err()
-                    {
-                        return;
-                    }
+            while let Some(command) = rx.recv().await {
+                if tx
+                    .send(Pid1ControllerEvent::Control(command))
+                    .await
+                    .is_err()
+                {
+                    return;
                 }
             }
         });
@@ -378,38 +369,6 @@ impl ControlSocketController {
             ServiceControlCommand::Stop(name) => Self::request_stop(runner, &name),
             ServiceControlCommand::Start(name) => Self::request_start(runner, &name),
         }
-    }
-
-    fn read_commands() -> Vec<ServiceControlCommand> {
-        let ctl_dir = std::path::Path::new("/run/katana/service-ctl");
-        if !ctl_dir.exists() {
-            return Vec::new();
-        }
-
-        let mut commands = Vec::new();
-        for cmd_name in &["restart", "stop", "start"] {
-            let cmd_dir = ctl_dir.join(cmd_name);
-            if !cmd_dir.exists() {
-                continue;
-            }
-            let Ok(entries) = std::fs::read_dir(&cmd_dir) else {
-                continue;
-            };
-            for entry in entries.flatten() {
-                let service_name = entry.file_name().to_string_lossy().to_string();
-                let command = match *cmd_name {
-                    "restart" => Some(ServiceControlCommand::Restart(service_name)),
-                    "stop" => Some(ServiceControlCommand::Stop(service_name)),
-                    "start" => Some(ServiceControlCommand::Start(service_name)),
-                    _ => None,
-                };
-                if let Some(command) = command {
-                    commands.push(command);
-                }
-                let _ = std::fs::remove_file(entry.path());
-            }
-        }
-        commands
     }
 
     fn apply_request(
@@ -657,6 +616,7 @@ impl ServiceReconciler {
         registry: Arc<Registry>,
         maintenance_mode: bool,
         dev_mode: bool,
+        service_control_rx: mpsc::Receiver<ServiceControlCommand>,
     ) -> Self {
         use crate::services::SERVICE_TABLE;
 
@@ -692,6 +652,7 @@ impl ServiceReconciler {
             controller_rx: Pid1FacadeControllerRuntime::spawn(
                 Arc::clone(&registry),
                 service_queue_rx,
+                service_control_rx,
             ),
             reaper_rx,
             stop_requested: false,
@@ -866,7 +827,7 @@ impl ServiceReconciler {
     ///
     /// Wakes from the PID1 facade controller runtime. Individual controller
     /// tasks own registry watches, lifecycle ticks, orphan-reap ticks, and
-    /// control socket polling; this loop consumes their typed events and applies
+    /// typed service-control commands; this loop consumes their events and applies
     /// the service-controller runner decisions.
     async fn reconcile_loop(&mut self) {
         while let Some(event) = self.controller_rx.recv().await {
@@ -975,7 +936,7 @@ impl ServiceReconciler {
     }
 
     fn apply_control_command(&mut self, command: ServiceControlCommand) {
-        if let Some(transition) = ControlSocketController::apply(&mut self.service_runner, command)
+        if let Some(transition) = ServiceControlController::apply(&mut self.service_runner, command)
         {
             self.emit_transition(transition);
         }

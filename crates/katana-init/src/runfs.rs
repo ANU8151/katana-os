@@ -13,7 +13,6 @@
 //!
 //! This module enforces:
 //!   * `/run/katana/`            → mode `0700`, owned by root.
-//!   * `/run/katana/service-ctl/` and its subdirs → mode `0700`.
 //!   * Individual control files → mode `0600`, written via a temp-file +
 //!     rename sequence so the readable mode never widens during the write.
 //!
@@ -29,9 +28,6 @@ use tracing::warn;
 /// Root of the runtime control directory.
 const RUN_KATANA: &str = "/run/katana";
 
-/// Service-ctl subdirectory used by the gRPC and CLI tooling.
-const RUN_KATANA_CTL: &str = "/run/katana/service-ctl";
-
 /// Initialise `/run/katana` with restrictive ownership/permissions.
 ///
 /// Idempotent — safe to call multiple times.  Only logs (does not panic) on
@@ -39,10 +35,6 @@ const RUN_KATANA_CTL: &str = "/run/katana/service-ctl";
 /// resulting permission warning makes the misconfiguration visible.
 pub fn init() {
     create_root_dir(RUN_KATANA);
-    create_root_dir(RUN_KATANA_CTL);
-    for sub in &["restart", "stop", "start"] {
-        create_root_dir(&format!("{RUN_KATANA_CTL}/{sub}"));
-    }
 }
 
 /// Create a directory with `0700` mode, replacing any inherited wider mode.
@@ -94,30 +86,6 @@ pub fn write_secure(name: &str, contents: impl AsRef<[u8]>) {
         warn!(name, error = %e, "runfs: atomic rename failed");
         let _ = std::fs::remove_file(&tmp_path);
     }
-}
-
-/// Atomically queue a service lifecycle command under `service-ctl`.
-pub fn write_service_command(command: &str, service: &str) -> std::io::Result<()> {
-    if !matches!(command, "restart" | "stop" | "start")
-        || service.is_empty()
-        || service.contains('/')
-        || service.contains('\0')
-    {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "invalid service control command",
-        ));
-    }
-
-    let dir = format!("{RUN_KATANA_CTL}/{command}");
-    std::fs::create_dir_all(&dir)?;
-    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
-
-    let final_path = format!("{dir}/{service}");
-    let tmp_path = format!("{dir}/.tmp.{}.{service}", std::process::id());
-    std::fs::write(&tmp_path, b"1")?;
-    std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600))?;
-    std::fs::rename(tmp_path, final_path)
 }
 
 /// Best-effort tighten an already-created file's permissions to `0600`.

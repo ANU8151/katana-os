@@ -774,11 +774,13 @@ async fn run() -> anyhow::Result<()> {
 
     let extension_specs = controllers::service_reconciler::load_extension_services(&extensions_dir);
 
+    let (service_control_tx, service_control_rx) = tokio::sync::mpsc::channel(64);
     let mut reconciler = controllers::service_reconciler::ServiceReconciler::new(
         reaper_rx,
         Arc::clone(&registry),
         effective_maintenance,
         dev_mode,
+        service_control_rx,
     );
     if let Some(child) = katana_network_child.take() {
         reconciler.adopt_running_child("katana-network", child);
@@ -787,7 +789,7 @@ async fn run() -> anyhow::Result<()> {
 
     // ── 8. Start control socket + sequencer ────────────────────────────────
     kmsg("step 8: ServiceReconciler created — starting control socket");
-    control::spawn();
+    control::spawn(service_control_tx);
     // In maintenance mode the phase stays at Maintenance — the node is waiting
     // for an operator to push config via the maintenance API.  It only advances
     // to Install (when install-pending is detected) or to Running (after a
