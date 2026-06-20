@@ -21,7 +21,7 @@ impl DashboardLayout {
     ///
     /// Fixed-top (~30%) / tabbed-bottom (~70%) split:
     ///
-    /// ```
+    /// ```text
     /// ┌─ top_bar (1 row) ────────────────────────────────────────────────────┐
     /// ├─ info_left ─┬─ info_middle ─┬─ info_right ─ (9 rows) ───────────────┤
     /// ├─ cpu_gauge ─┴─ ram_gauge    (3 rows) ────────────────────────────────┤

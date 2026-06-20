@@ -808,7 +808,7 @@ where
             if let Some(error) = probe_error {
                 return Err(error);
             }
-            warn!(target: "mounts", timeout_ms = timeout.as_millis(), "STATE partition did not settle before discovery timeout");
+            info!(target: "mounts", timeout_ms = timeout.as_millis(), "STATE partition absent after bounded discovery window");
             return Ok(None);
         }
         std::thread::sleep(interval.min(deadline - now));

@@ -11,7 +11,8 @@ use crate::models::BuildError;
 const ISO_VOLUME_ID: &str = "KATANA_OS";
 const ESP_BUFFER_BYTES: u64 = 50 * 1024 * 1024;
 const ESP_MIN_BYTES: u64 = 64 * 1024 * 1024;
-const DEFAULT_UKI_CMDLINE: &str = "console=tty0 console=ttyS0 init=/init RUST_BACKTRACE=1";
+const DEFAULT_UKI_CMDLINE: &str =
+    "console=tty0 console=ttyS0 init=/init RUST_BACKTRACE=1 mds=full,nosmt";
 const UKI_OS_RELEASE: &str = "NAME=\"Katana OS\"\nID=katana\nPRETTY_NAME=\"Katana OS\"\n";
 
 pub async fn build_hybrid_iso(build_dir: &Path) -> Result<PathBuf, BuildError> {

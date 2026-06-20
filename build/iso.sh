@@ -1317,7 +1317,7 @@ VERITY_PARAM=""
 if [ -n "${VERITY_ROOT_HASH}" ]; then
     VERITY_PARAM=" katana.verity_root=${VERITY_ROOT_HASH}"
 fi
-BASE_OPTS="console=tty0 console=ttyS0,115200${VERITY_PARAM} KATANA_CGROUP_DIR=/sys/fs/cgroup/katana panic=10 loglevel=7 nokaslr init=/usr/local/bin/katana-loader"
+BASE_OPTS="console=tty0 console=ttyS0,115200${VERITY_PARAM} KATANA_CGROUP_DIR=/sys/fs/cgroup/katana panic=10 loglevel=7 mds=full,nosmt nokaslr init=/usr/local/bin/katana-loader"
 
 # ── Step E2: Build UKI (Unified Kernel Image) ─────────────────────────────────
 #
@@ -1526,7 +1526,7 @@ echo "  external payload: /katana/rootfs.squashfs + dm-verity tree"
 
 # GRUB config — used for the BIOS El Torito path and grub-mkrescue fallback.
 # GRUB cmdline mirrors BASE_OPTS (earlycon + loglevel=7) — verity hash appended below.
-BASE_CMDLINE="earlycon=uart8250,io,0x3f8,115200 console=tty0 console=ttyS0,115200 loglevel=7 nokaslr init=/usr/local/bin/katana-loader"
+BASE_CMDLINE="earlycon=uart8250,io,0x3f8,115200 console=tty0 console=ttyS0,115200 loglevel=7 mds=full,nosmt nokaslr init=/usr/local/bin/katana-loader"
 if [ -n "${VERITY_ROOT_HASH}" ]; then
     BASE_CMDLINE="${BASE_CMDLINE} katana.verity_root=${VERITY_ROOT_HASH}"
 fi

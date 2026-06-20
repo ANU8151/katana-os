@@ -60,7 +60,10 @@ pub fn detect() -> Result<Box<dyn Bootloader>, BootloaderError> {
         tracing::info!(bootloader = "sd-boot", "bootloader detected");
         return Ok(Box::new(SdBootBootloader::new("/boot/efi")));
     }
-    tracing::error!("no supported bootloader detected");
+    // Live ISO/Ventoy boots intentionally have no installed-disk bootloader.
+    // Callers that require one (install/upgrade/rollback) add the appropriate
+    // operational context, so detection itself must not emit a false error.
+    tracing::debug!("no installed-disk bootloader detected");
     Err(BootloaderError::NotFound)
 }
 

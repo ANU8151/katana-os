@@ -3,7 +3,7 @@
 //! Reads procfs and sysfs directly and publishes one immutable snapshot per
 //! second. Rendering borrows the latest cached snapshot and never performs I/O.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::time::Duration;
 
@@ -48,6 +48,9 @@ impl MemoryMetrics {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct NetworkInterfaceMetrics {
     pub name: String,
+    /// Physical NICs and interfaces owned by the declarative network config
+    /// are actionable. Kernel-created tunnel templates are display-only.
+    pub monitored: bool,
     pub operstate: String,
     pub mac_address: String,
     pub mtu: u64,
@@ -189,6 +192,7 @@ async fn collect_network_metrics(
     previous: &mut HashMap<String, (u64, u64)>,
 ) -> Vec<NetworkInterfaceMetrics> {
     let mut interfaces = Vec::new();
+    let managed = managed_interface_names().await;
     let Ok(mut entries) = tokio::fs::read_dir("/sys/class/net").await else {
         return interfaces;
     };
@@ -196,6 +200,8 @@ async fn collect_network_metrics(
     while let Ok(Some(entry)) = entries.next_entry().await {
         let name = entry.file_name().to_string_lossy().to_string();
         let root = entry.path();
+        let monitored =
+            tokio::fs::metadata(root.join("device")).await.is_ok() || managed.contains(&name);
         let operstate = read_trimmed(root.join("operstate")).await;
         let mac_address = read_trimmed(root.join("address")).await;
         let mtu = read_u64(root.join("mtu")).await;
@@ -207,6 +213,7 @@ async fn collect_network_metrics(
 
         interfaces.push(NetworkInterfaceMetrics {
             name,
+            monitored,
             operstate,
             mac_address,
             mtu,
@@ -219,6 +226,38 @@ async fn collect_network_metrics(
 
     interfaces.sort_by(|a, b| a.name.cmp(&b.name));
     interfaces
+}
+
+async fn managed_interface_names() -> HashSet<String> {
+    let mut names = HashSet::new();
+
+    if let Ok(contents) = tokio::fs::read_to_string("/run/katana/network-state.json").await {
+        if let Ok(state) = serde_json::from_str::<serde_json::Value>(&contents) {
+            for pointer in ["/link/iface", "/address/iface"] {
+                if let Some(name) = state.pointer(pointer).and_then(|value| value.as_str()) {
+                    names.insert(name.to_string());
+                }
+            }
+        }
+    }
+
+    if let Ok(contents) =
+        tokio::fs::read_to_string("/run/katana/declarative-network-state.json").await
+    {
+        if let Ok(state) = serde_json::from_str::<serde_json::Value>(&contents) {
+            if let Some(interfaces) = state.get("interfaces").and_then(|value| value.as_array()) {
+                for interface in interfaces {
+                    for field in ["desired_name", "resolved_name"] {
+                        if let Some(name) = interface.get(field).and_then(|value| value.as_str()) {
+                            names.insert(name.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    names
 }
 
 async fn read_trimmed(path: impl AsRef<Path>) -> String {

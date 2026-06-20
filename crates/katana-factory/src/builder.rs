@@ -1213,13 +1213,31 @@ async fn assemble_iso(
     tokio::fs::copy(&uki_stub_src, build_dir.join("linuxx64.efi.stub"))
         .await
         .map_err(|e| BuildError::new(format!("stage build/linuxx64.efi.stub for ISO: {e}")))?;
-    let mut cmdline = String::from("console=tty0 console=ttyS0 init=/init RUST_BACKTRACE=1");
+    let mut cmdline =
+        String::from("console=tty0 console=ttyS0 init=/init RUST_BACKTRACE=1 mds=full,nosmt");
     for arg in &schematic.customization.kernel_args {
         if !arg.trim().is_empty() {
+            if arg.trim().starts_with("katana.verity_root=") {
+                return Err(BuildError::new(
+                    "katana.verity_root is factory-owned and cannot be overridden",
+                ));
+            }
             cmdline.push(' ');
             cmdline.push_str(arg.trim());
         }
     }
+    let verity_params = tokio::fs::read_to_string(&verity_params_src)
+        .await
+        .map_err(|e| BuildError::new(format!("read verity.params for UKI cmdline: {e}")))?;
+    let root_hash = verity_params
+        .split_whitespace()
+        .nth(2)
+        .filter(|hash| hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        .ok_or_else(|| {
+            BuildError::new("verity.params does not contain a valid SHA-256 root hash")
+        })?;
+    cmdline.push_str(" katana.verity_root=");
+    cmdline.push_str(root_hash);
     tokio::fs::write(build_dir.join("uki.cmdline"), cmdline)
         .await
         .map_err(|e| BuildError::new(format!("stage build/uki.cmdline for ISO: {e}")))?;

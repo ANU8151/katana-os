@@ -1115,9 +1115,6 @@ fn health_check_spec(health_check: Option<HealthCheckKind>) -> serde_json::Value
         Some(HealthCheckKind::UnixSocket { path }) => {
             serde_json::json!({ "kind": "unix_socket", "path": path })
         }
-        Some(HealthCheckKind::Tcp { addr }) => {
-            serde_json::json!({ "kind": "tcp", "addr": addr })
-        }
         Some(HealthCheckKind::Paths { paths }) => {
             serde_json::json!({ "kind": "paths", "paths": paths })
         }

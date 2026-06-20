@@ -1265,7 +1265,8 @@ fn ensure_asset_matches_schematic(
 }
 
 fn kernel_cmdline(schematic: &Schematic) -> String {
-    let mut cmdline = String::from("console=tty0 console=ttyS0 init=/init RUST_BACKTRACE=1");
+    let mut cmdline =
+        String::from("console=tty0 console=ttyS0 init=/init RUST_BACKTRACE=1 mds=full,nosmt");
     for argument in &schematic.customization.kernel_args {
         if !argument.trim().is_empty() {
             cmdline.push(' ');

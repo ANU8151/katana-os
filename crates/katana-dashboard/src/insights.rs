@@ -31,7 +31,7 @@ pub fn evaluate(current: &MetricsSnapshot, history: &VecDeque<MetricsSnapshot>) 
         insights.push(warning("CPU workload is highly unbalanced"));
     }
 
-    for interface in current.interfaces.iter().filter(|iface| iface.name != "lo") {
+    for interface in current.interfaces.iter().filter(|iface| iface.monitored) {
         if interface.operstate != "up" {
             insights.push(critical(format!(
                 "Network {} is DOWN ({})",
@@ -131,6 +131,7 @@ mod tests {
             },
             interfaces: vec![NetworkInterfaceMetrics {
                 name: "eth0".into(),
+                monitored: true,
                 operstate: "down".into(),
                 ..Default::default()
             }],
@@ -152,6 +153,7 @@ mod tests {
             history.push_back(MetricsSnapshot {
                 interfaces: vec![NetworkInterfaceMetrics {
                     name: "eth0".into(),
+                    monitored: true,
                     operstate: state.into(),
                     ..Default::default()
                 }],
@@ -160,5 +162,31 @@ mod tests {
         }
 
         assert!(interface_flapped("eth0", &history));
+    }
+
+    #[test]
+    fn ignores_unmanaged_kernel_tunnel_templates() {
+        let snapshot = MetricsSnapshot {
+            interfaces: [
+                "dummy0", "erspan0", "gre0", "gretap0", "ip6gre0", "sit0", "tunl0",
+            ]
+            .into_iter()
+            .map(|name| NetworkInterfaceMetrics {
+                name: name.into(),
+                operstate: "down".into(),
+                monitored: false,
+                ..Default::default()
+            })
+            .collect(),
+            ..Default::default()
+        };
+
+        assert_eq!(
+            evaluate(&snapshot, &VecDeque::new()),
+            vec![Insight {
+                severity: Severity::Healthy,
+                message: "No active anomalies detected".into(),
+            }]
+        );
     }
 }

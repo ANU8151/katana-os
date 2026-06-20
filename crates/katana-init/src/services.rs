@@ -186,8 +186,8 @@ pub const SERVICE_TABLE: &[ServiceEntry] = &[
         restart_policy: RestartPolicy::Always,
         depends_on: &["containerd", "katana-trustd"],
         network_deps: &[],
-        health_check: Some(HealthCheckKind::Tcp {
-            addr: "[::1]:50051",
+        health_check: Some(HealthCheckKind::UnixSocket {
+            path: "/run/katana/internal.sock",
         }),
         health_timeout: Duration::from_secs(5),
     },

@@ -90,6 +90,7 @@ fn mount_pseudo() {
 
 const LOOP_CTL_GET_FREE: libc::Ioctl = 0x4C82_u32 as libc::Ioctl;
 const LOOP_SET_FD: libc::Ioctl = 0x4C00_u32 as libc::Ioctl;
+const LOOP_CLR_FD: libc::Ioctl = 0x4C01_u32 as libc::Ioctl;
 
 /// Attach `image_path` to a free loop device; return the loop device path.
 fn losetup(image_path: &str) -> std::io::Result<String> {
@@ -119,6 +120,18 @@ fn losetup(image_path: &str) -> std::io::Result<String> {
         return Err(std::io::Error::last_os_error());
     }
     Ok(loop_path)
+}
+
+fn detach_loop(loop_path: &str) {
+    if let Ok(loopdev) = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(loop_path)
+    {
+        unsafe {
+            libc::ioctl(loopdev.as_raw_fd(), LOOP_CLR_FD, 0i32);
+        }
+    }
 }
 
 // ── Device Mapper (dm-verity) ioctls ─────────────────────────────────────────
@@ -240,13 +253,26 @@ fn mount_read_only(source: &str, target: &str, filesystem: &str) -> std::io::Res
     let source = cstring(source)?;
     let target = cstring(target)?;
     let fstype = cstring(filesystem)?;
+    // Ventoy data partitions commonly contain Unicode filenames.  Without an
+    // explicit UTF-8 charset ntfs3 falls back to the kernel's legacy default
+    // NLS table and emits one conversion error per directory entry.
+    let mount_data = match filesystem {
+        // NTFS/exFAT need this for Ventoy volumes with Unicode paths.  vfat's
+        // kernel driver warns when forced to UTF-8, and the ESP does not host
+        // the nested ISO payload, so retain its safe default charset.
+        "ntfs3" | "exfat" => Some(cstring("iocharset=utf8")?),
+        _ => None,
+    };
+    let data = mount_data
+        .as_ref()
+        .map_or(std::ptr::null(), |value| value.as_ptr().cast());
     let rc = unsafe {
         libc::mount(
             source.as_ptr(),
             target.as_ptr(),
             fstype.as_ptr(),
             libc::MS_RDONLY | libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC,
-            std::ptr::null(),
+            data,
         )
     };
     if rc < 0 {
@@ -274,15 +300,127 @@ fn has_fat_signature(device: &str) -> bool {
     sector[54..62].starts_with(b"FAT") || sector[82..90].starts_with(b"FAT")
 }
 
+fn has_boot_sector_signature(device: &str, signature: &[u8; 8]) -> bool {
+    let mut actual = [0_u8; 8];
+    read_device_bytes(device, 3, &mut actual).is_ok() && actual == *signature
+}
+
 fn candidate_filesystems(device: &str) -> Vec<&'static str> {
-    let mut filesystems = Vec::with_capacity(2);
+    let mut filesystems = Vec::with_capacity(4);
     if has_iso9660_signature(device) {
         filesystems.push("iso9660");
     }
     if has_fat_signature(device) {
         filesystems.push("vfat");
     }
+    if has_boot_sector_signature(device, b"EXFAT   ") {
+        filesystems.push("exfat");
+    }
+    if has_boot_sector_signature(device, b"NTFS    ") {
+        filesystems.push("ntfs3");
+    }
     filesystems
+}
+
+fn nested_iso_candidates(root: &Path) -> Vec<std::path::PathBuf> {
+    const MAX_DEPTH: usize = 4;
+    const MAX_ENTRIES: usize = 4096;
+    const MAX_ISOS: usize = 64;
+
+    let mut directories = vec![(root.to_path_buf(), 0_usize)];
+    let mut candidates = Vec::new();
+    let mut visited = 0_usize;
+
+    while let Some((directory, depth)) = directories.pop() {
+        let Ok(entries) = fs::read_dir(&directory) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            visited += 1;
+            if visited > MAX_ENTRIES || candidates.len() >= MAX_ISOS {
+                break;
+            }
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            let path = entry.path();
+            if file_type.is_dir() && depth < MAX_DEPTH {
+                directories.push((path, depth + 1));
+                continue;
+            }
+            if !file_type.is_file()
+                || !path
+                    .extension()
+                    .and_then(|extension| extension.to_str())
+                    .is_some_and(|extension| extension.eq_ignore_ascii_case("iso"))
+            {
+                continue;
+            }
+            let Some(path_text) = path.to_str() else {
+                continue;
+            };
+            if has_iso9660_signature(path_text) {
+                candidates.push(path);
+            }
+        }
+        if visited > MAX_ENTRIES || candidates.len() >= MAX_ISOS {
+            break;
+        }
+    }
+    candidates.sort();
+    candidates
+}
+
+fn payload_at(mountpoint: &str) -> Option<LiveIsoPayload> {
+    let rootfs = format!("{mountpoint}/katana/rootfs.squashfs");
+    let verity = format!("{mountpoint}/katana/rootfs.squashfs.verity");
+    let params = format!("{mountpoint}/katana/verity.params");
+    (Path::new(&rootfs).is_file() && Path::new(&verity).is_file() && Path::new(&params).is_file())
+        .then_some(LiveIsoPayload {
+            rootfs,
+            verity,
+            params,
+        })
+}
+
+fn locate_nested_iso_payload(outer_mountpoint: &str) -> std::io::Result<Option<LiveIsoPayload>> {
+    const NESTED_MOUNTPOINT: &str = "/mnt/katana-ventoy-iso";
+    for iso_path in nested_iso_candidates(Path::new(outer_mountpoint)) {
+        let Some(iso_text) = iso_path.to_str() else {
+            continue;
+        };
+        let loop_device = match losetup(iso_text) {
+            Ok(device) => device,
+            Err(error) => {
+                log(&format!(
+                    "Ventoy candidate {}: loop attach failed: {error}",
+                    iso_path.display()
+                ));
+                continue;
+            }
+        };
+        if let Err(error) = mount_read_only(&loop_device, NESTED_MOUNTPOINT, "iso9660") {
+            detach_loop(&loop_device);
+            log(&format!(
+                "Ventoy candidate {}: ISO mount failed: {error}",
+                iso_path.display()
+            ));
+            continue;
+        }
+        if let Some(payload) = payload_at(NESTED_MOUNTPOINT) {
+            log(&format!(
+                "Ventoy Katana ISO discovered: {} via {loop_device}",
+                iso_path.display()
+            ));
+            return Ok(Some(payload));
+        }
+        let target = cstring(NESTED_MOUNTPOINT)?;
+        unsafe {
+            libc::umount(target.as_ptr());
+        }
+        detach_loop(&loop_device);
+    }
+    Ok(None)
 }
 
 fn parse_block_device_numbers(value: &str) -> std::io::Result<(u64, u64)> {
@@ -394,21 +532,16 @@ fn locate_live_iso_payload() -> std::io::Result<LiveIsoPayload> {
             for filesystem in candidate_filesystems(&device) {
                 match mount_read_only(&device, MOUNTPOINT, filesystem) {
                     Ok(()) => {
-                        let rootfs = format!("{MOUNTPOINT}/katana/rootfs.squashfs");
-                        let verity = format!("{MOUNTPOINT}/katana/rootfs.squashfs.verity");
-                        let params = format!("{MOUNTPOINT}/katana/verity.params");
-                        if Path::new(&rootfs).is_file()
-                            && Path::new(&verity).is_file()
-                            && Path::new(&params).is_file()
-                        {
+                        if let Some(payload) = payload_at(MOUNTPOINT) {
                             log(&format!(
                                 "live boot payload discovered on {device} ({filesystem})"
                             ));
-                            return Ok(LiveIsoPayload {
-                                rootfs,
-                                verity,
-                                params,
-                            });
+                            return Ok(payload);
+                        }
+                        if matches!(filesystem, "exfat" | "ntfs3" | "vfat") {
+                            if let Some(payload) = locate_nested_iso_payload(MOUNTPOINT)? {
+                                return Ok(payload);
+                            }
                         }
                         let target = cstring(MOUNTPOINT)?;
                         unsafe {
@@ -424,7 +557,7 @@ fn locate_live_iso_payload() -> std::io::Result<LiveIsoPayload> {
     Err(last_error.unwrap_or_else(|| {
         std::io::Error::new(
             std::io::ErrorKind::NotFound,
-            "no ISO9660 Katana boot payload found",
+            "no direct or Ventoy-hosted Katana boot payload found",
         )
     }))
 }
@@ -1101,7 +1234,7 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{candidate_filesystems, parse_block_device_numbers};
+    use super::{candidate_filesystems, nested_iso_candidates, parse_block_device_numbers};
 
     #[test]
     fn parses_sysfs_block_device_numbers() {
@@ -1125,5 +1258,29 @@ mod tests {
         fat_bytes[510..512].copy_from_slice(&[0x55, 0xaa]);
         std::fs::write(&fat, fat_bytes).unwrap();
         assert_eq!(candidate_filesystems(fat.to_str().unwrap()), ["vfat"]);
+
+        let exfat = dir.path().join("exfat.img");
+        let mut exfat_bytes = [0_u8; 512];
+        exfat_bytes[3..11].copy_from_slice(b"EXFAT   ");
+        std::fs::write(&exfat, exfat_bytes).unwrap();
+        assert_eq!(candidate_filesystems(exfat.to_str().unwrap()), ["exfat"]);
+
+        let ntfs = dir.path().join("ntfs.img");
+        let mut ntfs_bytes = [0_u8; 512];
+        ntfs_bytes[3..11].copy_from_slice(b"NTFS    ");
+        std::fs::write(&ntfs, ntfs_bytes).unwrap();
+        assert_eq!(candidate_filesystems(ntfs.to_str().unwrap()), ["ntfs3"]);
+    }
+
+    #[test]
+    fn finds_nested_iso_with_bounded_recursive_scan() {
+        let dir = tempfile::tempdir().unwrap();
+        let nested = dir.path().join("images/katana");
+        std::fs::create_dir_all(&nested).unwrap();
+        let iso = nested.join("katana-metal.ISO");
+        let mut bytes = vec![0_u8; 32_774];
+        bytes[32_769..32_774].copy_from_slice(b"CD001");
+        std::fs::write(&iso, bytes).unwrap();
+        assert_eq!(nested_iso_candidates(dir.path()), [iso]);
     }
 }

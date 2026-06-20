@@ -85,7 +85,7 @@ fn parse(line: &str) -> Option<LogEntry> {
     let (header, msg) = line.split_once(';')?;
     let prio: u8 = header.split(',').next()?.trim().parse().ok()?;
 
-    let level = match prio & 0x07 {
+    let mut level = match prio & 0x07 {
         0..=3 => LogLevel::Error,
         4 => LogLevel::Warn,
         5 | 6 => LogLevel::Info,
@@ -103,12 +103,32 @@ fn parse(line: &str) -> Option<LogEntry> {
     }
 
     let (service, body) = extract_service(message);
+    // The immutable universal kernel builds both Intel VMX and AMD SVM in.
+    // On Intel hardware the upstream SVM probe logs its expected vendor
+    // rejection at KERN_ERR. Keep the raw record, but present this one known
+    // non-failure as informational in the operator dashboard.
+    if service == "kvm_amd" && body.contains("isn't AMD or Hygon") {
+        level = LogLevel::Info;
+    }
     Some(LogEntry {
         timestamp: chrono::Utc::now(),
         service,
         level,
         message: body,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn universal_kernel_amd_probe_on_intel_is_informational() {
+        let entry = parse("3,1,1,-;kvm_amd: CPU 1 isn't AMD or Hygon\n").expect("kmsg entry");
+
+        assert_eq!(entry.service, "kvm_amd");
+        assert_eq!(entry.level, LogLevel::Info);
+    }
 }
 
 /// Heuristically split `"service: rest"` out of a log message.

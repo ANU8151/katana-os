@@ -470,12 +470,7 @@ impl ResourcePublisherController {
         let entries: Vec<serde_json::Value> = services
             .iter()
             .map(|service| {
-                let details = serde_json::json!({
-                    "name": service.entry.name,
-                    "state": service.state.to_string(),
-                    "restart_count": service.restart_attempt,
-                    "health": "unknown"
-                });
+                let details = service_status_entry(service);
                 resources.push(ServiceController::resource(
                     service.entry,
                     &service.state,
@@ -494,6 +489,23 @@ impl ResourcePublisherController {
             store.publish_snapshot().await;
         });
     }
+}
+
+fn service_status_entry(service: &ServiceInstance) -> serde_json::Value {
+    let (state, pid) = match &service.state {
+        ServiceState::Pending => ("pending".to_string(), 0),
+        ServiceState::Running { pid } => ("running".to_string(), *pid),
+        ServiceState::Restarting { attempt, .. } => (format!("restarting(attempt={attempt})"), 0),
+        ServiceState::Stopped { exit_code } => (format!("stopped(code={exit_code:?})"), 0),
+        ServiceState::Failed { reason } => (format!("failed: {reason}"), 0),
+    };
+
+    serde_json::json!({
+        "name": service.entry.name,
+        "state": state,
+        "pid": pid,
+        "restart_count": service.restart_attempt,
+    })
 }
 
 struct OrphanReaperController;
@@ -657,8 +669,8 @@ impl ServiceReconciler {
                 if maintenance_mode && entry.name == "katana-api" {
                     entry.depends_on = &[];
                     entry.network_deps = &[];
-                    entry.health_check = Some(HealthCheckKind::Tcp {
-                        addr: "[::1]:50001",
+                    entry.health_check = Some(HealthCheckKind::UnixSocket {
+                        path: "/run/katana/internal.sock",
                     });
                 }
                 ServiceInstance::new(entry)
@@ -1582,6 +1594,22 @@ fn unescape_proc_mount_field(field: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn service_snapshot_preserves_dashboard_status_contract() {
+        let mut service = ServiceInstance::new(crate::services::SERVICE_TABLE[0]);
+        service.state = ServiceState::Running { pid: 42 };
+
+        assert_eq!(
+            service_status_entry(&service),
+            serde_json::json!({
+                "name": service.entry.name,
+                "state": "running",
+                "pid": 42,
+                "restart_count": 0,
+            })
+        );
+    }
 
     #[test]
     fn proc_mount_parser_marks_real_block_state_as_persistent() {

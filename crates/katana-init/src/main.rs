@@ -556,7 +556,11 @@ async fn run() -> anyhow::Result<()> {
                 info!(device = %dev, "STATE disk installed and mounted");
             }
         } else {
-            warn!("no usable STATE disk selected — running with ephemeral storage");
+            if matches!(loader_choice.as_deref(), Some("skip") | Some("")) {
+                info!("live boot selected without a STATE disk — running with ephemeral storage");
+            } else {
+                warn!("no usable STATE disk selected — running with ephemeral storage");
+            }
             mounts::setup_ephemeral_dirs();
         }
         seq.transition(sequencer::Phase::Bootstrap);

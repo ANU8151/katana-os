@@ -1,16 +1,13 @@
-use std::net::SocketAddr;
 use std::time::Duration;
 
 use thiserror::Error;
-use tokio::net::{TcpStream, UnixStream};
+use tokio::net::UnixStream;
 
 /// Describes how to health-check a single service.
 #[derive(Debug, Clone, Copy)]
 pub enum HealthCheckKind {
     /// Connect to a Unix-domain socket (e.g. /run/containerd/containerd.sock).
     UnixSocket { path: &'static str },
-    /// Open a TCP connection to the given address (e.g. "[::1]:50051").
-    Tcp { addr: &'static str },
     /// Verify that all required filesystem paths exist.
     Paths { paths: &'static [&'static str] },
 }
@@ -21,8 +18,6 @@ pub enum HealthError {
     Timeout(Duration),
     #[error("connection failed: {0}")]
     Io(#[from] std::io::Error),
-    #[error("invalid address '{0}': {1}")]
-    BadAddr(String, String),
 }
 
 impl HealthCheckKind {
@@ -37,13 +32,6 @@ impl HealthCheckKind {
         match *self {
             HealthCheckKind::UnixSocket { path } => {
                 UnixStream::connect(path).await?;
-                Ok(())
-            }
-            HealthCheckKind::Tcp { addr } => {
-                let sock_addr: SocketAddr = addr
-                    .parse()
-                    .map_err(|e| HealthError::BadAddr(addr.to_string(), format!("{e}")))?;
-                TcpStream::connect(sock_addr).await?;
                 Ok(())
             }
             HealthCheckKind::Paths { paths } => {
