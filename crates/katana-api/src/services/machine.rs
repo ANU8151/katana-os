@@ -1505,7 +1505,7 @@ fn statvfs_usage(path: &str) -> Option<(u64, u64, u64)> {
 
 /// Send a command to the katana-machine control socket at /run/katana/init.sock.
 /// Returns the response string on success.
-async fn init_ctl_send(cmd: &str, service: Option<&str>) -> Result<String, Status> {
+pub(crate) async fn init_ctl_send(cmd: &str, argument: Option<&str>) -> Result<String, Status> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::UnixStream;
 
@@ -1513,7 +1513,7 @@ async fn init_ctl_send(cmd: &str, service: Option<&str>) -> Result<String, Statu
         .await
         .map_err(|e| Status::unavailable(format!("init control socket unavailable: {e}")))?;
 
-    let req = match service {
+    let req = match argument {
         Some(name) => format!("{cmd} {name}\n"),
         None => format!("{cmd}\n"),
     };

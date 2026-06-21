@@ -1,5 +1,7 @@
 #![allow(dead_code)]
 
+use std::sync::Arc;
+
 use tonic::transport::Channel;
 
 use crate::config::NodeContext;
@@ -192,6 +194,11 @@ impl KatanaClient {
     /// - `http://`  → plain gRPC (dev-mode server)
     /// - `https://` → TLS; behaviour controlled by `tls`
     pub async fn from_endpoint(endpoint: &str, tls: &TlsOverride) -> Result<Self> {
+        if endpoint.starts_with("https://") && tls.insecure {
+            let channel = connect_insecure_tls_channel(endpoint, tls).await?;
+            return Ok(Self::from_channel(channel));
+        }
+
         let mut ep = Channel::from_shared(endpoint.to_string())
             .map_err(|e| KatanaError::ConnectionFailed {
                 endpoint: endpoint.to_string(),
@@ -215,7 +222,11 @@ impl KatanaClient {
         })
         .await?;
 
-        Ok(Self {
+        Ok(Self::from_channel(channel))
+    }
+
+    fn from_channel(channel: Channel) -> Self {
+        Self {
             machine: MachineServiceClient::new(channel.clone()),
             network: NetworkServiceClient::new(channel.clone()),
             workload: WorkloadServiceClient::new(channel.clone()),
@@ -225,8 +236,155 @@ impl KatanaClient {
             gateway: GatewayServiceClient::new(channel.clone()),
             attestation: AttestationServiceClient::new(channel.clone()),
             secret: SecretServiceClient::new(channel),
-        })
+        }
     }
+}
+
+#[derive(Debug)]
+struct SkipServerVerification(Arc<rustls::crypto::CryptoProvider>);
+
+impl rustls::client::danger::ServerCertVerifier for SkipServerVerification {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &rustls::pki_types::CertificateDer<'_>,
+        _intermediates: &[rustls::pki_types::CertificateDer<'_>],
+        _server_name: &rustls::pki_types::ServerName<'_>,
+        _ocsp: &[u8],
+        _now: rustls::pki_types::UnixTime,
+    ) -> std::result::Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        Ok(rustls::client::danger::ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &self.0.signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.0.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.0.signature_verification_algorithms.supported_schemes()
+    }
+}
+
+async fn connect_insecure_tls_channel(endpoint: &str, tls: &TlsOverride) -> Result<Channel> {
+    let uri: tonic::transport::Uri =
+        endpoint
+            .parse()
+            .map_err(|e| KatanaError::ConnectionFailed {
+                endpoint: endpoint.to_string(),
+                reason: format!("invalid endpoint: {e}"),
+            })?;
+    let host = uri.host().ok_or_else(|| KatanaError::ConnectionFailed {
+        endpoint: endpoint.to_string(),
+        reason: "HTTPS endpoint has no host".into(),
+    })?;
+    let port = uri.port_u16().unwrap_or(443);
+    let address = format!("{host}:{port}");
+    let server_name = rustls::pki_types::ServerName::try_from(host.to_string()).map_err(|e| {
+        KatanaError::ConnectionFailed {
+            endpoint: endpoint.to_string(),
+            reason: format!("invalid TLS server name: {e}"),
+        }
+    })?;
+
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let builder = rustls::ClientConfig::builder_with_provider(Arc::clone(&provider))
+        .with_safe_default_protocol_versions()
+        .map_err(|e| KatanaError::ConnectionFailed {
+            endpoint: endpoint.to_string(),
+            reason: format!("TLS protocol config: {e}"),
+        })?
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(SkipServerVerification(provider)));
+
+    let mut config =
+        if let (Some(cert_pem), Some(key_pem)) = (&tls.client_cert_pem, &tls.client_key_pem) {
+            let certs = rustls_pemfile::certs(&mut std::io::Cursor::new(cert_pem.as_bytes()))
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(|e| KatanaError::ConnectionFailed {
+                    endpoint: endpoint.to_string(),
+                    reason: format!("parse client certificate: {e}"),
+                })?;
+            let key = rustls_pemfile::private_key(&mut std::io::Cursor::new(key_pem.as_bytes()))
+                .map_err(|e| KatanaError::ConnectionFailed {
+                    endpoint: endpoint.to_string(),
+                    reason: format!("parse client key: {e}"),
+                })?
+                .ok_or_else(|| KatanaError::ConnectionFailed {
+                    endpoint: endpoint.to_string(),
+                    reason: "client key PEM contains no private key".into(),
+                })?;
+            builder.with_client_auth_cert(certs, key).map_err(|e| {
+                KatanaError::ConnectionFailed {
+                    endpoint: endpoint.to_string(),
+                    reason: format!("client identity: {e}"),
+                }
+            })?
+        } else {
+            builder.with_no_client_auth()
+        };
+    config.alpn_protocols = vec![b"h2".to_vec()];
+    let config = Arc::new(config);
+    let authority = uri
+        .authority()
+        .ok_or_else(|| KatanaError::ConnectionFailed {
+            endpoint: endpoint.to_string(),
+            reason: "HTTPS endpoint has no authority".into(),
+        })?;
+    let endpoint_builder = tonic::transport::Endpoint::from_shared(format!("http://{authority}"))
+        .map_err(|e| KatanaError::ConnectionFailed {
+            endpoint: endpoint.to_string(),
+            reason: format!("connector endpoint: {e}"),
+        })?
+        .connect_timeout(std::time::Duration::from_secs(10));
+
+    retry_connect(endpoint, "insecure TLS connect", || {
+        let address = address.clone();
+        let server_name = server_name.clone();
+        let config = Arc::clone(&config);
+        let endpoint_builder = endpoint_builder.clone();
+        async move {
+            endpoint_builder
+                .connect_with_connector(tower::service_fn(move |_: tonic::transport::Uri| {
+                    let address = address.clone();
+                    let server_name = server_name.clone();
+                    let config = Arc::clone(&config);
+                    async move {
+                        let tcp = tokio::net::TcpStream::connect(address).await?;
+                        let tls = tokio_rustls::TlsConnector::from(config)
+                            .connect(server_name, tcp)
+                            .await?;
+                        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(
+                            hyper_util::rt::TokioIo::new(tls),
+                        )
+                    }
+                }))
+                .await
+        }
+    })
+    .await
 }
 
 // ── TLS override ─────────────────────────────────────────────────────────────
@@ -291,15 +449,10 @@ impl TlsOverride {
         let mut cfg = tonic::transport::ClientTlsConfig::new();
 
         if self.insecure {
-            // No CA verification — accept any server cert.
-            // Achieved by adding the server cert itself as a trusted anchor at
-            // connect time; here we use webpki roots as a no-op placeholder and
-            // rely on the domain-name skip via `assume_http2`.
-            // Real insecure bypass requires a custom rustls verifier which tonic
-            // 0.12 does not expose; the server must not require a client cert.
-            cfg = cfg.assume_http2(true);
-            // Pass a dummy CA so tonic builds TLS at all; cert errors are
-            // surfaced at handshake time (acceptable for dev-only flag).
+            return Err(KatanaError::ConnectionFailed {
+                endpoint: String::new(),
+                reason: "insecure TLS must use the dedicated rustls connector".into(),
+            });
         } else if let Some(ref ca) = self.ca_pem {
             cfg = cfg.ca_certificate(tonic::transport::Certificate::from_pem(ca.as_bytes()));
         }

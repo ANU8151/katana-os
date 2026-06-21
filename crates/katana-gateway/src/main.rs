@@ -10,6 +10,9 @@ use katana_gateway::router::TenantRouter;
 use katana_gateway::rules::RuleEngine;
 use katana_gateway::tls;
 
+const GATEWAY_READY_SOCKET: &str = "/run/katana/gateway.sock";
+const GATEWAY_STATUS_PATH: &str = "/run/katana/gateway-status.json";
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     // Install ring as the default TLS crypto provider.
@@ -51,16 +54,13 @@ async fn main() -> anyhow::Result<()> {
         }
         Err(e) => {
             warn!(error = %e, "eBPF not available — running in userspace-only mode");
-            if let Err(marker_err) = EbpfLoader::create_userspace_fallback_map_markers(&cfg) {
-                warn!(
-                    error = %marker_err,
-                    "failed to create userspace fallback BPF map markers"
-                );
-            }
             let engine = Arc::new(RuleEngine::standalone());
             (None, None, engine)
         }
     };
+
+    publish_gateway_status(maps.is_some())?;
+    spawn_readiness_socket().await?;
 
     // ── Build TLS config ─────────────────────────────────────────────
     let tls_cfg =
@@ -121,6 +121,30 @@ async fn main() -> anyhow::Result<()> {
     // Proxy listener is dropped when the task is cancelled.
 
     info!("katana-gateway stopped");
+    Ok(())
+}
+
+fn publish_gateway_status(ebpf_loaded: bool) -> anyhow::Result<()> {
+    std::fs::create_dir_all("/run/katana")?;
+    let status = serde_json::json!({
+        "ready": true,
+        "ebpf_loaded": ebpf_loaded,
+        "mode": if ebpf_loaded { "ebpf" } else { "userspace-degraded" },
+    });
+    let tmp = format!("{GATEWAY_STATUS_PATH}.{}.tmp", std::process::id());
+    std::fs::write(&tmp, serde_json::to_vec(&status)?)?;
+    std::fs::rename(tmp, GATEWAY_STATUS_PATH)?;
+    Ok(())
+}
+
+async fn spawn_readiness_socket() -> anyhow::Result<()> {
+    let _ = tokio::fs::remove_file(GATEWAY_READY_SOCKET).await;
+    let listener = tokio::net::UnixListener::bind(GATEWAY_READY_SOCKET)?;
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            drop(stream);
+        }
+    });
     Ok(())
 }
 

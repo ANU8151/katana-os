@@ -11,15 +11,17 @@ use tracing::{info, warn};
 /// On `KEY_POWER` (code 116) press (value == 1):
 ///   1. Logs the event via `tracing::info!` → KmsgLayer → `/dev/kmsg`.
 ///   2. Queues PID1's normal graceful power-off path.
-pub fn spawn() {
+pub fn spawn(host_control_tx: tokio::sync::mpsc::Sender<crate::control::HostControlCommand>) {
     // evdev 0.13 has no tokio feature, so we cannot use into_event_stream().
     // spawn_blocking hands the closure to tokio's dedicated blocking thread pool,
     // keeping the async executor free. The JoinHandle is intentionally dropped —
     // the thread runs until a real KEY_POWER press is seen or the process exits.
-    drop(tokio::task::spawn_blocking(run_blocking));
+    drop(tokio::task::spawn_blocking(move || {
+        run_blocking(host_control_tx)
+    }));
 }
 
-fn run_blocking() {
+fn run_blocking(host_control_tx: tokio::sync::mpsc::Sender<crate::control::HostControlCommand>) {
     // Outer retry loop: devtmpfs may not have populated /dev/input/event* yet
     // when katana-init starts. Scan every 1 s until a KEY_POWER device appears.
     loop {
@@ -52,7 +54,7 @@ fn run_blocking() {
                                 if let EventSummary::Key(_, KeyCode::KEY_POWER, 1) =
                                     ev.destructure()
                                 {
-                                    handle_power_press();
+                                    handle_power_press(&host_control_tx);
                                     return; // shutdown initiated; thread exits cleanly
                                 }
                             }
@@ -100,9 +102,14 @@ fn drain_stale_events(dev: &mut evdev::Device, path: &str) {
     }
 }
 
-fn handle_power_press() {
+fn handle_power_press(
+    host_control_tx: &tokio::sync::mpsc::Sender<crate::control::HostControlCommand>,
+) {
     info!("PowerController: KEY_POWER pressed — queued graceful power-off");
-    crate::runfs::write_secure("poweroff-requested", "1");
+    if let Err(error) = host_control_tx.blocking_send(crate::control::HostControlCommand::Poweroff)
+    {
+        warn!(%error, "PowerController: PID1 host control channel closed");
+    }
 }
 
 /// Scan `/dev/input/event*` and return the path and device for the first entry

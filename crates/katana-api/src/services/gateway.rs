@@ -106,10 +106,7 @@ impl GatewayService for GatewayServiceImpl {
         &self,
         _req: Request<GatewayStatusRequest>,
     ) -> Result<Response<GatewayStatusResponse>, Status> {
-        // has_maps() is true only if katana-api loaded eBPF itself.
-        // Also check the pinned map that katana-gateway creates on successful attach.
-        let ebpf_loaded = self.rule_engine.has_maps()
-            || std::path::Path::new("/sys/fs/bpf/katana/tenant_vni_map").exists();
+        let ebpf_loaded = self.rule_engine.has_maps() || gateway_daemon_has_ebpf();
         let active_rules = self.rule_engine.rule_count().await as u32;
         let uptime = self.started_at.elapsed().as_secs();
 
@@ -131,6 +128,17 @@ impl GatewayService for GatewayServiceImpl {
             uptime_secs: uptime,
         }))
     }
+}
+
+fn gateway_daemon_has_ebpf() -> bool {
+    if std::os::unix::net::UnixStream::connect("/run/katana/gateway.sock").is_err() {
+        return false;
+    }
+    std::fs::read("/run/katana/gateway-status.json")
+        .ok()
+        .and_then(|raw| serde_json::from_slice::<serde_json::Value>(&raw).ok())
+        .and_then(|status| status.get("ebpf_loaded").and_then(|value| value.as_bool()))
+        .unwrap_or(false)
 }
 
 // ── Proto conversion helpers ─────────────────────────────────────────

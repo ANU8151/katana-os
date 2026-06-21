@@ -856,7 +856,7 @@ pub fn handle_gen_config(
     }
 
     let mut mc = MachineConfig {
-        api_version: Some("katana.io/v1alpha1".into()),
+        api_version: Some(katana_common::machine_config::CURRENT_API_VERSION.into()),
         kind: Some("MachineConfig".into()),
         ..Default::default()
     };

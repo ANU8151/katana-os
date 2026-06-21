@@ -278,7 +278,7 @@ extensions, and runtime policy in one YAML so the live boot, installed OS, and
 upgrade path can be reasoned about from the same object:
 
 ```yaml
-apiVersion: katana.io/v1alpha1
+apiVersion: katana.io/v1
 kind: MachineConfig
 machine:
   install:

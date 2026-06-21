@@ -158,8 +158,8 @@ pub const SERVICE_TABLE: &[ServiceEntry] = &[
     },
     // katana-gateway: eBPF/XDP network gateway.  Needs an assigned address so
     // it can install per-tenant forwarding rules using the node's IP. It is
-    // health-checked on pinned BPF maps because katana-api accepts tenant
-    // creation requests that immediately write tenant metadata into those maps.
+    // health-checked on the daemon readiness socket. eBPF availability is
+    // reported separately as explicit degraded status and never faked with map files.
     ServiceEntry {
         name: "katana-gateway",
         bin_path: "/usr/local/bin/katana-gateway",
@@ -167,12 +167,8 @@ pub const SERVICE_TABLE: &[ServiceEntry] = &[
         restart_policy: RestartPolicy::Always,
         depends_on: &[],
         network_deps: &[NetworkDep::AddressAssigned],
-        health_check: Some(HealthCheckKind::Paths {
-            paths: &[
-                "/sys/fs/bpf/katana/tenant_vni_map",
-                "/sys/fs/bpf/katana/tenant_ifindex_map",
-                "/sys/fs/bpf/katana/tenant_vni_ifindex_map",
-            ],
+        health_check: Some(HealthCheckKind::UnixSocket {
+            path: "/run/katana/gateway.sock",
         }),
         health_timeout: Duration::from_secs(5),
     },

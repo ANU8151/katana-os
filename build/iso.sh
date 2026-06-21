@@ -636,7 +636,7 @@ else
     _IK_FIREWALL="true"
 fi
 cat > "${ROOTFS_DIR}/etc/katana/config.yaml" << MACHCFGEOF
-apiVersion: katana.io/v1alpha1
+apiVersion: katana.io/v1
 kind: MachineConfig
 machine:
   network:

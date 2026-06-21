@@ -214,7 +214,7 @@ impl MaintenanceService for MaintenanceServiceImpl {
         // path and persists the config to the STATE partition.
         //
         // Also attempt to write to the canonical path (/etc/katana/config.yaml)
-        // so that a reboot-after-apply (non-install) path works on disk-booted
+        // so that a config-only reboot path works on disk-booted
         // nodes where STATE is bind-mounted over /etc/katana.
         let _ = std::fs::create_dir_all("/run/katana");
         tokio::fs::write(katana_common::machine_config::INSTALL_CONFIG_PATH, &data)
@@ -302,7 +302,7 @@ impl MaintenanceService for MaintenanceServiceImpl {
 
         if let Some(ref disk) = install_disk {
             kmsg_write(&format!(
-                "APPLY_CONFIG: writing install-pending disk={disk:?}"
+                "APPLY_CONFIG: queueing typed install disk={disk:?}"
             ));
             info!(
                 peer,
@@ -310,42 +310,35 @@ impl MaintenanceService for MaintenanceServiceImpl {
                 "maintenance: install.disk directive detected — triggering bare-metal installer"
             );
             // Update boot-phase immediately so the dashboard shows "Installing"
-            // before katana-init even polls install-pending (which can take up to 1s).
+            // while PID1 receives the typed install command.
             let _ = std::fs::write("/run/katana/boot-phase", "Install");
-            match std::fs::write("/run/katana/install-pending", disk.as_str()) {
-                Ok(()) => {
-                    kmsg_write(&format!(
-                        "APPLY_CONFIG: install-pending written OK for disk={disk:?}"
-                    ));
-                    info!(
-                        peer,
-                        disk = disk.as_str(),
-                        path = "/run/katana/install-pending",
-                        "maintenance: install-pending written — katana-init will start installer"
-                    );
-                }
-                Err(e) => {
-                    // This is fatal: if we can't write the trigger file, the installer
-                    // will never run and the node will hang in maintenance mode forever.
-                    kmsg_write(&format!(
-                        "APPLY_CONFIG FATAL: could not write install-pending: {e}"
-                    ));
-                    warn!(peer, disk = disk.as_str(), error = %e,
-                          "maintenance: FAILED to write /run/katana/install-pending — installer will NOT run");
-                    return Err(Status::internal(format!(
-                        "could not write install-pending trigger: {e}"
-                    )));
-                }
+            let response = crate::services::machine::init_ctl_send("install", Some(disk)).await?;
+            if !response.contains(r#""ok":true"#) {
+                return Err(Status::internal(format!(
+                    "PID1 rejected typed install command: {response}"
+                )));
             }
+            kmsg_write(&format!(
+                "APPLY_CONFIG: typed install queued for disk={disk:?}"
+            ));
+            info!(
+                peer,
+                disk, "maintenance: typed install command queued in PID1"
+            );
         } else {
             // No install.disk — config-only apply; signal katana-init to reboot so
             // the new config (including any operator CA) takes effect.
             // Analogous to Talos's apply-config auto-reboot on first boot.
             info!(
                 peer,
-                "maintenance: no install.disk in config — signalling reboot-after-apply"
+                "maintenance: no install.disk in config — queueing typed PID1 reboot"
             );
-            let _ = std::fs::write("/run/katana/reboot-after-apply", "1");
+            let response = crate::services::machine::init_ctl_send("reboot", None).await?;
+            if !response.contains(r#""ok":true"#) {
+                return Err(Status::internal(format!(
+                    "PID1 rejected typed reboot command: {response}"
+                )));
+            }
         }
 
         info!(

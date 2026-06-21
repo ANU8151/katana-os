@@ -1473,7 +1473,26 @@ pub(super) fn runtime_class_resource() -> crate::resources::MachineResource {
 }
 
 pub(super) fn runtime_status_resource() -> crate::resources::MachineResource {
-    let degraded = std::path::Path::new("/run/katana/network-degraded").exists();
+    let network_degraded = std::path::Path::new("/run/katana/network-degraded").exists();
+    let gateway_status = std::fs::read("/run/katana/gateway-status.json")
+        .ok()
+        .and_then(|raw| serde_json::from_slice::<serde_json::Value>(&raw).ok());
+    let gateway_running =
+        std::os::unix::net::UnixStream::connect("/run/katana/gateway.sock").is_ok();
+    let gateway_degraded = gateway_running
+        && gateway_status
+            .as_ref()
+            .and_then(|status| status.get("ready").and_then(serde_json::Value::as_bool))
+            .unwrap_or(false)
+        && !gateway_status
+            .as_ref()
+            .and_then(|status| {
+                status
+                    .get("ebpf_loaded")
+                    .and_then(serde_json::Value::as_bool)
+            })
+            .unwrap_or(false);
+    let degraded = network_degraded || gateway_degraded;
     let maintenance = std::path::Path::new("/run/katana/maintenance").exists();
     crate::resources::MachineResource::new(
         crate::resources::ResourceKind::RuntimeStatus,
@@ -1485,7 +1504,10 @@ pub(super) fn runtime_status_resource() -> crate::resources::MachineResource {
         },
         serde_json::json!({
             "maintenance": maintenance,
-            "network_degraded": degraded,
+            "network_degraded": network_degraded,
+            "gateway_degraded": gateway_degraded,
+            "gateway_running": gateway_running,
+            "gateway": gateway_status,
             "first_boot": std::path::Path::new("/run/katana/first-boot").exists(),
         }),
     )

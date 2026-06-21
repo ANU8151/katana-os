@@ -1,9 +1,8 @@
 //! Secure helpers for `/run/katana/*` files.
 //!
-//! Several files under `/run/katana` are *control* files: writing to them
-//! triggers privileged operations such as a full disk wipe
-//! (`install-pending`), a host power-off (`poweroff-requested`), or a reboot
-//! to apply a new config (`reboot-after-apply`).
+//! Several files under `/run/katana` contain privileged runtime state and
+//! credentials. Host mutations are delivered over the PID1 typed control
+//! channel; this module only hardens the remaining state files.
 //!
 //! Without permission hardening these files would be created with the
 //! current umask (typically `0022`), making them world-readable and — worse —

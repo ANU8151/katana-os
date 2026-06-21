@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
-pub const CURRENT_API_VERSION: &str = "katana.io/v1alpha1";
+pub const CURRENT_API_VERSION: &str = "katana.io/v1";
 pub const CURRENT_KIND: &str = "MachineConfig";
 pub const SUPPORTED_API_VERSIONS: &[&str] =
     &["katana.io/v1alpha1", "katana.io/v1beta1", "katana.io/v1"];
@@ -34,7 +34,7 @@ pub enum ConfigError {
 ///
 /// # Minimal example
 /// ```yaml
-/// apiVersion: katana.io/v1alpha1
+/// apiVersion: katana.io/v1
 /// kind: MachineConfig
 /// machine:
 ///   hostname: node-01
@@ -1608,6 +1608,7 @@ machine:
     servers: ["pool.ntp.org"]
 "#;
         let cfg = parse_machine_config(yaml).unwrap();
+        assert_eq!(cfg.api_version.as_deref(), Some("katana.io/v1"));
         assert_eq!(cfg.machine.hostname.as_deref(), Some("test-node"));
         assert_eq!(cfg.machine.network.nameservers, ["1.1.1.1", "8.8.8.8"]);
         assert_eq!(cfg.machine.time.servers, ["pool.ntp.org"]);
@@ -1635,7 +1636,7 @@ machine:
     #[test]
     fn migration_normalizes_legacy_factory_and_install_fields() {
         let yaml = r#"
-apiVersion: katana.io/v1
+apiVersion: katana.io/v1alpha1
 machine:
   install:
     disk: /dev/sda
@@ -1699,7 +1700,7 @@ machine:
     }
 
     #[test]
-    fn migration_accepts_supported_future_api_versions_without_unknown_warning() {
+    fn migration_accepts_supported_legacy_api_versions_without_unknown_warning() {
         let yaml = r#"
 apiVersion: katana.io/v1beta1
 kind: MachineConfig
@@ -1718,6 +1719,28 @@ machine:
             .warnings
             .iter()
             .all(|warning| !warning.contains("unsupported apiVersion")));
+    }
+
+    #[test]
+    fn canonical_v1_does_not_report_type_meta_migration() {
+        let yaml = r#"
+apiVersion: katana.io/v1
+kind: MachineConfig
+machine:
+  hostname: stable-node
+"#;
+
+        let normalized = parse_machine_config_with_report(yaml).unwrap();
+
+        assert_eq!(
+            normalized.config.api_version.as_deref(),
+            Some("katana.io/v1")
+        );
+        assert!(!normalized
+            .migration
+            .applied_steps
+            .iter()
+            .any(|step| step == "v1alpha1.normalize-type-meta"));
     }
 
     #[test]
@@ -1828,7 +1851,7 @@ machine:
         let schematic_id = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
         let yaml = format!(
             r#"
-apiVersion: katana.io/v1alpha1
+apiVersion: katana.io/v1
 kind: MachineConfig
 machine:
   install:

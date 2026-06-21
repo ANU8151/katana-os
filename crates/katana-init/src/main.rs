@@ -459,10 +459,8 @@ async fn run() -> anyhow::Result<()> {
     }
 
     // ── 2b. Tighten /run/katana permissions BEFORE any controller runs ─────
-    // Several files under /run/katana trigger privileged operations
-    // (install-pending → disk wipe, poweroff-requested → power off, etc.)
-    // so the directory and those files must be 0700/0600 before anything
-    // else is allowed to write into them.
+    // Runtime state and credentials under /run/katana must be 0700/0600
+    // before anything else is allowed to write into them.
     runfs::init();
 
     // ── Boot sequencer ─────────────────────────────────────────────────────
@@ -647,6 +645,7 @@ async fn run() -> anyhow::Result<()> {
     kmsg("step 5c: creating service registry; hardware discovery delegated to reconcilers");
     info!("katana-machine: network stack delegated to katana-network service");
     let registry = Registry::new();
+    let (host_control_tx, mut host_control_rx) = tokio::sync::mpsc::channel(32);
 
     let mut katana_network_child = match spawn_katana_network() {
         Ok(child) => Some(child),
@@ -663,7 +662,7 @@ async fn run() -> anyhow::Result<()> {
 
     // PowerController: /dev/input/event* -> KEY_POWER -> graceful PID1 power-off.
     // Runs on a dedicated OS thread; evdev reads are blocking.
-    controllers::power::spawn();
+    controllers::power::spawn(host_control_tx.clone());
 
     // ── 5e. Bootstrap PKI immediately; network reconciles in background ──────
     //
@@ -789,10 +788,10 @@ async fn run() -> anyhow::Result<()> {
 
     // ── 8. Start control socket + sequencer ────────────────────────────────
     kmsg("step 8: ServiceReconciler created — starting control socket");
-    control::spawn(service_control_tx);
+    control::spawn(service_control_tx, host_control_tx);
     // In maintenance mode the phase stays at Maintenance — the node is waiting
     // for an operator to push config via the maintenance API.  It only advances
-    // to Install (when install-pending is detected) or to Running (after a
+    // to Install (when a typed install command arrives) or to Running (after a
     // configured reboot).  Do NOT overwrite Maintenance with Running here.
     if !effective_maintenance {
         seq.transition(sequencer::Phase::Running);
@@ -819,10 +818,6 @@ async fn run() -> anyhow::Result<()> {
             }
             false
         }
-        _ = watch_dashboard_shutdown() => {
-            info!("dashboard requested shutdown");
-            false
-        }
         result = shutdown::wait_for_signal() => {
             if let Err(e) = result {
                 error!(error = %e, "shutdown signal handler failed");
@@ -838,8 +833,17 @@ async fn run() -> anyhow::Result<()> {
                 false
             }
         }
-        _ = watch_reboot_after_apply() => {
-            info!("apply-config reboot signal received — rebooting to apply new config");
+        command = host_control_rx.recv() => match command {
+          None => {
+            error!("PID1 host control channel closed");
+            false
+          }
+          Some(control::HostControlCommand::Shutdown | control::HostControlCommand::Poweroff) => {
+            info!("typed host power-off command received — initiating graceful shutdown");
+            false
+          }
+          Some(control::HostControlCommand::Reboot) => {
+            info!("typed host reboot command received — rebooting to apply new state");
             reconciler.stop_all();
             reconciler.sigterm_all();
             tokio::time::sleep(std::time::Duration::from_secs(2)).await;
@@ -848,12 +852,8 @@ async fn run() -> anyhow::Result<()> {
             tokio::time::sleep(std::time::Duration::from_millis(500)).await;
             reconciler.poll_children();
             true
-        }
-        _ = watch_poweroff_requested() => {
-            info!("power button pressed — initiating graceful power-off");
-            false
-        }
-        disk = watch_install_pending() => {
+          }
+          Some(control::HostControlCommand::Install { disk }) => {
             // Write directly to /dev/kmsg before anything else so this is
             // visible even if the serial console loglevel is suppressed.
             kmsg(&format!("INSTALL TRIGGERED: disk={disk} — stopping services and running full installer"));
@@ -924,6 +924,7 @@ async fn run() -> anyhow::Result<()> {
                     }
                 }
             }
+          }
         }
     };
 
@@ -990,42 +991,6 @@ async fn run() -> anyhow::Result<()> {
 
 // ── Signal watchers ───────────────────────────────────────────────────────────
 
-async fn watch_dashboard_shutdown() {
-    let path = std::path::Path::new("/run/katana/shutdown-requested");
-    let mut interval = tokio::time::interval(std::time::Duration::from_millis(500));
-    loop {
-        interval.tick().await;
-        if path.exists() {
-            let _ = std::fs::remove_file(path);
-            return;
-        }
-    }
-}
-
-async fn watch_poweroff_requested() {
-    let path = std::path::Path::new("/run/katana/poweroff-requested");
-    let mut interval = tokio::time::interval(std::time::Duration::from_millis(500));
-    loop {
-        interval.tick().await;
-        if path.exists() {
-            let _ = std::fs::remove_file(path);
-            return;
-        }
-    }
-}
-
-async fn watch_reboot_after_apply() {
-    let path = std::path::Path::new("/run/katana/reboot-after-apply");
-    let mut interval = tokio::time::interval(std::time::Duration::from_millis(500));
-    loop {
-        interval.tick().await;
-        if path.exists() {
-            let _ = std::fs::remove_file(path);
-            return;
-        }
-    }
-}
-
 async fn watch_ctrl_alt_delete() -> anyhow::Result<()> {
     use tokio::signal::unix::{signal, SignalKind};
 
@@ -1033,34 +998,6 @@ async fn watch_ctrl_alt_delete() -> anyhow::Result<()> {
         signal(SignalKind::interrupt()).map_err(|e| anyhow::anyhow!("SIGINT handler: {e}"))?;
     sigint.recv().await;
     Ok(())
-}
-
-async fn watch_install_pending() -> String {
-    let path = std::path::Path::new("/run/katana/install-pending");
-    let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
-    let mut ticks: u64 = 0;
-    kmsg("watch_install_pending: started — polling /run/katana/install-pending every 1s");
-    loop {
-        interval.tick().await;
-        ticks += 1;
-        // Periodic breadcrumb every 30s so we can confirm the poller is alive.
-        if ticks.is_multiple_of(30) {
-            kmsg(&format!(
-                "watch_install_pending: still waiting ({ticks}s elapsed, file not found yet)"
-            ));
-        }
-        if let Ok(disk) = std::fs::read_to_string(path) {
-            let disk = disk.trim().to_string();
-            if !disk.is_empty() {
-                kmsg(&format!(
-                    "watch_install_pending: FOUND disk={disk} — triggering installer"
-                ));
-                info!(disk, "watch_install_pending: install-pending file found");
-                let _ = std::fs::remove_file(path);
-                return disk;
-            }
-        }
-    }
 }
 
 /// Generate or restore `/run/katana/machine-id` so `/etc/machine-id`

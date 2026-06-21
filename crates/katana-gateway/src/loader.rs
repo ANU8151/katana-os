@@ -3,8 +3,8 @@
 use aya::programs::tc::TcAttachType;
 use aya::programs::{tc, Xdp, XdpFlags};
 use aya::Ebpf;
-use std::path::{Path, PathBuf};
-use tracing::{info, warn};
+use std::path::Path;
+use tracing::info;
 
 use crate::config::{GatewayConfig, XdpMode};
 use crate::error::{GatewayError, Result};
@@ -129,67 +129,6 @@ impl EbpfLoader {
     pub fn is_available() -> bool {
         !EBPF_BYTES.is_empty()
     }
-
-    /// Create readiness placeholders for userspace-only fallback mode.
-    ///
-    /// katana-init health-checks these paths before starting katana-api. When
-    /// the kernel rejects eBPF program loading, no real maps can be pinned, so
-    /// we create empty marker files to explicitly signal degraded startup.
-    pub fn create_userspace_fallback_map_markers(cfg: &GatewayConfig) -> Result<()> {
-        for path in pinned_map_paths(cfg) {
-            if path.exists() {
-                continue;
-            }
-
-            create_fallback_marker(&path)?;
-        }
-
-        Ok(())
-    }
-}
-
-fn create_fallback_marker(path: &Path) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-
-    match std::fs::File::create(path) {
-        Ok(_) => {
-            write_fallback_sidecar(path);
-            info!(path = ?path, "created userspace fallback BPF map file marker");
-            Ok(())
-        }
-        Err(file_err) => {
-            warn!(
-                path = ?path,
-                error = %file_err,
-                "failed to create fallback BPF map file marker; trying directory marker"
-            );
-            std::fs::create_dir(path)?;
-            write_fallback_sidecar(path);
-            info!(path = ?path, "created userspace fallback BPF map directory marker");
-            Ok(())
-        }
-    }
-}
-
-fn write_fallback_sidecar(path: &Path) {
-    let sidecar = fallback_sidecar_path(path);
-    if let Err(e) = std::fs::write(&sidecar, b"userspace-fallback\n") {
-        warn!(
-            path = ?sidecar,
-            error = %e,
-            "failed to write userspace fallback sidecar marker"
-        );
-    }
-}
-
-fn fallback_sidecar_path(path: &Path) -> PathBuf {
-    let name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("map");
-    path.with_file_name(format!(".{name}.userspace-fallback"))
 }
 
 fn pin_map(ebpf: &mut Ebpf, map_name: &str, pin_path: &Path) -> Result<()> {
@@ -210,12 +149,4 @@ fn pin_map(ebpf: &mut Ebpf, map_name: &str, pin_path: &Path) -> Result<()> {
         info!(map = map_name, path = ?pin_path, "BPF map pinned");
     }
     Ok(())
-}
-
-fn pinned_map_paths(cfg: &GatewayConfig) -> [PathBuf; 3] {
-    [
-        cfg.bpf_map_dir.join("tenant_vni_map"),
-        cfg.bpf_map_dir.join("tenant_ifindex_map"),
-        cfg.bpf_map_dir.join("tenant_vni_ifindex_map"),
-    ]
 }

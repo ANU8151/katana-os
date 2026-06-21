@@ -86,7 +86,7 @@ jobs:
         run: |
           cargo test -p katana-common signed_installer_manifest_detects_payload_tampering
           cargo test -p katana-common migration_normalizes_legacy_factory_and_install_fields
-          cargo test -p katana-common migration_accepts_supported_future_api_versions_without_unknown_warning
+          cargo test -p katana-common migration_accepts_supported_legacy_api_versions_without_unknown_warning
           cargo test -p katana-common installer_manifest_matches_machineconfig_factory_contract
           cargo test -p katana-factory schematic_contract_exposes_versioned_artifact_matrix
           cargo test -p katana-factory boot_assets_manifest_matches_schematic_contract

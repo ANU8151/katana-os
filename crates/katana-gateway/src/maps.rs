@@ -278,14 +278,6 @@ impl GatewayMaps {
 
         Ok(count)
     }
-
-    /// Pin the tenant VNI map to the BPF filesystem for sharing.
-    pub fn pin_tenant_map(&self, path: &std::path::Path) -> Result<()> {
-        // Map pinning is done at load time in the loader.
-        // This is a placeholder for explicit pin operations.
-        let _ = path;
-        Ok(())
-    }
 }
 
 // ── Helpers ──────────────────────────────────────────────────────────

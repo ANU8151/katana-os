@@ -304,7 +304,7 @@ fn handle_generate(
     // Build from the canonical MachineConfig struct so the output is always
     // schema-valid.  Prune null fields before serialising so the YAML is clean.
     let mut mc = MachineConfig {
-        api_version: Some("katana.io/v1alpha1".into()),
+        api_version: Some(katana_common::machine_config::CURRENT_API_VERSION.into()),
         kind: Some("MachineConfig".into()),
         ..Default::default()
     };

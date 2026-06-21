@@ -688,7 +688,7 @@ DATA="${DATA:-$ROOT/test/data}"
 
 # Ensure test config exists
 cat > /tmp/katana-test-config.yaml <<'YAML'
-apiVersion: katana.io/v1alpha1
+apiVersion: katana.io/v1
 kind: MachineConfig
 machine:
   hostname: test-node
