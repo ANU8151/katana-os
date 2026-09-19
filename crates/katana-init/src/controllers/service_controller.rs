@@ -1155,5 +1155,5 @@ disabled_plugins = [
   runtime_type = "io.containerd.kata.v2"
 
 [plugins."io.containerd.grpc.v1.cri".containerd.runtimes.kata.options]
-  ConfigPath = "/etc/kata-containers/runtime-rs/configuration.toml"
+  ConfigPath = "/etc/kata-containers/configuration-dragonball.toml"
 "#;

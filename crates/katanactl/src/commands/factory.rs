@@ -8,6 +8,31 @@ use crate::output::{self, OutputFormat};
 
 const DEFAULT_FACTORY: &str = "http://localhost:8080";
 
+pub async fn resolve_install_contract(
+    factory: &str,
+    schematic_id: &str,
+    version: &str,
+) -> Result<(String, String)> {
+    let path = format!("/api/v1/boot-assets/{schematic_id}/{version}");
+    let manifest = get_json(factory, &path, None).await?;
+    let installer_image = manifest
+        .get("installer_image")
+        .and_then(Value::as_str)
+        .filter(|value| !value.trim().is_empty())
+        .ok_or_else(|| {
+            KatanaError::Other("factory boot-assets manifest has no installer_image".into())
+        })?
+        .to_string();
+    let public_key = request_text(factory, "/installer/signing-key.hex", None).await?;
+    let public_key = public_key.trim().to_string();
+    if public_key.len() != 64 || !public_key.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(KatanaError::Other(
+            "factory returned an invalid Ed25519 installer public key".into(),
+        ));
+    }
+    Ok((installer_image, public_key))
+}
+
 #[derive(Subcommand)]
 pub enum FactoryCmd {
     /// Show factory catalog: formats, architectures, platforms, and boot models
@@ -344,6 +369,39 @@ async fn request_json(
 
     serde_json::from_slice(&bytes)
         .map_err(|error| KatanaError::Other(format!("parse factory JSON response: {error}")))
+}
+
+async fn request_text(factory: &str, path: &str, token: Option<&str>) -> Result<String> {
+    let url = format!("{}{}", factory.trim_end_matches('/'), path);
+    let env_token = std::env::var("KATANA_FACTORY_AUTH_TOKEN").ok();
+    let token = token.or(env_token.as_deref());
+    let client = reqwest::Client::builder()
+        .build()
+        .map_err(|error| KatanaError::Other(format!("build factory client: {error}")))?;
+    let mut request = client.get(&url);
+    if let Some(token) = token.filter(|token| !token.trim().is_empty()) {
+        request = request.bearer_auth(token);
+    }
+    let response = request
+        .send()
+        .await
+        .map_err(|error| KatanaError::ConnectionFailed {
+            endpoint: url.clone(),
+            reason: error.to_string(),
+        })?;
+    let status = response.status();
+    let value = response
+        .text()
+        .await
+        .map_err(|error| KatanaError::Other(format!("read factory response: {error}")))?;
+    if !status.is_success() {
+        return Err(KatanaError::Other(format!(
+            "factory returned HTTP {}: {}",
+            status.as_u16(),
+            value.trim()
+        )));
+    }
+    Ok(value)
 }
 
 async fn download_artifact(

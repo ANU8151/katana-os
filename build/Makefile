@@ -48,9 +48,10 @@ CARGO_RELEASE = $(CARGO_TARGET_DIR)/$(RUST_TARGET)/release
 
 CONTAINERD_VERSION ?= 1.7.22
 VIRTIOFSD_VERSION  ?= v1.13.3
-KATA_VERSION       ?= 3.30.0
+KATA_VERSION       ?= 4.2.0
 VIRTIOFSD_URL      ?= https://gitlab.com/-/project/21523468/uploads/2da76a374dc47de1cf0186724845d5e1/virtiofsd-v1.13.3.zip
-KATA_STATIC_URL    ?= https://github.com/kata-containers/kata-containers/releases/download/3.30.0/kata-static-3.30.0-amd64.tar.zst
+KATA_STATIC_URL    ?= https://github.com/kata-containers/kata-containers/releases/download/4.2.0/kata-static-4.2.0-amd64.tar.zst
+KATA_STATIC_SHA256 ?= b828904fa3f1e49ddd7dc799c72cb1503cd1e772d354c3987c8d4189b2a623a8
 
 # ── Phony targets ────────────────────────────────────────────────────────────
 
@@ -67,6 +68,7 @@ ISO = $(OUTPUT_DIR)/katana.iso
 FACTORY_BASE_VERSION ?= v0.1.0
 FACTORY_SOURCE_SIGNING_KEY_HEX ?= 1111111111111111111111111111111111111111111111111111111111111111
 FACTORY_OUTPUT_SIGNING_KEY_HEX ?= 2222222222222222222222222222222222222222222222222222222222222222
+OFFLINE_INSTALLER_SIGNING_KEY_HEX ?=
 FACTORY_ASSET_DIR = $(BUILD_DIR)/../_factory/assets
 FACTORY_SCHEMATIC_DIR = $(BUILD_DIR)/../_factory/input
 FACTORY_REGISTRY_HOST ?= ghcr.io
@@ -267,7 +269,7 @@ $(SQUASHFS): rust-binaries rootfs.sh fetch-external
 
 .PHONY: kata-guest-artifacts
 kata-guest-artifacts:
-	cd kata-guest && ./build.sh $(BUILD_DIR)
+	cd kata-guest && ./build.sh $(abspath $(BUILD_DIR))
 
 # ── Disk image ───────────────────────────────────────────────────────────────
 
@@ -314,6 +316,10 @@ clean-state:
 fetch-external:
 	@mkdir -p $(BUILD_DIR)/external
 	@echo "==> Fetching external runtime binaries..."
+	@command -v zstd >/dev/null 2>&1 || { \
+		echo "ERROR: zstd is required to unpack kata-static-$(KATA_VERSION)-amd64.tar.zst" >&2; \
+		exit 1; \
+	}
 	@echo "  Cleaning empty or HTML error downloads from $(BUILD_DIR)/external..."
 	@find "$(BUILD_DIR)/external" -maxdepth 1 -type f -size 0 -delete
 	@rm -f "$(BUILD_DIR)/external/virtiofsd.zip" "$(BUILD_DIR)/external/kata-static.tar.gz" "$(BUILD_DIR)/external/kata-static.tar.xz"
@@ -332,7 +338,9 @@ fetch-external:
 		rm -f "$(BUILD_DIR)/external/kata-static.tar.xz" "$(BUILD_DIR)/external/kata-static.tar.zst" \
 		      "$(BUILD_DIR)/external/containerd-shim-kata-v2" "$(BUILD_DIR)/external/kata-runtime" \
 		      "$(BUILD_DIR)/external/kata-vmlinux.bin" \
-		      "$(BUILD_DIR)/external/kata-initrd.img"; \
+		      "$(BUILD_DIR)/external/kata-initrd.img" "$(BUILD_DIR)/external/kata-image.img" \
+		      "$(BUILD_DIR)/external/kata-root-hash.txt" \
+		      "$(BUILD_DIR)/external/configuration-dragonball.toml"; \
 		chmod -R u+w "$(BUILD_DIR)/external/opt" 2>/dev/null || true; \
 		rm -rf "$(BUILD_DIR)/external/opt" 2>/dev/null || true; \
 	fi
@@ -376,15 +384,18 @@ fetch-external:
 	else \
 		echo "  kata-static: already present ($(BUILD_DIR)/external/kata-static.tar.zst)"; \
 	fi
+	@echo "$(KATA_STATIC_SHA256)  $(BUILD_DIR)/external/kata-static.tar.zst" | sha256sum -c -
 	@echo "  Extracting Kata runtime binaries + guest kernel/initrd..."
 	@set -e; \
 	KATA_EXTRACT="$$(mktemp -d "/tmp/katana-kata-extract.XXXXXX")"; \
 	trap 'rm -rf "$$KATA_EXTRACT"' EXIT INT TERM; \
 	tar -I zstd -xf "$(BUILD_DIR)/external/kata-static.tar.zst" -C "$$KATA_EXTRACT"; \
-	find "$$KATA_EXTRACT/opt/kata" -type f -name containerd-shim-kata-v2 | head -1 | xargs -r -I{} cp -f {} "$(BUILD_DIR)/external/containerd-shim-kata-v2"; \
-	find "$$KATA_EXTRACT/opt/kata" -type f -name kata-runtime | head -1 | xargs -r -I{} cp -f {} "$(BUILD_DIR)/external/kata-runtime"; \
-	find "$$KATA_EXTRACT/opt/kata/share/kata-containers" -type f \( -name 'vmlinux*dragonball*' -o -name 'vmlinux.container' -o -name 'vmlinux*' \) | head -1 | xargs -r -I{} cp -f {} "$(BUILD_DIR)/external/kata-vmlinux.bin"; \
-	find "$$KATA_EXTRACT/opt/kata/share/kata-containers" -type f \( -name 'kata-*.initrd' -o -name 'kata-containers-initrd.img' -o -name '*initrd*.img' \) | head -1 | xargs -r -I{} cp -f {} "$(BUILD_DIR)/external/kata-initrd.img"; \
+	cp -f "$$KATA_EXTRACT/opt/kata/runtime-rs/bin/containerd-shim-kata-v2" "$(BUILD_DIR)/external/containerd-shim-kata-v2"; \
+	cp -Lf "$$KATA_EXTRACT/opt/kata/share/kata-containers/vmlinux-dragonball-experimental.container" "$(BUILD_DIR)/external/kata-vmlinux.bin"; \
+	cp -Lf "$$KATA_EXTRACT/opt/kata/share/kata-containers/kata-containers-initrd.img" "$(BUILD_DIR)/external/kata-initrd.img"; \
+	cp -Lf "$$KATA_EXTRACT/opt/kata/share/kata-containers/kata-containers.img" "$(BUILD_DIR)/external/kata-image.img"; \
+	cp -f "$$KATA_EXTRACT/opt/kata/share/kata-containers/root_hash_base.txt" "$(BUILD_DIR)/external/kata-root-hash.txt"; \
+	cp -f "$$KATA_EXTRACT/opt/kata/share/defaults/kata-containers/runtime-rs/configuration-dragonball.toml" "$(BUILD_DIR)/external/configuration-dragonball.toml"; \
 	if [ -s "$(BUILD_DIR)/external/kata-vmlinux.bin" ]; then \
 		before="$$(du -h "$(BUILD_DIR)/external/kata-vmlinux.bin" | awk '{print $$1}')"; \
 		if command -v x86_64-linux-musl-strip >/dev/null 2>&1; then x86_64-linux-musl-strip -g "$(BUILD_DIR)/external/kata-vmlinux.bin" 2>/dev/null || true; \
@@ -394,8 +405,8 @@ fetch-external:
 		after="$$(du -h "$(BUILD_DIR)/external/kata-vmlinux.bin" | awk '{print $$1}')"; \
 		echo "  stripped kata guest kernel debug symbols: $$before -> $$after"; \
 	fi; \
-	chmod 0755 "$(BUILD_DIR)/external/containerd-shim-kata-v2" "$(BUILD_DIR)/external/kata-runtime" 2>/dev/null || true
-	@for artifact in containerd-shim-kata-v2 kata-runtime kata-vmlinux.bin kata-initrd.img; do \
+	chmod 0755 "$(BUILD_DIR)/external/containerd-shim-kata-v2" 2>/dev/null || true
+	@for artifact in containerd-shim-kata-v2 kata-vmlinux.bin kata-initrd.img kata-image.img kata-root-hash.txt configuration-dragonball.toml; do \
 		if [ ! -s "$(BUILD_DIR)/external/$$artifact" ]; then \
 			echo "ERROR: $$artifact was not found in $(BUILD_DIR)/external/kata-static.tar.zst" >&2; \
 			exit 1; \
@@ -412,17 +423,21 @@ os-assets: rust-binaries $(BUILD_DIR)/vmlinuz
 	$(MAKE) audit-rootfs
 	@echo "==> OS assets: $(BUILD_DIR)/{vmlinuz,katana.initrd,rootfs.squashfs,rootfs.squashfs.verity}"
 
-iso: rust-binaries $(BUILD_DIR)/vmlinuz
+iso: rust-binaries $(BUILD_DIR)/vmlinuz fetch-external
 	chmod +x iso.sh
-	./iso.sh $(WORKSPACE_ROOT) $(RUST_TARGET) $(BUILD_DIR) $(OUTPUT_DIR) $(BUILD_DIR)/vmlinuz
+	@KEY="$(OFFLINE_INSTALLER_SIGNING_KEY_HEX)"; \
+	if [ -z "$$KEY" ]; then KEY="$$(openssl rand -hex 32)"; fi; \
+	KATANA_OFFLINE_INSTALLER_SIGNING_KEY_HEX="$$KEY" ./iso.sh $(WORKSPACE_ROOT) $(RUST_TARGET) $(BUILD_DIR) $(OUTPUT_DIR) $(BUILD_DIR)/vmlinuz
 	$(MAKE) audit-rootfs
 	@echo "==> ISO: $(ISO)"
 
 # Development ISO — GRUB defaults to DEV MODE (no mTLS, plain gRPC).
 # Usage: make dev-iso
-dev-iso: rust-binaries $(BUILD_DIR)/vmlinuz
+dev-iso: rust-binaries $(BUILD_DIR)/vmlinuz fetch-external
 	chmod +x iso.sh
-	IK_DEV_ISO=1 ./iso.sh $(WORKSPACE_ROOT) $(RUST_TARGET) $(BUILD_DIR) $(OUTPUT_DIR) $(BUILD_DIR)/vmlinuz
+	@KEY="$(OFFLINE_INSTALLER_SIGNING_KEY_HEX)"; \
+	if [ -z "$$KEY" ]; then KEY="$$(openssl rand -hex 32)"; fi; \
+	IK_DEV_ISO=1 KATANA_OFFLINE_INSTALLER_SIGNING_KEY_HEX="$$KEY" ./iso.sh $(WORKSPACE_ROOT) $(RUST_TARGET) $(BUILD_DIR) $(OUTPUT_DIR) $(BUILD_DIR)/vmlinuz
 	@echo "==> DEV ISO: $(ISO)"
 
 # ── systemd-boot ESP info ─────────────────────────────────────────────────────

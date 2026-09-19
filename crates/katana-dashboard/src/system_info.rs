@@ -151,7 +151,7 @@ impl SystemInfo {
             let secure_boot = check_secure_boot().await;
             let process_count = count_processes().await;
             let containerd_healthy = check_containerd().await;
-            let kata_runtime_healthy = check_executable("/usr/local/bin/kata-runtime").await;
+            let kata_runtime_healthy = check_executable("/usr/bin/containerd-shim-kata-v2").await;
             let virt_state = read_virt_state().await;
             let stage = read_stage();
 

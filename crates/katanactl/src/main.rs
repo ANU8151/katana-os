@@ -44,9 +44,8 @@ struct Cli {
     #[arg(long, global = true, value_delimiter = ',')]
     nodes: Option<Vec<String>>,
 
-    /// Skip TLS server-certificate verification.
-    /// Use with https:// endpoints that have self-signed node CA certs.
-    /// Never use in production.
+    /// Explicitly trust a maintenance CA on first use for apply-config.
+    /// For other HTTPS commands, disables server-certificate verification.
     #[arg(long, global = true)]
     insecure: bool,
 
@@ -86,6 +85,28 @@ async fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
 
     // Context, completion, gen-config, bootstrap, and apply-config don't need a gRPC connection.
     match cli.command {
+        Command::Gen(command) => {
+            commands::simple::handle_gen(command).await?;
+            return Ok(());
+        }
+        Command::ApplyConfig(ref args) => {
+            let nodes: Vec<&str> = cli
+                .nodes
+                .as_ref()
+                .map(|nodes| nodes.iter().map(String::as_str).collect())
+                .or_else(|| cli.node.as_deref().map(|node| vec![node]))
+                .ok_or("apply-config requires global --nodes <IP> or --node <IP>")?;
+            for node in nodes {
+                commands::machine::handle_apply_config(
+                    node,
+                    &args.file,
+                    cli.ca.as_deref(),
+                    cli.insecure,
+                )
+                .await?;
+            }
+            return Ok(());
+        }
         Command::Ctx(cmd) => {
             commands::ctx::handle(cmd, fmt)?;
             return Ok(());
@@ -142,7 +163,8 @@ async fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
             return Ok(());
         }
         Command::Machine(commands::machine::MachineCmd::ApplyConfig { ref node, ref file }) => {
-            commands::machine::handle_apply_config(node, file, cli.ca.as_deref()).await?;
+            commands::machine::handle_apply_config(node, file, cli.ca.as_deref(), cli.insecure)
+                .await?;
             return Ok(());
         }
         Command::Machine(commands::machine::MachineCmd::ConfigApply {
@@ -155,6 +177,7 @@ async fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
                 cli.node.as_deref().unwrap(),
                 file,
                 cli.ca.as_deref(),
+                cli.insecure,
             )
             .await?;
             return Ok(());
@@ -270,7 +293,9 @@ async fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
         Command::Compose(cmd) => commands::compose::handle(cmd, &mut ikc).await?,
         Command::Tui => tui::run(&mut ikc, endpoint_label).await?,
         // Already handled above.
-        Command::Ctx(_)
+        Command::Gen(_)
+        | Command::ApplyConfig(_)
+        | Command::Ctx(_)
         | Command::Factory(_)
         | Command::Completion(_)
         | Command::Config(_)
@@ -278,4 +303,50 @@ async fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_talos_style_gen_config() {
+        let cli = Cli::try_parse_from([
+            "katanactl",
+            "gen",
+            "config",
+            "prod",
+            "https://192.0.2.10:50051",
+            "--install-disk",
+            "/dev/sda",
+            "--factory",
+            "https://factory.example.com",
+            "--schematic-id",
+            "abc123",
+        ])
+        .unwrap();
+
+        assert!(matches!(cli.command, Command::Gen(_)));
+    }
+
+    #[test]
+    fn parses_talos_style_apply_config() {
+        let cli = Cli::try_parse_from([
+            "katanactl",
+            "apply-config",
+            "--insecure",
+            "--nodes",
+            "192.0.2.10",
+            "--file",
+            "machineconfig.yaml",
+        ])
+        .unwrap();
+
+        assert!(cli.insecure);
+        assert_eq!(
+            cli.nodes.as_deref(),
+            Some(["192.0.2.10".to_string()].as_slice())
+        );
+        assert!(matches!(cli.command, Command::ApplyConfig(_)));
+    }
 }

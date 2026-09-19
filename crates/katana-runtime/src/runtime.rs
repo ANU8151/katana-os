@@ -34,7 +34,7 @@ pub enum VirtMode {
     HardwareAccelerated,
     /// KVM device present but an ioctl preflight indicates strict
     /// nested-virtualization constraints from a parent hypervisor. Kata config
-    /// is patched to `disable_nested_virtualization = true` at startup.
+    /// is patched to skip the nested-environment guard at startup.
     NestedCompatibility,
     /// `/dev/kvm` not accessible.  Workloads fall back to `io.containerd.runc.v2`.
     RuncFallback,
@@ -85,7 +85,7 @@ fn set_toml_key(content: &str, key: &str, value: &str) -> String {
 }
 
 fn patch_kata_config_for_nested() -> bool {
-    const CONFIG_PATH: &str = "/etc/kata-containers/configuration.toml";
+    const CONFIG_PATH: &str = "/etc/kata-containers/configuration-dragonball.toml";
     let content = match std::fs::read_to_string(CONFIG_PATH) {
         Ok(c) => c,
         Err(e) => {
@@ -94,11 +94,7 @@ fn patch_kata_config_for_nested() -> bool {
         }
     };
     let patched = set_toml_key(
-        &set_toml_key(
-            &set_toml_key(&content, "disable_nested_virtualization", "true"),
-            "enable_virtio_fs",
-            "true",
-        ),
+        &set_toml_key(&content, "disable_nesting_checks", "true"),
         "enable_iommu",
         "false",
     );
@@ -107,7 +103,7 @@ fn patch_kata_config_for_nested() -> bool {
             info!(
                 path = CONFIG_PATH,
                 "Kata config patched for nested KVM compatibility \
-                 (disable_nested_virtualization=true, enable_virtio_fs=true, enable_iommu=false)"
+                 (disable_nesting_checks=true, enable_iommu=false)"
             );
             true
         }
@@ -128,7 +124,7 @@ fn write_virt_state(mode: VirtMode) {
 /// Probe KVM availability and determine the appropriate virtualization mode.
 ///
 /// Side effects:
-/// - If `NestedCompatibility`: patches `/etc/kata-containers/configuration.toml`.
+/// - If `NestedCompatibility`: patches the Dragonball runtime configuration.
 /// - Always writes `/run/katana/virt-state` with the mode string.
 pub fn probe_kvm_mode() -> VirtMode {
     probe_kvm_mode_with_logging(true)

@@ -17,7 +17,9 @@ RUN apk add --no-cache \
     clang \
     lld \
     squashfs-tools \
+    tar \
     xz \
+    zstd \
     dosfstools \
     sgdisk \
     e2fsprogs \

@@ -26,7 +26,35 @@ pub struct NodePki {
 /// IP (e.g. `https://192.168.1.10:50051`) pass TLS verification.
 pub fn generate_node_pki(hostname: &str, extra_ips: &[IpAddr]) -> anyhow::Result<NodePki> {
     let now = time::OffsetDateTime::now_utc();
+    generate_node_pki_with_validity(
+        hostname,
+        extra_ips,
+        now,
+        now + Duration::days(3650),
+        now + Duration::days(90),
+    )
+}
 
+/// Generate the transient first-boot identity without trusting the machine RTC.
+///
+/// Bare-metal firmware commonly boots with a stale clock and networking/NTP is
+/// intentionally not a prerequisite for PID1. This identity is short-lived in
+/// operational terms (tmpfs, removed after ApplyConfig), while its certificate
+/// validity spans the supported bootstrap era so a correctly-clocked operator
+/// can establish pinned TLS.
+pub fn generate_maintenance_pki(hostname: &str, extra_ips: &[IpAddr]) -> anyhow::Result<NodePki> {
+    let not_before = time::OffsetDateTime::from_unix_timestamp(946_684_800)?; // 2000-01-01
+    let not_after = time::OffsetDateTime::from_unix_timestamp(4_102_444_800)?; // 2100-01-01
+    generate_node_pki_with_validity(hostname, extra_ips, not_before, not_after, not_after)
+}
+
+fn generate_node_pki_with_validity(
+    hostname: &str,
+    extra_ips: &[IpAddr],
+    not_before: time::OffsetDateTime,
+    ca_not_after: time::OffsetDateTime,
+    leaf_not_after: time::OffsetDateTime,
+) -> anyhow::Result<NodePki> {
     // ── CA (10 years) ─────────────────────────────────────────────────────────
     let mut ca_params = CertificateParams::default();
     ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
@@ -37,13 +65,13 @@ pub fn generate_node_pki(hostname: &str, extra_ips: &[IpAddr]) -> anyhow::Result
     ca_params
         .distinguished_name
         .push(DnType::OrganizationName, "Katana");
-    ca_params.not_before = now;
-    ca_params.not_after = now + Duration::days(3650);
+    ca_params.not_before = not_before;
+    ca_params.not_after = ca_not_after;
 
     let ca_key = KeyPair::generate()?;
     let ca_cert = ca_params.self_signed(&ca_key)?;
 
-    info!(target: "pki", "CA generated (10-year validity)");
+    info!(target: "pki", %not_before, not_after = %ca_not_after, "CA generated");
 
     // ── API server cert (1 year) ──────────────────────────────────────────────
     let mut server_ips: Vec<IpAddr> = vec![
@@ -57,9 +85,10 @@ pub fn generate_node_pki(hostname: &str, extra_ips: &[IpAddr]) -> anyhow::Result
     }
     let (server_cert_pem, server_key_pem) = signed_server_cert(
         "katana-api",
-        &[hostname, "localhost"],
+        &[hostname, katana_common::MAINTENANCE_TLS_SERVER_NAME],
         &server_ips,
-        now,
+        not_before,
+        leaf_not_after,
         &ca_cert,
         &ca_key,
     )?;
@@ -68,12 +97,13 @@ pub fn generate_node_pki(hostname: &str, extra_ips: &[IpAddr]) -> anyhow::Result
     // ── Gateway cert (1 year) ─────────────────────────────────────────────────
     let (gateway_cert_pem, gateway_key_pem) = signed_server_cert(
         "katana-gateway",
-        &["localhost"],
+        &[katana_common::MAINTENANCE_TLS_SERVER_NAME],
         &[
             IpAddr::V4(Ipv4Addr::LOCALHOST),
             IpAddr::V6(Ipv6Addr::LOCALHOST),
         ],
-        now,
+        not_before,
+        leaf_not_after,
         &ca_cert,
         &ca_key,
     )?;
@@ -101,10 +131,13 @@ pub fn refresh_leaf_certs(
     ca_cert_pem: &str,
     ca_key_pem: &str,
 ) -> anyhow::Result<(String, String, String, String)> {
-    let now = time::OffsetDateTime::now_utc();
-
     let ca_key = KeyPair::from_pem(ca_key_pem)?;
     let ca_params = CertificateParams::from_ca_cert_pem(ca_cert_pem)?;
+    // PID1 deliberately does not block on DHCP or NTP. Derive leaf validity
+    // from the already-trusted operator CA instead of the potentially stale
+    // machine RTC, while keeping the trust lifetime bounded by that CA.
+    let leaf_not_before = ca_params.not_before;
+    let leaf_not_after = ca_params.not_after;
     let ca_cert = ca_params.self_signed(&ca_key)?;
 
     let mut server_ips: Vec<IpAddr> = vec![
@@ -119,21 +152,23 @@ pub fn refresh_leaf_certs(
 
     let (server_cert_pem, server_key_pem) = signed_server_cert(
         "katana-api",
-        &[hostname, "localhost"],
+        &[hostname, katana_common::MAINTENANCE_TLS_SERVER_NAME],
         &server_ips,
-        now,
+        leaf_not_before,
+        leaf_not_after,
         &ca_cert,
         &ca_key,
     )?;
 
     let (gateway_cert_pem, gateway_key_pem) = signed_server_cert(
         "katana-gateway",
-        &["localhost"],
+        &[katana_common::MAINTENANCE_TLS_SERVER_NAME],
         &[
             IpAddr::V4(Ipv4Addr::LOCALHOST),
             IpAddr::V6(Ipv6Addr::LOCALHOST),
         ],
-        now,
+        leaf_not_before,
+        leaf_not_after,
         &ca_cert,
         &ca_key,
     )?;
@@ -247,14 +282,15 @@ fn signed_server_cert(
     cn: &str,
     dns_names: &[&str],
     ip_addrs: &[IpAddr],
-    now: time::OffsetDateTime,
+    not_before: time::OffsetDateTime,
+    not_after: time::OffsetDateTime,
     ca_cert: &rcgen::Certificate,
     ca_key: &KeyPair,
 ) -> anyhow::Result<(String, String)> {
     let mut params = CertificateParams::default();
     params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
-    params.not_before = now;
-    params.not_after = now + Duration::days(90);
+    params.not_before = not_before;
+    params.not_after = not_after;
 
     for name in dns_names {
         if let Ok(ia5) = rcgen::Ia5String::try_from(*name) {
@@ -274,4 +310,39 @@ fn signed_server_cert(
     let cert = params.signed_by(&key, ca_cert, ca_key)?;
 
     Ok((cert.pem(), key.serialize_pem()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn maintenance_identity_survives_stale_rtc_bootstrap() {
+        let pki = generate_maintenance_pki("katana", &[IpAddr::V4(Ipv4Addr::new(10, 12, 7, 39))])
+            .unwrap();
+        let ca = CertificateParams::from_ca_cert_pem(&pki.ca_cert_pem).unwrap();
+        let server = CertificateParams::from_ca_cert_pem(&pki.server_cert_pem).unwrap();
+        let stale_rtc = time::OffsetDateTime::from_unix_timestamp(1_357_027_200).unwrap();
+        let operator_time = time::OffsetDateTime::from_unix_timestamp(1_767_225_600).unwrap();
+
+        for instant in [stale_rtc, operator_time] {
+            assert!(ca.not_before <= instant && instant <= ca.not_after);
+            assert!(server.not_before <= instant && instant <= server.not_after);
+        }
+        assert!(server.subject_alt_names.iter().any(|san| {
+            matches!(san, SanType::DnsName(name) if name.as_str() == katana_common::MAINTENANCE_TLS_SERVER_NAME)
+        }));
+    }
+
+    #[test]
+    fn refreshed_leaf_inherits_operator_ca_validity() {
+        let original = generate_node_pki("katana", &[]).unwrap();
+        let ca = CertificateParams::from_ca_cert_pem(&original.ca_cert_pem).unwrap();
+        let (server_pem, _, _, _) =
+            refresh_leaf_certs("katana", &[], &original.ca_cert_pem, &original.ca_key_pem).unwrap();
+        let server = CertificateParams::from_ca_cert_pem(&server_pem).unwrap();
+
+        assert_eq!(server.not_before, ca.not_before);
+        assert_eq!(server.not_after, ca.not_after);
+    }
 }

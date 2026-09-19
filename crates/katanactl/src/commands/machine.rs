@@ -377,17 +377,13 @@ pub enum MachineCmd {
         out: Option<String>,
     },
 
-    /// Push machineconfig.yaml to a fresh node through pinned temporary TLS.
+    /// Push machineconfig.yaml to a fresh node through temporary TLS.
     ///
-    /// Requires global `--ca <node-ca.crt>` from `machine bootstrap`, after its
-    /// fingerprint has been verified on the physical node. Only works while the
-    /// node is in maintenance mode.
+    /// Prefer the top-level `apply-config --insecure --nodes <IP>` command for
+    /// first-use trust. This compatibility command also accepts global `--ca`.
     ///
     /// Flow:
-    ///   1. katanactl machine gen-config cluster https://IP:50051 --install-disk /dev/sda
-    ///   2. katanactl machine bootstrap --node IP          (fetch + verify temporary CA)
-    ///   3. katanactl --ca node-ca.crt machine apply-config --node IP -f machineconfig.yaml
-    ///   4. connect with the operator-provided persistent mTLS identity after reboot
+    ///   katanactl --insecure machine apply-config --node IP -f machineconfig.yaml
     #[command(name = "apply-config")]
     ApplyConfig {
         /// Node IP or hostname (connects to TLS maintenance endpoint on port 50001)
@@ -571,12 +567,8 @@ pub enum MachineCmd {
     /// operator PKI. The node uses temporary maintenance TLS for apply-config,
     /// then boots with the operator-provided persistent mTLS identity.
     ///
-    /// Flow:
-    ///   1. katanactl get disks --insecure --nodes $IP
-    ///   2. katanactl machine gen-config my-cluster https://$IP:50051 --install-disk /dev/sda
-    ///   3. katanactl machine bootstrap --node $IP
-    ///   4. katanactl --ca node-ca.crt machine apply-config --node $IP -f machineconfig.yaml
-    ///   5. katanactl --config ./my-cluster/kataconfig machine version
+    /// Prefer the shorter top-level `katanactl gen config` command. This form
+    /// remains for compatibility and advanced explicit installer pinning.
     #[command(name = "gen-config")]
     GenConfig {
         /// Cluster name (used in config and kataconfig context)
@@ -876,28 +868,32 @@ pub fn handle_gen_config(
     });
     mc.machine.cluster.name = Some(cluster_name.into());
     mc.machine.cluster.endpoint = Some(endpoint.into());
-    mc.machine.factory = FactorySpec {
-        schematic: Some(FactorySchematicSpec {
-            id: schematic_id.map(str::to_string),
-            architecture: Some("amd64".into()),
-            platform: Some("metal".into()),
-            boot_model: Some("uki-v1".into()),
-        }),
-        version: Some(factory_version.trim().to_string()),
-        base_url: factory_url.map(str::to_string),
-        boot_assets_url: schematic_id
-            .zip(factory_url)
-            .map(|(schematic_id, factory_url)| {
-                format!(
-                    "{}/api/v1/boot-assets/{}/{}",
-                    factory_url.trim_end_matches('/'),
-                    schematic_id,
-                    factory_version
-                )
+    mc.machine.factory = if factory_url.is_some() || schematic_id.is_some() {
+        FactorySpec {
+            schematic: Some(FactorySchematicSpec {
+                id: schematic_id.map(str::to_string),
+                architecture: Some("amd64".into()),
+                platform: Some("metal".into()),
+                boot_model: Some("uki-v1".into()),
             }),
-        installer_image: installer_image.map(str::to_string),
-        variant: Some(factory_variant.trim().to_string()),
-        ..Default::default()
+            version: Some(factory_version.trim().to_string()),
+            base_url: factory_url.map(str::to_string),
+            boot_assets_url: schematic_id
+                .zip(factory_url)
+                .map(|(schematic_id, factory_url)| {
+                    format!(
+                        "{}/api/v1/boot-assets/{}/{}",
+                        factory_url.trim_end_matches('/'),
+                        schematic_id,
+                        factory_version
+                    )
+                }),
+            installer_image: installer_image.map(str::to_string),
+            variant: Some(factory_variant.trim().to_string()),
+            ..Default::default()
+        }
+    } else {
+        FactorySpec::default()
     };
     mc.machine.extensions = ExtensionsSpec {
         catalog: factory_url.map(|factory_url| {
@@ -991,20 +987,13 @@ pub fn handle_gen_config(
         out.display()
     );
     println!();
-    println!("Next steps:");
-    println!("  # 1. Boot the node (production ISO — no katana.dev=1).");
-    println!("  #    TLS maintenance API becomes available on port 50001.");
-    println!();
-    println!("  # 2. Fetch the temporary CA and verify its fingerprint on the node:");
-    println!("  katanactl machine bootstrap --node {ep_host} --out node-ca.crt");
-    println!();
-    println!("  # 3. Push config through pinned temporary TLS — node auto-reboots:");
+    println!("Apply to the maintenance-mode node:");
     println!(
-        "  katanactl --ca node-ca.crt machine apply-config --node {ep_host} -f {}/machineconfig.yaml",
+        "  katanactl apply-config --insecure --nodes {ep_host} --file {}/machineconfig.yaml",
         out.display()
     );
     println!();
-    println!("  # 4. Connect with persistent mTLS after reboot — certs already in kataconfig:");
+    println!("Connect after the automatic reboot:");
     println!(
         "  katanactl --config {}/kataconfig machine version",
         out.display()
@@ -1083,11 +1072,35 @@ pub async fn handle_bootstrap(node: &str, out: Option<&str>) -> Result<()> {
 }
 
 /// Push machineconfig.yaml to a fresh node via the maintenance gRPC endpoint.
-pub async fn handle_apply_config(node: &str, file: &str, ca_path: Option<&str>) -> Result<()> {
+pub async fn handle_apply_config(
+    node: &str,
+    file: &str,
+    ca_path: Option<&str>,
+    insecure: bool,
+) -> Result<()> {
     let yaml = std::fs::read_to_string(file).map_err(|e| KatanaError::InvalidFile {
         path: file.into(),
         reason: e.to_string(),
     })?;
+    let temporary_ca;
+    let ca_path = if let Some(path) = ca_path {
+        Some(path)
+    } else if insecure {
+        let ca_pem = fetch_ca_cert(node).await?;
+        let fingerprint = sha256_fingerprint(ca_pem.as_bytes());
+        eprintln!("WARNING: trusting maintenance CA on first use (--insecure)");
+        eprintln!("Maintenance CA SHA-256: {fingerprint}");
+        temporary_ca = tempfile::NamedTempFile::new()
+            .map_err(|error| KatanaError::Other(format!("create temporary CA file: {error}")))?;
+        std::fs::write(temporary_ca.path(), ca_pem).map_err(|error| {
+            KatanaError::Other(format!("write temporary maintenance CA: {error}"))
+        })?;
+        temporary_ca.path().to_str()
+    } else {
+        return Err(KatanaError::Other(
+            "apply-config requires --ca <node-ca.crt> or explicit --insecure TOFU".into(),
+        ));
+    };
     apply_config_tls(node, &yaml, ca_path).await?;
     println!("Config applied to {node} — node is rebooting.");
     println!();
@@ -3470,7 +3483,7 @@ fn print_runtime_only_note(runtime_only: bool, note: &str) {
 /// `maintenance_tls_channel` after the returned CA is verified out of band.
 async fn maintenance_discovery_channel(node: &str) -> Result<tonic::transport::Channel> {
     let endpoint = if node.starts_with("http://") || node.starts_with("https://") {
-        node.to_string()
+        maintenance_url(node, "http", 50000)?
     } else if let Some((host, port)) = node.split_once(':') {
         format!("http://{host}:{port}")
     } else {
@@ -3511,7 +3524,7 @@ async fn maintenance_tls_channel(
         reason: e.to_string(),
     })?;
     let endpoint = if node.starts_with("https://") {
-        node.to_string()
+        maintenance_url(node, "https", 50001)?
     } else if node.starts_with("http://") {
         return Err(KatanaError::Other(
             "mutating maintenance operations require an https:// endpoint".to_string(),
@@ -3521,29 +3534,30 @@ async fn maintenance_tls_channel(
     } else {
         format!("https://{node}:50001")
     };
-    let tls = tonic::transport::ClientTlsConfig::new()
-        .ca_certificate(tonic::transport::Certificate::from_pem(ca_pem));
-    let endpoint_builder = tonic::transport::Channel::from_shared(endpoint.clone())
-        .map_err(|e| KatanaError::ConnectionFailed {
-            endpoint: endpoint.clone(),
-            reason: e.to_string(),
-        })?
-        .tls_config(tls)
-        .map_err(|e| KatanaError::ConnectionFailed {
-            endpoint: endpoint.clone(),
-            reason: format!("TLS config: {e}"),
-        })?
-        .connect_timeout(std::time::Duration::from_secs(10));
-
-    crate::client::retry_connect(
+    // The temporary cert is generated before DHCP is allowed to settle, so
+    // verify its stable pinned identity instead of requiring the eventual node
+    // IP to have been known during PKI bootstrap.
+    crate::client::connect_pinned_tls_channel(
         &endpoint,
-        "cannot reach pinned TLS maintenance API (port 50001)",
-        || {
-            let endpoint_builder = endpoint_builder.clone();
-            async move { endpoint_builder.connect().await }
-        },
+        &ca_pem,
+        katana_common::MAINTENANCE_TLS_SERVER_NAME,
     )
     .await
+}
+
+fn maintenance_url(node: &str, scheme: &str, port: u16) -> Result<String> {
+    let parsed = reqwest::Url::parse(node)
+        .map_err(|error| KatanaError::Other(format!("invalid node endpoint {node}: {error}")))?;
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| KatanaError::Other(format!("node endpoint has no host: {node}")))?;
+    let host = host.trim_matches(['[', ']']);
+    let host = if host.contains(':') {
+        format!("[{host}]")
+    } else {
+        host.to_string()
+    };
+    Ok(format!("{scheme}://{host}:{port}"))
 }
 
 /// Send machineconfig YAML to the node's TLS maintenance API (port 50001).
@@ -3806,6 +3820,45 @@ fn print_machine_event(event: &katana_proto::machine::MachineEvent) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn maintenance_urls_ignore_persistent_api_port() {
+        assert_eq!(
+            maintenance_url("https://192.0.2.10:50051", "https", 50001).unwrap(),
+            "https://192.0.2.10:50001"
+        );
+        assert_eq!(
+            maintenance_url("https://[2001:db8::10]:50051", "http", 50000).unwrap(),
+            "http://[2001:db8::10]:50000"
+        );
+    }
+
+    #[test]
+    fn disk_only_config_leaves_installer_resolution_to_offline_media() {
+        let output = tempfile::tempdir().unwrap();
+        handle_gen_config(
+            "offline",
+            "https://192.0.2.10:50051",
+            output.path().to_str(),
+            Some("/dev/sda"),
+            None,
+            None,
+            None,
+            "v0.1.0",
+            None,
+            "production",
+            Vec::new(),
+            None,
+        )
+        .unwrap();
+        let yaml = std::fs::read_to_string(output.path().join("machineconfig.yaml")).unwrap();
+        let config = katana_common::machine_config::parse_machine_config(&yaml).unwrap();
+        let install = config.machine.install.unwrap();
+        assert_eq!(install.disk, "/dev/sda");
+        assert!(install.image.is_none());
+        assert!(install.image_public_key.is_none());
+        assert!(config.machine.factory.version.is_none());
+    }
 
     #[test]
     fn support_bundle_redacts_nested_tokens_and_keys() {

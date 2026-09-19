@@ -1,0 +1,167 @@
+#!/bin/sh
+# Render Kata Containers 4.x runtime-rs Dragonball configuration from the
+# configuration shipped in the verified kata-static release archive. Kata
+# 4.2.0's base image is ext4 plus a separate dm-verity hash partition; it is
+# not an EROFS filesystem.
+set -eu
+
+SOURCE_CONFIG="${1:?Usage: render-kata-runtime-config.sh <source> <output> <kernel> <image> <verity-params-file> <debug> <log-level>}"
+OUTPUT_CONFIG="${2:?}"
+KERNEL_PATH="${3:?}"
+IMAGE_PATH="${4:?}"
+VERITY_PARAMS_FILE="${5:?}"
+DEBUG_ENABLED="${6:?}"
+LOG_LEVEL="${7:?}"
+
+case "${DEBUG_ENABLED}" in
+    true|false) ;;
+    *)
+        echo "ERROR: Kata debug value must be true or false: ${DEBUG_ENABLED}" >&2
+        exit 1
+        ;;
+esac
+
+case "${LOG_LEVEL}" in
+    trace|debug|info|warn|error|critical) ;;
+    *)
+        echo "ERROR: unsupported Kata log level: ${LOG_LEVEL}" >&2
+        exit 1
+        ;;
+esac
+
+if [ ! -s "${SOURCE_CONFIG}" ]; then
+    echo "ERROR: Kata 4.x Dragonball source configuration is missing: ${SOURCE_CONFIG}" >&2
+    exit 1
+fi
+
+if [ ! -s "${VERITY_PARAMS_FILE}" ]; then
+    echo "ERROR: Kata 4.2.0 dm-verity parameters are missing: ${VERITY_PARAMS_FILE}" >&2
+    exit 1
+fi
+
+VERITY_PARAMS="$(sed -n 's/^[[:space:]]*\(root_hash=.*\)[[:space:]]*$/\1/p' "${VERITY_PARAMS_FILE}" | head -n 1)"
+if [ -z "${VERITY_PARAMS}" ]; then
+    echo "ERROR: invalid Kata dm-verity parameters in ${VERITY_PARAMS_FILE}" >&2
+    exit 1
+fi
+
+mkdir -p "$(dirname "${OUTPUT_CONFIG}")"
+TEMP_CONFIG="${OUTPUT_CONFIG}.tmp.$$"
+trap 'rm -f "${TEMP_CONFIG}"' EXIT INT TERM
+
+awk \
+    -v kernel_path="${KERNEL_PATH}" \
+    -v image_path="${IMAGE_PATH}" \
+    -v verity_params="${VERITY_PARAMS}" \
+    -v debug_enabled="${DEBUG_ENABLED}" \
+    -v log_level="${LOG_LEVEL}" '
+    /^\[/ { section = $0 }
+
+    section == "[hypervisor.dragonball]" && /^kernel[[:space:]]*=/ {
+        printf "kernel = \"%s\"\n", kernel_path
+        next
+    }
+    section == "[hypervisor.dragonball]" && /^image[[:space:]]*=/ {
+        printf "image = \"%s\"\n", image_path
+        next
+    }
+    section == "[hypervisor.dragonball]" && /^initrd[[:space:]]*=/ {
+        next
+    }
+    section == "[hypervisor.dragonball]" && /^rootfs_type[[:space:]]*=/ {
+        print "rootfs_type = \"ext4\""
+        next
+    }
+    section == "[hypervisor.dragonball]" && /^kernel_params[[:space:]]*=/ {
+        print
+        printf "kernel_verity_params = \"%s\"\n", verity_params
+        next
+    }
+    section == "[hypervisor.dragonball]" && /^default_memory[[:space:]]*=/ {
+        print "default_memory = 256"
+        next
+    }
+    section == "[hypervisor.dragonball]" && /^enable_debug[[:space:]]*=/ {
+        printf "enable_debug = %s\n", debug_enabled
+        next
+    }
+    section == "[hypervisor.dragonball]" && /^log_level[[:space:]]*=/ {
+        printf "log_level = \"%s\"\n", log_level
+        next
+    }
+    section == "[agent.kata]" && /^enable_debug[[:space:]]*=/ {
+        printf "enable_debug = %s\n", debug_enabled
+        next
+    }
+    section == "[agent.kata]" && /^log_level[[:space:]]*=/ {
+        printf "log_level = \"%s\"\n", log_level
+        next
+    }
+    section == "[runtime]" && /^enable_debug[[:space:]]*=/ {
+        printf "enable_debug = %s\n", debug_enabled
+        next
+    }
+    section == "[runtime]" && /^log_level[[:space:]]*=/ {
+        printf "log_level = \"%s\"\n", log_level
+        next
+    }
+    section == "[runtime]" && /^internetworking_model[[:space:]]*=/ {
+        print "internetworking_model = \"none\""
+        next
+    }
+    section == "[hypervisor.dragonball]" && /^shared_fs[[:space:]]*=/ {
+        print "shared_fs = \"inline-virtio-fs\""
+        next
+    }
+    section == "[hypervisor.dragonball]" && /^(virtio_fs_daemon|valid_virtio_fs_daemon_paths|virtio_fs_extra_args)[[:space:]]*=/ {
+        next
+    }
+    section == "[agent.kata]" && /^(enable_tracing|debug_console_enabled)[[:space:]]*=/ {
+        print $1 " = false"
+        next
+    }
+    section == "[runtime]" && /^(enable_tracing|enable_pprof|keep_abnormal)[[:space:]]*=/ {
+        print $1 " = false"
+        next
+    }
+
+    { print }
+' "${SOURCE_CONFIG}" > "${TEMP_CONFIG}"
+
+for required in \
+    '[hypervisor.dragonball]' \
+    "kernel = \"${KERNEL_PATH}\"" \
+    "image = \"${IMAGE_PATH}\"" \
+    "kernel_verity_params = \"${VERITY_PARAMS}\"" \
+    'rootfs_type = "ext4"' \
+    'default_memory = 256' \
+    'shared_fs = "inline-virtio-fs"' \
+    '[agent.kata]' \
+    '[runtime]' \
+    'hypervisor_name = "dragonball"' \
+    'agent_name = "kata"' \
+    'internetworking_model = "none"' \
+    'use_passfd_io = true'; do
+    if ! grep -Fqx "${required}" "${TEMP_CONFIG}"; then
+        echo "ERROR: rendered Kata 4.x config is missing: ${required}" >&2
+        exit 1
+    fi
+done
+
+if grep -Eq '^(initrd|virtio_fs_daemon|valid_virtio_fs_daemon_paths|virtio_fs_extra_args|enable_discard)[[:space:]]*=' "${TEMP_CONFIG}"; then
+    echo "ERROR: rendered Kata configuration contains an incompatible external-daemon or unsupported setting" >&2
+    exit 1
+fi
+
+if grep -Eq '^\[hypervisor\.(qemu|cloud-hypervisor|firecracker)\]' "${TEMP_CONFIG}"; then
+    echo "ERROR: rendered Kata configuration contains a non-Dragonball hypervisor" >&2
+    exit 1
+fi
+
+if grep -Eq '^(default_hypervisor|disable_nested_virtualization|enable_virtio_fs|init_timeout)[[:space:]]*=' "${TEMP_CONFIG}"; then
+    echo "ERROR: rendered Kata configuration contains an obsolete pre-4.x option" >&2
+    exit 1
+fi
+
+mv "${TEMP_CONFIG}" "${OUTPUT_CONFIG}"
+trap - EXIT INT TERM

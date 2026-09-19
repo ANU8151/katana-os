@@ -21,6 +21,7 @@
 #   - squashfs-tools       (mksquashfs)
 #   - iproute2             (rootfs network controller helpers)
 #   - zstd                 (initrd compression — apt install zstd)
+#   - openssl              (one-time offline installer signing key for local ISO builds)
 #   - systemd-boot         (systemd-bootx64.efi — apt install systemd-boot)
 #   - veritysetup          (optional, from cryptsetup-bin)
 #   - ovmf                 (optional, for UEFI QEMU testing)
@@ -221,9 +222,11 @@ if [ -e "${ROOTFS_DIR}" ]; then
 fi
 mkdir -p \
     "${ROOTFS_DIR}/usr/local/bin" \
+    "${ROOTFS_DIR}/usr/bin" \
     "${ROOTFS_DIR}/usr/lib/katana/kernel" \
+    "${ROOTFS_DIR}/usr/share/kata-containers" \
     "${ROOTFS_DIR}/etc/katana" \
-    "${ROOTFS_DIR}/etc/kata-containers/runtime-rs" \
+    "${ROOTFS_DIR}/etc/kata-containers" \
     "${ROOTFS_DIR}/etc/containerd" \
     "${ROOTFS_DIR}/etc/ssl/certs" \
     "${ROOTFS_DIR}/var/lib/katana/tenants" \
@@ -292,10 +295,10 @@ bundle_external_binary() {
 
 bundle_kata_binary() {
     name="$1"
-    dest="${ROOTFS_DIR}/usr/local/bin/${name}"
+    dest="${ROOTFS_DIR}/usr/bin/${name}"
     if [ -f "${KATA_TAR}" ]; then
-        kata_path="$(tar -I zstd -tf "${KATA_TAR}" 2>/dev/null | grep -E "/${name}$" | head -1 || true)"
-        if [ -n "${kata_path}" ]; then
+        kata_path="./opt/kata/runtime-rs/bin/${name}"
+        if tar -I zstd -tf "${KATA_TAR}" "${kata_path}" >/dev/null 2>&1; then
             tar -I zstd -xOf "${KATA_TAR}" "${kata_path}" > "${dest}" 2>/dev/null
             chmod 0755 "${dest}"
             echo "  bundled: ${name} (${kata_path})"
@@ -303,7 +306,13 @@ bundle_kata_binary() {
             return 0
         fi
     fi
-    bundle_external_binary "${name}"
+    if [ -f "${BUILD_DIR}/external/${name}" ]; then
+        cp "${BUILD_DIR}/external/${name}" "${dest}"
+        chmod 0755 "${dest}"
+        copy_shared_lib_deps "${dest}"
+        return 0
+    fi
+    return 1
 }
 
 strip_kata_kernel_debug() {
@@ -359,7 +368,7 @@ fi
 # Kata runtime binaries — extract from kata-static.tar.zst when available,
 # otherwise fall back to pre-extracted files in build/external.
 KATA_TAR="${BUILD_DIR}/external/kata-static.tar.zst"
-for kata_bin in containerd-shim-kata-v2 kata-runtime; do
+for kata_bin in containerd-shim-kata-v2; do
     if ! bundle_kata_binary "${kata_bin}"; then
         echo "  WARN: ${kata_bin} not found — workload runtime will be unavailable"
     fi
@@ -376,101 +385,34 @@ if [ -f "${BUILD_DIR}/external/containerd.tar.gz" ]; then
         || echo "  WARN: ctr not found in containerd.tar.gz"
 fi
 
-# Kata guest kernel + initrd.
+# Kata guest kernel, initrd, and dm-verity base image.
 if [ -f "${BUILD_DIR}/external/kata-vmlinux.bin" ]; then
-    cp "${BUILD_DIR}/external/kata-vmlinux.bin" "${ROOTFS_DIR}/usr/lib/katana/kernel/vmlinux.bin"
-    strip_kata_kernel_debug "${ROOTFS_DIR}/usr/lib/katana/kernel/vmlinux.bin"
-    echo "  bundled: kata guest kernel ($(du -sh "${ROOTFS_DIR}/usr/lib/katana/kernel/vmlinux.bin" | awk '{print $1}'))"
+    cp "${BUILD_DIR}/external/kata-vmlinux.bin" "${ROOTFS_DIR}/usr/share/kata-containers/vmlinux-dragonball-experimental.container"
+    strip_kata_kernel_debug "${ROOTFS_DIR}/usr/share/kata-containers/vmlinux-dragonball-experimental.container"
+    echo "  bundled: kata guest kernel ($(du -sh "${ROOTFS_DIR}/usr/share/kata-containers/vmlinux-dragonball-experimental.container" | awk '{print $1}'))"
 fi
 if [ -f "${BUILD_DIR}/external/kata-initrd.img" ]; then
-    cp "${BUILD_DIR}/external/kata-initrd.img" "${ROOTFS_DIR}/usr/lib/katana/kernel/initrd.img"
+    cp "${BUILD_DIR}/external/kata-initrd.img" "${ROOTFS_DIR}/usr/share/kata-containers/kata-containers-initrd.img"
     echo "  bundled: kata guest initrd ($(du -sh "${BUILD_DIR}/external/kata-initrd.img" | awk '{print $1}'))"
+fi
+if [ -f "${BUILD_DIR}/external/kata-image.img" ]; then
+    cp "${BUILD_DIR}/external/kata-image.img" "${ROOTFS_DIR}/usr/share/kata-containers/kata-containers.img"
+    cp "${BUILD_DIR}/external/kata-root-hash.txt" "${ROOTFS_DIR}/usr/share/kata-containers/root_hash_base.txt"
+    echo "  bundled: kata dm-verity guest image ($(du -sh "${BUILD_DIR}/external/kata-image.img" | awk '{print $1}'))"
 fi
 
 # Kata runtime-rs configuration.
-cat > "${ROOTFS_DIR}/etc/kata-containers/runtime-rs/configuration.toml" << KATAEOF
-[hypervisor.dragonball]
-path = ""
-ctlpath = ""
-kernel = "/usr/lib/katana/kernel/vmlinux.bin"
-initrd = "/usr/lib/katana/kernel/initrd.img"
-rootfs_type = "ext4"
-vm_rootfs_driver = "virtio-blk-pci"
-enable_annotations = ["enable_iommu", "virtio_fs_extra_args", "kernel_params", "kernel_verity_params", "default_vcpus", "default_memory"]
-valid_hypervisor_paths = []
-valid_ctlpaths = []
-kernel_params = "console=ttyS1 agent.log_vport=1025"
-firmware = ""
-default_vcpus = 1
-default_maxvcpus = 0
-default_bridges = 0
-default_memory = 512
-default_maxmemory = 0
-block_device_driver = "virtio-blk-pci"
-enable_debug = ${KATA_ENABLE_DEBUG}
-log_level = "${KATA_LOG_LEVEL}"
-disable_nesting_checks = true
-disable_nested_virtualization = true
-enable_virtio_fs = true
-enable_iommu = false
-disable_vhost_net = false
-guest_hook_path = ""
-shared_fs = "inline-virtio-fs"
-virtio_fs_cache_size = 0
-virtio_fs_extra_args = ["--thread-pool-size=1", "-o", "announce_submounts"]
-virtio_fs_cache = "auto"
-block_device_cache_direct = false
-queue_size = 128
-num_queues = 1
-network_queues = 1
-enable_hugepages = false
-disable_seccomp = false
-enable_guest_swap = false
-guest_swap_path = "/run/kata-containers/swap"
-
-[agent.kata]
-container_pipe_size = 1
-enable_debug = ${KATA_ENABLE_DEBUG}
-log_level = "${KATA_LOG_LEVEL}"
-dial_timeout_ms = 1000
-reconnect_timeout_ms = 1200000
-create_container_timeout = 1800
-
-[runtime]
-enable_debug = ${KATA_ENABLE_DEBUG}
-log_level = "${KATA_LOG_LEVEL}"
-internetworking_model = "none"
-name = "virt_container"
-default_hypervisor = "dragonball"
-hypervisor_name = "dragonball"
-agent_name = "kata"
-disable_guest_seccomp = true
-sandbox_cgroup_only = true
-use_passfd_io = true
-init_timeout = 300
-experimental = []
-KATAEOF
-awk '
-    /^\[hypervisor\.(qemu|cloud-hypervisor|firecracker)\]/ { skip = 1; next }
-    /^\[/ { skip = 0 }
-    !skip { print }
-' "${ROOTFS_DIR}/etc/kata-containers/runtime-rs/configuration.toml" > "${ROOTFS_DIR}/etc/kata-containers/runtime-rs/configuration.toml.tmp"
-mv "${ROOTFS_DIR}/etc/kata-containers/runtime-rs/configuration.toml.tmp" "${ROOTFS_DIR}/etc/kata-containers/runtime-rs/configuration.toml"
-ln -sf runtime-rs/configuration.toml "${ROOTFS_DIR}/etc/kata-containers/configuration.toml"
-if grep -Eq '^\[hypervisor\.(qemu|cloud-hypervisor|firecracker)\]' "${ROOTFS_DIR}/etc/kata-containers/runtime-rs/configuration.toml"; then
-    echo "ERROR: forbidden Kata hypervisor section in configuration.toml" >&2
-    exit 1
-fi
-for required in \
-    'disable_nested_virtualization = true' \
-    'enable_virtio_fs = true' \
-    'enable_iommu = false' \
-    'init_timeout = 300'; do
-    if ! grep -Fqx "${required}" "${ROOTFS_DIR}/etc/kata-containers/runtime-rs/configuration.toml"; then
-        echo "ERROR: missing Kata runtime setting: ${required}" >&2
-        exit 1
-    fi
-done
+KATA_CONFIG_SOURCE="${BUILD_DIR}/external/configuration-dragonball.toml"
+KATA_CONFIG="${ROOTFS_DIR}/etc/kata-containers/configuration-dragonball.toml"
+sh "${WORKSPACE_ROOT}/build/render-kata-runtime-config.sh" \
+    "${KATA_CONFIG_SOURCE}" \
+    "${KATA_CONFIG}" \
+    "/usr/share/kata-containers/vmlinux-dragonball-experimental.container" \
+    "/usr/share/kata-containers/kata-containers.img" \
+    "${BUILD_DIR}/external/kata-root-hash.txt" \
+    "${KATA_ENABLE_DEBUG}" \
+    "${KATA_LOG_LEVEL}"
+ln -sf configuration-dragonball.toml "${ROOTFS_DIR}/etc/kata-containers/configuration.toml"
 
 # containerd runtime configuration.
 mkdir -p "${ROOTFS_DIR}/etc/containerd"
@@ -497,7 +439,7 @@ disabled_plugins = [
   runtime_type = "io.containerd.kata.v2"
 
 [plugins."io.containerd.grpc.v1.cri".containerd.runtimes.kata.options]
-  ConfigPath = "/etc/kata-containers/runtime-rs/configuration.toml"
+  ConfigPath = "/etc/kata-containers/configuration-dragonball.toml"
 CTDEOF
 
 KATANA_IMAGE_VARIANT="${KATANA_IMAGE_VARIANT}" sh "${WORKSPACE_ROOT}/build/audit-rootfs.sh" "${ROOTFS_DIR}"
@@ -594,13 +536,13 @@ proxy_timeout_secs: 30
 GWEOF
 
 # Katana runtime config.
-cat > "${ROOTFS_DIR}/etc/katana/runtime.yaml" << 'RTEOF'
-kernel_path: /usr/lib/katana/kernel/vmlinux.bin
-initrd_path: /usr/lib/katana/kernel/initrd.img
-virtiofsd_path: /usr/local/bin/virtiofsd
-shim_path: /usr/local/bin/containerd-shim-kata-v2
+KATA_VERITY_PARAMS="$(cat "${BUILD_DIR}/external/kata-root-hash.txt")"
+cat > "${ROOTFS_DIR}/etc/katana/runtime.yaml" << RTEOF
+kernel_path: /usr/share/kata-containers/vmlinux-dragonball-experimental.container
+image_path: /usr/share/kata-containers/kata-containers.img
+kernel_verity_params: "${KATA_VERITY_PARAMS}"
 default_vcpus: 1
-default_memory_mb: 512
+default_memory_mb: 256
 vsock_cid_base: 100
 boot_timeout_ms: 600000
 agent_sock_timeout_ms: 60000
@@ -857,7 +799,7 @@ done
 # External component versions (match Makefile pins).
 CONTAINERD_VERSION="${CONTAINERD_VERSION:-1.7.22}"
 VIRTIOFSD_VERSION="${VIRTIOFSD_VERSION:-v1.13.3}"
-KATA_VERSION="${KATA_VERSION:-3.30.0}"
+KATA_VERSION="${KATA_VERSION:-4.2.0}"
 
 echo "==> Generating SBOM..."
 SBOM_DIR="${ROOTFS_DIR}/usr/lib/katana/sbom"
@@ -895,7 +837,7 @@ _SBOM_PKGS="${_SBOM_PKGS}$(spdx_pkg katana-trustd "${VERSION}" Apache-2.0 "${ROO
 _SBOM_PKGS="${_SBOM_PKGS}$(spdx_pkg katana-dashboard "${VERSION}" Apache-2.0 "${ROOTFS_DIR}/usr/local/bin/katana-dashboard"),"
 _SBOM_PKGS="${_SBOM_PKGS}$(spdx_pkg containerd "${CONTAINERD_VERSION}" Apache-2.0 "${ROOTFS_DIR}/usr/local/bin/containerd"),"
 _SBOM_PKGS="${_SBOM_PKGS}$(spdx_pkg virtiofsd "${VIRTIOFSD_VERSION}" "Apache-2.0 OR BSD-3-Clause" "${ROOTFS_DIR}/usr/local/bin/virtiofsd"),"
-_SBOM_PKGS="${_SBOM_PKGS}$(spdx_pkg kata-runtime-rs "${KATA_VERSION}" Apache-2.0 "${ROOTFS_DIR}/usr/local/bin/containerd-shim-kata-v2"),"
+_SBOM_PKGS="${_SBOM_PKGS}$(spdx_pkg kata-runtime-rs "${KATA_VERSION}" Apache-2.0 "${ROOTFS_DIR}/usr/bin/containerd-shim-kata-v2"),"
 _KVER_STR="$(file "${KERNEL}" 2>/dev/null | sed -n 's/.*version \([^ ,]*\).*/\1/p' | head -1 || true)"
 _SBOM_PKGS="${_SBOM_PKGS}$(spdx_pkg linux-kernel "${_KVER_STR:-custom}" GPL-2.0-only "${KERNEL}")"
 
@@ -1440,6 +1382,12 @@ if [ "${UKI_BUILT}" = true ] && [ "${KATANA_LEGACY_ISO_RECIPE:-0}" != "1" ]; the
         cp "${_CANON_SDBOOT}" "${CANONICAL_STAGE}/systemd-bootx64.efi"
         cp "${EFISTUB}" "${CANONICAL_STAGE}/linuxx64.efi.stub"
         printf '%s\n' "${BASE_OPTS}" > "${CANONICAL_STAGE}/uki.cmdline"
+        : "${KATANA_OFFLINE_INSTALLER_SIGNING_KEY_HEX:?offline installer signing key is required}"
+        echo "==> Signing offline USB installer bundle..."
+        ( cd "${WORKSPACE_ROOT}" && \
+            KATANA_ARTIFACT_SIGNING_KEY_HEX="${KATANA_OFFLINE_INSTALLER_SIGNING_KEY_HEX}" \
+            "${CARGO:-cargo}" run --quiet -p katana-factory -- \
+            stage-offline-installer "${CANONICAL_STAGE}" local-base "v${VERSION}" amd64 metal )
         echo "==> Delegating UEFI ISO packaging to katana-factory (uki-v1)..."
         ( cd "${WORKSPACE_ROOT}" && "${CARGO:-cargo}" run --quiet -p katana-factory -- \
             package-uki-iso "${CANONICAL_STAGE}" )

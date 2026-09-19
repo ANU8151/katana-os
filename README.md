@@ -522,29 +522,30 @@ hack/smoke-factory-infra.sh
 ### Operator Installation and Upgrade
 
 ```bash
-katanactl machine gen-config katana-prod https://<IP>:50051 \
+katanactl gen config katana-prod https://<IP>:50051 \
   --install-disk /dev/vda
-# → Talos-style local MachineConfig + kataconfig; installer source can be
-#   resolved by the live/factory boot flow instead of being pinned in config.
+# → for a USB/Ventoy boot, the signed installer bundle is resolved directly
+#   from the attached Katana ISO; Factory and network access are not required.
 
-katanactl machine gen-config katana-prod https://<IP>:50051 \
-  --install-disk /dev/vda \
-  --installer-image factory.example.com/installer/<schematic-id>:v1.0.0 \
-  --installer-public-key <factory-ed25519-public-key> \
-  --schematic-id <schematic-id> \
-  --factory-version v1.0.0 \
-  --factory-url https://factory.example.com \
-  --factory-variant production \
-  --extension katana/network-tools=ghcr.io/example/network-tools:v1.0.0@sha256:<digest>
-# → pinned factory/OCI install contract with offline-generated operator PKI
+katanactl apply-config --insecure --nodes <IP> \
+  --file katana-prod/machineconfig.yaml
+# → explicit first-use trust, signed installer verification, disk write, reboot.
 
-katanactl machine apply-config --node <IP> --file machineconfig.yaml
-# → node verifies installer OCI, writes ROOT/VERITY-A, and boots with mTLS
+katanactl --config katana-prod/kataconfig machine version
 
-katanactl --config kataconfig machine upgrade \
+katanactl --config katana-prod/kataconfig machine upgrade \
   --image factory.example.com/installer/<new-schematic-id>:v1.1.0
 # → node verifies the new image and writes the inactive ROOT/VERITY slot
 ```
+
+`--insecure` is only the explicit maintenance-mode trust-on-first-use step. It
+prints the discovered CA fingerprint, pins that CA for the mutating request,
+and does not disable signed installer verification. For out-of-band fingerprint
+approval, use the advanced `machine bootstrap` plus global `--ca` flow.
+
+For an online Factory-pinned install, add `--factory <URL>`,
+`--schematic-id <ID>`, and `--version <VERSION>` to `gen config`. That path resolves and verifies the OCI
+installer instead of the ISO-local bundle.
 
 To require cosign verification on a node, set `machine.install.image_cosign_public_key` in MachineConfig to a PEM public key. The Katana installer manifest signature remains required.
 
@@ -557,6 +558,13 @@ To require cosign verification on a node, set `machine.install.image_cosign_publ
 ## katanactl Command Reference
 
 All commands support `--format table|json|yaml` (`-f`) unless marked *local* (no gRPC connection required). Global flags: `--config <kataconfig>`, `--node <endpoint>`, `--insecure`, `--nodes n1,n2` (multi-node fan-out).
+
+Primary installation commands:
+
+| Command | Description |
+|---|---|
+| `gen config <cluster> <endpoint> --install-disk D` | *local* — generate MachineConfig and kataconfig; USB boots resolve the signed installer directly from the ISO, while Factory pinning is optional |
+| `apply-config --insecure --nodes <IP> --file <machineconfig>` | Apply config in maintenance mode using explicit first-use CA trust; node installs and reboots |
 
 ### `machine` — Node management
 
@@ -590,7 +598,7 @@ All commands support `--format table|json|yaml` (`-f`) unless marked *local* (no
 | `machine reset [--wipe-data]` | Factory reset |
 | `machine maintenance [--enter\|--exit]` | Enter/exit maintenance mode |
 | `machine gen-config <cluster> <endpoint> [--install-disk D] [--installer-image REF --installer-public-key HEX --schematic-id ID --factory-version V --factory-url URL --factory-variant production\|debug --extension EXT] [--out DIR]` | *local* — generate canonical MachineConfig v1 YAML + `kataconfig`; installer image pinning is optional |
-| `machine apply-config --node <IP> --file <f>` | Push config via maintenance port 50000; node auto-reboots |
+| `machine apply-config --node <IP> --file <f>` | Advanced compatibility path; push config via maintenance TLS using global `--ca` or explicit `--insecure` |
 | `machine config-apply --file <f>` | Apply MachineConfig via authenticated mTLS API |
 | `machine bootstrap --node <IP>` | Fetch CA cert from maintenance endpoint |
 | `machine issue-cert --node <IP> --client-id <id> --role <r>` | Issue leaf cert via maintenance endpoint |

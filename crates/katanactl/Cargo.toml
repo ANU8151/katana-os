@@ -26,6 +26,7 @@ hyper-util = { version = "0.1", features = ["tokio"] }
 rustls = { workspace = true }
 tokio-rustls = "0.26"
 rustls-pemfile = "2"
+tempfile = "3"
 rcgen = { workspace = true }
 time = { workspace = true }
 katana-common = { workspace = true }

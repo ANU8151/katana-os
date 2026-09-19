@@ -1213,6 +1213,40 @@ async fn assemble_iso(
     tokio::fs::copy(&uki_stub_src, build_dir.join("linuxx64.efi.stub"))
         .await
         .map_err(|e| BuildError::new(format!("stage build/linuxx64.efi.stub for ISO: {e}")))?;
+    let source_manifest: katana_common::installer_artifact::InstallerManifest =
+        serde_json::from_slice(
+            &tokio::fs::read(asset_dir.join(katana_common::installer_artifact::MANIFEST_FILE))
+                .await
+                .map_err(|e| BuildError::new(format!("read source installer manifest: {e}")))?,
+        )
+        .map_err(|e| BuildError::new(format!("parse source installer manifest: {e}")))?;
+    let extensions = schematic
+        .customization
+        .system_extensions
+        .iter()
+        .map(|name| {
+            source_manifest
+                .extensions
+                .iter()
+                .find(|extension| extension.name == *name)
+                .cloned()
+                .ok_or_else(|| BuildError::new(format!("missing signed extension {name}")))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let signing_key = std::env::var("KATANA_FACTORY_SIGNING_KEY_HEX").map_err(|_| {
+        BuildError::new("KATANA_FACTORY_SIGNING_KEY_HEX is required for offline ISO installer")
+    })?;
+    crate::stage_offline_installer(
+        &build_dir,
+        id,
+        &schematic.base_version,
+        &schematic.architecture,
+        &schematic.platform,
+        extensions,
+        &signing_key,
+    )
+    .await
+    .map_err(|e| BuildError::new(format!("stage signed offline ISO installer: {e}")))?;
     let mut cmdline =
         String::from("console=tty0 console=ttyS0 init=/init RUST_BACKTRACE=1 mds=full,nosmt");
     for arg in &schematic.customization.kernel_args {

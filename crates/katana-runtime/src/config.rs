@@ -11,8 +11,11 @@ pub struct DragonballConfig {
     #[serde(default = "default_kernel_path")]
     pub kernel_path: PathBuf,
 
-    #[serde(default = "default_initrd_path")]
-    pub initrd_path: PathBuf,
+    #[serde(default = "default_image_path")]
+    pub image_path: PathBuf,
+
+    #[serde(default = "default_kernel_verity_params")]
+    pub kernel_verity_params: String,
 
     #[serde(default = "default_kernel_params")]
     pub kernel_params: String,
@@ -34,10 +37,13 @@ pub struct DragonballConfig {
 }
 
 fn default_kernel_path() -> PathBuf {
-    PathBuf::from("/usr/lib/katana/kernel/vmlinux.bin")
+    PathBuf::from("/usr/share/kata-containers/vmlinux-dragonball-experimental.container")
 }
-fn default_initrd_path() -> PathBuf {
-    PathBuf::from("/usr/lib/katana/kernel/initrd.img")
+fn default_image_path() -> PathBuf {
+    PathBuf::from("/usr/share/kata-containers/kata-containers.img")
+}
+fn default_kernel_verity_params() -> String {
+    "root_hash=97d6c1e0520ccd3850418f6dbbc2999d178075241e98ebbae620435e5cdab0a5,salt=a1d6dea79893ded76910f9aba6f94b73bf1b643529ad76ff34109765108647ec,data_blocks=64000,data_block_size=4096,hash_block_size=4096".into()
 }
 fn default_kernel_params() -> String {
     "console=ttyS1 agent.log_vport=1025".into()
@@ -62,7 +68,8 @@ impl Default for DragonballConfig {
     fn default() -> Self {
         Self {
             kernel_path: default_kernel_path(),
-            initrd_path: default_initrd_path(),
+            image_path: default_image_path(),
+            kernel_verity_params: default_kernel_verity_params(),
             kernel_params: default_kernel_params(),
             default_vcpus: default_vcpus(),
             default_memory_mb: default_memory_mb(),

@@ -15,8 +15,12 @@ cargo check --workspace
 
 echo "==> contract tests"
 cargo test -p katana-common
+cargo test -p katana-crypto
+cargo test -p katana-pki
 cargo test -p katana-api
 cargo test -p katana-factory
+cargo test -p katana-loader
+cargo test -p katana-init
 cargo test -p katanactl
 
 echo "==> shell smoke syntax"

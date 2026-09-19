@@ -603,6 +603,15 @@ pub fn build_oci_spec(vm: &MicroVm, cfg: &DragonballConfig) -> Result<serde_json
         }));
     }
 
+    // OCI cgroupsPath is relative to the cgroup v2 mount. This resolves to the
+    // same hierarchy created by MicroVm::setup_cgroup(), so the in-process
+    // Dragonball VMM and its sandbox remain under Katana's workload budget.
+    let cgroups_path = vm
+        .cgroup_path
+        .strip_prefix("/sys/fs/cgroup")
+        .unwrap_or(&vm.cgroup_path)
+        .to_string_lossy();
+
     Ok(serde_json::json!({
         "ociVersion": "1.0.2-dev",
         "process": {
@@ -615,6 +624,7 @@ pub fn build_oci_spec(vm: &MicroVm, cfg: &DragonballConfig) -> Result<serde_json
         "root": { "path": "rootfs", "readonly": false },
         "mounts": mounts,
         "linux": {
+            "cgroupsPath": cgroups_path,
             "namespaces": [
                 { "type": "pid" },
                 { "type": "network", "path": vm.netns_path.to_string_lossy() },
@@ -631,13 +641,10 @@ pub fn build_oci_spec(vm: &MicroVm, cfg: &DragonballConfig) -> Result<serde_json
         },
         "annotations": {
             "io.katacontainers.config.hypervisor.name": "dragonball",
-            "io.katacontainers.config.hypervisor.kernel":
-                cfg.kernel_path.to_string_lossy().as_ref(),
-            "io.katacontainers.config.hypervisor.initrd":
-                cfg.initrd_path.to_string_lossy().as_ref(),
+            "io.katacontainers.config.hypervisor.kernel_verity_params":
+                cfg.kernel_verity_params.as_str(),
             "io.katacontainers.config.hypervisor.default_vcpus":
-                vm.vcpus.to_string(),
-            "io.katacontainers.config.hypervisor.block_device_driver": "virtio-blk"
+                vm.vcpus.to_string()
         }
     }))
 }

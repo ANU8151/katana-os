@@ -860,35 +860,79 @@ async fn run() -> anyhow::Result<()> {
             info!(disk = %disk, "disk install triggered by config — stopping services");
             seq.transition(sequencer::Phase::Install);
 
-            // Fetch and cryptographically verify the configured installer OCI
-            // while networking is still running. ISO/PXE only hosts this
-            // maintenance environment; it is never the install payload.
-            let config_yaml = std::fs::read_to_string(
+            // Cryptographically verify either the configured installer OCI or
+            // the boot-bound offline installer carried by the live ISO.
+            let mut config_yaml = std::fs::read_to_string(
                 katana_common::machine_config::INSTALL_CONFIG_PATH,
             )
             .or_else(|_| {
                 std::fs::read_to_string(katana_common::machine_config::MACHINE_CONFIG_PATH)
             })
                 .unwrap_or_default();
-            let parsed_config = katana_common::machine_config::parse_machine_config(&config_yaml)
+            let mut parsed_config = katana_common::machine_config::parse_machine_config(&config_yaml)
                 .map_err(|error| anyhow::anyhow!("parse MachineConfig for install trigger: {error}"))?;
             let install = parsed_config
                 .machine
                 .install
                 .as_ref()
                 .ok_or_else(|| anyhow::anyhow!("install trigger has no validated machine.install"))?;
-            let image = install.image.as_deref()
-                .ok_or_else(|| anyhow::anyhow!("machine.install.image is required"))?;
-            let public_key = install.image_public_key.as_deref()
-                .ok_or_else(|| anyhow::anyhow!("machine.install.image_public_key is required"))?;
-            let cosign_public_key = install.image_cosign_public_key.as_deref();
+            let image = install.image.clone();
+            let public_key = install.image_public_key.clone();
+            let cosign_public_key = install.image_cosign_public_key.clone();
             let extra_args = install.extra_kernel_args.clone();
-            let (payload_dir, manifest) =
-                katana_installer::pull_and_verify_installer(image, public_key, cosign_public_key).await?;
+            let (payload_dir, manifest) = if let Some(image) = image.as_deref() {
+                let public_key = public_key.as_deref().ok_or_else(|| {
+                    anyhow::anyhow!("machine.install.image_public_key is required")
+                })?;
+                katana_installer::pull_and_verify_installer(
+                    image,
+                    public_key,
+                    cosign_public_key.as_deref(),
+                )
+                .await?
+            } else {
+                let payload_dir = std::path::PathBuf::from(
+                    "/run/katana/offline-media/installer",
+                );
+                let public_key = std::fs::read_to_string(
+                    payload_dir.join("installer-public-key.hex"),
+                )
+                .map_err(|error| {
+                    anyhow::anyhow!(
+                        "machine.install.image is absent and no offline ISO installer is available: {error}"
+                    )
+                })?;
+                let public_key = public_key.trim().to_string();
+                let manifest = katana_common::installer_artifact::verify_payload_dir(
+                    &payload_dir,
+                    &public_key,
+                )
+                .map_err(|error| anyhow::anyhow!("offline ISO installer verification failed: {error}"))?;
+                katana_common::installer_artifact::verify_manifest_matches_machine_config(
+                    &manifest,
+                    &parsed_config,
+                    None,
+                )?;
+                let install = parsed_config.machine.install.as_mut().ok_or_else(|| {
+                    anyhow::anyhow!("validated machine.install disappeared")
+                })?;
+                install.image_public_key = Some(public_key);
+                install
+                    .schematic_id
+                    .get_or_insert_with(|| manifest.schematic_id.clone());
+                config_yaml = serde_yaml::to_string(&parsed_config)
+                    .map_err(|error| anyhow::anyhow!("serialize resolved offline MachineConfig: {error}"))?;
+                info!(
+                    schematic_id = %manifest.schematic_id,
+                    version = %manifest.version,
+                    "installer: signed offline ISO payload verified"
+                );
+                (payload_dir, manifest)
+            };
             katana_common::installer_artifact::verify_manifest_matches_machine_config(
                 &manifest,
                 &parsed_config,
-                Some(image),
+                image.as_deref(),
             )?;
 
             // Stop services to free RAM — but do NOT call mounts::teardown*().
@@ -904,7 +948,7 @@ async fn run() -> anyhow::Result<()> {
 
             match katana_installer::run_full_install(&disk, &config_yaml, &extra_args, &payload_dir) {
                 Ok(()) => {
-                    persist_meta_artifact_metadata(&manifest, Some(image));
+                    persist_meta_artifact_metadata(&manifest, image.as_deref());
                     info!("disk install complete — syncing and rebooting");
                     do_reboot()
                 }

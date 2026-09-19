@@ -103,7 +103,7 @@ pub fn bootstrap() -> Result<bool, PkiError> {
                 pki_dir = MAINTENANCE_PKI_DIR,
                 "first boot — generating temporary maintenance identity"
             );
-            let pki = katana_crypto::pki::generate_node_pki(&hostname, &node_ips)?;
+            let pki = katana_crypto::pki::generate_maintenance_pki(&hostname, &node_ips)?;
             ca_cert_pem_owned = pki.ca_cert_pem.clone();
             ca_key_pem_owned = pki.ca_key_pem.clone();
             (ca_cert_pem_owned.as_str(), ca_key_pem_owned.as_str())

@@ -67,6 +67,7 @@ fn build_hybrid_iso_blocking(
     let efi_boot_dir = iso_root.join("EFI/BOOT");
     let efi_linux_dir = iso_root.join("EFI/Linux");
     let katana_dir = iso_root.join("katana");
+    let installer_dir = katana_dir.join("installer");
     let efiboot_img = build_dir.join("efiboot.img");
     let staged_efiboot_img = efi_boot_dir.join("efiboot.img");
     let output_path = build_dir.join(format!("katana-{architecture}.iso"));
@@ -75,13 +76,14 @@ fn build_hybrid_iso_blocking(
     let mut bootloader_path = build_dir.join("systemd-bootx64.efi");
     let stub_path = build_dir.join("linuxx64.efi.stub");
     let uki_path = build_dir.join("katana.efi");
-    let cmdline = std::fs::read_to_string(build_dir.join("uki.cmdline"))
+    let mut cmdline = std::fs::read_to_string(build_dir.join("uki.cmdline"))
         .unwrap_or_else(|_| DEFAULT_UKI_CMDLINE.to_string());
 
     reset_dir(&iso_root)?;
     create_dir(&efi_boot_dir)?;
     create_dir(&efi_linux_dir)?;
     create_dir(&katana_dir)?;
+    create_dir(&installer_dir)?;
     copy_file(
         build_dir.join("rootfs.squashfs"),
         katana_dir.join("rootfs.squashfs"),
@@ -94,6 +96,57 @@ fn build_hybrid_iso_blocking(
         build_dir.join("verity.params"),
         katana_dir.join("verity.params"),
     )?;
+    for filename in [
+        katana_common::installer_artifact::KERNEL_FILE,
+        katana_common::installer_artifact::INITRD_FILE,
+        katana_common::installer_artifact::SYSTEMD_BOOT_FILE,
+        katana_common::installer_artifact::UKI_STUB_FILE,
+        katana_common::installer_artifact::MANIFEST_FILE,
+        katana_common::installer_artifact::SIGNATURE_FILE,
+        "installer-public-key.hex",
+    ] {
+        copy_file(build_dir.join(filename), installer_dir.join(filename))?;
+    }
+    for (target, filename) in [
+        (
+            "../rootfs.squashfs",
+            katana_common::installer_artifact::ROOTFS_FILE,
+        ),
+        (
+            "../rootfs.squashfs.verity",
+            katana_common::installer_artifact::VERITY_FILE,
+        ),
+        (
+            "../verity.params",
+            katana_common::installer_artifact::VERITY_PARAMS_FILE,
+        ),
+    ] {
+        std::os::unix::fs::symlink(target, installer_dir.join(filename)).map_err(|error| {
+            BuildError::new(format!(
+                "link offline installer payload {filename}: {error}"
+            ))
+        })?;
+    }
+    let installer_public_key = std::fs::read_to_string(build_dir.join("installer-public-key.hex"))
+        .map_err(|error| BuildError::new(format!("read offline installer public key: {error}")))?;
+    let installer_public_key = installer_public_key.trim();
+    if installer_public_key.len() != 64
+        || !installer_public_key
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit())
+    {
+        return Err(BuildError::new("offline installer public key is invalid"));
+    }
+    if cmdline
+        .split_whitespace()
+        .any(|argument| argument.starts_with("katana.installer_key="))
+    {
+        return Err(BuildError::new(
+            "uki.cmdline must not override factory-owned katana.installer_key",
+        ));
+    }
+    cmdline.push_str(" katana.installer_key=");
+    cmdline.push_str(installer_public_key);
 
     build_uki(
         &kernel_path,

@@ -87,6 +87,28 @@ async fn main() -> anyhow::Result<()> {
     {
         return stage_base_assets(arguments).await;
     }
+    if let Some(arguments) = args
+        .as_slice()
+        .strip_prefix(&["stage-offline-installer".to_string()])
+    {
+        let [build_dir, schematic_id, version, architecture, platform] = arguments else {
+            anyhow::bail!(
+                "usage: katana-factory stage-offline-installer <build-dir> <schematic-id> <version> <architecture> <platform>"
+            );
+        };
+        let signing_key = std::env::var("KATANA_ARTIFACT_SIGNING_KEY_HEX")?;
+        stage_offline_installer(
+            FsPath::new(build_dir),
+            schematic_id,
+            version,
+            architecture,
+            platform,
+            Vec::new(),
+            &signing_key,
+        )
+        .await?;
+        return Ok(());
+    }
     if let Some(arguments) = args.as_slice().strip_prefix(&["imager-build".to_string()]) {
         let [request, response] = arguments else {
             anyhow::bail!("usage: katana-factory imager-build <request.json> <response.json>");
@@ -138,6 +160,7 @@ async fn main() -> anyhow::Result<()> {
             get(list_official_overlays),
         )
         .route("/secureboot/signing-cert.pem", get(secureboot_signing_cert))
+        .route("/installer/signing-key.hex", get(installer_signing_key))
         .route("/oci/cosign/signing-key.pub", get(oci_cosign_signing_key))
         .route(
             "/api/v1/schematics",
@@ -299,6 +322,58 @@ async fn set_staged_asset_permissions(path: &FsPath) -> anyhow::Result<()> {
     #[cfg(not(unix))]
     {
         let _ = path;
+    }
+    Ok(())
+}
+
+async fn stage_offline_installer(
+    build_dir: &FsPath,
+    schematic_id: &str,
+    version: &str,
+    architecture: &str,
+    platform: &str,
+    extensions: Vec<katana_common::installer_artifact::ExtensionArtifact>,
+    signing_key: &str,
+) -> anyhow::Result<()> {
+    let manifest = katana_common::installer_artifact::InstallerManifest::from_payload_dir(
+        build_dir,
+        schematic_id.to_string(),
+        version.to_string(),
+        architecture.to_string(),
+        platform.to_string(),
+        extensions,
+    )?
+    .with_provenance(katana_common::installer_artifact::InstallerProvenance {
+        schematic_sha256: schematic_id.to_string(),
+        source: "offline-iso".into(),
+        built_at: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_secs().to_string())
+            .unwrap_or_else(|_| "0".to_string()),
+    });
+    let manifest_path = build_dir.join(katana_common::installer_artifact::MANIFEST_FILE);
+    tokio::fs::write(
+        &manifest_path,
+        katana_common::installer_artifact::manifest_bytes(&manifest)?,
+    )
+    .await?;
+    let signature_path = build_dir.join(katana_common::installer_artifact::SIGNATURE_FILE);
+    tokio::fs::write(
+        &signature_path,
+        katana_common::installer_artifact::sign_manifest(&manifest, signing_key)?,
+    )
+    .await?;
+    let public_key_path = build_dir.join("installer-public-key.hex");
+    tokio::fs::write(
+        &public_key_path,
+        format!(
+            "{}\n",
+            katana_common::installer_artifact::public_key_hex(signing_key)?
+        ),
+    )
+    .await?;
+    for path in [manifest_path, signature_path, public_key_path] {
+        set_staged_asset_permissions(&path).await?;
     }
     Ok(())
 }
@@ -824,6 +899,15 @@ async fn list_official_overlays(
 
 async fn secureboot_signing_cert() -> Result<Response, FactoryError> {
     configured_text_file("KATANA_FACTORY_SECUREBOOT_SIGNING_CERT", "text/plain").await
+}
+
+async fn installer_signing_key() -> Result<Response, FactoryError> {
+    let signing_key = std::env::var("KATANA_FACTORY_SIGNING_KEY_HEX").map_err(|_| {
+        FactoryError::not_found("factory installer signing key is not configured".into())
+    })?;
+    let public_key = katana_common::installer_artifact::public_key_hex(&signing_key)
+        .map_err(|error| FactoryError::internal(format!("derive installer public key: {error}")))?;
+    text_response(format!("{public_key}\n"), "text/plain")
 }
 
 async fn oci_cosign_signing_key() -> Result<Response, FactoryError> {
@@ -2338,6 +2422,46 @@ impl IntoResponse for FactoryError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn offline_installer_bundle_is_signed_and_verifiable() {
+        let dir = tempfile::tempdir().unwrap();
+        for filename in [
+            katana_common::installer_artifact::KERNEL_FILE,
+            katana_common::installer_artifact::INITRD_FILE,
+            katana_common::installer_artifact::ROOTFS_FILE,
+            katana_common::installer_artifact::VERITY_FILE,
+            katana_common::installer_artifact::SYSTEMD_BOOT_FILE,
+            katana_common::installer_artifact::UKI_STUB_FILE,
+        ] {
+            std::fs::write(dir.path().join(filename), filename).unwrap();
+        }
+        std::fs::write(
+            dir.path()
+                .join(katana_common::installer_artifact::VERITY_PARAMS_FILE),
+            format!("1 1 {} {}\n", "a".repeat(64), "b".repeat(64)),
+        )
+        .unwrap();
+        let signing_key = "42".repeat(32);
+        stage_offline_installer(
+            dir.path(),
+            "schematic",
+            "v1.0.0",
+            "amd64",
+            "metal",
+            Vec::new(),
+            &signing_key,
+        )
+        .await
+        .unwrap();
+        let public_key =
+            std::fs::read_to_string(dir.path().join("installer-public-key.hex")).unwrap();
+        let manifest =
+            katana_common::installer_artifact::verify_payload_dir(dir.path(), public_key.trim())
+                .unwrap();
+        assert_eq!(manifest.schematic_id, "schematic");
+        assert_eq!(manifest.version, "v1.0.0");
+    }
 
     fn schematic() -> Schematic {
         Schematic {

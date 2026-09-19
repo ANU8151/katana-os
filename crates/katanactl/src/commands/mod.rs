@@ -12,6 +12,7 @@ pub mod machine;
 pub mod network;
 pub mod resources;
 pub mod secret;
+pub mod simple;
 pub mod storage;
 pub mod template;
 pub mod tenant;
@@ -21,6 +22,14 @@ use clap::Subcommand;
 
 #[derive(Subcommand)]
 pub enum Command {
+    /// Talos-style local configuration generation
+    #[command(subcommand)]
+    Gen(simple::GenCmd),
+
+    /// Apply MachineConfig to a maintenance-mode node
+    #[command(name = "apply-config")]
+    ApplyConfig(simple::ApplyConfigArgs),
+
     /// Machine management (version, config, reboot, shutdown, logs, stats, events)
     #[command(subcommand)]
     Machine(machine::MachineCmd),

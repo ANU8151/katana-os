@@ -290,7 +290,7 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), MountError> {
 pub fn setup_kata_config_overlay() -> Result<(), MountError> {
     const SOURCE: &str = "/etc/kata-containers";
     const STAGING: &str = "/run/katana/kata-containers";
-    const CONFIG: &str = "/etc/kata-containers/configuration.toml";
+    const CONFIG: &str = "/etc/kata-containers/configuration-dragonball.toml";
 
     if is_mounted(SOURCE) {
         fs::OpenOptions::new()

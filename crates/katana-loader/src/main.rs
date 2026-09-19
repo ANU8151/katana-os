@@ -246,6 +246,7 @@ struct LiveIsoPayload {
     rootfs: String,
     verity: String,
     params: String,
+    media_root: Option<String>,
 }
 
 fn mount_read_only(source: &str, target: &str, filesystem: &str) -> std::io::Result<()> {
@@ -372,6 +373,7 @@ fn nested_iso_candidates(root: &Path) -> Vec<std::path::PathBuf> {
 }
 
 fn payload_at(mountpoint: &str) -> Option<LiveIsoPayload> {
+    let media_root = format!("{mountpoint}/katana");
     let rootfs = format!("{mountpoint}/katana/rootfs.squashfs");
     let verity = format!("{mountpoint}/katana/rootfs.squashfs.verity");
     let params = format!("{mountpoint}/katana/verity.params");
@@ -380,6 +382,9 @@ fn payload_at(mountpoint: &str) -> Option<LiveIsoPayload> {
             rootfs,
             verity,
             params,
+            media_root: Path::new(&format!("{media_root}/installer/installer-manifest.json"))
+                .is_file()
+                .then_some(media_root),
         })
 }
 
@@ -848,11 +853,59 @@ fn preserve_rootfs_payload(newroot: &str, src: &str) {
     }
 }
 
+fn preserve_offline_installer(newroot: &str, media_root: &str) {
+    let dst = format!("{newroot}/run/katana/offline-media");
+    if let Err(error) = fs::create_dir_all(&dst) {
+        fatal(&format!(
+            "create offline installer mountpoint {dst}: {error}"
+        ));
+    }
+    let src_c = cstring(media_root)
+        .unwrap_or_else(|error| fatal(&format!("offline installer source path: {error}")));
+    let dst_c = cstring(&dst)
+        .unwrap_or_else(|error| fatal(&format!("offline installer target path: {error}")));
+    let rc = unsafe {
+        libc::mount(
+            src_c.as_ptr(),
+            dst_c.as_ptr(),
+            std::ptr::null(),
+            libc::MS_BIND | libc::MS_RDONLY,
+            std::ptr::null(),
+        )
+    };
+    if rc < 0 {
+        fatal(&format!(
+            "bind offline installer media {media_root} -> {dst}: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    log(&format!("offline installer media available at {dst}"));
+}
+
+fn verify_offline_installer_key(payload: &LiveIsoPayload) {
+    let Some(media_root) = payload.media_root.as_deref() else {
+        return;
+    };
+    let key_path = format!("{media_root}/installer/installer-public-key.hex");
+    let key = fs::read_to_string(&key_path)
+        .unwrap_or_else(|error| fatal(&format!("read offline installer public key: {error}")));
+    let key = key.trim();
+    if key.len() != 64 || !key.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        fatal("offline installer public key is invalid");
+    }
+    let expected = cmdline_value("katana.installer_key")
+        .unwrap_or_else(|| fatal("offline installer key is not bound to the boot command line"));
+    if !key.eq_ignore_ascii_case(expected.trim()) {
+        fatal("offline installer public key does not match the boot-bound key");
+    }
+    log("offline installer public key matches boot-bound key");
+}
+
 // ── switch_root ───────────────────────────────────────────────────────────────
 
-fn switch_root(newroot: &str, init: &str, install_payload: Option<&str>) -> ! {
-    if let Some(install_payload) = install_payload {
-        preserve_rootfs_payload(newroot, install_payload);
+fn switch_root(newroot: &str, init: &str, install_payload: Option<&LiveIsoPayload>) -> ! {
+    if let Some(payload) = install_payload {
+        preserve_rootfs_payload(newroot, &payload.rootfs);
     }
 
     // Step 1: move each pseudo-fs into the new root so katana-init has
@@ -881,6 +934,9 @@ fn switch_root(newroot: &str, init: &str, install_payload: Option<&str>) -> ! {
         } else {
             log(&format!("mount --move {fs} → {dst}: ok"));
         }
+    }
+    if let Some(media_root) = install_payload.and_then(|payload| payload.media_root.as_deref()) {
+        preserve_offline_installer(newroot, media_root);
     }
 
     // Step 2: pivot into the new root and exec the real init.
@@ -1144,6 +1200,7 @@ fn main() {
                 rootfs: "/rootfs.squashfs".to_string(),
                 verity: "/rootfs.squashfs.verity".to_string(),
                 params: "/verity.params".to_string(),
+                media_root: None,
             }
         } else {
             match locate_live_iso_payload() {
@@ -1156,6 +1213,7 @@ fn main() {
             Ok(p) => p,
             Err(e) => fatal(&format!("read {}: {e}", payload.params)),
         };
+        verify_offline_installer_key(&payload);
 
         // Verify cmdline root hash matches embedded params (tamper detection).
         if let Some(cmdline_hash) = cmdline_verity_hash() {
@@ -1197,7 +1255,7 @@ fn main() {
             fatal(&format!("mount squashfs: {e}"));
         }
         log("rootfs mounted (dm-verity verified)");
-        install_payload = Some(payload.rootfs);
+        install_payload = Some(payload);
     }
 
     // 7. Sanity check — both boot modes must land here with the rootfs mounted.
@@ -1229,7 +1287,7 @@ fn main() {
 
     // 10. switch_root — replaces this process; must be the final instruction.
     log(&format!("switch_root -> /mnt/root {real_init}"));
-    switch_root("/mnt/root", real_init, install_payload.as_deref());
+    switch_root("/mnt/root", real_init, install_payload.as_ref());
 }
 
 #[cfg(test)]
