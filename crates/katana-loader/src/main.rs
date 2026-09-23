@@ -18,6 +18,11 @@ use std::fs;
 use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::os::unix::io::AsRawFd as _;
 use std::path::Path;
+use std::time::{Duration, Instant};
+
+const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(15);
+const DISCOVERY_POLL_INTERVAL: Duration = Duration::from_millis(500);
+const DISCOVERY_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(2);
 
 // ── Logging ───────────────────────────────────────────────────────────────────
 
@@ -249,6 +254,12 @@ struct LiveIsoPayload {
     media_root: Option<String>,
 }
 
+struct DiscoveredLivePayload {
+    payload: LiveIsoPayload,
+    source: String,
+    filesystem: &'static str,
+}
+
 fn mount_read_only(source: &str, target: &str, filesystem: &str) -> std::io::Result<()> {
     fs::create_dir_all(target)?;
     let source = cstring(source)?;
@@ -388,7 +399,10 @@ fn payload_at(mountpoint: &str) -> Option<LiveIsoPayload> {
         })
 }
 
-fn locate_nested_iso_payload(outer_mountpoint: &str) -> std::io::Result<Option<LiveIsoPayload>> {
+fn locate_nested_iso_payload(
+    outer_mountpoint: &str,
+    last_error: &mut Option<String>,
+) -> std::io::Result<Option<DiscoveredLivePayload>> {
     const NESTED_MOUNTPOINT: &str = "/mnt/katana-ventoy-iso";
     for iso_path in nested_iso_candidates(Path::new(outer_mountpoint)) {
         let Some(iso_text) = iso_path.to_str() else {
@@ -397,27 +411,21 @@ fn locate_nested_iso_payload(outer_mountpoint: &str) -> std::io::Result<Option<L
         let loop_device = match losetup(iso_text) {
             Ok(device) => device,
             Err(error) => {
-                log(&format!(
-                    "Ventoy candidate {}: loop attach failed: {error}",
-                    iso_path.display()
-                ));
+                *last_error = Some(format!("{}: loop attach: {error}", iso_path.display()));
                 continue;
             }
         };
         if let Err(error) = mount_read_only(&loop_device, NESTED_MOUNTPOINT, "iso9660") {
             detach_loop(&loop_device);
-            log(&format!(
-                "Ventoy candidate {}: ISO mount failed: {error}",
-                iso_path.display()
-            ));
+            *last_error = Some(format!("{}: ISO mount: {error}", iso_path.display()));
             continue;
         }
         if let Some(payload) = payload_at(NESTED_MOUNTPOINT) {
-            log(&format!(
-                "Ventoy Katana ISO discovered: {} via {loop_device}",
-                iso_path.display()
-            ));
-            return Ok(Some(payload));
+            return Ok(Some(DiscoveredLivePayload {
+                payload,
+                source: iso_path.display().to_string(),
+                filesystem: "iso9660",
+            }));
         }
         let target = cstring(NESTED_MOUNTPOINT)?;
         unsafe {
@@ -492,29 +500,40 @@ fn ensure_block_device_node(name: &str) -> std::io::Result<String> {
     Ok(device_path)
 }
 
-fn live_iso_candidates() -> Vec<String> {
-    let Ok(entries) = fs::read_dir("/sys/class/block") else {
-        return Vec::new();
-    };
-    let mut devices = entries
-        .flatten()
-        .filter_map(|entry| entry.file_name().to_str().map(str::to_string))
-        .filter(|name| {
-            !name.starts_with("loop")
-                && !name.starts_with("dm-")
-                && !name.starts_with("ram")
-                && !name.starts_with("zram")
-        })
-        .filter_map(|name| match ensure_block_device_node(&name) {
-            Ok(path) => Some(path),
-            Err(error) => {
-                log(&format!(
-                    "skipping live-media candidate {name}: cannot create device node: {error}"
-                ));
-                None
+fn live_iso_candidates(inspected: &mut std::collections::BTreeMap<String, String>) -> Vec<String> {
+    let mut devices = Vec::new();
+    if let Ok(entries) = fs::read_dir("/sys/class/block") {
+        for name in entries
+            .flatten()
+            .filter_map(|entry| entry.file_name().to_str().map(str::to_string))
+            .filter(|name| {
+                !name.starts_with("loop")
+                    && !name.starts_with("dm-")
+                    && !name.starts_with("ram")
+                    && !name.starts_with("zram")
+            })
+        {
+            match ensure_block_device_node(&name) {
+                Ok(path) => devices.push(path),
+                Err(error) => {
+                    inspected.insert(format!("/dev/{name}"), format!("device node: {error}"));
+                }
             }
-        })
-        .collect::<Vec<_>>();
+        }
+    }
+    // Scan label links when present, alongside the sysfs-discovered whole
+    // disks and partitions. The latter also works without udev in the initrd.
+    for directory in ["/dev/disk/by-label", "/dev/disk/by-partlabel"] {
+        if let Ok(entries) = fs::read_dir(directory) {
+            devices.extend(
+                entries
+                    .flatten()
+                    .map(|entry| entry.path())
+                    .filter(|path| path.exists())
+                    .filter_map(|path| path.to_str().map(str::to_string)),
+            );
+        }
+    }
     devices.sort_by_key(|path| {
         if path.starts_with("/dev/sr") {
             0
@@ -526,45 +545,175 @@ fn live_iso_candidates() -> Vec<String> {
             3
         }
     });
+    devices.dedup();
     devices
 }
 
-fn locate_live_iso_payload() -> std::io::Result<LiveIsoPayload> {
+fn scan_live_payload(
+    inspected: &mut std::collections::BTreeMap<String, String>,
+) -> std::io::Result<Option<DiscoveredLivePayload>> {
     const MOUNTPOINT: &str = "/mnt/katana-boot-media";
-    let mut last_error = None;
-    for _ in 0..50 {
-        for device in live_iso_candidates() {
-            for filesystem in candidate_filesystems(&device) {
-                match mount_read_only(&device, MOUNTPOINT, filesystem) {
-                    Ok(()) => {
-                        if let Some(payload) = payload_at(MOUNTPOINT) {
-                            log(&format!(
-                                "live boot payload discovered on {device} ({filesystem})"
-                            ));
-                            return Ok(payload);
+    for device in live_iso_candidates(inspected) {
+        let filesystems = candidate_filesystems(&device);
+        if filesystems.is_empty() {
+            inspected.insert(device, "no recognized filesystem signature".to_string());
+            continue;
+        }
+        for filesystem in filesystems {
+            inspected.insert(device.clone(), format!("{filesystem}: no Katana payload"));
+            match mount_read_only(&device, MOUNTPOINT, filesystem) {
+                Ok(()) => {
+                    if let Some(payload) = payload_at(MOUNTPOINT) {
+                        return Ok(Some(DiscoveredLivePayload {
+                            payload,
+                            source: device,
+                            filesystem,
+                        }));
+                    }
+                    if matches!(filesystem, "exfat" | "ntfs3" | "vfat") {
+                        let mut nested_error = None;
+                        if let Some(discovered) =
+                            locate_nested_iso_payload(MOUNTPOINT, &mut nested_error)?
+                        {
+                            return Ok(Some(discovered));
                         }
-                        if matches!(filesystem, "exfat" | "ntfs3" | "vfat") {
-                            if let Some(payload) = locate_nested_iso_payload(MOUNTPOINT)? {
-                                return Ok(payload);
-                            }
-                        }
-                        let target = cstring(MOUNTPOINT)?;
-                        unsafe {
-                            libc::umount(target.as_ptr());
+                        if let Some(error) = nested_error {
+                            inspected.insert(device.clone(), format!("{filesystem}: {error}"));
                         }
                     }
-                    Err(error) => last_error = Some(error),
+                    let target = cstring(MOUNTPOINT)?;
+                    unsafe {
+                        libc::umount(target.as_ptr());
+                    }
+                }
+                Err(error) => {
+                    inspected.insert(device.clone(), format!("{filesystem}: mount: {error}"));
                 }
             }
         }
-        unsafe { libc::usleep(100_000) };
     }
-    Err(last_error.unwrap_or_else(|| {
-        std::io::Error::new(
-            std::io::ErrorKind::NotFound,
-            "no direct or Ventoy-hosted Katana boot payload found",
-        )
-    }))
+    Ok(None)
+}
+
+fn wait_for_live_payload(timeout: Duration) -> std::io::Result<LiveIsoPayload> {
+    log(&format!(
+        "scanning for boot payload (timeout: {}s)...",
+        timeout.as_secs()
+    ));
+    let start = Instant::now();
+    let mut next_heartbeat = DISCOVERY_HEARTBEAT_INTERVAL;
+    let mut inspected = std::collections::BTreeMap::new();
+    loop {
+        if let Some(discovered) = scan_live_payload(&mut inspected)? {
+            log(&format!(
+                "boot payload discovered at {} (filesystem: {}, elapsed: {:.1}s)",
+                discovered.source,
+                discovered.filesystem,
+                start.elapsed().as_secs_f32()
+            ));
+            return Ok(discovered.payload);
+        }
+
+        let elapsed = start.elapsed();
+        if elapsed >= timeout {
+            if inspected.is_empty() {
+                log("FATAL: no block devices appeared during live-media discovery");
+            }
+            for (device, status) in &inspected {
+                log(&format!("FATAL: inspected block device {device}: {status}"));
+            }
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!(
+                    "no direct or Ventoy-hosted Katana boot payload found after {:.1}s; inspected {} block devices (see diagnostics above)",
+                    elapsed.as_secs_f32(),
+                    inspected.len()
+                ),
+            ));
+        }
+
+        if elapsed >= next_heartbeat {
+            log(&format!(
+                "waiting for boot media to settle... ({}s elapsed, {}s remaining)",
+                elapsed.as_secs(),
+                timeout.saturating_sub(elapsed).as_secs()
+            ));
+            next_heartbeat = elapsed + DISCOVERY_HEARTBEAT_INTERVAL;
+        }
+        std::thread::sleep(DISCOVERY_POLL_INTERVAL.min(timeout.saturating_sub(elapsed)));
+    }
+}
+
+fn partition_name_from_uevent(uevent: &str) -> Option<&str> {
+    uevent
+        .lines()
+        .find_map(|line| line.strip_prefix("PARTNAME="))
+}
+
+/// Resolve the paths emitted by disk-image boot entries even in the initrd,
+/// where no udev process exists to create /dev/disk/by-partlabel links.
+fn resolve_disk_boot_device(path: &str) -> Option<String> {
+    if Path::new(path).exists() {
+        return Some(path.to_string());
+    }
+    let label = path.strip_prefix("/dev/disk/by-partlabel/")?;
+    let entries = fs::read_dir("/sys/class/block").ok()?;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let Ok(uevent) = fs::read_to_string(entry.path().join("uevent")) else {
+            continue;
+        };
+        if partition_name_from_uevent(&uevent) == Some(label) {
+            return ensure_block_device_node(name).ok();
+        }
+    }
+    None
+}
+
+fn wait_for_disk_boot_devices(
+    data: &str,
+    hash: &str,
+    timeout: Duration,
+) -> std::io::Result<(String, String)> {
+    log(&format!(
+        "scanning for disk-boot devices (timeout: {}s): data={data} hash={hash}",
+        timeout.as_secs()
+    ));
+    let start = Instant::now();
+    let mut next_heartbeat = DISCOVERY_HEARTBEAT_INTERVAL;
+    loop {
+        let data_device = resolve_disk_boot_device(data);
+        let hash_device = resolve_disk_boot_device(hash);
+        if let (Some(data_device), Some(hash_device)) = (data_device, hash_device) {
+            log(&format!(
+                "disk-boot devices discovered: data={data_device} (squashfs), hash={hash_device} (verity), elapsed: {:.1}s",
+                start.elapsed().as_secs_f32()
+            ));
+            return Ok((data_device, hash_device));
+        }
+        let elapsed = start.elapsed();
+        if elapsed >= timeout {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!(
+                    "disk-boot devices unavailable after {:.1}s: data={data}, hash={hash}",
+                    elapsed.as_secs_f32()
+                ),
+            ));
+        }
+        if elapsed >= next_heartbeat {
+            log(&format!(
+                "waiting for boot media to settle... ({}s elapsed, {}s remaining)",
+                elapsed.as_secs(),
+                timeout.saturating_sub(elapsed).as_secs()
+            ));
+            next_heartbeat = elapsed + DISCOVERY_HEARTBEAT_INTERVAL;
+        }
+        std::thread::sleep(DISCOVERY_POLL_INTERVAL.min(timeout.saturating_sub(elapsed)));
+    }
 }
 
 /// Verify the cmdline root hash matches the embedded params (tamper detection).
@@ -1176,6 +1325,9 @@ fn main() {
                 "disk-boot: missing mandatory verity parameters: {e}"
             )),
         };
+        let (squashfs_dev, hash_dev) =
+            wait_for_disk_boot_devices(&squashfs_dev, &hash_dev, DISCOVERY_TIMEOUT)
+                .unwrap_or_else(|e| fatal(&format!("disk-boot: locate block devices: {e}")));
         log(&format!(
             "disk-boot mode: verifying rootfs data={squashfs_dev} hash={hash_dev}"
         ));
@@ -1203,7 +1355,7 @@ fn main() {
                 media_root: None,
             }
         } else {
-            match locate_live_iso_payload() {
+            match wait_for_live_payload(DISCOVERY_TIMEOUT) {
                 Ok(payload) => payload,
                 Err(e) => fatal(&format!("locate external live ISO payload: {e}")),
             }
@@ -1292,13 +1444,25 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{candidate_filesystems, nested_iso_candidates, parse_block_device_numbers};
+    use super::{
+        candidate_filesystems, nested_iso_candidates, parse_block_device_numbers,
+        partition_name_from_uevent,
+    };
 
     #[test]
     fn parses_sysfs_block_device_numbers() {
         assert_eq!(parse_block_device_numbers("8:17\n").unwrap(), (8, 17));
         assert!(parse_block_device_numbers("8").is_err());
         assert!(parse_block_device_numbers("disk:1").is_err());
+    }
+
+    #[test]
+    fn reads_partition_label_from_sysfs_uevent() {
+        assert_eq!(
+            partition_name_from_uevent("MAJOR=8\nMINOR=1\nPARTNAME=KATANA-ROOT-A\n"),
+            Some("KATANA-ROOT-A")
+        );
+        assert_eq!(partition_name_from_uevent("MAJOR=8\nMINOR=1\n"), None);
     }
 
     #[test]
