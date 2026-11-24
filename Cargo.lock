@@ -2244,6 +2244,7 @@ name = "katanactl"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "chrono",
  "clap",
  "clap_complete",
@@ -2269,6 +2270,7 @@ dependencies = [
  "time",
  "tokio",
  "tokio-rustls",
+ "tokio-stream",
  "tonic 0.12.3",
  "tower 0.4.13",
  "tracing",

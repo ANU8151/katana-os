@@ -1,6 +1,6 @@
 #![allow(dead_code)]
 
-use crate::client::KatanaClient;
+use crate::client::{KatanaClient, TlsOverride};
 use crate::error::Result;
 
 pub struct MultiNodeClient {
@@ -9,11 +9,10 @@ pub struct MultiNodeClient {
 }
 
 impl MultiNodeClient {
-    pub async fn connect_all(nodes: &[String]) -> Result<Self> {
+    pub async fn connect_all(nodes: &[String], tls: &TlsOverride) -> Result<Self> {
         let mut clients = Vec::new();
         for node in nodes {
-            let client =
-                KatanaClient::from_endpoint(node, &crate::client::TlsOverride::none()).await?;
+            let client = KatanaClient::from_endpoint(node, tls).await?;
             clients.push(client);
         }
         Ok(Self {

@@ -77,6 +77,41 @@ impl Cli {
                 )
             })
     }
+
+    fn runtime_connection(&self) -> error::Result<(Vec<String>, client::TlsOverride)> {
+        let nodes = self
+            .nodes
+            .as_deref()
+            .filter(|nodes| !nodes.is_empty())
+            .or_else(|| self.node.as_ref().map(std::slice::from_ref));
+        let tls = client::TlsOverride::from_flags(
+            self.insecure,
+            self.ca.as_deref(),
+            self.cert.as_deref(),
+            self.key.as_deref(),
+        )?;
+        if let Some(nodes) = nodes {
+            if self.config.is_none() && self.context.is_none() {
+                return Ok((nodes.to_vec(), tls));
+            }
+        }
+
+        let config = match &self.config {
+            Some(path) => KatanaConfig::load_from(path)?,
+            None => KatanaConfig::load()?,
+        };
+        let ctx = match &self.context {
+            Some(name) => config.get_context(name)?,
+            None => config.active_context()?,
+        };
+        let primary_endpoint = [ctx.primary_endpoint().to_string()];
+        let endpoints = nodes
+            .unwrap_or(&primary_endpoint)
+            .iter()
+            .map(|endpoint| config::runtime_endpoint(endpoint).map(|uri| uri.to_string()))
+            .collect::<error::Result<Vec<_>>>()?;
+        Ok((endpoints, tls.with_context(ctx)?))
+    }
 }
 
 #[tokio::main]
@@ -228,17 +263,6 @@ async fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
         _ => {}
     }
 
-    // Multi-node fan-out for machine version
-    if let Some(ref node_list) = cli.nodes {
-        if node_list.len() > 1 {
-            if let Command::Machine(commands::machine::MachineCmd::Version) = &cli.command {
-                let mnc = multi_node::MultiNodeClient::connect_all(node_list).await?;
-                commands::machine::handle_multi_node_version(mnc, fmt).await?;
-                return Ok(());
-            }
-        }
-    }
-
     // For all other commands, build a gRPC client.
     let (mut ikc, endpoint_label) = if cli.internal {
         #[cfg(unix)]
@@ -254,45 +278,23 @@ async fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
         {
             unreachable!("unsupported internal connection was rejected before command dispatch");
         }
-    } else if let Some(ref nodes) = cli.nodes {
-        let endpoint = nodes
-            .first()
-            .map(String::as_str)
-            .unwrap_or("http://[::1]:50051");
-        client::KatanaClient::from_endpoint(
-            endpoint,
-            &client::TlsOverride::from_flags(
-                cli.insecure,
-                cli.ca.as_deref(),
-                cli.cert.as_deref(),
-                cli.key.as_deref(),
-            )?,
-        )
-        .await
-        .map(|client| (client, endpoint.to_string()))?
-    } else if let Some(ref endpoint) = cli.node {
-        client::KatanaClient::from_endpoint(
-            endpoint,
-            &client::TlsOverride::from_flags(
-                cli.insecure,
-                cli.ca.as_deref(),
-                cli.cert.as_deref(),
-                cli.key.as_deref(),
-            )?,
-        )
-        .await
-        .map(|client| (client, endpoint.clone()))?
     } else {
-        // Load config and resolve context.
-        let config = KatanaConfig::load()?;
-        let ctx = if let Some(ref name) = cli.context {
-            config.get_context(name)?
-        } else {
-            config.active_context()?
-        };
-        client::KatanaClient::new(ctx)
-            .await
-            .map(|client| (client, ctx.primary_endpoint().to_string()))?
+        let (endpoints, tls) = cli.runtime_connection()?;
+        if endpoints.len() > 1
+            && matches!(
+                &cli.command,
+                Command::Machine(commands::machine::MachineCmd::Version)
+            )
+        {
+            let mnc = multi_node::MultiNodeClient::connect_all(&endpoints, &tls).await?;
+            commands::machine::handle_multi_node_version(mnc, fmt).await?;
+            return Ok(());
+        }
+        let endpoint = &endpoints[0];
+        (
+            client::KatanaClient::from_endpoint(endpoint, &tls).await?,
+            endpoint.clone(),
+        )
     };
 
     match cli.command {

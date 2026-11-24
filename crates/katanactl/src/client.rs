@@ -89,20 +89,6 @@ where
     })
 }
 
-/// Build a gRPC channel with mTLS from a node context.
-pub async fn build_channel(ctx: &NodeContext) -> Result<Channel> {
-    let uri = crate::config::runtime_endpoint(ctx.primary_endpoint())?;
-    let host = uri.host().unwrap_or_default().trim_matches(['[', ']']);
-    let tls = tonic::transport::ClientTlsConfig::new()
-        .domain_name(host)
-        .identity(tonic::transport::Identity::from_pem(
-            ctx.read_crt()?,
-            ctx.read_key()?,
-        ))
-        .ca_certificate(tonic::transport::Certificate::from_pem(ctx.read_ca()?));
-    connect_tls(uri, tls, "runtime mTLS connect").await
-}
-
 async fn connect_tls(
     uri: tonic::transport::Uri,
     tls: tonic::transport::ClientTlsConfig,
@@ -137,22 +123,6 @@ pub struct KatanaClient {
 }
 
 impl KatanaClient {
-    /// Create a new client connected to the given context.
-    pub async fn new(ctx: &NodeContext) -> Result<Self> {
-        let channel = build_channel(ctx).await?;
-        Ok(Self {
-            machine: MachineServiceClient::new(channel.clone()),
-            network: NetworkServiceClient::new(channel.clone()),
-            workload: WorkloadServiceClient::new(channel.clone()),
-            tenant: TenantServiceClient::new(channel.clone()),
-            resource: ResourceServiceClient::new(channel.clone()),
-            storage: StorageServiceClient::new(channel.clone()),
-            gateway: GatewayServiceClient::new(channel.clone()),
-            attestation: AttestationServiceClient::new(channel.clone()),
-            secret: SecretServiceClient::new(channel),
-        })
-    }
-
     /// Create a client connected to the internal Unix socket (Unix only).
     #[cfg(unix)]
     pub async fn from_unix_socket(path: &str) -> Result<Self> {
@@ -205,27 +175,24 @@ impl KatanaClient {
     /// - `http://`  → plain gRPC (dev-mode server)
     /// - `https://` → TLS; behaviour controlled by `tls`
     pub async fn from_endpoint(endpoint: &str, tls: &TlsOverride) -> Result<Self> {
-        if endpoint.starts_with("https://") && tls.insecure {
-            let channel = connect_insecure_tls_channel(endpoint, tls).await?;
+        if endpoint.starts_with("https://") {
+            let channel = if tls.insecure {
+                connect_insecure_tls_channel(endpoint, tls).await?
+            } else {
+                let uri = crate::config::runtime_endpoint(endpoint)?;
+                let host = uri.host().unwrap_or_default().trim_matches(['[', ']']);
+                let tls_config = tls.build_client_tls().domain_name(host);
+                connect_tls(uri, tls_config, "runtime TLS connect").await?
+            };
             return Ok(Self::from_channel(channel));
         }
 
-        let mut ep = Channel::from_shared(endpoint.to_string())
+        let ep = Channel::from_shared(endpoint.to_string())
             .map_err(|e| KatanaError::ConnectionFailed {
                 endpoint: endpoint.to_string(),
                 reason: format!("invalid endpoint: {e}"),
             })?
             .connect_timeout(std::time::Duration::from_secs(10));
-
-        if endpoint.starts_with("https://") {
-            let tls_cfg = tls.build_client_tls()?;
-            ep = ep
-                .tls_config(tls_cfg)
-                .map_err(|e| KatanaError::ConnectionFailed {
-                    endpoint: endpoint.to_string(),
-                    reason: format!("TLS config: {e}"),
-                })?;
-        }
 
         let channel = retry_connect(endpoint, "connect", || {
             let ep = ep.clone();
@@ -313,12 +280,12 @@ async fn connect_insecure_tls_channel(endpoint: &str, tls: &TlsOverride) -> Resu
     })?;
     let port = uri.port_u16().unwrap_or(443);
     let address = format!("{host}:{port}");
-    let server_name = rustls::pki_types::ServerName::try_from(host.to_string()).map_err(|e| {
-        KatanaError::ConnectionFailed {
-            endpoint: endpoint.to_string(),
-            reason: format!("invalid TLS server name: {e}"),
-        }
-    })?;
+    let server_name =
+        rustls::pki_types::ServerName::try_from(host.trim_matches(['[', ']']).to_string())
+            .map_err(|e| KatanaError::ConnectionFailed {
+                endpoint: endpoint.to_string(),
+                reason: format!("invalid TLS server name: {e}"),
+            })?;
 
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let builder = rustls::ClientConfig::builder_with_provider(Arc::clone(&provider))
@@ -413,7 +380,7 @@ pub(crate) async fn connect_pinned_tls_channel(
 
 // ── TLS override ─────────────────────────────────────────────────────────────
 
-/// TLS configuration for `--node https://` connections.
+/// TLS credentials resolved from CLI flags and the selected context.
 pub struct TlsOverride {
     /// Skip server-certificate verification (--insecure).
     pub insecure: bool,
@@ -426,22 +393,18 @@ pub struct TlsOverride {
 }
 
 impl TlsOverride {
-    pub fn none() -> Self {
-        Self {
-            insecure: false,
-            ca_pem: None,
-            client_cert_pem: None,
-            client_key_pem: None,
-        }
-    }
-
     /// Build from CLI flags.
     pub fn from_flags(
         insecure: bool,
         ca: Option<&str>,
         cert: Option<&str>,
         key: Option<&str>,
-    ) -> crate::error::Result<Self> {
+    ) -> Result<Self> {
+        if cert.is_some() != key.is_some() {
+            return Err(KatanaError::Other(
+                "--cert and --key must be used together".into(),
+            ));
+        }
         let ca_pem = ca.map(std::fs::read_to_string).transpose().map_err(|e| {
             KatanaError::ConnectionFailed {
                 endpoint: String::new(),
@@ -468,16 +431,22 @@ impl TlsOverride {
         })
     }
 
+    pub fn with_context(mut self, ctx: &NodeContext) -> Result<Self> {
+        if self.ca_pem.is_none() && !self.insecure {
+            self.ca_pem = Some(ctx.read_ca()?);
+        }
+        if self.client_cert_pem.is_none() {
+            self.client_cert_pem = Some(ctx.read_crt()?);
+            self.client_key_pem = Some(ctx.read_key()?);
+        }
+        Ok(self)
+    }
+
     /// Build a `ClientTlsConfig` from this override.
-    pub fn build_client_tls(&self) -> crate::error::Result<tonic::transport::ClientTlsConfig> {
+    fn build_client_tls(&self) -> tonic::transport::ClientTlsConfig {
         let mut cfg = tonic::transport::ClientTlsConfig::new();
 
-        if self.insecure {
-            return Err(KatanaError::ConnectionFailed {
-                endpoint: String::new(),
-                reason: "insecure TLS must use the dedicated rustls connector".into(),
-            });
-        } else if let Some(ref ca) = self.ca_pem {
+        if let Some(ref ca) = self.ca_pem {
             cfg = cfg.ca_certificate(tonic::transport::Certificate::from_pem(ca.as_bytes()));
         }
 
@@ -485,6 +454,6 @@ impl TlsOverride {
             cfg = cfg.identity(tonic::transport::Identity::from_pem(cert, key));
         }
 
-        Ok(cfg)
+        cfg
     }
 }
