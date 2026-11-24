@@ -13,6 +13,7 @@ pub enum Phase {
     Upgrade,
     Boot,
     Maintenance,
+    Installing,
     Running,
     Fatal,
     Shutdown,
@@ -29,9 +30,10 @@ impl Phase {
             Phase::Upgrade => 3,
             Phase::Boot => 4,
             Phase::Maintenance => 4, // parallel to Boot
-            Phase::Running => 5,
-            Phase::Fatal => 6,
-            Phase::Shutdown => 7,
+            Phase::Installing => 5,
+            Phase::Running => 6,
+            Phase::Fatal => 7,
+            Phase::Shutdown => 8,
         }
     }
 
@@ -50,6 +52,7 @@ impl std::fmt::Display for Phase {
             Phase::Upgrade => "Upgrade",
             Phase::Boot => "Boot",
             Phase::Maintenance => "Maintenance",
+            Phase::Installing => "Installing",
             Phase::Running => "Running",
             Phase::Fatal => "Fatal",
             Phase::Shutdown => "Shutdown",

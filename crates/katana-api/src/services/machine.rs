@@ -451,11 +451,16 @@ impl MachineService for MachineServiceImpl {
         &self,
         _req: Request<BootPhaseRequest>,
     ) -> Result<Response<BootPhaseResponse>, Status> {
-        let phase = tokio::fs::read_to_string("/run/katana/boot-phase")
+        let mut phase = tokio::fs::read_to_string("/run/katana/boot-phase")
             .await
             .unwrap_or_else(|_| "Unknown".to_string())
             .trim()
             .to_string();
+        if phase == "Maintenance"
+            && katana_platform::machine_config::install_queued().unwrap_or(false)
+        {
+            phase = "Installing".into();
+        }
         Ok(Response::new(BootPhaseResponse { phase }))
     }
 

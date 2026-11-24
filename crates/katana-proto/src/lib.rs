@@ -44,6 +44,17 @@ pub mod events_sink {
     tonic::include_proto!("katana.events_sink.v1");
 }
 
-pub mod maintenance {
-    tonic::include_proto!("katana.maintenance.v1");
+// Match the protobuf package hierarchy for the cross-package ApplyMode reference.
+mod katana {
+    pub mod machine {
+        pub use crate::machine as v1;
+    }
+
+    pub mod maintenance {
+        pub mod v1 {
+            tonic::include_proto!("katana.maintenance.v1");
+        }
+    }
 }
+
+pub use katana::maintenance::v1 as maintenance;

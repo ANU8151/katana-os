@@ -5,6 +5,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
+pub mod provisioning;
+
 pub const CURRENT_API_VERSION: &str = "katana.io/v1";
 pub const CURRENT_KIND: &str = "MachineConfig";
 pub const SUPPORTED_API_VERSIONS: &[&str] =
@@ -702,6 +704,16 @@ pub fn parse_machine_config_with_report(
         deep_merge(&mut merged, overlay);
     }
 
+    if merged.get("version").is_some()
+        || merged
+            .get("machine")
+            .and_then(|machine| machine.get("type"))
+            .is_some()
+    {
+        return Err(ConfigError::Validation(
+            "initial provisioning documents require ApplyConfiguration".into(),
+        ));
+    }
     let migration = migrate_machine_config_value(&mut merged);
     Ok(NormalizedMachineConfig {
         config: serde_yaml::from_value(merged)?,
@@ -1594,6 +1606,17 @@ fn validate_sha256_digest(value: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn provisioning_config_cannot_enter_the_legacy_install_path() {
+        for version in ["version: v1alpha1\n", ""] {
+            let err = parse_machine_config(&format!(
+                "{version}machine:\n  type: worker\n  install:\n    disk: /dev/sda\n"
+            ))
+            .unwrap_err();
+            assert!(err.to_string().contains("ApplyConfiguration"));
+        }
+    }
 
     #[test]
     fn parse_minimal_config() {

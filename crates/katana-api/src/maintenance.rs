@@ -7,18 +7,25 @@
 //! exposes only `GetCACert` so an operator can retrieve the temporary CA and
 //! verify its fingerprint out of band before sending any configuration.
 //!
-//! Three RPCs:
+//! RPCs:
 //! - `ApplyConfig`        — write machineconfig.yaml; only in maintenance mode.
+//! - `ApplyConfiguration` — validate and queue declarative provisioning.
 //! - `GetCACert`          — return the node CA cert PEM; always available.
 //! - `IssueCertificate`   — issue a signed client cert only in maintenance mode
 //!   with the one-time bootstrap token.
 
 use std::io::Write as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
+use katana_platform::machine_config::{
+    install_queued, MachineConfig, PendingInstall, INSTALL_PENDING_PATH,
+};
+use katana_proto::machine::ApplyMode;
 use katana_proto::maintenance::{
     maintenance_service_server::MaintenanceService, ApplyConfigRequest, ApplyConfigResponse,
-    GetCaCertRequest, GetCaCertResponse, IssueCertificateRequest, IssueCertificateResponse,
+    ApplyConfigurationRequest, ApplyConfigurationResponse, GetCaCertRequest, GetCaCertResponse,
+    IssueCertificateRequest, IssueCertificateResponse,
 };
 use tonic::{Request, Response, Status};
 use tracing::{info, warn};
@@ -30,6 +37,7 @@ pub struct MaintenanceServiceImpl {
     config_path: PathBuf,
     state_root: PathBuf,
     allow_mutations: bool,
+    apply_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl MaintenanceServiceImpl {
@@ -46,6 +54,7 @@ impl MaintenanceServiceImpl {
             config_path,
             state_root,
             allow_mutations,
+            apply_lock: Arc::default(),
         }
     }
 
@@ -61,13 +70,7 @@ impl MaintenanceServiceImpl {
     }
 
     #[allow(clippy::result_large_err)]
-    fn validate_bootstrap_token(req: &Request<IssueCertificateRequest>) -> Result<(), Status> {
-        if !Self::in_maintenance_phase() {
-            return Err(Status::failed_precondition(
-                "certificate issuance is only available while the node is in Maintenance phase",
-            ));
-        }
-
+    fn validate_bootstrap_token<T>(req: &Request<T>) -> Result<(), Status> {
         let expected = std::fs::read_to_string("/run/katana/bootstrap-token")
             .map_err(|_| Status::failed_precondition("bootstrap token is not available"))?;
         let expected = expected.trim();
@@ -83,8 +86,7 @@ impl MaintenanceServiceImpl {
             .filter(|v| !v.is_empty())
             .ok_or_else(|| {
                 Status::unauthenticated(
-                    "missing x-katana-bootstrap-token header — \
-                     certificate issuance requires the bootstrap token printed to the console at boot",
+                    "missing x-katana-bootstrap-token header with the token printed at boot",
                 )
             })?;
 
@@ -115,6 +117,68 @@ impl MaintenanceService for MaintenanceServiceImpl {
         }))
     }
 
+    async fn apply_configuration(
+        &self,
+        req: Request<ApplyConfigurationRequest>,
+    ) -> Result<Response<ApplyConfigurationResponse>, Status> {
+        if !self.allow_mutations {
+            return Err(Status::unauthenticated(
+                "ApplyConfiguration requires the pinned temporary TLS maintenance endpoint",
+            ));
+        }
+        let _guard = self.apply_lock.lock().await;
+        require_install_idle()?;
+        if !Self::in_maintenance_phase() {
+            return Err(Status::failed_precondition(
+                "initial provisioning requires Maintenance",
+            ));
+        }
+        Self::validate_bootstrap_token(&req)?;
+
+        let params = req.into_inner();
+        let mode = ApplyMode::try_from(params.mode)
+            .ok()
+            .filter(|mode| *mode != ApplyMode::Staged)
+            .ok_or_else(|| {
+                Status::invalid_argument("expected AUTO, NO_REBOOT, REBOOT or DRY_RUN")
+            })?;
+        let yaml = std::str::from_utf8(&params.data)
+            .map_err(|_| Status::invalid_argument("config data is not valid UTF-8"))?;
+        let config: MachineConfig = serde_yaml::from_str(yaml)
+            .map_err(|e| Status::invalid_argument(format!("config parse error: {e}")))?;
+        config
+            .validate()
+            .map_err(|e| Status::invalid_argument(e.to_string()))?;
+        let diagnostics = vec![format!(
+            "Validated v1alpha1 configuration and install disk {}",
+            config.machine.install.disk,
+        )];
+        if mode == ApplyMode::DryRun {
+            return Ok(Response::new(ApplyConfigurationResponse {
+                status: "DryRunValidated".into(),
+                diagnostics,
+            }));
+        }
+
+        let pending = PendingInstall {
+            config,
+            apply_mode: mode.as_str_name().to_owned(),
+            requested_at_unix_secs: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_err(|e| Status::internal(format!("read request timestamp: {e}")))?
+                .as_secs(),
+        };
+        // Publishing the marker commits the Installing stage. PID 1 publishes
+        // that stage through the sequencer when it observes the marker.
+        write_pending_install(&pending)
+            .map_err(|e| Status::internal(format!("queue install request: {e}")))?;
+
+        Ok(Response::new(ApplyConfigurationResponse {
+            status: "Installing".into(),
+            diagnostics,
+        }))
+    }
+
     async fn apply_config(
         &self,
         req: Request<ApplyConfigRequest>,
@@ -124,6 +188,8 @@ impl MaintenanceService for MaintenanceServiceImpl {
                 "ApplyConfig requires the pinned temporary TLS maintenance endpoint",
             ));
         }
+        let _guard = self.apply_lock.lock().await;
+        require_install_idle()?;
         let in_maint = Self::in_maintenance_mode();
         if !in_maint {
             // Log before rejecting so we can see the RPC arrived.
@@ -148,6 +214,12 @@ impl MaintenanceService for MaintenanceServiceImpl {
         let yaml = String::from_utf8(data.clone())
             .map_err(|_| Status::invalid_argument("config data is not valid UTF-8"))?;
 
+        let cfg = katana_common::machine_config::parse_machine_config(&yaml).map_err(|e| {
+            kmsg_write(&format!("APPLY_CONFIG PARSE FAILED: {e}"));
+            warn!(peer, error = %e, "maintenance: ApplyConfig — YAML parse failed");
+            Status::invalid_argument(format!("config validation failed: {e}"))
+        })?;
+
         // ── Broadcast raw payload so it's visible regardless of tracing setup ──
         // Write directly to /dev/kmsg (bypasses tracing subscriber entirely).
         kmsg_write(&format!("APPLY_CONFIG RAW ({} bytes):\n{yaml}", yaml.len()));
@@ -164,11 +236,6 @@ impl MaintenanceService for MaintenanceServiceImpl {
         // Persist a copy so we can inspect it after the fact even without live logs.
         let _ = std::fs::write("/run/katana/apply-config-debug.yaml", yaml.as_bytes());
 
-        let cfg = katana_common::machine_config::parse_machine_config(&yaml).map_err(|e| {
-            kmsg_write(&format!("APPLY_CONFIG PARSE FAILED: {e}"));
-            warn!(peer, error = %e, "maintenance: ApplyConfig — YAML parse failed");
-            Status::invalid_argument(format!("config validation failed: {e}"))
-        })?;
         katana_common::machine_config::validate(&cfg).map_err(|e| {
             warn!(peer, error = %e, "maintenance: ApplyConfig validation failed");
             Status::invalid_argument(format!("config validation failed: {e}"))
@@ -373,6 +440,13 @@ impl MaintenanceService for MaintenanceServiceImpl {
             .remote_addr()
             .map(|a| a.to_string())
             .unwrap_or_else(|| "unknown".into());
+        let _guard = self.apply_lock.lock().await;
+        require_install_idle()?;
+        if !Self::in_maintenance_phase() {
+            return Err(Status::failed_precondition(
+                "certificate issuance is only available while the node is in Maintenance phase",
+            ));
+        }
         Self::validate_bootstrap_token(&req)?;
         let params = req.into_inner();
 
@@ -423,6 +497,30 @@ impl MaintenanceService for MaintenanceServiceImpl {
             ca_cert_pem: ca_cert_pem.into_bytes(),
         }))
     }
+}
+
+#[allow(clippy::result_large_err)]
+fn require_install_idle() -> Result<(), Status> {
+    match install_queued() {
+        Ok(false) => Ok(()),
+        Ok(true) => Err(Status::failed_precondition(
+            "initial provisioning is already queued",
+        )),
+        Err(e) => Err(Status::internal(format!("read install status: {e}"))),
+    }
+}
+
+fn write_pending_install(pending: &PendingInstall) -> std::io::Result<()> {
+    let path = Path::new(INSTALL_PENDING_PATH);
+    let run_dir = Path::new("/run/katana");
+    let directory = std::fs::File::open(run_dir)?;
+    let mut tmp = tempfile::Builder::new()
+        .suffix(".tmp")
+        .tempfile_in(run_dir)?;
+    serde_json::to_writer(&mut tmp, pending)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(path)?;
+    directory.sync_all()
 }
 
 /// Write a tagged line directly to /dev/kmsg (kernel log ring).

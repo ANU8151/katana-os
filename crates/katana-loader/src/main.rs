@@ -23,6 +23,7 @@ use std::time::{Duration, Instant};
 const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(15);
 const DISCOVERY_POLL_INTERVAL: Duration = Duration::from_millis(500);
 const DISCOVERY_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(2);
+const LIVE_MEDIA_MOUNTPOINT: &str = "/mnt/katana-boot-media";
 
 // ── Logging ───────────────────────────────────────────────────────────────────
 
@@ -552,7 +553,7 @@ fn live_iso_candidates(inspected: &mut std::collections::BTreeMap<String, String
 fn scan_live_payload(
     inspected: &mut std::collections::BTreeMap<String, String>,
 ) -> std::io::Result<Option<DiscoveredLivePayload>> {
-    const MOUNTPOINT: &str = "/mnt/katana-boot-media";
+    const MOUNTPOINT: &str = LIVE_MEDIA_MOUNTPOINT;
     for device in live_iso_candidates(inspected) {
         let filesystems = candidate_filesystems(&device);
         if filesystems.is_empty() {
@@ -605,6 +606,24 @@ fn wait_for_live_payload(timeout: Duration) -> std::io::Result<LiveIsoPayload> {
     let mut inspected = std::collections::BTreeMap::new();
     loop {
         if let Some(discovered) = scan_live_payload(&mut inspected)? {
+            // Keep the outer mount visible after switch_root. For a Ventoy
+            // boot, this identifies the physical medium beneath the ISO loop.
+            let target = "/run/katana/live-boot-media";
+            fs::create_dir_all(target)?;
+            let source = cstring(LIVE_MEDIA_MOUNTPOINT)?;
+            let target = cstring(target)?;
+            if unsafe {
+                libc::mount(
+                    source.as_ptr(),
+                    target.as_ptr(),
+                    std::ptr::null(),
+                    libc::MS_BIND,
+                    std::ptr::null(),
+                )
+            } < 0
+            {
+                return Err(std::io::Error::last_os_error());
+            }
             log(&format!(
                 "boot payload discovered at {} (filesystem: {}, elapsed: {:.1}s)",
                 discovered.source,

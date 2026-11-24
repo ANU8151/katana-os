@@ -95,6 +95,7 @@ enum ApplyMode {
     NO_REBOOT = 1;
     STAGED = 2;
     DRY_RUN = 3;
+    AUTO = 4;
 }
 
 message ApplyConfigRequest {

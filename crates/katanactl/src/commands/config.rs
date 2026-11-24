@@ -16,7 +16,7 @@ pub enum ConfigCmd {
     ///   2. katanaconfig        — katanactl client config with pre-built admin client cert
     ///
     /// Apply to a node in maintenance mode:
-    ///   katanactl machine apply-config --node <IP> -f <output-dir>/machineconfig.yaml
+    ///   katanactl machine apply-config --node <IP> --file <output-dir>/machineconfig.yaml
     ///
     /// Connect via mTLS after reboot:
     ///   katanactl --config <output-dir>/katanaconfig machine version
@@ -434,7 +434,7 @@ fn handle_generate(
     println!();
     println!("Next steps:");
     println!(
-        "  1. katanactl machine apply-config --node <IP> -f {}",
+        "  1. katanactl machine apply-config --node <IP> --file {}",
         mc_path.display()
     );
     println!(

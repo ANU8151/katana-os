@@ -13,6 +13,7 @@ mod vmware;
 #[cfg(feature = "dhcp")]
 pub mod dhcp;
 pub mod firewall;
+pub mod machine_config;
 
 #[cfg(feature = "controllers")]
 pub mod controllers;

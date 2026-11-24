@@ -799,6 +799,10 @@ async fn run() -> anyhow::Result<()> {
     } else {
         kmsg("step 8: maintenance mode — phase stays Maintenance, waiting for ApplyConfig");
     }
+    let install_controller = effective_maintenance.then(|| {
+        let seq = Arc::clone(&seq);
+        tokio::spawn(async move { controllers::install::run(&seq).await })
+    });
 
     // ── A/B boot confirmation ──────────────────────────────────────────────
     if node_configured {
@@ -972,6 +976,10 @@ async fn run() -> anyhow::Result<()> {
         }
     };
 
+    if let Some(controller) = install_controller {
+        controller.abort();
+        let _ = controller.await;
+    }
     if reboot_triggered {
         do_reboot();
     }

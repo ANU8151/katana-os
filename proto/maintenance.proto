@@ -2,14 +2,19 @@ syntax = "proto3";
 
 package katana.maintenance.v1;
 
-// MaintenanceService is exposed on port 50000 without TLS — analogous to
-// Talos's machined maintenance API.  It is the only API reachable by an
-// operator before mTLS client certificates have been issued.
+import "machine.proto";
+
+// MaintenanceService uses server-authenticated TLS on port 50001.
+// Port 50000 exposes only CA discovery.
 service MaintenanceService {
     // ApplyConfig accepts a MachineConfig YAML document and applies it to the
     // node.  Only accepted while the node is in maintenance mode; returns
     // FAILED_PRECONDITION otherwise.
     rpc ApplyConfig (ApplyConfigRequest) returns (ApplyConfigResponse);
+
+    // Validate and queue initial provisioning. Requires the bootstrap token
+    // and the Maintenance stage. Phase 1 records the request for PID 1.
+    rpc ApplyConfiguration (ApplyConfigurationRequest) returns (ApplyConfigurationResponse);
 
     // GetCACert returns the node's CA certificate in PEM form so the operator
     // can verify the SHA-256 fingerprint out-of-band before trusting the node.
@@ -30,6 +35,19 @@ message ApplyConfigRequest {
 message ApplyConfigResponse {
     // Non-fatal validation warnings (config was applied despite these).
     repeated string warnings = 1;
+}
+
+message ApplyConfigurationRequest {
+    // One UTF-8 v1alpha1 MachineConfig document.
+    bytes data = 1;
+    // AUTO, NO_REBOOT and REBOOT queue the same Phase 1 handshake. DRY_RUN
+    // only validates. STAGED is reserved for MachineService.ApplyConfig.
+    katana.machine.v1.ApplyMode mode = 2;
+}
+
+message ApplyConfigurationResponse {
+    string status = 1;
+    repeated string diagnostics = 2;
 }
 
 message GetCACertRequest {}

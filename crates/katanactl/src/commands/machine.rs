@@ -377,13 +377,7 @@ pub enum MachineCmd {
         out: Option<String>,
     },
 
-    /// Push machineconfig.yaml to a fresh node through temporary TLS.
-    ///
-    /// Prefer the top-level `apply-config --insecure --nodes <IP>` command for
-    /// first-use trust. This compatibility command also accepts global `--ca`.
-    ///
-    /// Flow:
-    ///   katanactl --insecure machine apply-config --node IP -f machineconfig.yaml
+    /// Queue v1alpha1 provisioning through the maintenance TLS endpoint.
     #[command(name = "apply-config")]
     ApplyConfig {
         /// Node IP or hostname (connects to TLS maintenance endpoint on port 50001)
@@ -391,8 +385,16 @@ pub enum MachineCmd {
         node: String,
 
         /// Path to machineconfig YAML file
-        #[arg(short, long)]
+        #[arg(long)]
         file: String,
+
+        /// Bootstrap token printed on the node console.
+        #[arg(long)]
+        token: Option<String>,
+
+        /// Validate on the node without queuing installation.
+        #[arg(long, requires = "token")]
+        dry_run: bool,
     },
 
     /// Issue a client certificate through internal access or pinned maintenance TLS
@@ -1066,7 +1068,7 @@ pub async fn handle_bootstrap(node: &str, out: Option<&str>) -> Result<()> {
     println!("Next steps:");
     println!("  # After fingerprint verification, use this CA only for maintenance TLS:");
     println!(
-        "  katanactl --ca {out_path} machine apply-config --node <node> -f machineconfig.yaml"
+        "  katanactl --ca {out_path} machine apply-config --node <node> --file machineconfig.yaml"
     );
     Ok(())
 }
@@ -1082,30 +1084,97 @@ pub async fn handle_apply_config(
         path: file.into(),
         reason: e.to_string(),
     })?;
-    let temporary_ca;
-    let ca_path = if let Some(path) = ca_path {
-        Some(path)
-    } else if insecure {
-        let ca_pem = fetch_ca_cert(node).await?;
-        let fingerprint = sha256_fingerprint(ca_pem.as_bytes());
-        eprintln!("WARNING: trusting maintenance CA on first use (--insecure)");
-        eprintln!("Maintenance CA SHA-256: {fingerprint}");
-        temporary_ca = tempfile::NamedTempFile::new()
-            .map_err(|error| KatanaError::Other(format!("create temporary CA file: {error}")))?;
-        std::fs::write(temporary_ca.path(), ca_pem).map_err(|error| {
-            KatanaError::Other(format!("write temporary maintenance CA: {error}"))
-        })?;
-        temporary_ca.path().to_str()
-    } else {
-        return Err(KatanaError::Other(
-            "apply-config requires --ca <node-ca.crt> or explicit --insecure TOFU".into(),
-        ));
-    };
+    let temporary_ca = maintenance_first_use_ca(node, ca_path, insecure).await?;
+    let ca_path = ca_path.or_else(|| temporary_ca.as_ref()?.path().to_str());
     apply_config_tls(node, &yaml, ca_path).await?;
     println!("Config applied to {node} — node is rebooting.");
     println!();
     println!("Wait ~30s, then connect directly with mTLS:");
     println!("  katanactl --config kataconfig machine version");
+    Ok(())
+}
+
+async fn maintenance_first_use_ca(
+    node: &str,
+    ca_path: Option<&str>,
+    insecure: bool,
+) -> Result<Option<tempfile::NamedTempFile>> {
+    if ca_path.is_some() {
+        Ok(None)
+    } else if insecure {
+        let ca_pem = fetch_ca_cert(node).await?;
+        let fingerprint = sha256_fingerprint(ca_pem.as_bytes());
+        eprintln!("WARNING: trusting maintenance CA on first use (--insecure)");
+        eprintln!("Maintenance CA SHA-256: {fingerprint}");
+        let temporary_ca = tempfile::NamedTempFile::new()
+            .map_err(|error| KatanaError::Other(format!("create temporary CA file: {error}")))?;
+        std::fs::write(temporary_ca.path(), ca_pem).map_err(|error| {
+            KatanaError::Other(format!("write temporary maintenance CA: {error}"))
+        })?;
+        Ok(Some(temporary_ca))
+    } else {
+        Err(KatanaError::Other(
+            "apply-config requires --ca <node-ca.crt> or explicit --insecure TOFU".into(),
+        ))
+    }
+}
+
+pub async fn handle_apply_configuration(
+    node: &str,
+    file: &str,
+    token: &str,
+    dry_run: bool,
+    ca_path: Option<&str>,
+    insecure: bool,
+) -> Result<()> {
+    use katana_common::machine_config::provisioning::MachineConfig;
+    use katana_proto::machine::ApplyMode;
+    use katana_proto::maintenance::{
+        maintenance_service_client::MaintenanceServiceClient, ApplyConfigurationRequest,
+    };
+
+    let invalid_file = |reason| KatanaError::InvalidFile {
+        path: file.into(),
+        reason,
+    };
+    let yaml = std::fs::read_to_string(file).map_err(|e| invalid_file(e.to_string()))?;
+    let config: MachineConfig =
+        serde_yaml::from_str(&yaml).map_err(|e| invalid_file(e.to_string()))?;
+    config
+        .validate_schema()
+        .map_err(|e| invalid_file(e.to_string()))?;
+
+    let mode = if dry_run {
+        ApplyMode::DryRun
+    } else {
+        ApplyMode::Auto
+    };
+    let mut request = tonic::Request::new(ApplyConfigurationRequest {
+        data: yaml.into_bytes(),
+        mode: mode as i32,
+    });
+    let mut token = tonic::metadata::MetadataValue::try_from(token)
+        .map_err(|e| KatanaError::Other(format!("invalid bootstrap token metadata: {e}")))?;
+    token.set_sensitive(true);
+    request
+        .metadata_mut()
+        .insert("x-katana-bootstrap-token", token);
+
+    let temporary_ca = maintenance_first_use_ca(node, ca_path, insecure).await?;
+    let ca_path = ca_path.or_else(|| temporary_ca.as_ref()?.path().to_str());
+    let channel = maintenance_tls_channel(node, ca_path).await?;
+    let response = MaintenanceServiceClient::new(channel)
+        .apply_configuration(request)
+        .await
+        .map_err(|status| KatanaError::ConnectionFailed {
+            endpoint: node.into(),
+            reason: status.message().into(),
+        })?
+        .into_inner();
+    println!("{}", response.status);
+    for diagnostic in response.diagnostics {
+        println!("{diagnostic}");
+    }
     Ok(())
 }
 

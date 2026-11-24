@@ -162,9 +162,26 @@ async fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
             commands::machine::handle_bootstrap(node, out.as_deref()).await?;
             return Ok(());
         }
-        Command::Machine(commands::machine::MachineCmd::ApplyConfig { ref node, ref file }) => {
-            commands::machine::handle_apply_config(node, file, cli.ca.as_deref(), cli.insecure)
+        Command::Machine(commands::machine::MachineCmd::ApplyConfig {
+            ref node,
+            ref file,
+            ref token,
+            dry_run,
+        }) => {
+            if let Some(token) = token {
+                commands::machine::handle_apply_configuration(
+                    node,
+                    file,
+                    token,
+                    dry_run,
+                    cli.ca.as_deref(),
+                    cli.insecure,
+                )
                 .await?;
+            } else {
+                commands::machine::handle_apply_config(node, file, cli.ca.as_deref(), cli.insecure)
+                    .await?;
+            }
             return Ok(());
         }
         Command::Machine(commands::machine::MachineCmd::ConfigApply {
@@ -348,5 +365,31 @@ mod tests {
             Some(["192.0.2.10".to_string()].as_slice())
         );
         assert!(matches!(cli.command, Command::ApplyConfig(_)));
+    }
+
+    #[test]
+    fn parses_provisioning_apply_config() {
+        let cli = Cli::try_parse_from([
+            "katanactl",
+            "machine",
+            "apply-config",
+            "--node",
+            "192.0.2.10",
+            "--token",
+            "bootstrap-token",
+            "--file",
+            "provisioning.yaml",
+            "--dry-run",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Machine(commands::machine::MachineCmd::ApplyConfig {
+                node,
+                file,
+                token: Some(token),
+                dry_run: true,
+            }) if node == "192.0.2.10" && file == "provisioning.yaml" && token == "bootstrap-token"
+        ));
     }
 }

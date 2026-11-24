@@ -40,9 +40,9 @@ rcgen = { workspace = true }
 time = { workspace = true }
 nix = { workspace = true }
 x509-parser = "0.16"
+tempfile = "3"
 
 [dev-dependencies]
 tokio = { workspace = true }
 tonic = { workspace = true }
 katana-proto = { workspace = true }
-tempfile = "3"

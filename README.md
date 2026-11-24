@@ -598,7 +598,8 @@ Primary installation commands:
 | `machine reset [--wipe-data]` | Factory reset |
 | `machine maintenance [--enter\|--exit]` | Enter/exit maintenance mode |
 | `machine gen-config <cluster> <endpoint> [--install-disk D] [--installer-image REF --installer-public-key HEX --schematic-id ID --factory-version V --factory-url URL --factory-variant production\|debug --extension EXT] [--out DIR]` | *local* — generate canonical MachineConfig v1 YAML + `kataconfig`; installer image pinning is optional |
-| `machine apply-config --node <IP> --file <f>` | Advanced compatibility path; push config via maintenance TLS using global `--ca` or explicit `--insecure` |
+| `machine apply-config --node <IP> --token <token> --file <f> [--dry-run]` | Validate or queue a `v1alpha1` provisioning document over maintenance TLS. Use global `--ca` to pin the node CA or explicit `--insecure` for first-use trust. Phase 1 records the install plan for PID 1. |
+| `machine apply-config --node <IP> --file <f>` | Compatibility command for the existing MachineConfig workflow over maintenance TLS. |
 | `machine config-apply --file <f>` | Apply MachineConfig via authenticated mTLS API |
 | `machine bootstrap --node <IP>` | Fetch CA cert from maintenance endpoint |
 | `machine issue-cert --node <IP> --client-id <id> --role <r>` | Issue leaf cert via maintenance endpoint |
