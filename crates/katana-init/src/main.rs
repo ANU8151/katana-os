@@ -161,10 +161,38 @@ fn create_bootstrap_token() -> anyhow::Result<String> {
     Ok(token)
 }
 
-fn node_configured_from_state() -> bool {
-    let marker = std::path::Path::new("/var/lib/katana/node-configured");
-    if marker.exists() {
-        info!(path = %marker.display(), "node-configured marker found on STATE");
+fn node_configured_from_state(state: &std::path::Path) -> bool {
+    use katana_common::machine_config::{provisioning::MachineConfig, ConfigError};
+
+    let path = state.join("machine.yaml");
+    match std::fs::read(&path) {
+        Ok(data) => {
+            let validation = serde_yaml::from_slice::<MachineConfig>(&data)
+                .map_err(ConfigError::from)
+                .and_then(|config| config.validate_schema());
+            match validation {
+                Ok(()) => {
+                    info!(
+                        "provisioned MachineConfig found at {} on STATE",
+                        path.display()
+                    );
+                    return true;
+                }
+                Err(error) => warn!(
+                    "validate provisioned MachineConfig {}: {error}",
+                    path.display()
+                ),
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => warn!("read provisioned MachineConfig {}: {error}", path.display()),
+    }
+    let marker = state.join("node-configured");
+    if marker.is_file() {
+        info!(
+            "node-configured marker found at {} on STATE",
+            marker.display()
+        );
         return true;
     }
     false
@@ -482,6 +510,11 @@ async fn run() -> anyhow::Result<()> {
         return Err(e.into());
     }
     kmsg("step 3: mounts complete");
+    let cmdline = std::fs::read_to_string("/proc/cmdline").unwrap_or_default();
+    let boot_root = cmdline
+        .split_whitespace()
+        .find_map(|token| token.strip_prefix("katana.squashfs="))
+        .filter(|device| device.starts_with("/dev/"));
 
     // ── 4. Resolve STATE partition (/var/lib/katana) ───────────────────────
     // This is deliberately awaited before any later mount or service work.
@@ -509,16 +542,18 @@ async fn run() -> anyhow::Result<()> {
 
     // StorageController: mount the exact path returned by the awaited probe;
     // do not race a second discovery pass against late device registration.
-    let state_mounted = state_partition
+    let mut state_mounted = state_partition
         .as_deref()
         .is_some_and(mounts::mount_state_device);
     if !state_mounted {
+        if let Some(root) = boot_root {
+            anyhow::bail!("disk boot from {root} requires KATANA_STATE mounted at /var/lib/katana");
+        }
         seq.transition(sequencer::Phase::Install);
-        let early_cmdline = std::fs::read_to_string("/proc/cmdline").unwrap_or_default();
-        let install_disk = early_cmdline
+        let install_disk = cmdline
             .split_whitespace()
             .find_map(|t| t.strip_prefix("katana.install.disk=").map(str::to_string));
-        let unattended_install = early_cmdline
+        let unattended_install = cmdline
             .split_whitespace()
             .any(|t| t == "katana.install.unattended=1");
 
@@ -547,7 +582,8 @@ async fn run() -> anyhow::Result<()> {
 
         if let Some(dev) = chosen_dev {
             std::env::set_var("KATANA_STATE_DEVICE_BOOTSTRAP", &dev);
-            if !mounts::mount_state() {
+            state_mounted = mounts::mount_state();
+            if !state_mounted {
                 warn!(device = %dev, "STATE mount failed after formatting — running ephemeral");
                 mounts::setup_ephemeral_dirs();
             } else {
@@ -565,6 +601,12 @@ async fn run() -> anyhow::Result<()> {
     } else {
         info!("persistent STATE partition active");
     }
+
+    if state_mounted {
+        mounts::setup_persistent_runtime(boot_root)?;
+    }
+    let node_configured =
+        state_mounted && node_configured_from_state(std::path::Path::new("/var/lib/katana"));
 
     // ── 4b. Generate machine-id (immutable-OS edition) ──────────────────────
     // /etc/machine-id is a symlink to /run/katana/machine-id (tmpfs).
@@ -632,7 +674,6 @@ async fn run() -> anyhow::Result<()> {
     }
 
     // ── 5b. Read kernel cmdline flags ──────────────────────────────────────
-    let cmdline = std::fs::read_to_string("/proc/cmdline").unwrap_or_default();
     let dev_mode = cmdline.split_whitespace().any(|t| t == "katana.dev=1");
     let maintenance_mode = cmdline
         .split_whitespace()
@@ -686,7 +727,7 @@ async fn run() -> anyhow::Result<()> {
                 "initial DHCP address already assigned — PKI bootstrap will include physical SAN"
             );
         } else {
-            let msg = "No initial link; starting in local maintenance mode. Dynamic network reconciler is active in the background.";
+            let msg = "No initial address; bootstrapping loopback PKI while networking reconciles in the background.";
             kmsg(msg);
             info!("{msg}");
             runfs::write_secure("network-degraded", "1");
@@ -694,13 +735,10 @@ async fn run() -> anyhow::Result<()> {
 
         match pki::bootstrap() {
             Ok(first_boot) => {
-                let node_configured = node_configured_from_state();
                 if first_boot && !node_configured {
                     info!("PKI bootstrapped — first boot — auto-entering maintenance mode");
                 } else if first_boot {
-                    info!(
-                        "PKI bootstrapped — operator CA installed (node pre-configured) — mTLS active"
-                    );
+                    info!("PKI bootstrapped on the provisioned node — mTLS active");
                 } else {
                     info!("PKI already present — mTLS active");
                 }
@@ -730,7 +768,6 @@ async fn run() -> anyhow::Result<()> {
     })?;
 
     // ── 7. Create ServiceReconciler ─────────────────────────────────────────
-    let node_configured = node_configured_from_state();
     let effective_maintenance = !node_configured && (maintenance_mode || first_boot_pki);
     if effective_maintenance {
         if let Err(e) = create_bootstrap_token() {
@@ -799,9 +836,13 @@ async fn run() -> anyhow::Result<()> {
     } else {
         kmsg("step 8: maintenance mode — phase stays Maintenance, waiting for ApplyConfig");
     }
+    let (install_shutdown, install_shutdown_rx) = tokio::sync::watch::channel(false);
+    let (install_reboot, install_reboot_rx) = tokio::sync::oneshot::channel();
     let install_controller = effective_maintenance.then(|| {
         let seq = Arc::clone(&seq);
-        tokio::spawn(async move { controllers::install::run(&seq).await })
+        tokio::spawn(async move {
+            controllers::install::run(&seq, install_shutdown_rx, install_reboot).await
+        })
     });
 
     // ── A/B boot confirmation ──────────────────────────────────────────────
@@ -816,6 +857,11 @@ async fn run() -> anyhow::Result<()> {
 
     // ── 10. Run reconciler + OS signals ────────────────────────────────────
     let reboot_triggered = tokio::select! {
+        _ = async {
+            if install_reboot_rx.await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        } => true,
         result = reconciler.run() => {
             if let Err(e) = result {
                 error!(error = %e, "service reconciler exited with error");
@@ -977,15 +1023,16 @@ async fn run() -> anyhow::Result<()> {
     };
 
     if let Some(controller) = install_controller {
-        controller.abort();
+        let _ = install_shutdown.send(true);
         let _ = controller.await;
-    }
-    if reboot_triggered {
-        do_reboot();
     }
 
     // ── 11. Graceful shutdown ───────────────────────────────────────────────
-    seq.transition(sequencer::Phase::Shutdown);
+    seq.transition(if reboot_triggered {
+        sequencer::Phase::Rebooting
+    } else {
+        sequencer::Phase::Shutdown
+    });
     info!("initiating graceful shutdown");
     reconciler.stop_all();
     reconciler.sigterm_all();
@@ -1010,7 +1057,7 @@ async fn run() -> anyhow::Result<()> {
 
     // ── 12. Factory reset ──────────────────────────────────────────────────
     let reset_path = "/run/katana/reset-requested";
-    if std::path::Path::new(reset_path).exists() {
+    if !reboot_triggered && std::path::Path::new(reset_path).exists() {
         if let Ok(payload) = std::fs::read_to_string(reset_path) {
             let wipe_data = payload
                 .parse::<serde_json::Value>()
@@ -1038,6 +1085,9 @@ async fn run() -> anyhow::Result<()> {
     nix::unistd::sync();
     info!("Katana init shutdown complete");
 
+    if reboot_triggered {
+        do_reboot();
+    }
     do_poweroff();
 }
 

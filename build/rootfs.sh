@@ -363,6 +363,7 @@ bundle_host_tool blockdev \
     /usr/sbin/blockdev \
     /sbin/blockdev \
     /usr/bin/blockdev
+bundle_host_tool wipefs /usr/sbin/wipefs /sbin/wipefs /usr/bin/wipefs
 bundle_host_tool losetup \
     "${BUILD_DIR}/external/losetup" \
     /usr/sbin/losetup \
@@ -420,9 +421,9 @@ fi
 mkdir -p "${ROOTFS}/var/lib/katana/tenants"
 mkdir -p "${ROOTFS}/var/lib/katana/pki"
 
-# Bind-mount targets — these must exist in squashfs so that mount_state() can
-# bind-mount writable STATE subdirs over them without calling create_dir_all on
-# the read-only squashfs (which would fail with EROFS).
+# Mount targets must exist on the immutable root. PID 1 mounts EPHEMERAL
+# at katana-data and binds its writable subdirectories over runtime paths.
+mkdir -p "${ROOTFS}/var/lib/katana-data"
 mkdir -p "${ROOTFS}/var/log/katana"
 mkdir -p "${ROOTFS}/var/lib/containerd"
 mkdir -p "${ROOTFS}/bin"

@@ -669,6 +669,49 @@ fn partition_name_from_uevent(uevent: &str) -> Option<&str> {
         .find_map(|line| line.strip_prefix("PARTNAME="))
 }
 
+/// Provide canonical device paths for PID 1 and the boot metadata consumers
+/// on the disk that actually supplied the verified rootfs.
+fn link_boot_disk_partitions(data: &str) -> std::io::Result<()> {
+    let device = fs::canonicalize(data)?;
+    let Some(name) = device.file_name() else {
+        return Ok(());
+    };
+    let partition = fs::canonicalize(Path::new("/sys/class/block").join(name))?;
+    let Some(disk) = partition
+        .parent()
+        .filter(|_| partition.join("partition").is_file())
+    else {
+        return Ok(());
+    };
+    let labels = Path::new("/dev/disk/by-partlabel");
+    fs::create_dir_all(labels)?;
+    for entry in fs::read_dir(disk)? {
+        let entry = entry?;
+        if !entry.path().join("partition").is_file() {
+            continue;
+        }
+        let uevent = fs::read_to_string(entry.path().join("uevent"))?;
+        let Some(
+            label @ ("EFI" | "KATANA-ROOT-A" | "KATANA-VERITY-A" | "KATANA-ROOT-B"
+            | "KATANA-VERITY-B" | "KATANA-META" | "KATANA_STATE" | "KATANA_EPHEMERAL"),
+        ) = partition_name_from_uevent(&uevent)
+        else {
+            continue;
+        };
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let node = ensure_block_device_node(name)?;
+        match std::os::unix::fs::symlink(node, labels.join(label)) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
 /// Resolve the paths emitted by disk-image boot entries even in the initrd,
 /// where no udev process exists to create /dev/disk/by-partlabel links.
 fn resolve_disk_boot_device(path: &str) -> Option<String> {
@@ -1360,6 +1403,11 @@ fn main() {
             ));
         }
         log("rootfs mounted from /dev/mapper/katana-rootfs (verified disk-boot)");
+        if let Err(error) = link_boot_disk_partitions(&squashfs_dev) {
+            log(&format!(
+                "WARN: cannot publish disk-boot partition links: {error}"
+            ));
+        }
         install_payload = None;
     } else {
         // ── ISO-boot path (dm-verity) ─────────────────────────────────────────

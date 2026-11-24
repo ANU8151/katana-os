@@ -68,11 +68,8 @@ impl MachineConfig {
             )));
         }
         let dev_id = format!("{}:{}", major(metadata.rdev()), minor(metadata.rdev()));
-        self.check_install_disk(
-            Path::new("/sys"),
-            &dev_id,
-            &fs::read_to_string("/proc/self/mountinfo")?,
-        )
+        let mountinfo = read_install_attribute(Path::new("/proc/self/mountinfo"))?;
+        self.check_install_disk(Path::new("/sys"), &dev_id, &mountinfo)
     }
 
     fn check_install_disk(
@@ -83,12 +80,13 @@ impl MachineConfig {
     ) -> Result<InstallDisk, ConfigError> {
         let disk = &self.machine.install.disk;
         let block = sys.join("block").join(self.disk_name()?);
-        let target = fs::canonicalize(block).map_err(|err| {
+        let target = fs::canonicalize(&block).map_err(|err| {
             ConfigError::Validation(format!(
-                "{disk} must be a whole block device in /sys/block: {err}"
+                "{disk} must be a whole block device in /sys/block ({}): {err}",
+                block.display()
             ))
         })?;
-        if fs::read_to_string(target.join("dev"))?.trim() != dev_id {
+        if read_install_attribute(&target.join("dev"))?.trim() != dev_id {
             return Err(ConfigError::Validation(format!(
                 "{disk} does not match its kernel block device"
             )));
@@ -97,10 +95,15 @@ impl MachineConfig {
         collect_disks(target.clone(), &mut target_devices)?;
         let mut boot_devices = HashSet::new();
         for dev_id in boot_mount_devices(mountinfo) {
-            match fs::canonicalize(sys.join("dev/block").join(dev_id)) {
+            let path = sys.join("dev/block").join(dev_id);
+            match fs::canonicalize(&path) {
                 Ok(device) => collect_disks(device, &mut boot_devices)?,
                 Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-                Err(err) => return Err(err.into()),
+                Err(err) => {
+                    return Err(
+                        install_path_error("resolve mounted block device", &path, err).into(),
+                    )
+                }
             }
         }
         if !boot_devices.is_disjoint(&target_devices) {
@@ -108,10 +111,16 @@ impl MachineConfig {
                 "{disk} backs the active boot medium"
             )));
         }
-        let sectors: u64 = fs::read_to_string(target.join("size"))?
+        let size_path = target.join("size");
+        let sectors: u64 = read_install_attribute(&size_path)?
             .trim()
             .parse()
-            .map_err(|_| ConfigError::Validation(format!("invalid sector count for {disk}")))?;
+            .map_err(|_| {
+                ConfigError::Validation(format!(
+                    "invalid sector count for {disk} at {}",
+                    size_path.display()
+                ))
+            })?;
         if sectors < MIN_INSTALL_SECTORS {
             return Err(ConfigError::Validation(format!(
                 "{disk} has {sectors} sectors; at least {MIN_INSTALL_SECTORS} are required (16 GiB)"
@@ -123,6 +132,17 @@ impl MachineConfig {
             .filter(|model| !model.is_empty());
         Ok(InstallDisk { sectors, model })
     }
+}
+
+fn install_path_error(operation: &str, path: &Path, error: io::Error) -> io::Error {
+    io::Error::new(
+        error.kind(),
+        format!("{operation} {}: {error}", path.display()),
+    )
+}
+
+fn read_install_attribute(path: &Path) -> io::Result<String> {
+    fs::read_to_string(path).map_err(|err| install_path_error("read", path, err))
 }
 
 fn boot_mount_devices(mountinfo: &str) -> impl Iterator<Item = &str> {
@@ -144,13 +164,25 @@ fn collect_disks(device: PathBuf, disks: &mut HashSet<PathBuf>) -> io::Result<()
         return Ok(());
     }
     // The canonical sysfs path for a partition is a child of its whole disk.
-    if device.join("partition").try_exists()? {
+    let attribute = device.join("partition");
+    if attribute
+        .try_exists()
+        .map_err(|err| install_path_error("check partition attribute", &attribute, err))?
+    {
         if let Some(parent) = device.parent() {
             collect_disks(parent.to_path_buf(), disks)?;
         }
     } else {
-        for slave in fs::read_dir(device.join("slaves"))? {
-            collect_disks(fs::canonicalize(slave?.path())?, disks)?;
+        let slaves = device.join("slaves");
+        for slave in fs::read_dir(&slaves)
+            .map_err(|err| install_path_error("list backing devices in", &slaves, err))?
+        {
+            let link = slave
+                .map_err(|err| install_path_error("read backing device entry in", &slaves, err))?
+                .path();
+            let backing = fs::canonicalize(&link)
+                .map_err(|err| install_path_error("resolve backing device", &link, err))?;
+            collect_disks(backing, disks)?;
         }
     }
     Ok(())

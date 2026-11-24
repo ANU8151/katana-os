@@ -217,13 +217,22 @@ pub fn verify_bytes(bytes: &[u8], signature_hex: &str, public_key_hex: &str) -> 
 }
 
 pub fn verify_payload_dir(dir: &Path, public_key_hex: &str) -> Result<InstallerManifest> {
+    let manifest_path = dir.join(MANIFEST_FILE);
     let manifest: InstallerManifest = serde_json::from_slice(
-        &fs::read(dir.join(MANIFEST_FILE)).context("read installer manifest")?,
+        &fs::read(&manifest_path)
+            .with_context(|| format!("read installer manifest {}", manifest_path.display()))?,
     )
-    .context("parse installer manifest")?;
-    let signature =
-        fs::read_to_string(dir.join(SIGNATURE_FILE)).context("read installer signature")?;
-    verify_manifest_signature(&manifest, &signature, public_key_hex)?;
+    .with_context(|| format!("parse installer manifest {}", manifest_path.display()))?;
+    let signature_path = dir.join(SIGNATURE_FILE);
+    let signature = fs::read_to_string(&signature_path)
+        .with_context(|| format!("read installer signature {}", signature_path.display()))?;
+    verify_manifest_signature(&manifest, &signature, public_key_hex).with_context(|| {
+        format!(
+            "verify installer manifest {} using {}",
+            manifest_path.display(),
+            signature_path.display()
+        )
+    })?;
 
     for (file, expected) in [
         (KERNEL_FILE, &manifest.kernel),

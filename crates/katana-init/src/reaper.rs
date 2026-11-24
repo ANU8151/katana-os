@@ -8,6 +8,7 @@
 
 use std::os::unix::io::{AsRawFd, OwnedFd};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::Mutex;
 
 use nix::sys::signal::{sigaction, SaFlags, SigAction, SigHandler, SigSet, Signal};
 use nix::unistd::pipe;
@@ -28,6 +29,10 @@ pub enum ReaperError {
 /// where only async-signal-safe operations are allowed.
 static PIPE_WR_FD: AtomicI32 = AtomicI32::new(-1);
 static INSTALLED: AtomicBool = AtomicBool::new(false);
+
+// The installer waits for its own formatter and UKI subprocesses. Prevent
+// the PID 1 orphan scan from taking their exit statuses first.
+pub static ORPHAN_REAP_LOCK: Mutex<()> = Mutex::new(());
 
 /// Signal handler for SIGCHLD.
 ///

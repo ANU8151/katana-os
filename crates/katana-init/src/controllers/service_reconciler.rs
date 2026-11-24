@@ -491,6 +491,9 @@ impl OrphanReaperController {
     /// `Running` forever after the kernel hands the exit status to the orphan
     /// reaper instead of tokio.
     fn reap(runner: &ServiceControllerRunner) {
+        let Ok(_guard) = crate::reaper::ORPHAN_REAP_LOCK.try_lock() else {
+            return;
+        };
         let owned: std::collections::HashSet<i32> = runner
             .services
             .iter()

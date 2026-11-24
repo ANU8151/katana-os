@@ -73,16 +73,16 @@ pub fn write_secure(name: &str, contents: impl AsRef<[u8]>) {
     let tmp_path = format!("{RUN_KATANA}/.tmp.{}.{name}", std::process::id());
 
     if let Err(e) = std::fs::write(&tmp_path, contents) {
-        warn!(name, error = %e, "runfs: write tmp file failed");
+        warn!("runfs: write temporary file {tmp_path}: {e}");
         return;
     }
     if let Err(e) = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600)) {
-        warn!(name, error = %e, "runfs: chmod 0600 failed");
+        warn!("runfs: set mode 0600 on {tmp_path}: {e}");
         let _ = std::fs::remove_file(&tmp_path);
         return;
     }
     if let Err(e) = std::fs::rename(&tmp_path, &final_path) {
-        warn!(name, error = %e, "runfs: atomic rename failed");
+        warn!("runfs: rename {tmp_path} to {final_path}: {e}");
         let _ = std::fs::remove_file(&tmp_path);
     }
 }

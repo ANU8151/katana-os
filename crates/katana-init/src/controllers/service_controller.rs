@@ -791,7 +791,7 @@ impl ServiceControllerRunner {
                 health.write().await.insert(plan.name, is_healthy);
                 if is_healthy != old {
                     if is_healthy {
-                        info!(service = plan.name, "health check OK");
+                        info!("service {} health check OK", plan.name);
                     } else {
                         warn!(service = plan.name, "health check FAILED");
                     }

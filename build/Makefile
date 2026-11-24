@@ -139,7 +139,7 @@ ZIG ?= zig
 
 katanactl-windows:
 	@echo "==> Adding Rust target x86_64-pc-windows-gnu..."
-	rustup target add x86_64-pc-windows-gnu
+	$(REAL_HOME)/.cargo/bin/rustup target add x86_64-pc-windows-gnu
 	@echo "==> Cross-compiling katanactl for Windows..."
 	cd $(WORKSPACE_ROOT) && AWS_LC_SYS_NO_JITTER_ENTROPY=1 $(CARGO) build -p katanactl --release \
 		--target x86_64-pc-windows-gnu
@@ -545,7 +545,7 @@ factory-assets: os-assets
 		"$(FACTORY_BASE_VERSION)"
 	@echo "==> Signed local factory source: $(FACTORY_ASSET_DIR)"
 
-factory-dist: factory-assets katanactl
+factory-dist: factory-assets katanactl katanactl-windows
 	@mkdir -p $(FACTORY_SCHEMATIC_DIR) $(OUTPUT_DIR)
 	@printf '%s\n' '{"base_version":"$(FACTORY_BASE_VERSION)","architecture":"amd64","platform":"qemu","boot_model":"uki-v1","customization":{"system_extensions":[],"kernel_args":[]},"machine_config":null,"oci_src":null}' > $(FACTORY_SCHEMATIC_DIR)/qemu.json
 	@printf '%s\n' '{"base_version":"$(FACTORY_BASE_VERSION)","architecture":"amd64","platform":"metal","boot_model":"uki-v1","customization":{"system_extensions":[],"kernel_args":[]},"machine_config":null,"oci_src":null}' > $(FACTORY_SCHEMATIC_DIR)/metal.json

@@ -6,8 +6,8 @@ usage() {
     printf '%s\n' \
         "Usage: $0 [--build] [--keep-vm] [--timeout SEC]" \
         "  --build        Rebuild the CLI and both factory ISOs" \
-        "  --keep-vm      Leave QEMU and its run directory available for inspection" \
-        "  --timeout SEC  Readiness and handoff timeout in seconds (default 60)"
+        "  --keep-vm      Leave the disk-boot VM and its run directory available for inspection" \
+        "  --timeout SEC  Boot readiness timeout in seconds (default 60)"
 }
 
 build_target=katanactl
@@ -183,31 +183,45 @@ with socket.socket() as discovery, socket.socket() as tls, socket.socket() as ap
 PY
 }
 
+boot_vm() {
+    local medium=$1 attempt ports forwards
+    local -a drives
+    if [[ $medium == usb ]]; then
+        drives=(
+            -device virtio-blk-pci,drive=target
+            -device usb-ehci,id=ehci
+            -drive "if=none,id=installer,format=raw,readonly=on,file=$iso"
+            -device usb-storage,bus=ehci.0,drive=installer,bootindex=1
+        )
+    else
+        drives=(-device virtio-blk-pci,drive=target,bootindex=1)
+    fi
+
+    for ((attempt = 1; attempt <= 3; attempt++)); do
+        ports=$(allocate_ports)
+        read -r discovery_port tls_port api_port <<< "$ports"
+        forwards="hostfwd=tcp:127.0.0.1:$discovery_port-:50000,hostfwd=tcp:127.0.0.1:$tls_port-:50001,hostfwd=tcp:127.0.0.1:$api_port-:50051"
+        if qemu-system-x86_64 \
+            -enable-kvm -machine q35,accel=kvm -cpu host -smp 4 -m 4096 \
+            -display none -monitor none -serial "file:$serial_log" -no-reboot \
+            -daemonize -pidfile "$pid_file" \
+            -drive "if=pflash,format=raw,readonly=on,file=$ovmf_code" \
+            -drive "if=pflash,format=raw,file=$run_dir/OVMF_VARS.fd" \
+            -drive "if=none,id=target,format=qcow2,file=$target_disk" \
+            "${drives[@]}" \
+            -netdev "user,id=net0,$forwards" \
+            -device virtio-net-pci,netdev=net0 >"$qemu_log" 2>&1; then
+            vm_pid >/dev/null || fail "QEMU exited during startup"
+            return
+        fi
+        if ((attempt == 3)) || vm_pid >/dev/null || ! grep -Fq 'host forwarding rule' "$qemu_log"; then
+            fail "QEMU did not start"
+        fi
+    done
+}
+
 step="Boot the live USB ISO under KVM"
-for ((attempt = 1; attempt <= 3; attempt++)); do
-    ports=$(allocate_ports)
-    read -r discovery_port tls_port api_port <<< "$ports"
-    forwards="hostfwd=tcp:127.0.0.1:$discovery_port-:50000,hostfwd=tcp:127.0.0.1:$tls_port-:50001,hostfwd=tcp:127.0.0.1:$api_port-:50051"
-    if qemu-system-x86_64 \
-        -enable-kvm -machine q35,accel=kvm -cpu host -smp 4 -m 4096 \
-        -display none -monitor none -serial "file:$serial_log" -no-reboot \
-        -daemonize -pidfile "$pid_file" \
-        -drive "if=pflash,format=raw,readonly=on,file=$ovmf_code" \
-        -drive "if=pflash,format=raw,file=$run_dir/OVMF_VARS.fd" \
-        -drive "if=none,id=target,format=qcow2,file=$target_disk" \
-        -device virtio-blk-pci,drive=target \
-        -device usb-ehci,id=ehci \
-        -drive "if=none,id=installer,format=raw,readonly=on,file=$iso" \
-        -device usb-storage,bus=ehci.0,drive=installer,bootindex=1 \
-        -netdev "user,id=net0,$forwards" \
-        -device virtio-net-pci,netdev=net0 >"$qemu_log" 2>&1; then
-        break
-    fi
-    if ((attempt == 3)) || vm_pid >/dev/null || ! grep -Fq 'host forwarding rule' "$qemu_log"; then
-        fail "QEMU did not start"
-    fi
-done
-vm_pid >/dev/null || fail "QEMU exited during startup"
+boot_vm usb
 pass
 
 step="Wait for Maintenance and verify both maintenance endpoints"
@@ -300,5 +314,51 @@ grep -Eq 'inspected install target /dev/vda model=.+ sectors=41943040([[:space:]
     fail "PID 1 did not log the model and expected sector count for /dev/vda"
 grep -Eq 'planned GPT layout.*ESP.*System A.*System B.*STATE' "$serial_log" ||
     fail "PID 1 did not log the expected GPT layout"
-vm_pid >/dev/null || fail "QEMU exited after Phase 1"
+pass
+
+
+step="Wait for installation to finish and the guest to reboot"
+install_timeout=$((ready_timeout > 300 ? ready_timeout : 300))
+deadline=$((SECONDS + install_timeout))
+while vm_pid >/dev/null; do
+    if grep -Fq 'declarative installation failed:' "$serial_log"; then
+        fail "PID 1 reported that disk provisioning failed"
+    fi
+    ((SECONDS < deadline)) || fail "Guest did not reboot within $install_timeout seconds"
+    sleep 1
+done
+grep -Fq 'installer: dm-verity readback verified on /dev/vda2 and /dev/vda3' "$serial_log" ||
+    fail "Installation exited before verifying the installed root and hash partitions"
+grep -Fq 'declarative installation complete, rebooting from disk' "$serial_log" ||
+    fail "Guest exited without reporting a completed install"
+pass
+
+step="Boot the installed disk with the USB ISO detached"
+mv -- "$serial_log" "$run_dir/install-serial.log"
+mv -- "$qemu_log" "$run_dir/install-qemu.log"
+# No process owns the old pidfile now. Re-use OVMF_VARS.fd and the target disk.
+rm -f -- "$pid_file"
+boot_vm disk
+pass
+
+step="Verify installed ROOT-A, STATE, EPHEMERAL, and runtime services"
+deadline=$((SECONDS + ready_timeout))
+while :; do
+    vm_pid >/dev/null || fail "The installed guest exited"
+    ((SECONDS < deadline)) || fail "Disk boot or runtime services did not become ready"
+    if [[ -f $serial_log ]] &&
+        grep -Fq 'disk-boot mode: verifying rootfs data=/dev/vda2 hash=/dev/vda3' "$serial_log" &&
+        grep -Fq 'rootfs mounted from /dev/mapper/katana-rootfs (verified disk-boot)' "$serial_log" &&
+        grep -Fq 'STATE partition mounted on /dev/vda7 at /var/lib/katana' "$serial_log" &&
+        grep -Fq 'EPHEMERAL partition mounted on /dev/vda8 at /var/lib/katana-data' "$serial_log" &&
+        grep -Fq 'bind-mounted writable dir /var/lib/katana-data/containerd on /var/lib/containerd' "$serial_log" &&
+        grep -Fq 'provisioned MachineConfig found at /var/lib/katana/machine.yaml on STATE' "$serial_log" &&
+        grep -Fq 'step 8: boot phase Running' "$serial_log" &&
+        grep -Fq 'service containerd health check OK' "$serial_log" &&
+        grep -Fq 'service katana-trustd health check OK' "$serial_log" &&
+        grep -Fq 'service katana-api health check OK' "$serial_log"; then
+        break
+    fi
+    sleep 1
+done
 pass

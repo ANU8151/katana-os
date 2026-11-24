@@ -4,6 +4,7 @@ use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use anyhow::Context;
 use nix::mount::{mount, MsFlags};
 use thiserror::Error;
 use tracing::{info, warn};
@@ -125,10 +126,14 @@ fn is_mounted(target: &str) -> bool {
     let Ok(contents) = fs::read_to_string("/proc/mounts") else {
         return false;
     };
-    contents.lines().any(|line| {
-        line.split_whitespace()
-            .nth(1)
-            .is_some_and(|mp| mp == target)
+    mount_options_at(&contents, target).is_some()
+}
+
+fn mount_options_at<'a>(contents: &'a str, target: &str) -> Option<&'a str> {
+    contents.lines().rev().find_map(|line| {
+        let mut fields = line.split_whitespace();
+        let path = fields.nth(1)?;
+        (path == target).then(|| fields.nth(1)).flatten()
     })
 }
 
@@ -140,6 +145,12 @@ fn ensure_dir(path: &str) -> Result<(), MountError> {
             source: e,
         })?;
     }
+    Ok(())
+}
+
+fn require_mount_dir(path: &str) -> anyhow::Result<()> {
+    let metadata = fs::metadata(path).with_context(|| format!("inspect mountpoint {path}"))?;
+    anyhow::ensure!(metadata.is_dir(), "mountpoint {path} is not a directory");
     Ok(())
 }
 
@@ -691,18 +702,15 @@ fn detect_state_device() -> std::io::Result<Option<String>> {
         }
     }
 
-    // 2. by-label symlink (requires udev).
-    let label_link = Path::new("/dev/disk/by-label/KATANA_STATE");
-    if label_link.exists() {
-        match std::fs::canonicalize(label_link) {
-            Ok(canon) => {
-                let dev = canon.to_string_lossy().into_owned();
-                info!(target: "mounts", device = %dev, "STATE device from by-label");
-                return Ok(Some(dev));
-            }
-            Err(e) => {
-                warn!(target: "mounts", error = %e, "cannot resolve STATE by-label link");
-            }
+    // The loader publishes GPT links for the disk supplying the verified root.
+    for link in [
+        "/dev/disk/by-partlabel/KATANA_STATE",
+        "/dev/disk/by-label/KATANA_STATE",
+    ] {
+        match fs::canonicalize(link) {
+            Ok(device) => return Ok(Some(device.to_string_lossy().into_owned())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => warn!(target: "mounts", "resolve STATE device {link}: {e}"),
         }
     }
 
@@ -842,11 +850,14 @@ fn detect_ephemeral_device() -> std::io::Result<Option<String>> {
         }
     }
 
-    let label_link = Path::new("/dev/disk/by-label/KATANA_EPHEMERAL");
-    if label_link.exists() {
-        match fs::canonicalize(label_link) {
-            Ok(canon) => return Ok(Some(canon.to_string_lossy().into_owned())),
-            Err(e) => warn!(target: "mounts", error = %e, "cannot resolve EPHEMERAL by-label link"),
+    for link in [
+        "/dev/disk/by-partlabel/KATANA_EPHEMERAL",
+        "/dev/disk/by-label/KATANA_EPHEMERAL",
+    ] {
+        match fs::canonicalize(link) {
+            Ok(device) => return Ok(Some(device.to_string_lossy().into_owned())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => warn!(target: "mounts", "resolve EPHEMERAL device {link}: {e}"),
         }
     }
 
@@ -1035,34 +1046,40 @@ pub fn open_luks_state(device: &str, key_file: &str) -> Option<String> {
 ///
 /// Tries `mkfs.ext4` then `mke2fs`. Returns true on success.
 fn format_ext4(device: &str) -> bool {
+    match format_named_ext4(device, "KATANA_STATE") {
+        Ok(()) => true,
+        Err(error) => {
+            warn!(target: "mounts", "{error:#}");
+            false
+        }
+    }
+}
+
+fn format_named_ext4(device: &str, label: &str) -> anyhow::Result<()> {
     for cmd in &["mkfs.ext4", "mke2fs"] {
         match std::process::Command::new(cmd)
-            .args(["-L", "KATANA_STATE", "-F", device])
+            .args(["-L", label, "-F", device])
             .output()
         {
             Ok(out) if out.status.success() => {
-                info!(target: "mounts", device = %device, formatter = %cmd, "formatted STATE partition as ext4");
-                return true;
+                info!(target: "mounts", "formatted {device} as ext4 with label {label}");
+                return Ok(());
             }
             Ok(out) => {
-                warn!(
-                    target: "mounts",
-                    device = %device,
-                    "ext4 format failed: {}",
+                anyhow::bail!(
+                    "{cmd} failed to format {device} as {label}: {}",
                     String::from_utf8_lossy(&out.stderr).trim()
                 );
-                return false;
             }
             // Binary not found — try the next one.
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             Err(e) => {
-                warn!(target: "mounts", device = %device, error = %e, "ext4 format command error");
-                return false;
+                return Err(e)
+                    .with_context(|| format!("execute {cmd} to format {device} as {label}"))
             }
         }
     }
-    warn!(target: "mounts", device = %device, "no ext4 formatter found (mkfs.ext4, mke2fs) — run: make state-disk");
-    false
+    anyhow::bail!("no ext4 formatter found (mkfs.ext4, mke2fs) for {device} ({label})")
 }
 
 /// Mount the STATE partition at `/var/lib/katana`.
@@ -1133,8 +1150,8 @@ fn mount_state_inner(resolved_device: Option<String>) -> bool {
         return true;
     }
 
-    if let Err(e) = ensure_dir(STATE_MOUNT) {
-        warn!(target: "mounts", error = %e, "failed to create STATE mount point");
+    if let Err(e) = require_mount_dir(STATE_MOUNT) {
+        warn!(target: "mounts", "STATE mountpoint for {raw_device}: {e:#}");
         return false;
     }
 
@@ -1234,7 +1251,7 @@ fn mount_state_inner(resolved_device: Option<String>) -> bool {
                 device = %mount_device,
                 raw = %raw_device,
                 mount = STATE_MOUNT,
-                "STATE partition mounted"
+                "STATE partition mounted on {mount_device} at {STATE_MOUNT}"
             );
         }
         Err(e) => {
@@ -1290,96 +1307,138 @@ fn mount_state_inner(resolved_device: Option<String>) -> bool {
         }
     }
 
-    bind_subdirectories(STATE_MOUNT, STATE_BIND_MOUNTS);
-    mount_operational_data();
-
     true
 }
 
-fn bind_subdirectories(source_root: &str, bindings: &[(&str, &str)]) {
-    for (subdir, target) in bindings {
-        let source = format!("{source_root}/{subdir}");
-        if let Err(e) = ensure_dir(target) {
-            warn!(target: "mounts", path = %target, error = %e, "failed to create bind-mount target");
-            continue;
-        }
-        if is_mounted(target) {
-            info!(target: "mounts", mount = target, "already bind-mounted, skipping");
-            continue;
-        }
-        match mount(
-            Some(source.as_str()),
-            *target,
-            None::<&str>,
-            MsFlags::MS_BIND,
-            None::<&str>,
-        ) {
-            Ok(()) => {
-                info!(target: "mounts", source = %source, mount = target, "bind-mounted writable dir")
-            }
-            Err(e) => {
-                warn!(target: "mounts", source = %source, mount = target, error = %e, "bind-mount failed")
-            }
-        }
-    }
+fn require_writable_mount(target: &str) -> anyhow::Result<()> {
+    let mounts = fs::read_to_string("/proc/mounts").context("read /proc/mounts")?;
+    anyhow::ensure!(
+        mount_options_at(&mounts, target)
+            .is_some_and(|options| options.split(',').any(|option| option == "rw")),
+        "{target} is not mounted read-write"
+    );
+    Ok(())
 }
 
-fn mount_operational_data() {
-    if let Err(e) = ensure_dir(EPHEMERAL_MOUNT) {
-        warn!(target: "mounts", path = EPHEMERAL_MOUNT, error = %e, "cannot create EPHEMERAL mount point");
-        return;
-    }
-
-    let persistent = match detect_ephemeral_device() {
-        Ok(Some(device)) if is_ext4(&device) == Some(true) => {
-            match mount(
-                Some(device.as_str()),
-                EPHEMERAL_MOUNT,
-                Some("ext4"),
-                MsFlags::MS_RELATIME,
+fn bind_subdirectories(source_root: &str, bindings: &[(&str, &str)]) -> anyhow::Result<()> {
+    for (subdir, target) in bindings {
+        let source = format!("{source_root}/{subdir}");
+        // Only the targets below the already-mounted STATE can be created.
+        // The other targets are packaged directories on immutable squashfs.
+        if Path::new(target).starts_with(STATE_MOUNT) {
+            ensure_dir(target)?;
+        } else {
+            require_mount_dir(target)?;
+        }
+        if !is_mounted(target) {
+            mount(
+                Some(source.as_str()),
+                *target,
                 None::<&str>,
-            ) {
-                Ok(()) => {
-                    info!(target: "mounts", device = %device, mount = EPHEMERAL_MOUNT, "EPHEMERAL operational data mounted");
-                    true
-                }
-                Err(e) => {
-                    warn!(target: "mounts", device = %device, error = %e, "EPHEMERAL mount failed; using tmpfs operational data");
-                    false
-                }
+                MsFlags::MS_BIND,
+                None::<&str>,
+            )
+            .with_context(|| format!("bind-mount {source} on {target}"))?;
+        }
+        require_writable_mount(target)?;
+        info!(target: "mounts", "bind-mounted writable dir {source} on {target}");
+    }
+    Ok(())
+}
+
+/// Complete the persistent storage mounts before PID 1 launches services.
+/// A disk boot requires the installed EPHEMERAL partition. A live boot with
+/// only a STATE disk can still use tmpfs for runtime data.
+pub fn setup_persistent_runtime(boot_root: Option<&str>) -> anyhow::Result<()> {
+    require_writable_mount(STATE_MOUNT)?;
+    bind_subdirectories(STATE_MOUNT, STATE_BIND_MOUNTS)?;
+
+    require_mount_dir(EPHEMERAL_MOUNT)?;
+    if !is_mounted(EPHEMERAL_MOUNT) {
+        if let Err(error) = mount_ephemeral_partition(boot_root) {
+            if boot_root.is_some() {
+                return Err(error);
             }
+            warn!(target: "mounts", "using tmpfs at {EPHEMERAL_MOUNT}: {error:#}");
+            mount(
+                Some("tmpfs"),
+                EPHEMERAL_MOUNT,
+                Some("tmpfs"),
+                MsFlags::MS_NOSUID | MsFlags::MS_NODEV,
+                Some("mode=0755"),
+            )
+            .with_context(|| format!("mount tmpfs on {EPHEMERAL_MOUNT}"))?;
         }
-        Ok(Some(device)) => {
-            warn!(target: "mounts", device = %device, "EPHEMERAL partition is not readable ext4; using tmpfs operational data");
-            false
-        }
-        Ok(None) => false,
-        Err(e) => {
-            warn!(target: "mounts", error = %e, "EPHEMERAL discovery failed; using tmpfs operational data");
-            false
-        }
-    };
-
-    if !persistent && !is_mounted(EPHEMERAL_MOUNT) {
-        if let Err(e) = mount(
-            Some("tmpfs"),
-            EPHEMERAL_MOUNT,
-            Some("tmpfs"),
-            MsFlags::MS_NOSUID | MsFlags::MS_NODEV,
-            Some("mode=0755"),
-        ) {
-            warn!(target: "mounts", error = %e, "failed to create tmpfs EPHEMERAL backing");
-            return;
-        }
-        info!(target: "mounts", mount = EPHEMERAL_MOUNT, "using tmpfs EPHEMERAL operational data");
     }
-
+    require_writable_mount(EPHEMERAL_MOUNT)?;
     for subdir in OPERATIONAL_SUBDIRS {
-        if let Err(e) = ensure_dir(&format!("{EPHEMERAL_MOUNT}/{subdir}")) {
-            warn!(target: "mounts", subdir = %subdir, error = %e, "cannot create operational data directory");
-        }
+        ensure_dir(&format!("{EPHEMERAL_MOUNT}/{subdir}"))?;
     }
-    bind_subdirectories(EPHEMERAL_MOUNT, OPERATIONAL_BIND_MOUNTS);
+    bind_subdirectories(EPHEMERAL_MOUNT, OPERATIONAL_BIND_MOUNTS)
+}
+
+fn mount_ephemeral_partition(boot_root: Option<&str>) -> anyhow::Result<()> {
+    let device = detect_ephemeral_device()
+        .context("discover KATANA_EPHEMERAL")?
+        .context("no KATANA_EPHEMERAL partition found")?;
+    if !try_is_ext4(&device).with_context(|| format!("probe ext4 on {device}"))? {
+        let root = boot_root.with_context(|| format!("{device} is not ext4"))?;
+        format_blank_ephemeral(&device, root)?;
+    }
+    mount(
+        Some(device.as_str()),
+        EPHEMERAL_MOUNT,
+        Some("ext4"),
+        MsFlags::MS_RELATIME,
+        None::<&str>,
+    )
+    .with_context(|| format!("mount EPHEMERAL {device} at {EPHEMERAL_MOUNT}"))?;
+    info!(target: "mounts", "EPHEMERAL partition mounted on {device} at {EPHEMERAL_MOUNT}");
+    Ok(())
+}
+
+fn format_blank_ephemeral(device: &str, boot_root: &str) -> anyhow::Result<()> {
+    let sysfs_device = |path: &str| -> anyhow::Result<PathBuf> {
+        let path =
+            fs::canonicalize(path).with_context(|| format!("resolve block device {path}"))?;
+        let name = path
+            .file_name()
+            .with_context(|| format!("missing device name in {}", path.display()))?;
+        let sysfs = Path::new("/sys/class/block").join(name);
+        fs::canonicalize(&sysfs)
+            .with_context(|| format!("resolve sysfs device {}", sysfs.display()))
+    };
+    let partition = sysfs_device(device)?;
+    let root_partition = sysfs_device(boot_root)?;
+    let uevent = partition.join("uevent");
+    let properties =
+        fs::read_to_string(&uevent).with_context(|| format!("read {}", uevent.display()))?;
+    anyhow::ensure!(
+        partition.parent() == root_partition.parent()
+            && root_partition.join("partition").is_file()
+            && properties
+                .lines()
+                .any(|line| line == "PARTNAME=KATANA_EPHEMERAL"),
+        "{device} is not the KATANA_EPHEMERAL partition on the boot disk for {boot_root}"
+    );
+
+    // A missing ext4 superblock alone cannot distinguish a blank partition
+    // from a different filesystem. Probe signatures without changing them.
+    let output = std::process::Command::new("wipefs")
+        .args(["--no-act", "--noheadings", "--output", "TYPE", "--", device])
+        .output()
+        .with_context(|| format!("probe existing signatures on {device} with wipefs"))?;
+    anyhow::ensure!(
+        output.status.success(),
+        "wipefs could not probe {device}: {}",
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+    anyhow::ensure!(
+        output.stdout.iter().all(u8::is_ascii_whitespace),
+        "{device} has existing signatures ({}), refusing to format EPHEMERAL",
+        String::from_utf8_lossy(&output.stdout).trim()
+    );
+    format_named_ext4(device, "KATANA_EPHEMERAL")
 }
 
 /// Construct the writable runtime directory tree for ephemeral (no STATE disk) mode.
@@ -1530,7 +1589,25 @@ pub fn teardown() {
 
 #[cfg(test)]
 mod tests {
-    use super::{wait_for_state_device_with, Duration, PathBuf};
+    use super::{mount_options_at, wait_for_state_device_with, Duration, PathBuf};
+
+    #[test]
+    fn writable_runtime_mounts_must_have_their_own_mount_entries() {
+        let installed = "/dev/dm-0 / squashfs ro 0 0\n\
+            /dev/vda7 /var/lib/katana ext4 rw,relatime 0 0\n\
+            /dev/vda8 /var/lib/katana-data ext4 rw,relatime 0 0\n";
+        assert_eq!(
+            mount_options_at(installed, "/var/lib/katana"),
+            Some("rw,relatime")
+        );
+        assert_eq!(mount_options_at(installed, "/var/lib/containerd"), None);
+
+        let bound = format!("{installed}/dev/vda8 /var/lib/containerd ext4 rw,relatime 0 0\n");
+        assert_eq!(
+            mount_options_at(&bound, "/var/lib/containerd"),
+            Some("rw,relatime")
+        );
+    }
 
     #[test]
     fn state_settle_worker_returns_late_partition_path() -> std::io::Result<()> {

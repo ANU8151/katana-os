@@ -47,6 +47,7 @@ pub fn render(frame: &mut Frame, area: Rect, info: &SystemInfoData) {
         MachineStage::Booting => ("BOOTING", Color::Yellow),
         MachineStage::Maintenance => ("MAINTENANCE", Color::Cyan),
         MachineStage::Installing => ("INSTALLING", Color::Magenta),
+        MachineStage::Installed => ("INSTALLED", Color::Green),
         MachineStage::InstallFailed => ("INSTALL FAILED", Color::Red),
         MachineStage::Running => ("RUNNING", Color::Green),
         MachineStage::Rebooting => ("REBOOTING", Color::Red),

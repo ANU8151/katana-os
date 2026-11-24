@@ -14,8 +14,11 @@ pub enum Phase {
     Boot,
     Maintenance,
     Installing,
+    InstallFailed,
+    Installed,
     Running,
     Fatal,
+    Rebooting,
     Shutdown,
 }
 
@@ -30,10 +33,10 @@ impl Phase {
             Phase::Upgrade => 3,
             Phase::Boot => 4,
             Phase::Maintenance => 4, // parallel to Boot
-            Phase::Installing => 5,
+            Phase::Installing | Phase::InstallFailed | Phase::Installed => 5,
             Phase::Running => 6,
             Phase::Fatal => 7,
-            Phase::Shutdown => 8,
+            Phase::Shutdown | Phase::Rebooting => 8,
         }
     }
 
@@ -53,8 +56,11 @@ impl std::fmt::Display for Phase {
             Phase::Boot => "Boot",
             Phase::Maintenance => "Maintenance",
             Phase::Installing => "Installing",
+            Phase::InstallFailed => "InstallFailed",
+            Phase::Installed => "Installed",
             Phase::Running => "Running",
             Phase::Fatal => "Fatal",
+            Phase::Rebooting => "Rebooting",
             Phase::Shutdown => "Shutdown",
         };
         write!(f, "{s}")
@@ -96,8 +102,11 @@ impl Sequencer {
         }
 
         // Write to file so other processes can read it
-        let _ = std::fs::create_dir_all("/run/katana");
-        let _ = std::fs::write("/run/katana/boot-phase", &phase_str);
+        if let Err(error) = std::fs::create_dir_all("/run/katana") {
+            warn!("create boot phase directory /run/katana: {error}");
+        } else if let Err(error) = std::fs::write("/run/katana/boot-phase", &phase_str) {
+            warn!("write {phase_str} to /run/katana/boot-phase: {error}");
+        }
 
         let _ = self.tx.send(phase);
     }

@@ -231,6 +231,7 @@ mkdir -p \
     "${ROOTFS_DIR}/etc/ssl/certs" \
     "${ROOTFS_DIR}/var/lib/katana/tenants" \
     "${ROOTFS_DIR}/var/lib/katana/pki" \
+    "${ROOTFS_DIR}/var/lib/katana-data" \
     "${ROOTFS_DIR}/var/lib/containerd" \
     "${ROOTFS_DIR}/var/log/katana" \
     "${ROOTFS_DIR}/run/kata-containers" \
@@ -708,7 +709,7 @@ for e2bin in mkfs.ext4 mke2fs e2fsck tune2fs; do
 done
 
 # util-linux tools — loop devices (losetup), block device ioctl (blockdev).
-for ubin in losetup blockdev; do
+for ubin in losetup blockdev wipefs; do
     copy_elf "/usr/sbin/${ubin}" 2>/dev/null \
         || copy_elf "/sbin/${ubin}" 2>/dev/null \
         || true
@@ -985,9 +986,10 @@ mkdir -p "${ROOTFS_DIR}/usr/lib/katana/kernel"
 cp "${DISK_INITRD}" "${ROOTFS_DIR}/usr/lib/katana/kernel/initrd"
 echo "  embedded: disk initrd → rootfs/usr/lib/katana/kernel/initrd"
 
-# Placeholder bind target. During ISO boot, katana-loader bind-mounts the
-# initrd's embedded /rootfs.squashfs here before switch_root so the installer
-# can copy the authoritative payload into ROOT-A.
+# Installer mountpoints and UKI scratch files are created under
+# /run/katana/installer on the boot-time tmpfs.
+# The squashfs placeholder is a file-to-file bind target. During ISO boot,
+# katana-loader binds the live rootfs image here before switch_root.
 : > "${ROOTFS_DIR}/usr/lib/katana/kernel/rootfs.squashfs"
 echo "  embedded: rootfs squashfs payload bind target placeholder"
 

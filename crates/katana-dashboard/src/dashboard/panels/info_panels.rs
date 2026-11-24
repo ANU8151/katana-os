@@ -138,6 +138,7 @@ pub fn render_left(
         MachineStage::Booting => val_yellow("Booting"),
         MachineStage::Maintenance => val_cyan("Maintenance"),
         MachineStage::Installing => val_magenta("Installing"),
+        MachineStage::Installed => val_green("Installed"),
         MachineStage::InstallFailed => val_red("Install Failed"),
         MachineStage::Rebooting => val_red("Rebooting"),
     };

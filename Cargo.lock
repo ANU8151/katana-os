@@ -2040,6 +2040,8 @@ dependencies = [
  "libc",
  "nix",
  "oci-distribution",
+ "serde_yaml",
+ "tempfile",
  "tokio",
  "tracing",
  "uuid",

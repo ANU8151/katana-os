@@ -20,6 +20,13 @@ use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use anyhow::{ensure, Context};
+
+mod efi_boot_entry;
+mod full_install;
+
+pub use full_install::{run_declarative_install, run_full_install};
+
 use gpt::mbr::ProtectiveMBR;
 use katana_common::disk_layout::{DiskLayout, MIB};
 use katana_common::installer_artifact;
@@ -32,9 +39,9 @@ use tokio::io::AsyncWriteExt;
 use tracing::{error, info, warn};
 
 fn install_debug_log(message: impl AsRef<str>) {
-    for path in ["/dev/ttyS0", "/tmp/katana-install-debug-fallback.log"] {
+    for path in ["/dev/ttyS0", "/run/katana/installer-debug.log"] {
         if let Ok(mut file) = fs::OpenOptions::new()
-            .create(path.starts_with("/tmp/"))
+            .create(path.starts_with("/run/katana/"))
             .append(true)
             .open(path)
         {
@@ -57,8 +64,9 @@ const INSTALLER_PAYLOAD_DIR: &str = "/run/katana/installer-payload";
 
 // ── Mountpoints used during install ──────────────────────────────────────────
 
-const MNT_EFI: &str = "/run/katana-installer/efi";
-const MNT_STATE_CFG: &str = "/run/katana-installer/state";
+const MNT_EFI: &str = "/run/katana/installer/efi";
+const MNT_STATE_CFG: &str = "/run/katana/installer/state";
+const UKI_STAGING_DIR: &str = "/run/katana/installer/uki";
 
 const WIPE_BYTES: u64 = 4 * 1024 * 1024;
 
@@ -81,9 +89,10 @@ struct MountGuard {
     active: bool,
 }
 
-fn mount_options_for(target: &str) -> Option<String> {
-    let mounts = fs::read_to_string("/proc/mounts").ok()?;
-    mounts.lines().find_map(|line| {
+fn mount_options_for(target: &str) -> anyhow::Result<Option<String>> {
+    let mounts = fs::read_to_string("/proc/mounts")
+        .with_context(|| format!("read /proc/mounts for {target}"))?;
+    Ok(mounts.lines().find_map(|line| {
         let mut fields = line.split_whitespace();
         let _source = fields.next()?;
         let mountpoint = fields.next()?;
@@ -94,7 +103,18 @@ fn mount_options_for(target: &str) -> Option<String> {
         } else {
             None
         }
-    })
+    }))
+}
+
+fn prepare_install_dir(path: &str) -> anyhow::Result<()> {
+    fs::create_dir_all(path).with_context(|| format!("create installer directory {path}"))?;
+    let metadata = fs::symlink_metadata(path)
+        .with_context(|| format!("inspect installer directory {path}"))?;
+    ensure!(
+        metadata.is_dir(),
+        "installer directory {path} is not a real directory"
+    );
+    Ok(())
 }
 
 impl MountGuard {
@@ -102,8 +122,12 @@ impl MountGuard {
         install_debug_log(format!(
             "{source}: installer: preparing mountpoint target={target} fstype={fstype}"
         ));
-        fs::create_dir_all(target)
-            .map_err(|e| anyhow::anyhow!("create mountpoint {target}: {e}"))?;
+        prepare_install_dir(target)
+            .with_context(|| format!("prepare {fstype} mount of {source} at {target}"))?;
+        ensure!(
+            mount_options_for(target)?.is_none(),
+            "mountpoint {target} is already occupied while mounting {source}"
+        );
 
         let mut mounted = false;
         let mut mount_errors = Vec::new();
@@ -175,19 +199,20 @@ impl MountGuard {
             })?;
         }
 
-        let options = mount_options_for(target).unwrap_or_else(|| "(not found)".to_string());
+        let guard = Self {
+            target,
+            active: true,
+        };
+        let options = mount_options_for(target)?
+            .with_context(|| format!("mount of {source} at {target} missing from /proc/mounts"))?;
         install_debug_log(format!(
             "{source}: installer: mounted target={target} fstype={fstype} options={options}"
         ));
         if !options.split(',').any(|opt| opt == "rw") {
-            let _ = nix::mount::umount(target);
             anyhow::bail!("mount {source} → {target} is not read-write; options={options}");
         }
 
-        Ok(Self {
-            target,
-            active: true,
-        })
+        Ok(guard)
     }
 
     /// Sync, then umount with proper error propagation.  Use this on the
@@ -210,11 +235,7 @@ impl Drop for MountGuard {
         // Best-effort: ensure data is flushed before umount.
         nix::unistd::sync();
         if let Err(e) = nix::mount::umount(self.target) {
-            warn!(
-                target = self.target,
-                error = %e,
-                "MountGuard: umount on drop failed (may leak mount)"
-            );
+            warn!("installer: unmount {} during cleanup: {e}", self.target);
         }
     }
 }
@@ -410,22 +431,6 @@ pub fn partition_dev(disk: &str, n: u8) -> String {
     }
 }
 
-/// Find the loop device that backs the running squashfs rootfs by inspecting
-/// `/proc/mounts`. Returns e.g. `"/dev/loop0"`.
-fn find_squashfs_loop_device() -> Option<String> {
-    let mounts = fs::read_to_string("/proc/mounts").ok()?;
-    for line in mounts.lines() {
-        let mut parts = line.split_whitespace();
-        let dev = parts.next()?;
-        let mountpoint = parts.next()?;
-        let fstype = parts.next()?;
-        if mountpoint == "/" && fstype == "squashfs" && dev.starts_with("/dev/loop") {
-            return Some(dev.to_string());
-        }
-    }
-    None
-}
-
 /// Copy a block device (or regular file) to `dst_path`, reading in 4 MiB chunks.
 /// Used to stream the embedded squashfs payload to raw ROOT-A.
 ///
@@ -443,7 +448,10 @@ fn copy_to_file(src: &str, dst: &str, label: &str) -> anyhow::Result<u64> {
         ));
         anyhow::anyhow!("open STEP 4 source {src}: {e}")
     })?;
-    let source_len = src_file.metadata().map(|m| m.len()).unwrap_or(0);
+    let source_len = src_file
+        .metadata()
+        .with_context(|| format!("stat {label} source {src} before copying to {dst}"))?
+        .len();
     if source_len == 0 {
         install_debug_log("FATAL: squashfs source payload image file not found!");
         return Err(anyhow::anyhow!(
@@ -549,19 +557,26 @@ fn copy_to_file(src: &str, dst: &str, label: &str) -> anyhow::Result<u64> {
 /// Return the size in bytes of a block device or regular file.
 fn file_or_block_size(path: &str) -> anyhow::Result<u64> {
     use std::os::unix::fs::FileTypeExt;
-    let meta = fs::metadata(path)?;
+    let meta = fs::metadata(path).with_context(|| format!("stat {path} for payload size"))?;
     if meta.file_type().is_block_device() {
         // /sys/class/block/<basename>/size  is in 512-byte units.
         let basename = Path::new(path)
             .file_name()
             .and_then(|s| s.to_str())
             .ok_or_else(|| anyhow::anyhow!("cannot determine basename of {path}"))?;
-        let s = fs::read_to_string(format!("/sys/class/block/{basename}/size"))?;
-        let sectors: u64 = s.trim().parse()?;
+        let sectors = read_sysfs_u64(&Path::new("/sys/class/block").join(basename).join("size"))?;
         Ok(sectors * 512)
     } else {
         Ok(meta.len())
     }
+}
+
+fn read_sysfs_u64(path: &Path) -> anyhow::Result<u64> {
+    fs::read_to_string(path)
+        .with_context(|| format!("read sysfs attribute {}", path.display()))?
+        .trim()
+        .parse()
+        .with_context(|| format!("parse integer from sysfs attribute {}", path.display()))
 }
 
 // ── STATE-only (legacy) installer ─────────────────────────────────────────────
@@ -638,253 +653,102 @@ fn format_state_disk(device: &str) -> bool {
 /// | 8 | KATANA_EPHEMERAL| rest | ext4 operational data      |
 ///
 /// Sizes come from the same payload-derived contract used for raw images.
-fn partition_disk(disk: &str, layout: DiskLayout) -> anyhow::Result<()> {
-    // ── Pre-flight: verify device exists and is large enough ──────────────────
-    if !Path::new(disk).exists() {
-        error!(disk, "installer: target disk device does not exist");
-        anyhow::bail!("disk device {disk} does not exist — check install.disk in machineconfig");
-    }
-    let disk_name = disk.trim_start_matches("/dev/");
-    let size_sectors: u64 = fs::read_to_string(format!("/sys/block/{disk_name}/size"))
-        .ok()
-        .and_then(|s| s.trim().parse().ok())
-        .unwrap_or(0);
-    let size_gib = size_sectors as f64 * 512.0 / 1_073_741_824.0;
-    info!(
-        disk,
-        size_gib,
-        sectors = size_sectors,
-        "installer: partitioning disk"
-    );
+type GptDisk = gpt::GptDisk<fs::File>;
 
-    let minimum_disk_gib = layout.minimum_disk_bytes() as f64 / 1_073_741_824.0;
-    if size_gib < minimum_disk_gib && size_sectors > 0 {
-        error!(
-            disk,
-            size_gib,
-            min_gib = minimum_disk_gib,
-            "installer: disk too small"
-        );
-        anyhow::bail!(
-            "disk {disk} is only {size_gib:.1} GiB; payload layout requires {minimum_disk_gib:.1} GiB"
-        );
+fn partition_spec(layout: DiskLayout) -> [(&'static str, gpt::partition_types::Type, u64); 8] {
+    use gpt::partition_types::{EFI, LINUX_FS};
+    [
+        ("EFI", EFI, layout.efi_mib * MIB),
+        ("KATANA-ROOT-A", LINUX_FS, layout.root_bytes()),
+        ("KATANA-VERITY-A", LINUX_FS, layout.verity_bytes()),
+        ("KATANA-ROOT-B", LINUX_FS, layout.root_bytes()),
+        ("KATANA-VERITY-B", LINUX_FS, layout.verity_bytes()),
+        ("KATANA-META", LINUX_FS, layout.meta_mib * MIB),
+        ("KATANA_STATE", LINUX_FS, layout.state_mib * MIB),
+        (
+            "KATANA_EPHEMERAL",
+            LINUX_FS,
+            layout.minimum_ephemeral_mib * MIB,
+        ),
+    ]
+}
+
+fn add_katana_partitions<D: gpt::DiskDevice>(
+    table: &mut gpt::GptDisk<D>,
+    layout: DiskLayout,
+    block_size: gpt::disk::LogicalBlockSize,
+) -> anyhow::Result<()> {
+    let sector_bytes = block_size.as_u64();
+    let alignment = MIB / sector_bytes;
+    for (label, kind, size) in partition_spec(layout).into_iter().take(7) {
+        table
+            .add_partition(label, size, kind, 0, Some(alignment))
+            .with_context(|| format!("add GPT partition {label}"))?;
     }
+    let ephemeral_bytes = table
+        .find_free_sectors()
+        .into_iter()
+        .map(|(start, len)| {
+            let padding = (alignment - start % alignment) % alignment;
+            len.saturating_sub(padding) * sector_bytes
+        })
+        .max()
+        .filter(|size| *size >= layout.minimum_ephemeral_mib * MIB)
+        .ok_or_else(|| anyhow::anyhow!("insufficient GPT space for KATANA_EPHEMERAL"))?;
+    table
+        .add_partition(
+            "KATANA_EPHEMERAL",
+            ephemeral_bytes,
+            gpt::partition_types::LINUX_FS,
+            0,
+            Some(alignment),
+        )
+        .context("add GPT partition KATANA_EPHEMERAL")?;
+    Ok(())
+}
+
+fn partition_disk(
+    disk: &str,
+    layout: DiskLayout,
+    size_sectors: u64,
+    block_size: gpt::disk::LogicalBlockSize,
+) -> anyhow::Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
 
     let mut file = fs::OpenOptions::new()
         .read(true)
         .write(true)
+        .custom_flags(libc::O_EXCL)
         .open(disk)
-        .map_err(|e| anyhow::anyhow!("open target disk {disk} read/write: {e}"))?;
-    let disk_size_bytes = if size_sectors > 0 {
-        size_sectors * 512
-    } else {
-        file.metadata()
-            .map(|m| m.len())
-            .map_err(|e| anyhow::anyhow!("stat target disk {disk}: {e}"))?
-    };
-
-    wipe_disk_edges(&mut file, disk, size_sectors)?;
-
-    // ── Write GPT partition table ──────────────────────────────────────────────
-    info!(disk, "installer: writing native GPT");
-    let efi_type = gpt::partition_types::Type {
-        guid: uuid::Uuid::parse_str("C12A7328-F81F-11D2-BA4B-00A0C93EC93B")?,
-        os: gpt::partition_types::OperatingSystem::None,
-    };
-    let linux_type = gpt::partition_types::Type {
-        guid: uuid::Uuid::parse_str("0FC63DAF-8483-4772-8E79-3D69D8477DE4")?,
-        os: gpt::partition_types::OperatingSystem::Linux,
-    };
-    let mut gpt_disk = gpt::GptConfig::new()
+        .with_context(|| format!("open {disk} exclusively to create GPT"))?;
+    let mut table = gpt::GptConfig::new()
         .writable(true)
-        .logical_block_size(gpt::disk::LogicalBlockSize::Lb512)
-        .create_from_device(file, None)
-        .map_err(|e| anyhow::anyhow!("initialize blank GPT on {disk}: {e}"))?;
+        .logical_block_size(block_size)
+        .create_from_device(&mut file, None)
+        .with_context(|| format!("initialize GPT on {disk}"))?;
+    add_katana_partitions(&mut table, layout, block_size)
+        .with_context(|| format!("plan Katana GPT layout on {disk}"))?;
+    wipe_disk_edges(table.device_mut(), disk, size_sectors)?;
+    table
+        .write_inplace()
+        .with_context(|| format!("write GPT on {disk}"))?;
+    drop(table);
+    let logical_blocks = size_sectors * 512 / block_size.as_u64();
+    let pmbr_size = u32::try_from(logical_blocks.saturating_sub(1)).unwrap_or(u32::MAX);
+    ProtectiveMBR::with_lb_size(pmbr_size)
+        .overwrite_lba0(&mut file)
+        .with_context(|| format!("write protective MBR on {disk}"))?;
+    file.sync_all()
+        .with_context(|| format!("sync GPT and protective MBR on {disk}"))?;
+    drop(file);
 
-    let efi_id = gpt_disk
-        .add_partition("EFI", layout.efi_mib * MIB, efi_type, 0, None)
-        .map_err(|e| anyhow::anyhow!("add EFI GPT partition: {e}"))?;
-    let root_a_id = gpt_disk
-        .add_partition(
-            "KATANA-ROOT-A",
-            layout.root_bytes(),
-            linux_type.clone(),
-            0,
-            None,
-        )
-        .map_err(|e| anyhow::anyhow!("add KATANA-ROOT-A GPT partition: {e}"))?;
-    let verity_a_id = gpt_disk
-        .add_partition(
-            "KATANA-VERITY-A",
-            layout.verity_bytes(),
-            linux_type.clone(),
-            0,
-            None,
-        )
-        .map_err(|e| anyhow::anyhow!("add KATANA-VERITY-A GPT partition: {e}"))?;
-    let root_b_id = gpt_disk
-        .add_partition(
-            "KATANA-ROOT-B",
-            layout.root_bytes(),
-            linux_type.clone(),
-            0,
-            None,
-        )
-        .map_err(|e| anyhow::anyhow!("add KATANA-ROOT-B GPT partition: {e}"))?;
-    let verity_b_id = gpt_disk
-        .add_partition(
-            "KATANA-VERITY-B",
-            layout.verity_bytes(),
-            linux_type.clone(),
-            0,
-            None,
-        )
-        .map_err(|e| anyhow::anyhow!("add KATANA-VERITY-B GPT partition: {e}"))?;
-    let meta_id = gpt_disk
-        .add_partition(
-            "KATANA-META",
-            layout.meta_mib * MIB,
-            linux_type.clone(),
-            0,
-            None,
-        )
-        .map_err(|e| anyhow::anyhow!("add KATANA-META GPT partition: {e}"))?;
-    let state_id = gpt_disk
-        .add_partition(
-            "KATANA_STATE",
-            layout.state_mib * MIB,
-            linux_type.clone(),
-            0,
-            None,
-        )
-        .map_err(|e| anyhow::anyhow!("add KATANA_STATE GPT partition: {e}"))?;
-    let ephemeral_bytes = gpt_disk
-        .find_free_sectors()
-        .into_iter()
-        .map(|(_start, len)| len * 512)
-        .max()
-        .ok_or_else(|| anyhow::anyhow!("GPT has no remaining usable space for KATANA_EPHEMERAL"))?;
-    let ephemeral_id = gpt_disk
-        .add_partition("KATANA_EPHEMERAL", ephemeral_bytes, linux_type, 0, None)
-        .map_err(|e| anyhow::anyhow!("add KATANA_EPHEMERAL GPT partition: {e}"))?;
-
-    let msg = format!("{disk}: installer: writing GPT structures to disk");
-    install_debug_log(&msg);
-    info!(disk, "installer: writing GPT structures to disk");
-    let mut disk_file = gpt_disk
-        .write()
-        .map_err(|e| anyhow::anyhow!("write GPT to {disk}: {e}"))?;
-    install_debug_log(format!(
-        "{disk}: installer: GPT structures written by gpt crate"
-    ));
-    info!(disk, "installer: GPT structures written by gpt crate");
-    let total_blocks = disk_size_bytes / 512;
-    let pmbr_size = u32::try_from(total_blocks.saturating_sub(1)).unwrap_or(u32::MAX);
-    let mbr = ProtectiveMBR::with_lb_size(pmbr_size);
-    install_debug_log(format!(
-        "{disk}: installer: writing Protective MBR to LBA 0 total_blocks={total_blocks} pmbr_size={pmbr_size}"
-    ));
-    info!(
-        disk,
-        total_blocks, pmbr_size, "installer: writing Protective MBR to LBA 0"
-    );
-    mbr.overwrite_lba0(&mut disk_file)
-        .map_err(|e| anyhow::anyhow!("write Protective MBR to LBA 0 on {disk}: {e}"))?;
-    install_debug_log(format!(
-        "{disk}: installer: Protective MBR written to LBA 0"
-    ));
-    info!(disk, "installer: Protective MBR written to LBA 0");
-    install_debug_log(format!("{disk}: installer: syncing GPT + PMBR writes"));
-    info!(disk, "installer: syncing GPT + PMBR writes");
-    disk_file
-        .sync_all()
-        .map_err(|e| anyhow::anyhow!("sync GPT writes to {disk}: {e}"))?;
-    install_debug_log(format!(
-        "{disk}: installer: sync_all completed for GPT + PMBR writes"
-    ));
-    info!(disk, "installer: sync_all completed for GPT + PMBR writes");
-    info!(
-        disk,
-        efi = efi_id,
-        root_a = root_a_id,
-        verity_a = verity_a_id,
-        root_b = root_b_id,
-        verity_b = verity_b_id,
-        meta = meta_id,
-        state = state_id,
-        ephemeral = ephemeral_id,
-        pmbr_size,
-        "installer: native GPT + Protective MBR written"
-    );
-    install_debug_log(format!(
-        "{disk}: installer: native GPT + Protective MBR written efi={efi_id} root_a={root_a_id} verity_a={verity_a_id} root_b={root_b_id} verity_b={verity_b_id} meta={meta_id} state={state_id} ephemeral={ephemeral_id} pmbr_size={pmbr_size}"
-    ));
-
-    // BLKRRPART can fail with EBUSY if the GPT writer fd is still open with
-    // write access. Reopen read-only before asking the kernel to re-scan.
-    install_debug_log(format!(
-        "{disk}: installer: dropping GPT write fd before BLKRRPART"
-    ));
-    info!(disk, "installer: dropping GPT write fd before BLKRRPART");
-    drop(disk_file);
-    install_debug_log(format!("{disk}: installer: GPT write fd dropped"));
-    info!(disk, "installer: GPT write fd dropped");
-    install_debug_log(format!(
-        "{disk}: installer: reopening disk read-only for BLKRRPART"
-    ));
-    info!(disk, "installer: reopening disk read-only for BLKRRPART");
-    let reread_file = fs::File::open(disk)
-        .map_err(|e| anyhow::anyhow!("open target disk {disk} read-only for BLKRRPART: {e}"))?;
-    install_debug_log(format!(
-        "{disk}: installer: disk reopened read-only for BLKRRPART fd={}",
-        reread_file.as_raw_fd()
-    ));
-    info!(
-        disk,
-        fd = reread_file.as_raw_fd(),
-        "installer: disk reopened read-only for BLKRRPART"
-    );
-    reread_partition_table(reread_file.as_raw_fd(), disk)?;
-    install_debug_log(format!(
-        "{disk}: installer: dropping read-only BLKRRPART fd"
-    ));
-    info!(disk, "installer: dropping read-only BLKRRPART fd");
-    drop(reread_file);
-    install_debug_log(format!("{disk}: installer: read-only BLKRRPART fd dropped"));
-    info!(disk, "installer: read-only BLKRRPART fd dropped");
-    install_debug_log(format!(
-        "{disk}: installer: sleeping after BLKRRPART before polling partition nodes"
-    ));
-    info!(
-        disk,
-        "installer: sleeping after BLKRRPART before polling partition nodes"
-    );
-    sleep_after_partition_reread(std::time::Duration::from_secs(1));
-    install_debug_log(format!("{disk}: installer: post-BLKRRPART sleep complete"));
-    info!(disk, "installer: post-BLKRRPART sleep complete");
-
-    // ── Wait for the kernel to create partition device nodes ──────────────────
+    let device = fs::File::open(disk).with_context(|| format!("open {disk} for BLKRRPART"))?;
+    reread_partition_table(device.as_raw_fd(), disk)?;
     for partition in 1..=8 {
-        wait_for_partition_device(disk, partition, 20, std::time::Duration::from_millis(500))
-            .inspect_err(|_e| {
-                let dev = partition_dev(disk, partition);
-                error!(
-                    disk,
-                    device = %dev,
-                    "installer: partition device node never appeared after GPT write"
-                );
-            })?;
+        wait_for_partition_device(disk, partition, 20, std::time::Duration::from_millis(500))?;
     }
-    info!(disk, "installer: all partition device nodes are ready");
+    info!("installer: canonical GPT and partition devices ready on {disk}");
     Ok(())
-}
-
-fn sleep_after_partition_reread(delay: std::time::Duration) {
-    if let Ok(handle) = tokio::runtime::Handle::try_current() {
-        tokio::task::block_in_place(|| handle.block_on(tokio::time::sleep(delay)));
-    } else {
-        std::thread::sleep(delay);
-    }
 }
 
 fn wipe_disk_edges(file: &mut fs::File, disk: &str, size_sectors: u64) -> anyhow::Result<()> {
@@ -900,11 +764,14 @@ fn wipe_disk_edges(file: &mut fs::File, disk: &str, size_sectors: u64) -> anyhow
     }
 
     let zeroes = vec![0u8; 1024 * 1024];
-    file.seek(SeekFrom::Start(0))?;
-    write_zeroes(file, &zeroes, WIPE_BYTES)?;
-    file.seek(SeekFrom::Start(disk_bytes.saturating_sub(WIPE_BYTES)))?;
-    write_zeroes(file, &zeroes, WIPE_BYTES)?;
-    file.sync_all()?;
+    for offset in [0, disk_bytes - WIPE_BYTES] {
+        file.seek(SeekFrom::Start(offset))
+            .with_context(|| format!("seek to byte {offset} on {disk} to clear GPT region"))?;
+        write_zeroes(file, &zeroes, WIPE_BYTES)
+            .with_context(|| format!("clear GPT region at byte {offset} on {disk}"))?;
+    }
+    file.sync_all()
+        .with_context(|| format!("sync cleared GPT regions on {disk}"))?;
     info!(
         disk,
         wipe_mib = WIPE_BYTES / 1_048_576,
@@ -1007,9 +874,22 @@ fn wait_for_partition_device(
     attempts: u32,
     delay: std::time::Duration,
 ) -> anyhow::Result<()> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+
     let dev = partition_dev(disk, n);
+    let sys = Path::new("/sys/class/block").join(dev.trim_start_matches("/dev/"));
     for i in 0..attempts {
-        let exists = Path::new(&dev).exists();
+        let exists = fs::metadata(&dev).is_ok_and(|metadata| {
+            let device_id = format!(
+                "{}:{}",
+                nix::sys::stat::major(metadata.rdev()),
+                nix::sys::stat::minor(metadata.rdev())
+            );
+            metadata.file_type().is_block_device()
+                && fs::read_to_string(sys.join("dev")).is_ok_and(|id| id.trim() == device_id)
+                && fs::read_to_string(sys.join("partition"))
+                    .is_ok_and(|number| number.trim().parse::<u8>() == Ok(n))
+        });
         install_debug_log(format!(
             "{disk}: installer: polling partition device node device={dev} attempt={}/{} exists={exists}",
             i + 1,
@@ -1276,7 +1156,10 @@ fn run_mkfs_with_retry(
             if let Some((alt, _)) = fallback {
                 tried.extend(command_paths(alt));
             }
-            let err = format!("no formatter found; tried {}", tried.join(", "));
+            let err = format!(
+                "no formatter found for {target}; tried {}",
+                tried.join(", ")
+            );
             install_debug_log(format!(
                 "{disk}: installer: mkfs failed target={target} error={err}"
             ));
@@ -1346,27 +1229,13 @@ fn preflight_source_artifacts(payload_dir: &Path) -> anyhow::Result<()> {
         (PathBuf::from(SRC_OBJCOPY), "UKI assembler"),
     ];
 
-    let missing: Vec<String> = required
-        .iter()
-        .filter(|(p, _)| !p.exists())
-        .map(|(p, _)| p.display().to_string())
-        .collect();
-
-    if !missing.is_empty() {
-        for (path, what) in required.iter() {
-            if !path.exists() {
-                error!(
-                    path = %path.display(),
-                    what, "installer pre-flight: REQUIRED ARTIFACT MISSING"
-                );
-            } else {
-                info!(path = %path.display(), what, "installer pre-flight: present");
-            }
-        }
-        anyhow::bail!(
-            "installer pre-flight FAILED: missing source artifact(s) {:?} — \
-             fetch a complete signed installer image; aborting BEFORE any disk modification",
-            missing
+    for (path, what) in required {
+        let metadata = fs::metadata(&path)
+            .with_context(|| format!("inspect installer source {what} at {}", path.display()))?;
+        ensure!(
+            metadata.is_file() && metadata.len() > 0,
+            "installer source {what} at {} must be a nonempty file",
+            path.display()
         );
     }
 
@@ -1395,6 +1264,8 @@ fn install_efi(
     ephemeral_dev: &str,
     verity: &installer_artifact::VerityDescriptor,
     extra_kernel_args: &[String],
+    installed_initrd: Option<&str>,
+    fresh_layout: bool,
 ) -> anyhow::Result<()> {
     fn copy_with_trace(esp_dev: &str, src: &str, dst: &str, label: &str) -> anyhow::Result<u64> {
         let src_bytes = file_or_block_size(src).unwrap_or(0);
@@ -1464,7 +1335,9 @@ fn install_efi(
     let systemd_boot = payload_file(payload_dir, installer_artifact::SYSTEMD_BOOT_FILE);
     let uki_stub = payload_file(payload_dir, installer_artifact::UKI_STUB_FILE);
     let kernel = payload_file(payload_dir, installer_artifact::KERNEL_FILE);
-    let initrd = payload_file(payload_dir, installer_artifact::INITRD_FILE);
+    let initrd = installed_initrd
+        .map(str::to_owned)
+        .unwrap_or_else(|| payload_file(payload_dir, installer_artifact::INITRD_FILE));
 
     // systemd-boot EFI binary (existence already verified by preflight).
     copy_with_trace(
@@ -1497,17 +1370,17 @@ fn install_efi(
             verity.data_blocks, verity.hash_start, verity.root_hash, verity.salt
         )
     };
-    let cmdline_path = "/run/katana-installer/installed-uki.cmdline";
-    let osrel_path = "/run/katana-installer/installed-uki.os-release";
+    let cmdline_path = format!("{UKI_STAGING_DIR}/installed-uki.cmdline");
+    let osrel_path = format!("{UKI_STAGING_DIR}/installed-uki.os-release");
     fs::write(
-        osrel_path,
+        &osrel_path,
         b"NAME=\"Katana OS\"\nID=katana\nPRETTY_NAME=\"Katana OS\"\n",
     )
-    .map_err(|e| anyhow::anyhow!("write installed UKI os-release: {e}"))?;
+    .with_context(|| format!("write installed UKI os-release to {osrel_path}"))?;
 
     let image_base = pe_image_base(&uki_stub)?;
     let kernel_len = fs::metadata(&kernel)
-        .map_err(|e| anyhow::anyhow!("read installed UKI kernel size: {e}"))?
+        .with_context(|| format!("read installed UKI kernel size at {kernel}"))?
         .len();
     let osrel_vma = image_base + 0x20_000;
     let cmdline_vma = image_base + 0x30_000;
@@ -1518,9 +1391,16 @@ fn install_efi(
         ("a", boot_a_dev, verity_a_dev),
         ("b", boot_b_dev, verity_b_dev),
     ] {
-        fs::write(cmdline_path, base(root, hash, slot))
-            .map_err(|e| anyhow::anyhow!("write installed UKI cmdline: {e}"))?;
+        if slot == "b" && installed_initrd.is_some() {
+            // An existing slot B has its own verity descriptor. A new disk
+            // has no slot B payload until the first upgrade.
+            continue;
+        }
+        fs::write(&cmdline_path, base(root, hash, slot)).with_context(|| {
+            format!("write installed UKI command line for slot {slot} to {cmdline_path}")
+        })?;
         let uki_path = format!("{MNT_EFI}/EFI/Linux/katana-{slot}.efi");
+        let staged_uki = format!("{uki_path}.tmp");
         let output = Command::new(SRC_OBJCOPY)
             .arg(format!("--add-section=.osrel={osrel_path}"))
             .arg(format!("--change-section-vma=.osrel=0x{osrel_vma:x}"))
@@ -1531,16 +1411,34 @@ fn install_efi(
             .arg(format!("--add-section=.initrd={initrd}"))
             .arg(format!("--change-section-vma=.initrd=0x{initrd_vma:x}"))
             .arg(&uki_stub)
-            .arg(&uki_path)
+            .arg(&staged_uki)
             .output()
-            .map_err(|e| anyhow::anyhow!("execute installed UKI assembler: {e}"))?;
+            .with_context(|| format!("execute {SRC_OBJCOPY} to assemble {staged_uki} from {uki_stub} with kernel {kernel} and initrd {initrd}"))?;
         if !output.status.success() {
             anyhow::bail!(
-                "installed UKI assembly failed for slot {slot}: {}",
+                "{SRC_OBJCOPY} failed to assemble {staged_uki} from {uki_stub} with kernel {kernel} and initrd {initrd}: {}",
                 String::from_utf8_lossy(&output.stderr).trim()
             );
         }
+        fs::rename(&staged_uki, &uki_path).with_context(|| {
+            format!("rename staged UKI {staged_uki} to {uki_path} on {esp_dev}")
+        })?;
+        if slot == "a" && installed_initrd.is_some() {
+            let fallback = format!("{MNT_EFI}/EFI/Linux/katana.efi");
+            fs::copy(&uki_path, &fallback).with_context(|| {
+                format!("copy installed UKI {uki_path} to {fallback} on {esp_dev}")
+            })?;
+        }
         info!(esp = esp_dev, uki = %uki_path, slot, "EFI: installed UKI assembled");
+    }
+    if fresh_layout || installed_initrd.is_some() {
+        let loader_dir = format!("{MNT_EFI}/loader");
+        fs::create_dir_all(&loader_dir)
+            .with_context(|| format!("create bootloader directory {loader_dir} on {esp_dev}"))?;
+        let loader_conf = format!("{loader_dir}/loader.conf");
+        fs::write(&loader_conf, "default katana-a.efi\ntimeout 3\neditor no\n").with_context(
+            || format!("write bootloader configuration to {loader_conf} on {esp_dev}"),
+        )?;
     }
     install_debug_log(format!(
         "{esp_dev}: installer: EFI copy and config write operations completed; syncing ESP"
@@ -1562,22 +1460,22 @@ fn pe_image_base(stub_path: &str) -> anyhow::Result<u64> {
         .get(0x3c..0x40)
         .and_then(|field| field.try_into().ok())
         .map(u32::from_le_bytes)
-        .ok_or_else(|| anyhow::anyhow!("UKI PE stub has no DOS PE header pointer"))?
+        .with_context(|| format!("UKI stub {stub_path} has no DOS PE header pointer"))?
         as usize;
     let optional = pe_offset
         .checked_add(24)
-        .ok_or_else(|| anyhow::anyhow!("UKI PE stub optional header offset overflow"))?;
+        .with_context(|| format!("UKI stub {stub_path} optional header offset overflow"))?;
     if bytes.get(pe_offset..pe_offset + 4) != Some(b"PE\0\0") {
-        anyhow::bail!("UKI stub is not a valid PE executable");
+        anyhow::bail!("UKI stub {stub_path} is not a valid PE executable");
     }
     if bytes.get(optional..optional + 2) != Some(&[0x0b, 0x02]) {
-        anyhow::bail!("UKI stub is not a PE32+ EFI executable");
+        anyhow::bail!("UKI stub {stub_path} is not a PE32+ EFI executable");
     }
     bytes
         .get(optional + 24..optional + 32)
         .and_then(|field| field.try_into().ok())
         .map(u64::from_le_bytes)
-        .ok_or_else(|| anyhow::anyhow!("UKI PE stub has no readable image base"))
+        .with_context(|| format!("UKI stub {stub_path} has no readable PE image base"))
 }
 
 /// Stream the embedded squashfs payload directly to the raw ROOT-A block device.
@@ -1678,7 +1576,9 @@ fn install_squashfs(
         install_debug_log(format!(
             "{boot_a_dev}: installer: STEP 4 copy byte count mismatch src_bytes={src_bytes} copied={bytes}"
         ));
-        anyhow::bail!("squashfs copy wrote {bytes} bytes, expected {src_bytes}");
+        anyhow::bail!(
+            "copy {squashfs_src} to {boot_a_dev} wrote {bytes} bytes, expected {src_bytes}"
+        );
     }
     install_debug_log(format!(
         "{boot_a_dev}: installer: STEP 4 pure Rust copy completed bytes={bytes}"
@@ -1712,7 +1612,7 @@ pub async fn pull_and_verify_installer(
         let key_path = PathBuf::from("/run/katana/cosign-installer.pub");
         tokio::fs::write(&key_path, cosign_key)
             .await
-            .map_err(|e| anyhow::anyhow!("stage cosign public key: {e}"))?;
+            .with_context(|| format!("stage cosign public key at {}", key_path.display()))?;
         let output = tokio::process::Command::new("cosign")
             .args(["verify", "--key"])
             .arg(&key_path)
@@ -1732,11 +1632,21 @@ pub async fn pull_and_verify_installer(
     if payload_dir.exists() {
         tokio::fs::remove_dir_all(&payload_dir)
             .await
-            .map_err(|e| anyhow::anyhow!("remove prior installer payload: {e}"))?;
+            .with_context(|| {
+                format!(
+                    "remove prior installer payload at {}",
+                    payload_dir.display()
+                )
+            })?;
     }
     tokio::fs::create_dir_all(&payload_dir)
         .await
-        .map_err(|e| anyhow::anyhow!("create installer payload directory: {e}"))?;
+        .with_context(|| {
+            format!(
+                "create installer payload directory {}",
+                payload_dir.display()
+            )
+        })?;
 
     let reference: Reference = image
         .parse()
@@ -1784,14 +1694,14 @@ pub async fn pull_and_verify_installer(
         client
             .pull_blob(&reference, descriptor, &mut writer)
             .await
-            .map_err(|e| anyhow::anyhow!("pull installer layer {filename}: {e}"))?;
+            .with_context(|| format!("pull installer layer {filename} to {}", path.display()))?;
         writer
             .flush()
             .await
-            .map_err(|e| anyhow::anyhow!("flush installer layer {filename}: {e}"))?;
+            .with_context(|| format!("flush installer layer {}", path.display()))?;
     }
     let verified = installer_artifact::verify_payload_dir(&payload_dir, public_key_hex)
-        .map_err(|e| anyhow::anyhow!("installer payload verification failed: {e}"))?;
+        .with_context(|| format!("verify installer payload at {}", payload_dir.display()))?;
     info!(
         image,
         schematic_id = %verified.schematic_id,
@@ -1814,7 +1724,9 @@ pub fn write_verified_slot_payload(
     if slot != "a" && slot != "b" {
         anyhow::bail!("upgrade slot must be a or b");
     }
-    let manifest = installer_artifact::verify_payload_dir(payload_dir, public_key_hex)?;
+    let manifest = installer_artifact::verify_payload_dir(payload_dir, public_key_hex)
+        .with_context(|| format!("verify upgrade payload at {}", payload_dir.display()))?;
+    prepare_install_dir(UKI_STAGING_DIR)?;
     copy_to_file(
         &payload_file(payload_dir, installer_artifact::ROOTFS_FILE),
         root_dev,
@@ -1828,9 +1740,11 @@ pub fn write_verified_slot_payload(
 
     let esp_dev = "/dev/disk/by-partlabel/EFI";
     let guard = MountGuard::mount(esp_dev, MNT_EFI, "vfat")?;
-    fs::create_dir_all(format!("{MNT_EFI}/EFI/Linux"))?;
-    let cmdline_path = "/run/katana-installer/upgrade-uki.cmdline";
-    let osrel_path = "/run/katana-installer/upgrade-uki.os-release";
+    let uki_dir = format!("{MNT_EFI}/EFI/Linux");
+    fs::create_dir_all(&uki_dir)
+        .with_context(|| format!("create UKI directory {uki_dir} on {esp_dev}"))?;
+    let cmdline_path = format!("{UKI_STAGING_DIR}/upgrade-uki.cmdline");
+    let osrel_path = format!("{UKI_STAGING_DIR}/upgrade-uki.os-release");
     let cmdline = format!(
         "console=tty0 console=ttyS0,115200 katana.squashfs={root_dev} katana.verity={verity_dev} \
          katana.verity_data_blocks={} katana.verity_hash_start={} katana.verity_root={} \
@@ -1842,18 +1756,22 @@ pub fn write_verified_slot_payload(
         manifest.verity_params.root_hash,
         manifest.verity_params.salt,
     );
-    fs::write(cmdline_path, cmdline)?;
+    fs::write(&cmdline_path, cmdline)
+        .with_context(|| format!("write upgrade UKI command line to {cmdline_path}"))?;
     fs::write(
-        osrel_path,
+        &osrel_path,
         b"NAME=\"Katana OS\"\nID=katana\nPRETTY_NAME=\"Katana OS\"\n",
-    )?;
+    )
+    .with_context(|| format!("write upgrade UKI os-release to {osrel_path}"))?;
     let kernel = payload_file(payload_dir, installer_artifact::KERNEL_FILE);
     let initrd = payload_file(payload_dir, installer_artifact::INITRD_FILE);
     let stub = payload_file(payload_dir, installer_artifact::UKI_STUB_FILE);
     let image_base = pe_image_base(&stub)?;
-    let kernel_len = fs::metadata(&kernel)?.len();
+    let kernel_len = fs::metadata(&kernel)
+        .with_context(|| format!("read upgrade UKI kernel size at {kernel}"))?
+        .len();
     let initrd_rva = (0x40_000_u64 + kernel_len).max(0x300_0000).div_ceil(0x1000) * 0x1000;
-    let uki_path = format!("{MNT_EFI}/EFI/Linux/katana-{slot}.efi");
+    let uki_path = format!("{uki_dir}/katana-{slot}.efi");
     let output = Command::new(SRC_OBJCOPY)
         .arg(format!("--add-section=.osrel={osrel_path}"))
         .arg(format!(
@@ -1877,390 +1795,17 @@ pub fn write_verified_slot_payload(
         ))
         .arg(&stub)
         .arg(&uki_path)
-        .output()?;
+        .output()
+        .with_context(|| format!("execute {SRC_OBJCOPY} to assemble {uki_path} from {stub} with kernel {kernel} and initrd {initrd}"))?;
     if !output.status.success() {
         anyhow::bail!(
-            "upgrade UKI assembly failed for slot {slot}: {}",
+            "{SRC_OBJCOPY} failed to assemble {uki_path} from {stub} with kernel {kernel} and initrd {initrd}: {}",
             String::from_utf8_lossy(&output.stderr).trim()
         );
     }
     guard.sync_and_release()?;
     info!(slot, uki = %uki_path, "installer: verified upgrade UKI installed");
     Ok(manifest)
-}
-
-/// Persist `/etc/katana/config.yaml` (currently on tmpfs) to the freshly
-/// formatted STATE partition so it survives the reboot into the installed OS.
-///
-/// STATE is mounted at a temporary path, the `etc-katana/` directory is
-/// created (matching the layout that `mounts.rs` expects to bind-mount), and
-/// the YAML is written, `chmod`ed to `0600` (it may carry the operator CA
-/// private key), and synced before the mount is released via `MountGuard`.
-fn save_config_to_state(state_dev: &str, config_yaml: &str) -> anyhow::Result<()> {
-    install_debug_log(format!(
-        "{state_dev}: installer: save_config_to_state starting"
-    ));
-    info!(
-        state_dev,
-        "installer: mounting STATE to persist operator config"
-    );
-    let guard = MountGuard::mount(state_dev, MNT_STATE_CFG, "ext4")?;
-    install_debug_log(format!(
-        "{state_dev}: installer: STATE mounted at {MNT_STATE_CFG}"
-    ));
-    info!(
-        state_dev,
-        mountpoint = MNT_STATE_CFG,
-        "installer: STATE mounted for operator config persistence"
-    );
-
-    // 0700 on the etc-katana directory so even root-owned listings are clean
-    // and any future world-readable directory mode inheritance is suppressed.
-    let etc_dir = format!("{MNT_STATE_CFG}/etc-katana");
-    install_debug_log(format!(
-        "{state_dev}: installer: creating STATE config directory {etc_dir}"
-    ));
-    fs::create_dir_all(&etc_dir).map_err(|e| {
-        install_debug_log(format!(
-            "{state_dev}: installer: failed to create STATE config directory {etc_dir} error={e}"
-        ));
-        anyhow::anyhow!("create STATE config directory {etc_dir}: {e}")
-    })?;
-    fs::set_permissions(&etc_dir, fs::Permissions::from_mode(0o700)).map_err(|e| {
-        install_debug_log(format!(
-            "{state_dev}: installer: failed to chmod STATE config directory {etc_dir} error={e}"
-        ));
-        anyhow::anyhow!("chmod STATE config directory {etc_dir}: {e}")
-    })?;
-
-    let cfg_path = format!("{etc_dir}/config.yaml");
-    install_debug_log(format!(
-        "{state_dev}: installer: writing operator config to {cfg_path} bytes={}",
-        config_yaml.len()
-    ));
-    fs::write(&cfg_path, config_yaml).map_err(|e| {
-        install_debug_log(format!(
-            "{state_dev}: installer: failed to write operator config to {cfg_path} error={e}"
-        ));
-        anyhow::anyhow!("write config to STATE {cfg_path}: {e}")
-    })?;
-    // 0600 — the YAML may carry the operator CA private key under
-    // machine.security.ca.key.  A wider mode would expose it to any
-    // unprivileged process that obtains the STATE disk in offline analysis.
-    fs::set_permissions(&cfg_path, fs::Permissions::from_mode(0o600)).map_err(|e| {
-        install_debug_log(format!(
-            "{state_dev}: installer: failed to chmod operator config {cfg_path} error={e}"
-        ));
-        anyhow::anyhow!("chmod operator config {cfg_path}: {e}")
-    })?;
-
-    // If the config carries an operator CA, write node-configured so that the
-    // first boot after installation does not re-enter maintenance mode.
-    // maintenance.rs normally writes this flag but cannot reach /var/lib/katana
-    // during live ISO boot (STATE not yet mounted).
-    if !config_yaml.is_empty() {
-        install_debug_log(format!(
-            "{state_dev}: installer: parsing operator config before node-configured flag"
-        ));
-        match katana_common::machine_config::parse_machine_config(config_yaml) {
-            Ok(cfg) => {
-                install_debug_log(format!(
-                    "{state_dev}: installer: operator config parsed successfully"
-                ));
-                if cfg.machine.security.ca.is_some() {
-                    let flag_path = format!("{MNT_STATE_CFG}/node-configured");
-                    install_debug_log(format!(
-                        "{state_dev}: installer: writing node-configured flag to {flag_path}"
-                    ));
-                    fs::write(&flag_path, b"1").map_err(|e| {
-                        install_debug_log(format!(
-                            "{state_dev}: installer: failed to write node-configured flag {flag_path} error={e}"
-                        ));
-                        anyhow::anyhow!("write node-configured flag {flag_path}: {e}")
-                    })?;
-                    fs::set_permissions(&flag_path, fs::Permissions::from_mode(0o600)).map_err(
-                        |e| {
-                            install_debug_log(format!(
-                                "{state_dev}: installer: failed to chmod node-configured flag {flag_path} error={e}"
-                            ));
-                            anyhow::anyhow!("chmod node-configured flag {flag_path}: {e}")
-                        },
-                    )?;
-                    info!("installer: node-configured flag written to STATE (operator CA present)");
-                    install_debug_log(format!(
-                        "{state_dev}: installer: node-configured flag written"
-                    ));
-                }
-            }
-            Err(e) => {
-                // Logging at warn level — invalid YAML is the operator's
-                // problem, but we still persist what was passed so they can
-                // inspect it post-boot.  Subsequent boot will show the error
-                // when machine_config::parse_machine_config is called again.
-                warn!(
-                    error = %e,
-                    "installer: operator config YAML is invalid — \
-                     node-configured flag NOT written, node will boot into maintenance mode"
-                );
-                install_debug_log(format!(
-                    "{state_dev}: installer: operator config parse failed error={e}"
-                ));
-            }
-        }
-    }
-
-    install_debug_log(format!(
-        "{state_dev}: installer: syncing and unmounting STATE config mount"
-    ));
-    guard.sync_and_release()?;
-    install_debug_log(format!(
-        "{state_dev}: installer: STATE config mount synced and unmounted"
-    ));
-
-    info!(
-        state_dev,
-        "operator config persisted to STATE/etc-katana/config.yaml (mode 0600)"
-    );
-    Ok(())
-}
-
-/// Run the full OS installation to `disk`.
-///
-/// `config_yaml` is the operator machineconfig passed in-memory from the
-/// ApplyConfig handler (staged at `/run/katana/install-config`).  On a
-/// disk-booted node this may be the content of `/etc/katana/config.yaml`.
-///
-/// Returns `Ok(())` on success; the caller should then reboot.
-/// Errors are logged with `error!` and returned; the caller must reboot
-/// regardless so the node doesn't hang in a zombie install state.
-pub fn run_full_install(
-    disk: &str,
-    config_yaml: &str,
-    extra_kernel_args: &[String],
-    payload_dir: &Path,
-) -> anyhow::Result<()> {
-    let _printk = PrintkGuard::suppress();
-
-    // ── Pre-flight ────────────────────────────────────────────────────────────
-    info!(
-        disk,
-        "installer: ══════════════ FULL DISK INSTALL STARTING ══════════════"
-    );
-
-    // CRITICAL: verify EVERY source artifact (kernel, initrd, EFI binary)
-    // exists in the running squashfs BEFORE we touch the disk.  If any is
-    // missing the previous code would wipe the disk and only fail at step 3,
-    // leaving the operator's hardware with destroyed data and no working OS.
-    preflight_source_artifacts(payload_dir)?;
-    let layout = DiskLayout::for_payload(
-        fs::metadata(payload_dir.join(installer_artifact::ROOTFS_FILE))?.len(),
-        fs::metadata(payload_dir.join(installer_artifact::VERITY_FILE))?.len(),
-    );
-
-    if !Path::new(disk).exists() {
-        error!(
-            disk,
-            "installer: ABORT — target disk device does not exist. \
-             Check install.disk in machineconfig.yaml matches an actual block device."
-        );
-        anyhow::bail!("target disk {disk} does not exist");
-    }
-
-    // Verify the source squashfs fits in ROOT-A BEFORE wiping the disk.
-    // (install_squashfs re-checks this against the actual partition once
-    // it exists, but we want to fail-fast on a clearly oversized image.)
-    if let Some(loop_dev) = find_squashfs_loop_device() {
-        if let Ok(sz) = file_or_block_size(&loop_dev) {
-            if sz > layout.root_bytes() {
-                error!(
-                    loop_dev,
-                    bytes = sz,
-                    limit = layout.root_bytes(),
-                    "installer: squashfs exceeds ROOT-A partition size — aborting BEFORE wipe"
-                );
-                anyhow::bail!(
-                    "running squashfs is {} bytes ({:.1} MiB) — \
-                     larger than ROOT-A capacity {} bytes ({:.1} MiB)",
-                    sz,
-                    sz as f64 / 1_048_576.0,
-                    layout.root_bytes(),
-                    layout.root_bytes() as f64 / 1_048_576.0,
-                );
-            }
-        }
-    }
-
-    let disk_info = probe_disk(disk);
-    info!(
-        disk,
-        size_gib = disk_info.size_gib,
-        kind = %disk_info.kind,
-        model = %disk_info.model,
-        "installer: disk probe"
-    );
-
-    // Compute partition device paths up front — used throughout the steps.
-    let esp_dev = partition_dev(disk, 1);
-    let root_dev = partition_dev(disk, 2);
-    let verity_dev = partition_dev(disk, 3);
-    let root_b_dev = partition_dev(disk, 4);
-    let verity_b_dev = partition_dev(disk, 5);
-    let state_dev = partition_dev(disk, 7);
-    let ephemeral_dev = partition_dev(disk, 8);
-
-    info!(
-        disk,
-        esp = %esp_dev,
-        root = %root_dev,
-        verity = %verity_dev,
-        state = %state_dev,
-        ephemeral = %ephemeral_dev,
-        "installer: partition device paths"
-    );
-
-    println!("\n\x1b[1;33m━━━ Katana Disk Installer ━━━\x1b[0m");
-    println!(
-        "  Target : {} ({:.1} GiB, {}, {})",
-        disk_info.dev, disk_info.size_gib, disk_info.kind, disk_info.model
-    );
-    println!("  Layout : EFI + ROOT/VERITY-A + ROOT/VERITY-B + META + STATE + EPHEMERAL");
-    println!();
-
-    // ── Step 1: GPT partitioning ──────────────────────────────────────────────
-    println!("[1/5] Partitioning {}...", disk);
-    info!(disk, "installer: STEP 1/5 — partitioning");
-    partition_disk(disk, layout).map_err(|e| {
-        error!(disk, error = %e, "installer: STEP 1 FAILED — partitioning");
-        e
-    })?;
-    info!(disk, "installer: STEP 1/5 complete — GPT written");
-
-    // ── Step 2: Format EFI + STATE ────────────────────────────────────────────
-    println!("[2/5] Formatting EFI + STATE + EPHEMERAL partitions...");
-    info!(disk, "installer: STEP 2/5 — formatting partitions");
-    format_partitions(disk).map_err(|e| {
-        error!(disk, error = %e, "installer: STEP 2 FAILED — format");
-        install_debug_log(format!(
-            "{disk}: installer: STEP 2 FAILED — format error={e}"
-        ));
-        e
-    })?;
-    install_debug_log(format!(
-        "{disk}: installer: STEP 2 format_partitions returned Ok"
-    ));
-    info!(
-        disk,
-        "installer: STEP 2/5 complete — EFI+STATE+EPHEMERAL formatted"
-    );
-    install_debug_log(format!(
-        "{disk}: installer: STEP 2/5 complete — EFI+STATE+EPHEMERAL formatted; preparing to persist config before STEP 3"
-    ));
-
-    // Persist operator config to STATE now — before anything is overwritten.
-    // Config passed in-memory (staged at /run/katana/install-config by ApplyConfig).
-    if config_yaml.is_empty() {
-        warn!(
-            disk,
-            "installer: config_yaml is empty — no operator config will be persisted to STATE"
-        );
-    } else {
-        info!(
-            disk,
-            config_len = config_yaml.len(),
-            "installer: persisting operator config to STATE"
-        );
-    }
-    install_debug_log(format!(
-        "{disk}: installer: calling save_config_to_state state={state_dev} config_len={}",
-        config_yaml.len()
-    ));
-    save_config_to_state(&state_dev, config_yaml).map_err(|e| {
-        error!(disk, state = %state_dev, error = %e, "installer: FAILED to persist config to STATE");
-        install_debug_log(format!(
-            "{disk}: installer: FAILED to persist config to STATE state={state_dev} error={e}"
-        ));
-        e
-    })?;
-    install_debug_log(format!(
-        "{disk}: installer: save_config_to_state returned Ok; entering STEP 3"
-    ));
-    info!(
-        disk,
-        state = %state_dev,
-        "installer: config persisted to STATE; entering STEP 3"
-    );
-
-    // ── Step 3: EFI bootloader ────────────────────────────────────────────────
-    println!("[3/5] Installing bootloader to {}...", esp_dev);
-    install_debug_log(format!(
-        "{disk}: installer: STEP 3/5 starting — installing EFI bootloader esp={esp_dev}"
-    ));
-    info!(disk, esp = %esp_dev, "installer: STEP 3/5 — installing EFI bootloader");
-    let machine_config = katana_common::machine_config::parse_machine_config(config_yaml)?;
-    let install_config = machine_config
-        .machine
-        .install
-        .as_ref()
-        .ok_or_else(|| anyhow::anyhow!("machine.install is required"))?;
-    let manifest = installer_artifact::verify_payload_dir(
-        payload_dir,
-        install_config
-            .image_public_key
-            .as_deref()
-            .ok_or_else(|| anyhow::anyhow!("validated installer public key is absent"))?,
-    )?;
-    katana_common::installer_artifact::verify_manifest_matches_machine_config(
-        &manifest,
-        &machine_config,
-        install_config.image.as_deref(),
-    )?;
-    install_efi(
-        payload_dir,
-        &esp_dev,
-        &root_dev,
-        &verity_dev,
-        &root_b_dev,
-        &verity_b_dev,
-        &state_dev,
-        &ephemeral_dev,
-        &manifest.verity_params,
-        extra_kernel_args,
-    )
-    .map_err(|e| {
-        error!(disk, esp = %esp_dev, error = %e, "installer: STEP 3 FAILED — EFI install");
-        e
-    })?;
-    info!(disk, esp = %esp_dev, "installer: STEP 3/5 complete — EFI bootloader installed");
-
-    // ── Step 4: Write squashfs to ROOT-A ─────────────────────────────────────
-    println!("[4/5] Writing OS image to raw ROOT-A ({})...", root_dev);
-    install_debug_log(format!(
-        "{disk}: installer: STEP 4/5 starting — writing squashfs to ROOT-A root={root_dev}"
-    ));
-    info!(disk, root = %root_dev, "installer: STEP 4/5 — writing squashfs to ROOT-A");
-    install_squashfs(payload_dir, &root_dev, &verity_dev, layout.root_bytes()).map_err(|e| {
-        error!(disk, root = %root_dev, error = %e, "installer: STEP 4 FAILED — squashfs write");
-        install_debug_log(format!(
-            "{disk}: installer: STEP 4 FAILED — squashfs write root={root_dev} error={e}"
-        ));
-        e
-    })?;
-    install_debug_log(format!(
-        "{disk}: installer: STEP 4/5 complete — squashfs written root={root_dev}"
-    ));
-    info!(disk, root = %root_dev, "installer: STEP 4/5 complete — squashfs written");
-
-    // ── Step 5: Sync ──────────────────────────────────────────────────────────
-    println!("[5/5] Syncing disks...");
-    info!(disk, "installer: STEP 5/5 — syncing");
-    nix::unistd::sync();
-
-    println!("\n  \x1b[1;32m✓\x1b[0m Installation complete — rebooting...\n");
-    info!(
-        disk,
-        "installer: ══════════════ FULL DISK INSTALL COMPLETE ══════════════"
-    );
-    Ok(())
 }
 
 // ── Legacy STATE-only installer (interactive / unattended) ────────────────────
