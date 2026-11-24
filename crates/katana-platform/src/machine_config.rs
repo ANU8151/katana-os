@@ -93,16 +93,6 @@ impl MachineConfig {
                 "{disk} does not match its kernel block device"
             )));
         }
-        let sectors: u64 = fs::read_to_string(target.join("size"))?
-            .trim()
-            .parse()
-            .map_err(|_| ConfigError::Validation(format!("invalid sector count for {disk}")))?;
-        if sectors < MIN_INSTALL_SECTORS {
-            return Err(ConfigError::Validation(format!(
-                "{disk} has {sectors} sectors; at least {MIN_INSTALL_SECTORS} are required (16 GiB)"
-            )));
-        }
-
         let mut target_devices = HashSet::new();
         collect_disks(target.clone(), &mut target_devices)?;
         let mut boot_devices = HashSet::new();
@@ -116,6 +106,15 @@ impl MachineConfig {
         if !boot_devices.is_disjoint(&target_devices) {
             return Err(ConfigError::Validation(format!(
                 "{disk} backs the active boot medium"
+            )));
+        }
+        let sectors: u64 = fs::read_to_string(target.join("size"))?
+            .trim()
+            .parse()
+            .map_err(|_| ConfigError::Validation(format!("invalid sector count for {disk}")))?;
+        if sectors < MIN_INSTALL_SECTORS {
+            return Err(ConfigError::Validation(format!(
+                "{disk} has {sectors} sectors; at least {MIN_INSTALL_SECTORS} are required (16 GiB)"
             )));
         }
         let model = fs::read_to_string(target.join("device/model"))
@@ -275,6 +274,7 @@ cluster:
     #[test]
     fn protects_the_whole_disk_of_a_mounted_boot_partition() {
         let sys = sysfs();
+        fs::write(sys.path().join("block/sda/size"), "524288").unwrap();
         let cfg: MachineConfig = serde_yaml::from_str(VALID).unwrap();
         for (mountpoint, filesystem) in [
             ("/media/boot", "iso9660"),

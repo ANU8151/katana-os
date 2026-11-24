@@ -46,10 +46,11 @@ fn reconcile(sequencer: &Sequencer) -> anyhow::Result<bool> {
     }
     let pending: PendingInstall = serde_json::from_slice(&data)?;
     let disk = pending.config.inspect_install_disk()?;
+    let target = &pending.config.machine.install.disk;
+    let model = disk.model.as_deref().unwrap_or("unknown");
+    let sectors = disk.sectors;
+    info!("inspected install target {target} model={model:?} sectors={sectors}");
     info!(
-        disk = %pending.config.machine.install.disk,
-        model = disk.model.as_deref().unwrap_or("unknown"),
-        sectors = disk.sectors,
         wipe = pending.config.machine.install.wipe,
         apply_mode = %pending.apply_mode,
         esp_mib = EFI_MIB,
@@ -58,5 +59,6 @@ fn reconcile(sequencer: &Sequencer) -> anyhow::Result<bool> {
     );
     fs::rename(INSTALL_PENDING_PATH, INSTALL_IN_PROGRESS_PATH)?;
     fs::File::open("/run/katana")?.sync_all()?;
+    info!("install handoff complete at {INSTALL_IN_PROGRESS_PATH}");
     Ok(true)
 }
