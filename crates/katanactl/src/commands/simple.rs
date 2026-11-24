@@ -42,6 +42,14 @@ pub struct ApplyConfigArgs {
     /// MachineConfig YAML
     #[arg(long)]
     pub file: String,
+
+    /// Bootstrap token for a v1alpha1 provisioning document.
+    #[arg(long)]
+    pub token: Option<String>,
+
+    /// Validate provisioning on the node without queuing installation.
+    #[arg(long, requires = "token")]
+    pub dry_run: bool,
 }
 
 pub async fn handle_gen(command: GenCmd) -> Result<()> {

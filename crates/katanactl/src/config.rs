@@ -26,7 +26,7 @@ use crate::error::{KatanaError, Result};
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct KatanaConfig {
     /// Active context name.  Accepts both `active_context` and `context` keys.
-    #[serde(alias = "context", default)]
+    #[serde(rename = "context", alias = "active_context", default)]
     pub active_context: String,
     pub contexts: HashMap<String, NodeContext>,
 }
@@ -262,14 +262,54 @@ where
     d.deserialize_any(Visitor)
 }
 
+pub fn default_config_dir() -> PathBuf {
+    std::env::home_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(".katana")
+}
+
+/// Resolve the runtime HTTPS address. The bare-host form defaults to port 50051.
+pub fn runtime_endpoint(value: &str) -> Result<tonic::transport::Uri> {
+    let endpoint_error = |reason| KatanaError::ConnectionFailed {
+        endpoint: value.into(),
+        reason,
+    };
+    let parse = |endpoint: &str| {
+        endpoint
+            .parse::<tonic::transport::Uri>()
+            .map_err(|error| endpoint_error(format!("invalid runtime endpoint: {error}")))
+    };
+    let uri = if value.contains("://") {
+        parse(value)?
+    } else {
+        let authority = if value.parse::<std::net::Ipv6Addr>().is_ok() {
+            format!("[{value}]")
+        } else {
+            value.to_owned()
+        };
+        let uri = parse(&format!("https://{authority}"))?;
+        match uri.authority() {
+            Some(authority) if authority.port().is_none() => {
+                parse(&format!("https://{authority}:50051"))?
+            }
+            _ => uri,
+        }
+    };
+    if uri.scheme_str() != Some("https") || uri.host().is_none() {
+        return Err(endpoint_error(
+            "runtime kataconfig requires an HTTPS endpoint with a host".into(),
+        ));
+    }
+    Ok(uri)
+}
+
 impl KatanaConfig {
     /// Default config file path: `~/.katana/config.yaml` or `IKATA_CONFIG` env var.
     pub fn config_path() -> PathBuf {
-        if let Ok(p) = std::env::var("IKATA_CONFIG") {
+        if let Some(p) = std::env::var_os("IKATA_CONFIG").filter(|p| !p.is_empty()) {
             return PathBuf::from(p);
         }
-        let home = std::env::var("HOME").unwrap_or_else(|_| "/root".to_string());
-        PathBuf::from(home).join(".katana").join("config.yaml")
+        default_config_dir().join("config.yaml")
     }
 
     /// Load configuration from disk.
@@ -280,14 +320,19 @@ impl KatanaConfig {
 
     /// Load from a specific path.
     pub fn load_from(path: &Path) -> Result<Self> {
-        if !path.exists() {
-            return Err(KatanaError::NoConfig(format!(
-                "Config file not found at {}. Run 'katanactl ctx add' or 'katanactl machine gen-config' to create one.",
-                path.display()
-            )));
-        }
-
-        let content = std::fs::read_to_string(path)?;
+        let content = std::fs::read_to_string(path).map_err(|error| {
+            if error.kind() == std::io::ErrorKind::NotFound {
+                KatanaError::NoConfig(format!(
+                    "Config file not found at {}. Run 'katanactl ctx add' or 'katanactl gen config' to create one.",
+                    path.display()
+                ))
+            } else {
+                KatanaError::InvalidFile {
+                    path: path.to_path_buf(),
+                    reason: error.to_string(),
+                }
+            }
+        })?;
         serde_yaml::from_str(&content).map_err(|e| KatanaError::InvalidFile {
             path: path.to_path_buf(),
             reason: format!("YAML parse error: {e}"),
@@ -325,5 +370,123 @@ impl KatanaConfig {
         self.contexts
             .get(name)
             .ok_or_else(|| KatanaError::ContextNotFound(name.to_string()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn loads_runtime_endpoint_and_embedded_credentials_from_kataconfig() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".").join("kataconfig");
+        let pem = "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n";
+        let encoded = base64_encode(pem.as_bytes());
+        let yaml = format!(
+            "context: hyperv-lab\r\ncontexts:\r\n  hyperv-lab:\r\n    endpoint: https://172.20.10.2:50051\r\n    ca: {encoded}\r\n    crt: {encoded}\r\n    key: {encoded}\r\n"
+        );
+        std::fs::write(&path, yaml).unwrap();
+
+        let config = KatanaConfig::load_from(&path).unwrap();
+        let ctx = config.active_context().unwrap();
+        assert_eq!(ctx.primary_endpoint(), "https://172.20.10.2:50051");
+        let endpoint = runtime_endpoint(ctx.primary_endpoint()).unwrap();
+        assert_eq!(endpoint.scheme_str(), Some("https"));
+        assert_eq!(endpoint.host(), Some("172.20.10.2"));
+        assert_eq!(endpoint.port_u16(), Some(50051));
+        assert_eq!(ctx.read_ca().unwrap(), pem);
+        assert_eq!(ctx.read_crt().unwrap(), pem);
+        assert_eq!(ctx.read_key().unwrap(), pem);
+        assert!(runtime_endpoint("http://172.20.10.2:50051").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn generated_ip_sans_verify_under_rustls_before_dhcp() {
+        use rustls::client::danger::ServerCertVerifier;
+        use rustls::pki_types::{ServerName, UnixTime};
+        use std::sync::Arc;
+
+        let temp = tempfile::tempdir().unwrap();
+        for (ip, endpoint) in [
+            ("172.20.10.2", "https://172.20.10.2:50051"),
+            ("2001:db8::10", "https://[2001:db8::10]:50051"),
+        ] {
+            let out = temp.path().join(ip.replace(':', "-"));
+            crate::commands::machine::handle_gen_config(
+                "hyperv-lab",
+                endpoint,
+                out.to_str(),
+                Some("/dev/sda"),
+                None,
+                None,
+                None,
+                "v0.1.0",
+                None,
+                "production",
+                Vec::new(),
+                None,
+            )
+            .unwrap();
+            let config =
+                katana_common::machine_config::load_machine_config(out.join("machineconfig.yaml"))
+                    .unwrap();
+            let security = config.config.machine.security;
+            assert!(security.cert_sans.iter().any(|name| name == ip));
+            let ca_key =
+                String::from_utf8(base64_decode(&security.ca.unwrap().key).unwrap()).unwrap();
+            let kataconfig = KatanaConfig::load_from(&out.join("kataconfig")).unwrap();
+            let ctx = kataconfig.active_context().unwrap();
+            assert_eq!(ctx.primary_endpoint(), endpoint);
+            let ca = ctx.read_ca().unwrap();
+
+            let (server_pem, _, _, _) = katana_crypto::pki::refresh_leaf_certs_with_sans(
+                "hyperv-lab",
+                &[],
+                &security.cert_sans,
+                &ca,
+                &ca_key,
+            )
+            .unwrap();
+            let server = rcgen::CertificateParams::from_ca_cert_pem(&server_pem).unwrap();
+            assert!(server
+                .subject_alt_names
+                .contains(&rcgen::SanType::IpAddress(ip.parse().unwrap())));
+
+            let ca_der = rustls_pemfile::certs(&mut ca.as_bytes())
+                .next()
+                .unwrap()
+                .unwrap();
+            let server_der = rustls_pemfile::certs(&mut server_pem.as_bytes())
+                .next()
+                .unwrap()
+                .unwrap();
+            let mut roots = rustls::RootCertStore::empty();
+            roots.add(ca_der).unwrap();
+            let provider = Arc::new(rustls::crypto::ring::default_provider());
+            let client_certs = rustls_pemfile::certs(&mut ctx.read_crt().unwrap().as_bytes())
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .unwrap();
+            let client_key = rustls_pemfile::private_key(&mut ctx.read_key().unwrap().as_bytes())
+                .unwrap()
+                .unwrap();
+            rustls::ClientConfig::builder_with_provider(provider.clone())
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_root_certificates(roots.clone())
+                .with_client_auth_cert(client_certs, client_key)
+                .unwrap();
+            let verifier = rustls::client::WebPkiServerVerifier::builder_with_provider(
+                Arc::new(roots),
+                provider,
+            )
+            .build()
+            .unwrap();
+            let name = ServerName::try_from(ip).unwrap();
+            verifier
+                .verify_server_cert(&server_der, &[], &name, &[], UnixTime::now())
+                .unwrap();
+        }
     }
 }

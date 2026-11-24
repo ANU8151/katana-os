@@ -2252,6 +2252,7 @@ dependencies = [
  "hex",
  "hyper-util",
  "katana-common",
+ "katana-crypto",
  "katana-proto",
  "ratatui",
  "rcgen",

@@ -239,13 +239,13 @@ fn handle_generate(
         reason: e.to_string(),
     })?;
 
-    // Strip protocol/port to get the bare host for the nodes list.
-    let ep_host = endpoint
-        .trim_start_matches("https://")
-        .trim_start_matches("http://")
-        .split(':')
-        .next()
-        .unwrap_or(endpoint);
+    let runtime_uri = crate::config::runtime_endpoint(endpoint)?;
+    let ep_host = runtime_uri
+        .host()
+        .unwrap_or_default()
+        .trim_matches(['[', ']']);
+    let endpoint = runtime_uri.to_string();
+    let endpoint = endpoint.trim_end_matches('/');
 
     // ── PKI ───────────────────────────────────────────────────────────────────
     let ca_key = KeyPair::generate_for(&rcgen::PKCS_ED25519)
@@ -313,6 +313,7 @@ fn handle_generate(
         crt: ca_crt_b64.clone(),
         key: ca_key_b64,
     });
+    mc.machine.security.cert_sans = vec![ep_host.into()];
 
     mc.machine.cluster.name = Some(cluster_name.into());
     mc.machine.cluster.endpoint = Some(endpoint.into());

@@ -65,6 +65,20 @@ struct Cli {
     command: Command,
 }
 
+impl Cli {
+    fn apply_targets(&self) -> error::Result<&[String]> {
+        self.nodes
+            .as_deref()
+            .or_else(|| self.node.as_ref().map(std::slice::from_ref))
+            .filter(|nodes| !nodes.is_empty())
+            .ok_or_else(|| {
+                error::KatanaError::Other(
+                    "apply-config requires --node <ADDR> or --nodes <ADDR>".into(),
+                )
+            })
+    }
+}
+
 #[tokio::main]
 async fn main() {
     rustls::crypto::ring::default_provider()
@@ -78,6 +92,11 @@ async fn main() {
 
 async fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
+    if cli.internal && !cfg!(unix) {
+        return Err(
+            "--internal requires a Unix domain socket and is unavailable on Windows".into(),
+        );
+    }
     if let Some(ref path) = cli.config {
         std::env::set_var("IKATA_CONFIG", path);
     }
@@ -89,21 +108,28 @@ async fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
             commands::simple::handle_gen(command).await?;
             return Ok(());
         }
-        Command::ApplyConfig(ref args) => {
-            let nodes: Vec<&str> = cli
-                .nodes
-                .as_ref()
-                .map(|nodes| nodes.iter().map(String::as_str).collect())
-                .or_else(|| cli.node.as_deref().map(|node| vec![node]))
-                .ok_or("apply-config requires global --nodes <IP> or --node <IP>")?;
-            for node in nodes {
-                commands::machine::handle_apply_config(
-                    node,
-                    &args.file,
-                    cli.ca.as_deref(),
-                    cli.insecure,
-                )
-                .await?;
+        Command::ApplyConfig(ref args)
+        | Command::Machine(commands::machine::MachineCmd::ApplyConfig(ref args)) => {
+            for node in cli.apply_targets()? {
+                if let Some(token) = &args.token {
+                    commands::machine::handle_apply_configuration(
+                        node,
+                        &args.file,
+                        token,
+                        args.dry_run,
+                        cli.ca.as_deref(),
+                        cli.insecure,
+                    )
+                    .await?;
+                } else {
+                    commands::machine::handle_apply_config(
+                        node,
+                        &args.file,
+                        cli.ca.as_deref(),
+                        cli.insecure,
+                    )
+                    .await?;
+                }
             }
             return Ok(());
         }
@@ -160,28 +186,6 @@ async fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
         }
         Command::Machine(commands::machine::MachineCmd::Bootstrap { ref node, ref out }) => {
             commands::machine::handle_bootstrap(node, out.as_deref()).await?;
-            return Ok(());
-        }
-        Command::Machine(commands::machine::MachineCmd::ApplyConfig {
-            ref node,
-            ref file,
-            ref token,
-            dry_run,
-        }) => {
-            if let Some(token) = token {
-                commands::machine::handle_apply_configuration(
-                    node,
-                    file,
-                    token,
-                    dry_run,
-                    cli.ca.as_deref(),
-                    cli.insecure,
-                )
-                .await?;
-            } else {
-                commands::machine::handle_apply_config(node, file, cli.ca.as_deref(), cli.insecure)
-                    .await?;
-            }
             return Ok(());
         }
         Command::Machine(commands::machine::MachineCmd::ConfigApply {
@@ -248,8 +252,7 @@ async fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
         }
         #[cfg(not(unix))]
         {
-            eprintln!("error: --internal is not supported on this platform");
-            std::process::exit(1);
+            unreachable!("unsupported internal connection was rejected before command dispatch");
         }
     } else if let Some(ref nodes) = cli.nodes {
         let endpoint = nodes
@@ -347,24 +350,29 @@ mod tests {
     }
 
     #[test]
-    fn parses_talos_style_apply_config() {
-        let cli = Cli::try_parse_from([
-            "katanactl",
-            "apply-config",
-            "--insecure",
-            "--nodes",
-            "192.0.2.10",
-            "--file",
-            "machineconfig.yaml",
-        ])
-        .unwrap();
-
-        assert!(cli.insecure);
-        assert_eq!(
-            cli.nodes.as_deref(),
-            Some(["192.0.2.10".to_string()].as_slice())
-        );
-        assert!(matches!(cli.command, Command::ApplyConfig(_)));
+    fn both_apply_paths_resolve_either_node_flag() {
+        for command in [&["apply-config"][..], &["machine", "apply-config"][..]] {
+            for flag in ["--node", "--nodes"] {
+                let mut argv = vec!["katanactl"];
+                argv.extend_from_slice(command);
+                argv.extend([
+                    "--insecure",
+                    flag,
+                    "172.20.10.2",
+                    "--file",
+                    r".\machineconfig.yaml",
+                ]);
+                let cli = Cli::try_parse_from(argv).unwrap();
+                assert!(cli.insecure);
+                assert_eq!(cli.apply_targets().unwrap(), ["172.20.10.2"]);
+                let args = match cli.command {
+                    Command::ApplyConfig(args)
+                    | Command::Machine(commands::machine::MachineCmd::ApplyConfig(args)) => args,
+                    _ => panic!("expected apply-config"),
+                };
+                assert_eq!(args.file, r".\machineconfig.yaml");
+            }
+        }
     }
 
     #[test]
@@ -382,14 +390,31 @@ mod tests {
             "--dry-run",
         ])
         .unwrap();
+        assert_eq!(cli.apply_targets().unwrap(), ["192.0.2.10"]);
         assert!(matches!(
             cli.command,
-            Command::Machine(commands::machine::MachineCmd::ApplyConfig {
-                node,
-                file,
-                token: Some(token),
-                dry_run: true,
-            }) if node == "192.0.2.10" && file == "provisioning.yaml" && token == "bootstrap-token"
+            Command::Machine(commands::machine::MachineCmd::ApplyConfig(
+                commands::simple::ApplyConfigArgs { file, token: Some(token), dry_run: true }
+            )) if file == "provisioning.yaml" && token == "bootstrap-token"
         ));
+    }
+
+    #[test]
+    fn parses_runtime_commands_with_windows_config_path() {
+        for command in [
+            &["machine", "version"][..],
+            &["get", "machinestatus"],
+            &["machine", "logs", "--tail", "10", "--follow"],
+            &["logs", "node", "--follow"],
+            &["logs", "tenant", "demo", "--follow"],
+            &["machine", "services"],
+            &["machine", "reboot", "--force"],
+        ] {
+            let mut argv = vec!["katanactl", "--config", r".\kataconfig"];
+            argv.extend_from_slice(command);
+            let cli = Cli::try_parse_from(argv).unwrap();
+            assert_eq!(cli.config, Some(PathBuf::from(r".\kataconfig")));
+            assert!(!cli.internal);
+        }
     }
 }

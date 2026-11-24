@@ -28,6 +28,17 @@ const CONNECT_RETRY_DELAYS: &[std::time::Duration] = &[
     std::time::Duration::from_secs(5),
 ];
 
+fn transport_error_details(error: &tonic::transport::Error) -> String {
+    let mut details = error.to_string();
+    let mut source = std::error::Error::source(error);
+    while let Some(cause) = source {
+        details.push_str(": ");
+        details.push_str(&cause.to_string());
+        source = cause.source();
+    }
+    details
+}
+
 fn should_retry_connect_error(error: &tonic::transport::Error) -> bool {
     let msg = error.to_string().to_ascii_lowercase();
     msg.contains("connection refused")
@@ -53,13 +64,13 @@ where
         match connect().await {
             Ok(channel) => return Ok(channel),
             Err(e) if should_retry_connect_error(&e) => {
-                last_error = Some(e.to_string());
+                last_error = Some(transport_error_details(&e));
                 tokio::time::sleep(*delay).await;
             }
             Err(e) => {
                 return Err(KatanaError::ConnectionFailed {
                     endpoint: endpoint.to_string(),
-                    reason: format!("{reason_prefix}: {e}"),
+                    reason: format!("{reason_prefix}: {}", transport_error_details(&e)),
                 });
             }
         }
@@ -73,43 +84,43 @@ where
         endpoint: endpoint.to_string(),
         reason: format!(
             "{reason_prefix}: {}",
-            last_error.unwrap_or_else(|| e.to_string())
+            last_error.unwrap_or_else(|| transport_error_details(&e))
         ),
     })
 }
 
 /// Build a gRPC channel with mTLS from a node context.
 pub async fn build_channel(ctx: &NodeContext) -> Result<Channel> {
-    let cert_pem = ctx.read_crt()?;
-    let key_pem = ctx.read_key()?;
-    let ca_pem = ctx.read_ca()?;
-
-    let identity = tonic::transport::Identity::from_pem(cert_pem, key_pem);
-    let ca = tonic::transport::Certificate::from_pem(ca_pem);
-
+    let uri = crate::config::runtime_endpoint(ctx.primary_endpoint())?;
+    let host = uri.host().unwrap_or_default().trim_matches(['[', ']']);
     let tls = tonic::transport::ClientTlsConfig::new()
-        .identity(identity)
-        .ca_certificate(ca);
+        .domain_name(host)
+        .identity(tonic::transport::Identity::from_pem(
+            ctx.read_crt()?,
+            ctx.read_key()?,
+        ))
+        .ca_certificate(tonic::transport::Certificate::from_pem(ctx.read_ca()?));
+    connect_tls(uri, tls, "runtime mTLS connect").await
+}
 
-    let endpoint = ctx.primary_endpoint().to_string();
-    let endpoint_builder = Channel::from_shared(endpoint.clone())
-        .map_err(|e| KatanaError::ConnectionFailed {
-            endpoint: endpoint.clone(),
-            reason: format!("invalid endpoint: {e}"),
-        })?
+async fn connect_tls(
+    uri: tonic::transport::Uri,
+    tls: tonic::transport::ClientTlsConfig,
+    reason: &str,
+) -> Result<Channel> {
+    let endpoint = uri.to_string();
+    let builder = tonic::transport::Endpoint::from(uri)
         .tls_config(tls)
-        .map_err(|e| KatanaError::ConnectionFailed {
+        .map_err(|error| KatanaError::ConnectionFailed {
             endpoint: endpoint.clone(),
-            reason: format!("TLS config: {e}"),
+            reason: format!("TLS config: {}", transport_error_details(&error)),
         })?
         .connect_timeout(std::time::Duration::from_secs(10));
-    let channel = retry_connect(&endpoint, "connect", || {
-        let endpoint_builder = endpoint_builder.clone();
-        async move { endpoint_builder.connect().await }
+    retry_connect(&endpoint, reason, || {
+        let builder = builder.clone();
+        async move { builder.connect().await }
     })
-    .await?;
-
-    Ok(channel)
+    .await
 }
 
 /// Aggregated gRPC client with all service stubs.
@@ -387,119 +398,17 @@ async fn connect_insecure_tls_channel(endpoint: &str, tls: &TlsOverride) -> Resu
     .await
 }
 
-/// Connect to a TLS endpoint through an explicitly pinned CA and stable server
-/// identity. A direct handshake is performed first so certificate failures are
-/// reported instead of being collapsed into tonic's generic transport error.
+/// Use the explicitly pinned CA and the maintenance certificate's stable name.
 pub(crate) async fn connect_pinned_tls_channel(
     endpoint: &str,
     ca_pem: &[u8],
     server_name: &'static str,
 ) -> Result<Channel> {
-    let uri: tonic::transport::Uri =
-        endpoint
-            .parse()
-            .map_err(|error| KatanaError::ConnectionFailed {
-                endpoint: endpoint.to_string(),
-                reason: format!("invalid endpoint: {error}"),
-            })?;
-    let host = uri.host().ok_or_else(|| KatanaError::ConnectionFailed {
-        endpoint: endpoint.to_string(),
-        reason: "HTTPS endpoint has no host".into(),
-    })?;
-    let port = uri.port_u16().unwrap_or(443);
-    let address = format!("{host}:{port}");
-    let server_name = rustls::pki_types::ServerName::try_from(server_name).map_err(|error| {
-        KatanaError::ConnectionFailed {
-            endpoint: endpoint.to_string(),
-            reason: format!("invalid pinned TLS server name: {error}"),
-        }
-    })?;
-    let mut roots = rustls::RootCertStore::empty();
-    let certificates = rustls_pemfile::certs(&mut std::io::Cursor::new(ca_pem))
-        .collect::<std::result::Result<Vec<_>, _>>()
-        .map_err(|error| KatanaError::ConnectionFailed {
-            endpoint: endpoint.to_string(),
-            reason: format!("parse pinned CA: {error}"),
-        })?;
-    if certificates.is_empty() {
-        return Err(KatanaError::ConnectionFailed {
-            endpoint: endpoint.to_string(),
-            reason: "pinned CA PEM contains no certificates".into(),
-        });
-    }
-    for certificate in certificates {
-        roots
-            .add(certificate)
-            .map_err(|error| KatanaError::ConnectionFailed {
-                endpoint: endpoint.to_string(),
-                reason: format!("load pinned CA: {error}"),
-            })?;
-    }
-    let mut config = rustls::ClientConfig::builder()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    config.alpn_protocols = vec![b"h2".to_vec()];
-    let config = Arc::new(config);
-
-    let tcp = tokio::time::timeout(
-        std::time::Duration::from_secs(10),
-        tokio::net::TcpStream::connect(&address),
-    )
-    .await
-    .map_err(|_| KatanaError::ConnectionFailed {
-        endpoint: endpoint.to_string(),
-        reason: "pinned TLS TCP connection timed out".into(),
-    })?
-    .map_err(|error| KatanaError::ConnectionFailed {
-        endpoint: endpoint.to_string(),
-        reason: format!("pinned TLS TCP connect: {error}"),
-    })?;
-    tokio_rustls::TlsConnector::from(Arc::clone(&config))
-        .connect(server_name.clone(), tcp)
-        .await
-        .map_err(|error| KatanaError::ConnectionFailed {
-            endpoint: endpoint.to_string(),
-            reason: format!("pinned TLS certificate verification: {error}"),
-        })?;
-
-    let authority = uri
-        .authority()
-        .ok_or_else(|| KatanaError::ConnectionFailed {
-            endpoint: endpoint.to_string(),
-            reason: "HTTPS endpoint has no authority".into(),
-        })?;
-    let endpoint_builder = tonic::transport::Endpoint::from_shared(format!("http://{authority}"))
-        .map_err(|error| KatanaError::ConnectionFailed {
-            endpoint: endpoint.to_string(),
-            reason: format!("connector endpoint: {error}"),
-        })?
-        .connect_timeout(std::time::Duration::from_secs(10));
-
-    retry_connect(endpoint, "pinned TLS maintenance connect", || {
-        let address = address.clone();
-        let server_name = server_name.clone();
-        let config = Arc::clone(&config);
-        let endpoint_builder = endpoint_builder.clone();
-        async move {
-            endpoint_builder
-                .connect_with_connector(tower::service_fn(move |_: tonic::transport::Uri| {
-                    let address = address.clone();
-                    let server_name = server_name.clone();
-                    let config = Arc::clone(&config);
-                    async move {
-                        let tcp = tokio::net::TcpStream::connect(address).await?;
-                        let tls = tokio_rustls::TlsConnector::from(config)
-                            .connect(server_name, tcp)
-                            .await?;
-                        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(
-                            hyper_util::rt::TokioIo::new(tls),
-                        )
-                    }
-                }))
-                .await
-        }
-    })
-    .await
+    let uri = crate::config::runtime_endpoint(endpoint)?;
+    let tls = tonic::transport::ClientTlsConfig::new()
+        .domain_name(server_name)
+        .ca_certificate(tonic::transport::Certificate::from_pem(ca_pem));
+    connect_tls(uri, tls, "pinned maintenance TLS connect").await
 }
 
 // ── TLS override ─────────────────────────────────────────────────────────────

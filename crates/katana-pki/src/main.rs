@@ -4,6 +4,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
+use katana_common::machine_config::{load_canonical_machine_config_or_default, CaSpec};
 use thiserror::Error;
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
@@ -68,7 +69,18 @@ pub fn bootstrap() -> Result<bool, PkiError> {
     let node_ips = collect_node_ips();
     let persistent_pki_dir = Path::new(PKI_DIR);
     let first_boot = !persistent_pki_dir.join(CA_MARKER).exists();
-    let operator_ca = first_boot.then(read_operator_ca).flatten();
+    let security = match load_canonical_machine_config_or_default() {
+        Ok(loaded) => loaded.config.machine.security,
+        Err(error) => {
+            warn!(target: "pki", "could not read MachineConfig for PKI: {error}");
+            Default::default()
+        }
+    };
+    let operator_ca = if first_boot {
+        security.ca.as_ref().and_then(read_operator_ca)
+    } else {
+        None
+    };
     let transient_maintenance_identity = first_boot && operator_ca.is_none();
     let pki_dir = if transient_maintenance_identity {
         Path::new(MAINTENANCE_PKI_DIR)
@@ -114,7 +126,13 @@ pub fn bootstrap() -> Result<bool, PkiError> {
 
         // Generate leaf certs from the CA (operator-supplied or self-generated).
         let (server_cert_pem, server_key_pem, gateway_cert_pem, gateway_key_pem) =
-            katana_crypto::pki::refresh_leaf_certs(&hostname, &node_ips, ca_cert_pem, ca_key_pem)?;
+            katana_crypto::pki::refresh_leaf_certs_with_sans(
+                &hostname,
+                &node_ips,
+                &security.cert_sans,
+                ca_cert_pem,
+                ca_key_pem,
+            )?;
         write_cert(pki_dir.join("server.crt"), &server_cert_pem)?;
         write_key(pki_dir.join("server.key"), &server_key_pem)?;
         write_cert(pki_dir.join("gateway.crt"), &gateway_cert_pem)?;
@@ -180,9 +198,10 @@ pub fn bootstrap() -> Result<bool, PkiError> {
                 source: e,
             })?;
         let (server_cert_pem, server_key_pem, gateway_cert_pem, gateway_key_pem) =
-            katana_crypto::pki::refresh_leaf_certs(
+            katana_crypto::pki::refresh_leaf_certs_with_sans(
                 &hostname,
                 &node_ips,
+                &security.cert_sans,
                 &ca_cert_pem,
                 &ca_key_pem,
             )?;
@@ -496,12 +515,7 @@ fn sha256_impl(msg: &[u8]) -> [u8; 32] {
 ///
 /// Returns `None` when the config file is absent, unparseable, or contains no
 /// `ca` block — in that case the node self-generates its own CA.
-fn read_operator_ca() -> Option<(String, String)> {
-    let config = katana_common::machine_config::load_canonical_machine_config()
-        .ok()?
-        .config;
-    let ca_spec = config.machine.security.ca?;
-
+fn read_operator_ca(ca_spec: &CaSpec) -> Option<(String, String)> {
     let crt_pem =
         decode_base64(ca_spec.crt.trim()).and_then(|bytes| String::from_utf8(bytes).ok())?;
     let key_pem =

@@ -6,11 +6,12 @@ use crate::client::KatanaClient;
 use crate::error::{KatanaError, Result};
 use crate::output::{self, OutputFormat, Printable};
 
+use katana_proto::machine::BootPhaseRequest;
 use katana_proto::resource::{GetResourceRequest, ResourceHistoryRequest, WatchResourcesRequest};
 
 #[derive(Args, Debug)]
 pub struct GetArgs {
-    /// Resource type (Workload, Tenant, Volume, Service, MachineResource)
+    /// Resource type (Workload, Tenant, Volume, Service, MachineResource, MachineStatus)
     pub resource_type: String,
     /// Optional resource ID or name
     pub id: Option<String>,
@@ -98,6 +99,9 @@ pub async fn handle(args: GetArgs, client: &mut KatanaClient, fmt: OutputFormat)
     {
         return handle_get_disks(client, fmt).await;
     }
+    if args.resource_type.eq_ignore_ascii_case("machinestatus") {
+        return handle_machine_status(client, args.id.as_deref(), fmt).await;
+    }
 
     let req = GetResourceRequest {
         r#type: args.resource_type,
@@ -127,6 +131,32 @@ pub async fn handle(args: GetArgs, client: &mut KatanaClient, fmt: OutputFormat)
 
     output::print(&ResourceList(entries), fmt);
 
+    Ok(())
+}
+
+async fn handle_machine_status(
+    client: &mut KatanaClient,
+    id: Option<&str>,
+    fmt: OutputFormat,
+) -> Result<()> {
+    let mut entries = Vec::new();
+    if matches!(id, None | Some("current")) {
+        let status = client
+            .machine
+            .get_boot_phase(BootPhaseRequest {})
+            .await?
+            .into_inner();
+        entries.push(ResourceEntry {
+            r#type: "MachineStatus".into(),
+            id: "current".into(),
+            name: "current".into(),
+            phase: status.phase,
+            namespace: String::new(),
+            generation: 0,
+            spec: None,
+        });
+    }
+    output::print(&ResourceList(entries), fmt);
     Ok(())
 }
 

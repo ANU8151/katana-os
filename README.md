@@ -572,14 +572,15 @@ Primary installation commands:
 |---|---|
 | `machine version` | Show node Katana version and build hash |
 | `machine phase` | Show current boot phase |
+| `get machinestatus` | Show the current boot phase in the selected output format |
 | `machine platform` | Show detected platform (qemu, hetzner, digitalocean, vmware) |
 | `machine stats` | Live CPU/RAM/disk utilisation |
-| `machine logs [--tail N]` | Stream node logs |
+| `machine logs [--tail N] [--follow]` | Stream node logs |
 | `machine dmesg [--tail N]` | Stream kernel ring buffer |
 | `machine mounts` | List active mounts |
 | `machine df [--path P]` | Disk usage |
 | `machine net-stats` | Network interface statistics |
-| `machine service-list` | List supervised services and their state |
+| `machine service-list` (alias `machine services`) | List supervised services and their state |
 | `machine service-start <svc>` | Start a supervised service for this boot only |
 | `machine service-stop <svc>` | Stop a supervised service for this boot only |
 | `machine service-restart <svc>` | Restart a supervised service for this boot only |
@@ -591,7 +592,7 @@ Primary installation commands:
 | `machine members` | Show cluster members |
 | `machine audit-log [--since T] [--limit N]` | Stream audit log |
 | `machine events [--tail N]` | Stream system events |
-| `machine reboot [--mode hard\|graceful]` | Reboot the node |
+| `machine reboot [--force]` | Reboot the node. Use `--force` to skip the prompt. |
 | `machine shutdown` | Shutdown the node |
 | `machine upgrade --image <installer-oci-ref>` | Verify and apply a new OCI payload to the inactive A/B slot |
 | `machine rotate-ca` | 4-phase zero-downtime CA rotation |
@@ -599,7 +600,7 @@ Primary installation commands:
 | `machine maintenance [--enter\|--exit]` | Enter/exit maintenance mode |
 | `machine gen-config <cluster> <endpoint> [--install-disk D] [--installer-image REF --installer-public-key HEX --schematic-id ID --factory-version V --factory-url URL --factory-variant production\|debug --extension EXT] [--out DIR]` | *local* — generate canonical MachineConfig v1 YAML + `kataconfig`; installer image pinning is optional |
 | `machine apply-config --node <IP> --token <token> --file <f> [--dry-run]` | Validate or queue a `v1alpha1` provisioning document over maintenance TLS. Use global `--ca` to pin the node CA or explicit `--insecure` for first-use trust. Phase 1 records the install plan for PID 1. |
-| `machine apply-config --node <IP> --file <f>` | Compatibility command for the existing MachineConfig workflow over maintenance TLS. |
+| `apply-config --insecure --nodes <IP> --file <f>` | Apply MachineConfig over maintenance TLS using first-use trust. Both `apply-config` and `machine apply-config` accept `--node` or `--nodes`. |
 | `machine config-apply --file <f>` | Apply MachineConfig via authenticated mTLS API |
 | `machine bootstrap --node <IP>` | Fetch CA cert from maintenance endpoint |
 | `machine issue-cert --node <IP> --client-id <id> --role <r>` | Issue leaf cert via maintenance endpoint |

@@ -9,7 +9,7 @@ pub enum LogsCmd {
     /// Stream node logs
     Node {
         /// Follow (stream) logs
-        #[arg(long, short)]
+        #[arg(long)]
         follow: bool,
 
         /// Filter by severity
@@ -27,7 +27,7 @@ pub enum LogsCmd {
         name: String,
 
         /// Follow (stream) logs
-        #[arg(long, short)]
+        #[arg(long)]
         follow: bool,
 
         /// Number of recent lines to show

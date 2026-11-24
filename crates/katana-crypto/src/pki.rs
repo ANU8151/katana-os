@@ -131,6 +131,18 @@ pub fn refresh_leaf_certs(
     ca_cert_pem: &str,
     ca_key_pem: &str,
 ) -> anyhow::Result<(String, String, String, String)> {
+    refresh_leaf_certs_with_sans(hostname, extra_ips, &[], ca_cert_pem, ca_key_pem)
+}
+
+/// Refresh leaf certificates with both discovered addresses and the names
+/// and addresses declared in MachineConfig.
+pub fn refresh_leaf_certs_with_sans(
+    hostname: &str,
+    extra_ips: &[IpAddr],
+    configured_sans: &[String],
+    ca_cert_pem: &str,
+    ca_key_pem: &str,
+) -> anyhow::Result<(String, String, String, String)> {
     let ca_key = KeyPair::from_pem(ca_key_pem)?;
     let ca_params = CertificateParams::from_ca_cert_pem(ca_cert_pem)?;
     // PID1 deliberately does not block on DHCP or NTP. Derive leaf validity
@@ -149,10 +161,21 @@ pub fn refresh_leaf_certs(
             server_ips.push(*ip);
         }
     }
+    let mut server_names = vec![hostname, katana_common::MAINTENANCE_TLS_SERVER_NAME];
+    for name in configured_sans {
+        let name = name.trim();
+        if let Ok(ip) = name.trim_matches(['[', ']']).parse::<IpAddr>() {
+            if !server_ips.contains(&ip) {
+                server_ips.push(ip);
+            }
+        } else if !name.is_empty() && !server_names.contains(&name) {
+            server_names.push(name);
+        }
+    }
 
     let (server_cert_pem, server_key_pem) = signed_server_cert(
         "katana-api",
-        &[hostname, katana_common::MAINTENANCE_TLS_SERVER_NAME],
+        &server_names,
         &server_ips,
         leaf_not_before,
         leaf_not_after,
