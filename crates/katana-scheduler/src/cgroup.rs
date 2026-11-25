@@ -44,26 +44,9 @@ impl CgroupPath {
         Ok(())
     }
 
-    /// Delete the cgroup after moving all pids to the parent.
+    /// Stop the workload's processes and remove its cgroup hierarchy.
     pub fn delete(&self) -> Result<()> {
-        if !self.0.exists() {
-            return Ok(());
-        }
-
-        // Move all pids to parent cgroup.
-        if let Some(parent) = self.0.parent() {
-            if let Ok(pids) = self.read("cgroup.procs") {
-                let parent_procs = parent.join("cgroup.procs");
-                for line in pids.lines() {
-                    let pid = line.trim();
-                    if !pid.is_empty() {
-                        let _ = std::fs::write(&parent_procs, pid);
-                    }
-                }
-            }
-        }
-
-        std::fs::remove_dir(&self.0).map_err(|e| SchedulerError::CgroupDelete {
+        katana_common::cgroup::remove_workload(&self.0).map_err(|e| SchedulerError::CgroupDelete {
             path: self.0.clone(),
             reason: e.to_string(),
         })

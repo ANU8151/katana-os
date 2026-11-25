@@ -1,8 +1,6 @@
 #!/bin/sh
 # Render Kata Containers 4.x runtime-rs Dragonball configuration from the
-# configuration shipped in the verified kata-static release archive. Kata
-# 4.2.0's base image is ext4 plus a separate dm-verity hash partition; it is
-# not an EROFS filesystem.
+# configuration and dm-verity base image shipped in the verified release.
 set -eu
 
 SOURCE_CONFIG="${1:?Usage: render-kata-runtime-config.sh <source> <output> <kernel> <image> <verity-params-file> <debug> <log-level>}"
@@ -10,8 +8,8 @@ OUTPUT_CONFIG="${2:?}"
 KERNEL_PATH="${3:?}"
 IMAGE_PATH="${4:?}"
 VERITY_PARAMS_FILE="${5:?}"
-DEBUG_ENABLED="${6:?}"
-LOG_LEVEL="${7:?}"
+DEBUG_ENABLED="true"
+LOG_LEVEL="debug"
 
 case "${DEBUG_ENABLED}" in
     true|false) ;;
@@ -35,7 +33,7 @@ if [ ! -s "${SOURCE_CONFIG}" ]; then
 fi
 
 if [ ! -s "${VERITY_PARAMS_FILE}" ]; then
-    echo "ERROR: Kata 4.2.0 dm-verity parameters are missing: ${VERITY_PARAMS_FILE}" >&2
+    echo "ERROR: Kata dm-verity parameters are missing: ${VERITY_PARAMS_FILE}" >&2
     exit 1
 fi
 
@@ -56,6 +54,7 @@ awk \
     -v debug_enabled="${DEBUG_ENABLED}" \
     -v log_level="${LOG_LEVEL}" '
     /^\[/ { section = $0 }
+    /^[[:space:]]*#?[[:space:]]*disable_block_device_use[[:space:]]*=/ { next }
 
     section == "[hypervisor.dragonball]" && /^kernel[[:space:]]*=/ {
         printf "kernel = \"%s\"\n", kernel_path
@@ -66,10 +65,6 @@ awk \
         next
     }
     section == "[hypervisor.dragonball]" && /^initrd[[:space:]]*=/ {
-        next
-    }
-    section == "[hypervisor.dragonball]" && /^rootfs_type[[:space:]]*=/ {
-        print "rootfs_type = \"ext4\""
         next
     }
     section == "[hypervisor.dragonball]" && /^kernel_params[[:space:]]*=/ {
@@ -133,7 +128,6 @@ for required in \
     "kernel = \"${KERNEL_PATH}\"" \
     "image = \"${IMAGE_PATH}\"" \
     "kernel_verity_params = \"${VERITY_PARAMS}\"" \
-    'rootfs_type = "ext4"' \
     'default_memory = 256' \
     'shared_fs = "inline-virtio-fs"' \
     '[agent.kata]' \
@@ -147,6 +141,11 @@ for required in \
         exit 1
     fi
 done
+
+if ! grep -Eq '^rootfs_type[[:space:]]*=[[:space:]]*"(erofs|ext4|xfs)"$' "${TEMP_CONFIG}"; then
+    echo "ERROR: Kata Dragonball source config must declare its guest rootfs type" >&2
+    exit 1
+fi
 
 if grep -Eq '^(initrd|virtio_fs_daemon|valid_virtio_fs_daemon_paths|virtio_fs_extra_args|enable_discard)[[:space:]]*=' "${TEMP_CONFIG}"; then
     echo "ERROR: rendered Kata configuration contains an incompatible external-daemon or unsupported setting" >&2

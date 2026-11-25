@@ -35,8 +35,12 @@ impl ControllerRuntime {
         self.controllers.push(Arc::from(c));
     }
 
-    pub fn trigger(&self, t: ReconcileTrigger) {
-        let _ = self.tx.send(t);
+    pub fn trigger(&self, trigger: ReconcileTrigger) {
+        let _ = self.tx.send(trigger);
+    }
+
+    pub fn trigger_sender(&self) -> broadcast::Sender<ReconcileTrigger> {
+        self.tx.clone()
     }
 
     /// Return a clone of the shared resource store handle.

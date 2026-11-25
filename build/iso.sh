@@ -335,10 +335,13 @@ strip_kata_kernel_debug() {
     echo "  stripped: kata guest kernel debug symbols (${before} -> ${after})"
 }
 
-for ext_bin in containerd virtiofsd; do
-    if [ -f "${BUILD_DIR}/external/${ext_bin}" ]; then
+for ext_bin in containerd ctr virtiofsd; do
+    if [ -s "${BUILD_DIR}/external/${ext_bin}" ]; then
         cp "${BUILD_DIR}/external/${ext_bin}" "${ROOTFS_DIR}/usr/local/bin/${ext_bin}"
         echo "  bundled: ${ext_bin}"
+    elif [ "${KATANA_IMAGE_VARIANT}" = production ]; then
+        echo "ERROR: required production runtime artifact is missing: ${ext_bin}" >&2
+        exit 1
     else
         echo "  WARN: ${ext_bin} not found in ${BUILD_DIR}/external/ — workload runtime will be unavailable"
     fi
@@ -379,15 +382,9 @@ rm -f "${ROOTFS_DIR}/usr/local/bin/cloud-hypervisor" \
     "${ROOTFS_DIR}/usr/local/bin/firecracker" \
     "${ROOTFS_DIR}/usr/local/bin/dragonball"
 
-# Extract ctr from containerd tarball.
-if [ -f "${BUILD_DIR}/external/containerd.tar.gz" ]; then
-    tar -xzf "${BUILD_DIR}/external/containerd.tar.gz" -C "${ROOTFS_DIR}/usr/local/bin/" \
-        --strip-components=1 bin/ctr 2>/dev/null && echo "  bundled: ctr" \
-        || echo "  WARN: ctr not found in containerd.tar.gz"
-fi
-
 # Kata guest kernel, initrd, and dm-verity base image.
-if [ -f "${BUILD_DIR}/external/kata-vmlinux.bin" ]; then
+if [ "${KATANA_IMAGE_VARIANT}" = production ] || [ -s "${BUILD_DIR}/external/kata-vmlinux.bin" ]; then
+    sh "${SCRIPT_DIR}/kata-guest/check-kernel.sh" "${BUILD_DIR}/external/kata-vmlinux.bin"
     cp "${BUILD_DIR}/external/kata-vmlinux.bin" "${ROOTFS_DIR}/usr/share/kata-containers/vmlinux-dragonball-experimental.container"
     strip_kata_kernel_debug "${ROOTFS_DIR}/usr/share/kata-containers/vmlinux-dragonball-experimental.container"
     echo "  bundled: kata guest kernel ($(du -sh "${ROOTFS_DIR}/usr/share/kata-containers/vmlinux-dragonball-experimental.container" | awk '{print $1}'))"
@@ -414,6 +411,8 @@ sh "${WORKSPACE_ROOT}/build/render-kata-runtime-config.sh" \
     "${KATA_ENABLE_DEBUG}" \
     "${KATA_LOG_LEVEL}"
 ln -sf configuration-dragonball.toml "${ROOTFS_DIR}/etc/kata-containers/configuration.toml"
+mkdir -p "${ROOTFS_DIR}/etc/kata-containers/runtime-rs"
+ln -sf ../configuration-dragonball.toml "${ROOTFS_DIR}/etc/kata-containers/runtime-rs/configuration.toml"
 
 # containerd runtime configuration.
 mkdir -p "${ROOTFS_DIR}/etc/containerd"
@@ -440,7 +439,7 @@ disabled_plugins = [
   runtime_type = "io.containerd.kata.v2"
 
 [plugins."io.containerd.grpc.v1.cri".containerd.runtimes.kata.options]
-  ConfigPath = "/etc/kata-containers/configuration-dragonball.toml"
+  ConfigPath = "/etc/kata-containers/runtime-rs/configuration.toml"
 CTDEOF
 
 KATANA_IMAGE_VARIANT="${KATANA_IMAGE_VARIANT}" sh "${WORKSPACE_ROOT}/build/audit-rootfs.sh" "${ROOTFS_DIR}"

@@ -14,7 +14,7 @@ Katana OS is a Talos Linux-inspired immutable operating system designed for runn
 - **Image Factory**: `katana-factory` builds ISO, UKI, PXE, raw disk, and installer OCI artifacts from a content-addressed schematic. Factory metadata exposes a Talos-style boot-assets manifest, artifact matrix, and installer image reference for the same schematic/version contract.
 - **System Extensions**: Runtime service YAML remains supported under `/etc/katana/extensions.d/`. Factory system extensions are OCI overlays resolved by signed catalog digest, composed into generated rootfs/initrd, and reported through `machine sbom`, `ExtensionStatus`, and support bundles with image/digest provenance.
 - **VM Auto-Restart**: `RuntimeManager` supervises workloads and automatically restarts crashed VMs via containerd re-create flow.
-- **Exec Streaming**: `workload exec` streams stdout from kata-agent over AF_VSOCK using length-prefixed ttrpc framing.
+- **Exec Streaming**: `workload exec` runs commands through the containerd Kata shim, streams stdout and stderr, and returns the command's exit status.
 
 ## Project Structure
 
@@ -79,6 +79,9 @@ make -C build factory-dist
 
 # Run local Talos-style architecture gates
 make -C build talos-gates
+
+# Build the local operator CLI at build/dist/katanactl
+make -C build katanactl
 
 # Build full standalone operator CLI distribution binaries
 make -C build katanactl-dist
@@ -626,6 +629,20 @@ Primary installation commands:
 | `workload delete [--tenant <t>] <name-or-id>` | Delete a workload |
 | `workload stats [--tenant <t>] <name-or-id>` | Show workload resource stats |
 | `workload exec [--tenant <t>] <name-or-id> -- <cmd…>` | Execute a command in a workload |
+
+`workload list` shows the VM ID in the `ID` column and as `id` in JSON and YAML.
+Use that ID with `exec`, `stats`, or `delete` to target a specific workload.
+UUIDs go directly to the API. For other inputs, the CLI checks for an exact ID
+match before looking up the workload name. `--tenant` scopes the lookup. If a
+name matches multiple workloads, specify a tenant or use the VM ID.
+
+With an active `kataconfig`, list workloads in `demo` and run `id` inside `app`.
+
+```bash
+katanactl workload list --tenant demo
+katanactl --format json workload list --tenant demo
+katanactl workload exec app --tenant demo -- id
+```
 
 ### `network` — Network management
 

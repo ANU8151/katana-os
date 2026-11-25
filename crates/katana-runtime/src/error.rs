@@ -14,6 +14,18 @@ pub enum KatanaRuntimeError {
     #[error("VM {vm_id} failed to stop: {reason}")]
     VmStop { vm_id: String, reason: String },
 
+    #[error("workload {0} not found")]
+    WorkloadNotFound(String),
+
+    #[error("workload {0} is not running")]
+    WorkloadNotRunning(String),
+
+    #[error("workload {tenant}/{name} already exists")]
+    WorkloadExists { tenant: String, name: String },
+
+    #[error("invalid workload spec: {0}")]
+    InvalidWorkload(String),
+
     #[error("kata-agent timeout for VM {vm_id} after {elapsed_ms}ms")]
     AgentTimeout { vm_id: String, elapsed_ms: u64 },
 
@@ -46,6 +58,9 @@ pub enum KatanaRuntimeError {
 
     #[error("block device setup failed: {0}")]
     BlockDeviceSetup(String),
+
+    #[error(transparent)]
+    Storage(#[from] katana_storage::StorageError),
 
     #[error("containerd unavailable — is containerd running?")]
     ContainerdUnavailable,

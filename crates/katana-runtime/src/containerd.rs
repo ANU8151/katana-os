@@ -16,13 +16,12 @@ use containerd_client::services::v1::{
     InfoRequest as ContentInfoRequest, KillRequest, ReadContentRequest, StartRequest,
 };
 use containerd_client::tonic::transport::Channel;
-use containerd_client::tonic::Request;
+use containerd_client::tonic::{Code, Request, Status};
 use containerd_client::types::Mount;
 use prost_types::Any;
 use sha2::{Digest as Sha2Digest, Sha256};
 use tracing::info;
 
-use crate::config::DragonballConfig;
 use crate::error::{KatanaRuntimeError, Result};
 use crate::vm::{MicroVm, WorkloadTierExt};
 
@@ -40,7 +39,7 @@ const NS_HEADER: &str = "containerd-namespace";
 /// Status of a containerd task.
 #[derive(Debug, Clone, PartialEq)]
 pub enum TaskStatus {
-    Running,
+    Running { pid: u32 },
     Stopped,
     Created,
     Unknown,
@@ -129,7 +128,8 @@ impl ContainerdClient {
     /// Pull an image by invoking ctr as a subprocess.
     async fn pull_image(&self, image_ref: &str) -> Result<()> {
         let out = tokio::process::Command::new("/usr/local/bin/ctr")
-            .args(["-n", &self.namespace, "images", "pull", image_ref])
+            .args(["-n", &self.namespace, "images", "pull", "--", image_ref])
+            .kill_on_drop(true)
             .output()
             .await
             .map_err(|e| KatanaRuntimeError::ContainerdApi(format!("ctr pull: {e}")))?;
@@ -405,6 +405,33 @@ impl ContainerdClient {
         Ok(())
     }
 
+    /// Run a process through the task's shim, which owns the guest agent connection.
+    pub fn exec_task(
+        &self,
+        container_id: &str,
+        command: &[String],
+    ) -> Result<tokio::process::Child> {
+        let exec_id = uuid::Uuid::new_v4().to_string();
+        let child = tokio::process::Command::new("/usr/local/bin/ctr")
+            .args([
+                "-n",
+                &self.namespace,
+                "tasks",
+                "exec",
+                "--exec-id",
+                &exec_id,
+                "--",
+                container_id,
+            ])
+            .args(command)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()?;
+        Ok(child)
+    }
+
     /// Query current task status.
     pub async fn task_status(&self, container_id: &str) -> Result<TaskStatus> {
         let mut client = TasksClient::new(self.channel.clone());
@@ -422,9 +449,11 @@ impl ContainerdClient {
             Err(s) => Err(KatanaRuntimeError::ContainerdApi(s.to_string())),
             Ok(r) => {
                 // containerd status: UNKNOWN=0, CREATED=1, RUNNING=2, STOPPED=3, PAUSED=4
-                let status = r.into_inner().process.map(|p| p.status).unwrap_or(0);
-                Ok(match status {
-                    2 => TaskStatus::Running,
+                let Some(process) = r.into_inner().process else {
+                    return Ok(TaskStatus::Unknown);
+                };
+                Ok(match process.status {
+                    2 => TaskStatus::Running { pid: process.pid },
                     3 => TaskStatus::Stopped,
                     1 => TaskStatus::Created,
                     _ => TaskStatus::Unknown,
@@ -433,31 +462,62 @@ impl ContainerdClient {
         }
     }
 
-    /// Send SIGTERM to the task.
-    pub async fn kill_task(&self, container_id: &str) -> Result<()> {
+    /// Stop a running task and remove its record. A missing task is already stopped.
+    pub async fn stop_task(&self, container_id: &str) -> Result<()> {
+        if self.task_status(container_id).await? == TaskStatus::Created {
+            return self.delete_task(container_id).await;
+        }
+        for (signal, grace) in [(15, Duration::from_secs(3)), (9, Duration::from_secs(1))] {
+            if self.task_status(container_id).await? == TaskStatus::Stopped {
+                return self.delete_task(container_id).await;
+            }
+            if let Err(error) = self.kill_task(container_id, signal).await {
+                if self.task_status(container_id).await? == TaskStatus::Stopped {
+                    return self.delete_task(container_id).await;
+                }
+                return Err(error);
+            }
+            let deadline = Instant::now() + grace;
+            while Instant::now() < deadline {
+                if self.task_status(container_id).await? == TaskStatus::Stopped {
+                    return self.delete_task(container_id).await;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
+        if self.task_status(container_id).await? != TaskStatus::Stopped {
+            return Err(KatanaRuntimeError::VmStop {
+                vm_id: container_id.to_string(),
+                reason: "task still present after SIGKILL".into(),
+            });
+        }
+        self.delete_task(container_id).await
+    }
+
+    async fn kill_task(&self, container_id: &str, signal: u32) -> Result<()> {
         let mut client = TasksClient::new(self.channel.clone());
         client
             .kill(self.with_ns(KillRequest {
                 container_id: container_id.to_string(),
                 exec_id: String::new(),
-                signal: 15, // SIGTERM
+                signal,
                 all: true,
             })?)
             .await
-            .map_err(|s| KatanaRuntimeError::ContainerdApi(s.to_string()))?;
-        Ok(())
+            .map(|_| ())
+            .or_else(ignore_not_found)
     }
 
     /// Delete the task record.
-    pub async fn delete_task(&self, container_id: &str) -> Result<()> {
+    async fn delete_task(&self, container_id: &str) -> Result<()> {
         let mut client = TasksClient::new(self.channel.clone());
         client
             .delete(self.with_ns(DeleteTaskRequest {
                 container_id: container_id.to_string(),
             })?)
             .await
-            .map_err(|s| KatanaRuntimeError::ContainerdApi(s.to_string()))?;
-        Ok(())
+            .map(|_| ())
+            .or_else(ignore_not_found)
     }
 
     /// Remove the writable snapshot.
@@ -469,8 +529,8 @@ impl ContainerdClient {
                 key: key.to_string(),
             })?)
             .await
-            .map_err(|s| KatanaRuntimeError::ContainerdApi(s.to_string()))?;
-        Ok(())
+            .map(|_| ())
+            .or_else(ignore_not_found)
     }
 
     /// Delete the container record.
@@ -479,8 +539,16 @@ impl ContainerdClient {
         client
             .delete(self.with_ns(DeleteContainerRequest { id: id.to_string() })?)
             .await
-            .map_err(|s| KatanaRuntimeError::ContainerdApi(s.to_string()))?;
+            .map(|_| ())
+            .or_else(ignore_not_found)
+    }
+}
+
+fn ignore_not_found(status: Status) -> Result<()> {
+    if status.code() == Code::NotFound {
         Ok(())
+    } else {
+        Err(KatanaRuntimeError::ContainerdApi(status.to_string()))
     }
 }
 
@@ -509,7 +577,7 @@ fn compute_chain_id(diff_ids: &[String]) -> String {
 }
 
 /// Build the OCI runtime spec for a kata/Dragonball workload.
-pub fn build_oci_spec(vm: &MicroVm, cfg: &DragonballConfig) -> Result<serde_json::Value> {
+pub fn build_oci_spec(vm: &MicroVm) -> Result<serde_json::Value> {
     use nix::sys::stat::stat as nix_stat;
     use std::os::unix::fs::FileTypeExt;
 
@@ -522,6 +590,14 @@ pub fn build_oci_spec(vm: &MicroVm, cfg: &DragonballConfig) -> Result<serde_json
     } else {
         vm.command.clone()
     };
+    let mut env: Vec<String> = vm
+        .env
+        .iter()
+        .map(|(key, value)| format!("{key}={value}"))
+        .collect();
+    if !vm.env.iter().any(|(key, _)| key == "PATH") {
+        env.push("PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".into());
+    }
 
     // Build base mounts list.
     let mut mounts: Vec<serde_json::Value> = vec![
@@ -612,13 +688,19 @@ pub fn build_oci_spec(vm: &MicroVm, cfg: &DragonballConfig) -> Result<serde_json
         .unwrap_or(&vm.cgroup_path)
         .to_string_lossy();
 
+    // The active Kata TOML supplies the verity parameters for the packaged
+    // guest image. Persistent runtime.yaml can come from an older slot.
     Ok(serde_json::json!({
         "ociVersion": "1.0.2-dev",
         "process": {
             "terminal": false,
             "user": { "uid": 0, "gid": 0 },
             "args": args,
-            "env": vm.env.iter().map(|(k,v)| format!("{k}={v}")).collect::<Vec<_>>(),
+            "env": env,
+            // Kata's agent requires an explicit capability policy to start a process.
+            "capabilities": {
+                "bounding": [], "effective": [], "permitted": [], "inheritable": [], "ambient": []
+            },
             "cwd": "/"
         },
         "root": { "path": "rootfs", "readonly": false },
@@ -641,10 +723,18 @@ pub fn build_oci_spec(vm: &MicroVm, cfg: &DragonballConfig) -> Result<serde_json
         },
         "annotations": {
             "io.katacontainers.config.hypervisor.name": "dragonball",
-            "io.katacontainers.config.hypervisor.kernel_verity_params":
-                cfg.kernel_verity_params.as_str(),
-            "io.katacontainers.config.hypervisor.default_vcpus":
-                vm.vcpus.to_string()
+            "io.katacontainers.config.hypervisor.default_vcpus": vm.vcpus.to_string()
         }
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cleanup_accepts_missing_containerd_resources_only() {
+        assert!(ignore_not_found(Status::not_found("no task")).is_ok());
+        assert!(ignore_not_found(Status::permission_denied("cannot delete")).is_err());
+    }
 }

@@ -54,12 +54,10 @@ dev_mode: false
 APIEOF
 
 # Default runtime config
-KATA_VERITY_PARAMS="$(cat "${BUILD_DIR}/external/kata-root-hash.txt")"
 cat > "${ROOTFS}/etc/katana/runtime.yaml" << RTEOF
 # Katana runtime-rs configuration
 kernel_path: /usr/share/kata-containers/vmlinux-dragonball-experimental.container
 image_path: /usr/share/kata-containers/kata-containers.img
-kernel_verity_params: "${KATA_VERITY_PARAMS}"
 kernel_params: "console=ttyS1 agent.log_vport=1025"
 default_vcpus: 1
 default_memory_mb: 256
@@ -92,7 +90,7 @@ disabled_plugins = [
   runtime_type = "io.containerd.kata.v2"
 
 [plugins."io.containerd.grpc.v1.cri".containerd.runtimes.kata.options]
-  ConfigPath = "/etc/kata-containers/configuration-dragonball.toml"
+  ConfigPath = "/etc/kata-containers/runtime-rs/configuration.toml"
 CTDEOF
 
 mkdir -p "${ROOTFS}/etc/kata-containers"
@@ -107,6 +105,8 @@ sh "${WORKSPACE_ROOT}/build/render-kata-runtime-config.sh" \
     false \
     info
 ln -sf configuration-dragonball.toml "${ROOTFS}/etc/kata-containers/configuration.toml"
+mkdir -p "${ROOTFS}/etc/kata-containers/runtime-rs"
+ln -sf ../configuration-dragonball.toml "${ROOTFS}/etc/kata-containers/runtime-rs/configuration.toml"
 
 # Immutable-OS symlinks — both files live on tmpfs; symlinks live in the
 # read-only squashfs so the paths always resolve regardless of root fs state.
@@ -319,8 +319,8 @@ missing_runtime_artifact() {
 
 # External binaries. Production images must carry real runtime artifacts; debug
 # and dev variants may create placeholders for fast local iteration.
-for ext_bin in containerd virtiofsd; do
-    if [ -f "${BUILD_DIR}/external/${ext_bin}" ]; then
+for ext_bin in containerd ctr virtiofsd; do
+    if [ -s "${BUILD_DIR}/external/${ext_bin}" ]; then
         cp "${BUILD_DIR}/external/${ext_bin}" "${ROOTFS}/usr/local/bin/${ext_bin}"
         copy_shared_lib_deps "${ROOTFS}/usr/local/bin/${ext_bin}"
     else
@@ -392,7 +392,8 @@ rm -f "${ROOTFS}/usr/local/bin/cloud-hypervisor" \
 # Kata runtime-rs guest kernel + initrd. Keep the standard Kata asset names so
 # the 4.x Dragonball configuration matches the immutable rootfs directly.
 mkdir -p "${ROOTFS}/usr/share/kata-containers"
-if [ -f "${BUILD_DIR}/external/kata-vmlinux.bin" ]; then
+if [ -s "${BUILD_DIR}/external/kata-vmlinux.bin" ]; then
+    sh "${WORKSPACE_ROOT}/build/kata-guest/check-kernel.sh" "${BUILD_DIR}/external/kata-vmlinux.bin"
     cp "${BUILD_DIR}/external/kata-vmlinux.bin" "${ROOTFS}/usr/share/kata-containers/vmlinux-dragonball-experimental.container"
     strip_kata_kernel_debug "${ROOTFS}/usr/share/kata-containers/vmlinux-dragonball-experimental.container"
     echo "  bundled: kata guest kernel ($(du -sh "${ROOTFS}/usr/share/kata-containers/vmlinux-dragonball-experimental.container" | awk '{print $1}'))"

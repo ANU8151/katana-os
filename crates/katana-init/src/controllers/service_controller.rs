@@ -650,7 +650,14 @@ impl ServiceControllerRunner {
             "spawning service process"
         );
 
-        let mut child = Command::new(plan.bin_path)
+        let mut command = Command::new(plan.bin_path);
+        if plan.name == "containerd" {
+            command.env(
+                "KATA_CONF_FILE",
+                "/etc/kata-containers/runtime-rs/configuration.toml",
+            );
+        }
+        let mut child = command
             .args(plan.args)
             .env("PATH", "/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
             .stdin(Stdio::null())
@@ -1155,5 +1162,5 @@ disabled_plugins = [
   runtime_type = "io.containerd.kata.v2"
 
 [plugins."io.containerd.grpc.v1.cri".containerd.runtimes.kata.options]
-  ConfigPath = "/etc/kata-containers/configuration-dragonball.toml"
+  ConfigPath = "/etc/kata-containers/runtime-rs/configuration.toml"
 "#;

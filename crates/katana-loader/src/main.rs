@@ -1265,6 +1265,25 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> usize {
     count
 }
 
+fn link_dragonball_config(root: &Path) -> std::io::Result<()> {
+    let runtime_dir = root.join("runtime-rs");
+    let config = runtime_dir.join("configuration.toml");
+    let target = Path::new("../configuration-dragonball.toml");
+    if !root.join("configuration-dragonball.toml").is_file()
+        || fs::read_link(&config).is_ok_and(|link| link == target)
+    {
+        return Ok(());
+    }
+
+    fs::create_dir_all(&runtime_dir)?;
+    match fs::remove_file(&config) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    std::os::unix::fs::symlink(target, config)
+}
+
 fn overlay_kata_config(newroot: &str) {
     let src_dir = format!("{newroot}/etc/kata-containers");
     if !Path::new(&src_dir).exists() {
@@ -1323,7 +1342,13 @@ fn overlay_kata_config(newroot: &str) {
 
     // 2. Deep-copy the full directory tree from the squashfs source into the
     //    writable tmpfs, preserving subdirectories (e.g. runtime-rs/).
-    let copied = copy_dir_recursive(Path::new(&src_dir), Path::new(scratch));
+    let scratch_dir = Path::new(scratch);
+    let copied = copy_dir_recursive(Path::new(&src_dir), scratch_dir);
+    if let Err(e) = link_dragonball_config(scratch_dir) {
+        log(&format!(
+            "WARN: kata-cfg-overlay: link runtime-rs/configuration.toml: {e}"
+        ));
+    }
     log(&format!(
         "kata-cfg-overlay: {copied} entries copied to writable tmpfs (recursive)"
     ));
@@ -1512,9 +1537,29 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::{
-        candidate_filesystems, nested_iso_candidates, parse_block_device_numbers,
-        partition_name_from_uevent,
+        candidate_filesystems, link_dragonball_config, nested_iso_candidates,
+        parse_block_device_numbers, partition_name_from_uevent,
     };
+
+    #[test]
+    fn runtime_rs_config_uses_active_dragonball_config() {
+        let root = tempfile::tempdir().unwrap();
+        let active = root.path().join("configuration-dragonball.toml");
+        let runtime_dir = root.path().join("runtime-rs");
+        let config = runtime_dir.join("configuration.toml");
+        std::fs::create_dir(&runtime_dir).unwrap();
+        std::fs::write(&config, "stale config").unwrap();
+        std::fs::write(&active, "[hypervisor.dragonball]").unwrap();
+
+        link_dragonball_config(root.path()).unwrap();
+        link_dragonball_config(root.path()).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&config).unwrap(),
+            "[hypervisor.dragonball]"
+        );
+        std::fs::write(&config, "patched").unwrap();
+        assert_eq!(std::fs::read_to_string(&active).unwrap(), "patched");
+    }
 
     #[test]
     fn parses_sysfs_block_device_numbers() {

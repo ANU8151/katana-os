@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use clap::Subcommand;
 use katana_proto::workload::{ListWorkloadsRequest, WorkloadInfo};
@@ -217,14 +218,21 @@ pub async fn handle(cmd: WorkloadCmd, client: &mut KatanaClient, fmt: OutputForm
         WorkloadCmd::List { tenant } => {
             let workloads = list_workloads(client, tenant.as_deref()).await?;
 
+            let now_since_epoch = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default();
             let entries: Vec<WorkloadListEntry> = workloads
                 .into_iter()
                 .map(|w| {
-                    let state_str = match w.state {
-                        1 => "Creating",
-                        2 => "Running",
-                        3 => "Stopped",
-                        4 => "Failed",
+                    use katana_proto::workload::WorkloadState;
+                    let state_str = match WorkloadState::try_from(w.state) {
+                        Ok(WorkloadState::Creating) => "Creating",
+                        Ok(WorkloadState::Running) => "Running",
+                        Ok(WorkloadState::Stopped) => "Stopped",
+                        Ok(WorkloadState::Failed) => "Failed",
+                        Ok(WorkloadState::Pending) => "Pending",
+                        Ok(WorkloadState::Pulling) => "Pulling",
+                        Ok(WorkloadState::Stopping) => "Stopping",
                         _ => "Unknown",
                     };
                     let tier_str = match w.resources.as_ref().map(|_| 0).unwrap_or(0) {
@@ -246,7 +254,7 @@ pub async fn handle(cmd: WorkloadCmd, client: &mut KatanaClient, fmt: OutputForm
                         ram,
                         tier: tier_str.to_string(),
                         vsock_cid: "n/a".to_string(),
-                        age: format_age_ns(w.created_at_ns),
+                        age: format_age_ns(w.created_at_ns, now_since_epoch),
                         id: w.workload_id,
                     }
                 })
@@ -453,11 +461,13 @@ async fn resolve_workload_id(
     }
 }
 
-fn format_age_ns(ns: u64) -> String {
-    if ns == 0 {
+fn format_age_ns(started_at_ns: u64, now_since_epoch: Duration) -> String {
+    if started_at_ns == 0 {
         return "n/a".to_string();
     }
-    let secs = ns / 1_000_000_000;
+    let secs = now_since_epoch
+        .saturating_sub(Duration::from_nanos(started_at_ns))
+        .as_secs();
     if secs < 60 {
         format!("{secs}s")
     } else if secs < 3600 {
@@ -466,5 +476,33 @@ fn format_age_ns(ns: u64) -> String {
         format!("{}h", secs / 3600)
     } else {
         format!("{}d", secs / 86400)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const NOW_SINCE_EPOCH: Duration = Duration::from_secs(20_782 * 86_400);
+
+    #[test]
+    fn age_formats_elapsed_time_since_workload_start() {
+        for (elapsed, expected) in [
+            (Duration::from_millis(900), "0s"),
+            (Duration::from_secs(17), "17s"),
+            (Duration::from_secs(60), "1m"),
+            (Duration::from_secs(3_600), "1h"),
+            (Duration::from_secs(86_400), "1d"),
+        ] {
+            let started_at_ns = (NOW_SINCE_EPOCH - elapsed).as_nanos() as u64;
+            assert_eq!(format_age_ns(started_at_ns, NOW_SINCE_EPOCH), expected);
+        }
+    }
+
+    #[test]
+    fn age_handles_missing_and_future_start_timestamps() {
+        assert_eq!(format_age_ns(0, NOW_SINCE_EPOCH), "n/a");
+        let future_ns = (NOW_SINCE_EPOCH + Duration::from_secs(5)).as_nanos() as u64;
+        assert_eq!(format_age_ns(future_ns, NOW_SINCE_EPOCH), "0s");
     }
 }

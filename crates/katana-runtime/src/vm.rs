@@ -1,20 +1,24 @@
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::time::Instant;
 
-use tokio::sync::RwLock;
-use tracing::{error, info, warn};
+use serde::{Deserialize, Serialize};
+use tracing::info;
 
 use crate::error::{KatanaRuntimeError, Result};
 
 // ── Types ────────────────────────────────────────────────────────────────────
 
 /// Runtime state of a microVM.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub enum VmState {
-    Creating,
+    #[default]
+    Pending,
+    Pulling,
     Starting,
-    Running { pid: u32, started_at: Instant },
+    Running {
+        pid: u32,
+        started_at: Instant,
+    },
     Stopping,
     Stopped,
     Failed(String),
@@ -23,7 +27,8 @@ pub enum VmState {
 impl std::fmt::Display for VmState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Creating => write!(f, "Creating"),
+            Self::Pending => write!(f, "Pending"),
+            Self::Pulling => write!(f, "Pulling"),
             Self::Starting => write!(f, "Starting"),
             Self::Running { .. } => write!(f, "Running"),
             Self::Stopping => write!(f, "Stopping"),
@@ -61,6 +66,14 @@ pub struct BlockDevice {
     pub serial: String,
 }
 
+/// A requested mount persisted with the workload before the device is opened.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VolumeMount {
+    pub volume_id: String,
+    pub guest_path: PathBuf,
+    pub read_only: bool,
+}
+
 // ── CgroupGuard ──────────────────────────────────────────────────────────────
 
 /// RAII guard that cleans up the cgroup directory on drop.
@@ -85,8 +98,8 @@ impl CgroupGuard {
 
 impl Drop for CgroupGuard {
     fn drop(&mut self) {
-        if !self.disarmed && self.path.exists() {
-            if let Err(e) = std::fs::remove_dir_all(&self.path) {
+        if !self.disarmed {
+            if let Err(e) = katana_common::cgroup::remove_workload(&self.path) {
                 tracing::warn!(path = ?self.path, error = %e, "cgroup cleanup failed on drop");
             }
         }
@@ -96,11 +109,13 @@ impl Drop for CgroupGuard {
 // ── MicroVm ─────────────────────────────────────────────────────────────────
 
 /// Represents a single Dragonball microVM backing one workload.
+#[derive(Serialize, Deserialize)]
 pub struct MicroVm {
     pub id: String,
     pub tenant: String,
     pub workload_name: String,
-    pub state: Arc<RwLock<VmState>>,
+    #[serde(skip)]
+    pub state: VmState,
     pub vcpus: u32,
     pub memory_mb_min: u32,
     pub memory_mb_max: u32,
@@ -111,20 +126,20 @@ pub struct MicroVm {
     pub image: String,
     pub command: Vec<String>,
     pub env: Vec<(String, String)>,
-    pub containerd_task_id: Option<String>,
+    pub(crate) launch_attempted: bool,
+    pub(crate) deleting: bool,
     pub netns_path: PathBuf,
     pub cgroup_path: PathBuf,
+    pub(crate) volume_mounts: Vec<VolumeMount>,
+    #[serde(skip)]
     pub block_devices: Vec<BlockDevice>,
+    #[serde(skip)]
     pub(crate) cgroup_guard: Option<CgroupGuard>,
 }
 
 impl MicroVm {
     pub fn vm_id(&self) -> &str {
         &self.id
-    }
-
-    pub async fn state(&self) -> VmState {
-        self.state.read().await.clone()
     }
 
     pub fn vsock_cid(&self) -> u32 {
@@ -189,24 +204,17 @@ impl MicroVm {
         Ok(CgroupGuard::new(path.clone()))
     }
 
-    pub fn cleanup_cgroup(&mut self) {
-        if self.cgroup_path.exists() {
-            if let Err(e) = std::fs::remove_dir_all(&self.cgroup_path) {
-                warn!(
-                    vm_id = %self.id,
-                    path = ?self.cgroup_path,
-                    error = %e,
-                    "cgroup cleanup failed"
-                );
+    pub fn cleanup_cgroup(&mut self) -> Result<()> {
+        katana_common::cgroup::remove_workload(&self.cgroup_path).map_err(|error| {
+            KatanaRuntimeError::VmStop {
+                vm_id: self.id.clone(),
+                reason: format!("remove cgroup {}: {error}", self.cgroup_path.display()),
             }
+        })?;
+        if let Some(guard) = self.cgroup_guard.as_mut() {
+            guard.disarm();
         }
-        // Drop the guard if it exists.
         self.cgroup_guard = None;
-    }
-
-    pub async fn transition_failed(&self, reason: &str) {
-        error!(vm_id = %self.id, reason, "microVM failed");
-        let mut s = self.state.write().await;
-        *s = VmState::Failed(reason.to_string());
+        Ok(())
     }
 }

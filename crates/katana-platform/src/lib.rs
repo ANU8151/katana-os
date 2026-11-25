@@ -93,7 +93,7 @@ pub fn probe_kvm() -> KvmProbe {
     };
 
     // SAFETY: KVM_GET_API_VERSION is a read-only ioctl on a valid /dev/kvm fd.
-    let api_version = unsafe { libc::ioctl(kvm.as_raw_fd(), KVM_GET_API_VERSION) };
+    let api_version = unsafe { libc::ioctl(kvm.as_raw_fd(), KVM_GET_API_VERSION, 0) };
     if api_version < 0 {
         let err = std::io::Error::last_os_error();
         if err.raw_os_error() == Some(libc::EINVAL) {

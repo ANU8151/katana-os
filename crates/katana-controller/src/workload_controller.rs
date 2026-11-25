@@ -14,6 +14,15 @@ impl WorkloadController {
     pub fn new(runtime: Arc<RuntimeManager>) -> Self {
         Self { runtime }
     }
+
+    fn reconcile_workload(&self, vm_id: String) {
+        let runtime = Arc::clone(&self.runtime);
+        tokio::spawn(async move {
+            if let Err(error) = runtime.reconcile_workload(&vm_id).await {
+                warn!(controller = "workload", %vm_id, %error, "workload reconcile failed");
+            }
+        });
+    }
 }
 
 #[async_trait]
@@ -45,21 +54,8 @@ impl Controller for WorkloadController {
 
                 let failed = workloads.iter().filter(|w| w.state == "Failed").count();
                 for w in &workloads {
-                    if w.state == "Failed" {
-                        warn!(
-                            controller = "workload",
-                            vm_id = %w.vm_id,
-                            tenant = %w.tenant,
-                            "workload in Failed state — triggering restart"
-                        );
-                        if let Err(e) = self.runtime.restart_workload(&w.vm_id).await {
-                            warn!(
-                                controller = "workload",
-                                vm_id = %w.vm_id,
-                                error = %e,
-                                "restart failed"
-                            );
-                        }
+                    if matches!(w.state.as_str(), "Pending" | "Failed" | "Stopping") {
+                        self.reconcile_workload(w.vm_id.clone());
                     }
                 }
                 let marker = serde_json::json!({
@@ -81,10 +77,10 @@ impl Controller for WorkloadController {
                     let _ = std::fs::remove_file("/run/katana/workload-reconcile-ok");
                 }
 
-                Ok(ReconcileResult::Requeue(std::time::Duration::from_secs(30)))
+                Ok(ReconcileResult::Ok)
             }
             ReconcileTrigger::ResourceCreated(id) | ReconcileTrigger::ResourceUpdated(id) => {
-                info!(controller = "workload", id, "reconcile triggered by event");
+                self.reconcile_workload(id);
                 Ok(ReconcileResult::Ok)
             }
             ReconcileTrigger::ResourceDeleted(id) => {

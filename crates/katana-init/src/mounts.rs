@@ -301,17 +301,9 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), MountError> {
 pub fn setup_kata_config_overlay() -> Result<(), MountError> {
     const SOURCE: &str = "/etc/kata-containers";
     const STAGING: &str = "/run/katana/kata-containers";
-    const CONFIG: &str = "/etc/kata-containers/configuration-dragonball.toml";
 
     if is_mounted(SOURCE) {
-        fs::OpenOptions::new()
-            .write(true)
-            .open(CONFIG)
-            .map_err(|source| MountError::IoFailed {
-                operation: "open writable Kata configuration",
-                path: CONFIG.into(),
-                source,
-            })?;
+        ensure_writable_kata_config(Path::new(SOURCE))?;
         info!(target: "mounts", mount = SOURCE, "Kata config overlay already mounted");
         return Ok(());
     }
@@ -337,6 +329,7 @@ pub fn setup_kata_config_overlay() -> Result<(), MountError> {
         })?;
     }
     copy_dir_recursive(source, staging)?;
+    ensure_writable_kata_config(staging)?;
 
     mount(
         Some(STAGING),
@@ -351,15 +344,6 @@ pub fn setup_kata_config_overlay() -> Result<(), MountError> {
         source,
     })?;
 
-    fs::OpenOptions::new()
-        .write(true)
-        .open(CONFIG)
-        .map_err(|source| MountError::IoFailed {
-            operation: "open writable Kata configuration",
-            path: CONFIG.into(),
-            source,
-        })?;
-
     info!(
         target: "mounts",
         source = STAGING,
@@ -367,6 +351,32 @@ pub fn setup_kata_config_overlay() -> Result<(), MountError> {
         "bind-mounted writable Kata configuration overlay"
     );
     Ok(())
+}
+
+fn ensure_writable_kata_config(root: &Path) -> Result<(), MountError> {
+    let runtime_dir = root.join("runtime-rs");
+    let config = runtime_dir.join("configuration.toml");
+    let target = Path::new("../configuration-dragonball.toml");
+    let result = (|| -> std::io::Result<()> {
+        if root.join("configuration-dragonball.toml").is_file()
+            && !fs::read_link(&config).is_ok_and(|link| link == target)
+        {
+            fs::create_dir_all(&runtime_dir)?;
+            match fs::remove_file(&config) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+            symlink(target, &config)?;
+        }
+        fs::OpenOptions::new().write(true).open(&config)?;
+        Ok(())
+    })();
+    result.map_err(|source| MountError::IoFailed {
+        operation: "open writable Kata configuration",
+        path: config.display().to_string(),
+        source,
+    })
 }
 
 // ── STATE partition ───────────────────────────────────────────────────────────

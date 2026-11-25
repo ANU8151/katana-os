@@ -72,3 +72,20 @@ workloads:
         read_only: false
 "#
 }
+
+#[cfg(test)]
+mod tests {
+    use super::stack_template;
+    use crate::commands::compose::Stack;
+
+    #[test]
+    fn stack_template_deserializes_with_volume_mounts() {
+        let stack: Stack = serde_yaml::from_str(stack_template()).unwrap();
+        assert_eq!(stack.volumes.len(), 1);
+        assert_eq!(stack.workloads.len(), 1);
+        let mounts = &stack.workloads[0].storage_mounts;
+        assert_eq!(mounts.len(), 1);
+        assert_eq!(mounts[0].volume, stack.volumes[0].name);
+        assert_eq!(mounts[0].mount_path, "/dev/vdb");
+    }
+}

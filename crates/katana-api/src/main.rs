@@ -146,15 +146,21 @@ async fn main() -> anyhow::Result<()> {
             tracing::warn!(error = %e, "runtime config load failed — using defaults");
             katana_runtime::config::DragonballConfig::default()
         });
+    let workload_state_dir = std::env::var_os("KATANA_DATA_DIR")
+        .map(|path| std::path::PathBuf::from(path).join("workloads"))
+        .unwrap_or_else(|| std::path::PathBuf::from("/run/katana/workloads"));
     let runtime_manager = Arc::new(
-        katana_runtime::runtime::RuntimeManager::new(runtime_config)
-            .await
-            .map_err(|e| anyhow::anyhow!("runtime manager: {e}"))?,
+        katana_runtime::runtime::RuntimeManager::new(
+            runtime_config,
+            workload_state_dir,
+            Arc::clone(&storage_manager),
+        )
+        .await
+        .map_err(|e| anyhow::anyhow!("runtime manager: {e}"))?,
     );
-    runtime_manager.register_arc();
 
     // ── Start controller runtime ──────────────────────────────────────────────
-    let (dep_graph, resource_store) = {
+    let (dep_graph, resource_store, reconcile_tx) = {
         let mut ctrl_runtime = katana_controller::runtime::ControllerRuntime::new();
         ctrl_runtime.register(
             katana_controller::workload_controller::WorkloadController::new(Arc::clone(
@@ -206,8 +212,9 @@ async fn main() -> anyhow::Result<()> {
         }
 
         let graph = ctrl_runtime.dependency_graph();
+        let reconcile_tx = ctrl_runtime.trigger_sender();
         tokio::spawn(ctrl_runtime.run());
-        (graph, store)
+        (graph, store, reconcile_tx)
     };
 
     // ── Write initial built-in resources into the store ──────────────────────
@@ -295,6 +302,7 @@ async fn main() -> anyhow::Result<()> {
         Arc::clone(&policy_store),
         dev_mode,
         Arc::clone(&resource_scheduler),
+        reconcile_tx.clone(),
     );
     let tenant_impl = services::tenant::TenantServiceImpl::new(Arc::clone(&tenant_manager));
     let resource_impl = services::resource::ResourceServiceImpl::new(
@@ -385,6 +393,7 @@ async fn main() -> anyhow::Result<()> {
                     Arc::clone(&policy_store),
                     dev_mode,
                     Arc::clone(&resource_scheduler),
+                    reconcile_tx.clone(),
                 ),
             ))
             .add_service(TenantServiceServer::new(

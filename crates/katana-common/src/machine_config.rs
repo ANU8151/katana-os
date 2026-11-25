@@ -1419,9 +1419,9 @@ pub fn validate(config: &MachineConfig) -> Result<Vec<String>, ConfigError> {
         }
     }
 
-    if spec.runtime.default_runtime.trim().is_empty() {
+    if spec.runtime.default_runtime != "kata" {
         return Err(ConfigError::Validation(
-            "machine.runtime.default_runtime must not be empty".into(),
+            "machine.runtime.default_runtime must be \"kata\" (Dragonball)".into(),
         ));
     }
     if spec
@@ -1771,6 +1771,17 @@ machine:
         let mut cfg = MachineConfig::default();
         cfg.machine.hostname = Some("not valid!".into());
         assert!(validate(&cfg).is_err());
+    }
+
+    #[test]
+    fn default_runtime_requires_dragonball() {
+        let mut cfg = MachineConfig::default();
+        assert!(validate(&cfg).is_ok());
+        cfg.machine.runtime.default_runtime = "runc".into();
+        let error = validate(&cfg).unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("machine.runtime.default_runtime"));
     }
 
     #[test]

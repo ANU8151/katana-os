@@ -1,11 +1,14 @@
 #!/bin/sh
 # Katana OS — Extract pre-built Kata guest artifacts from kata-static.tar.zst
 #
-# Replaces the old from-source build (Linux 6.1.62 + kata-agent compilation).
-# runtime-rs ships its own Dragonball-experimental kernel and guest initrd.
+# Preserve the release image and its verity metadata. Rebuild the guest kernel
+# from the matching Kata sources when the release kernel lacks early dm-init.
 #
-# Usage: ./build.sh <build_dir>
-set -euo pipefail
+# Usage: sh build.sh <build_dir>
+set -eu
+
+SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+KATA_VERSION="${KATA_VERSION:-4.4.0}"
 
 BUILD_DIR="${1:?Usage: build.sh <build_dir>}"
 KATA_TAR="${BUILD_DIR}/external/kata-static.tar.zst"
@@ -38,15 +41,21 @@ trap 'rm -rf "${KATA_EXTRACT}"' EXIT INT TERM
 
 tar -I zstd -xf "${KATA_TAR}" -C "${KATA_EXTRACT}"
 
-# Publish to the paths that iso.sh / rootfs.sh expect.
-rm -f "${BUILD_DIR}/external/cloud-hypervisor" \
-    "${BUILD_DIR}/external/qemu-system-x86_64" \
-    "${BUILD_DIR}/external/firecracker" \
-    "${BUILD_DIR}/external/dragonball"
+KATA_SHARE="${KATA_EXTRACT}/opt/kata/share/kata-containers"
+KATA_KERNEL="${KATA_SHARE}/vmlinux-dragonball-experimental.container"
+if sh "${SCRIPT_DIR}/check-kernel.sh" "${KATA_KERNEL}" 2>/dev/null; then
+    cp -L "${KATA_KERNEL}" "${BUILD_DIR}/external/kata-vmlinux.bin"
+elif [ "${KATA_VERSION}" = 4.4.0 ] && \
+    [ "$(readlink "${KATA_KERNEL}")" = vmlinux-6.18.62-211-dragonball-experimental ]; then
+    sh "${SCRIPT_DIR}/build-kernel.sh" "${BUILD_DIR}"
+else
+    sh "${SCRIPT_DIR}/check-kernel.sh" "${KATA_KERNEL}"
+fi
+sh "${SCRIPT_DIR}/check-kernel.sh" "${BUILD_DIR}/external/kata-vmlinux.bin"
+
+# Publish the runtime and matching guest filesystem from the verified release.
 cp -f "${KATA_EXTRACT}/opt/kata/runtime-rs/bin/containerd-shim-kata-v2" \
     "${BUILD_DIR}/external/containerd-shim-kata-v2"
-cp -Lf "${KATA_EXTRACT}/opt/kata/share/kata-containers/vmlinux-dragonball-experimental.container" \
-    "${BUILD_DIR}/external/kata-vmlinux.bin"
 cp -Lf "${KATA_EXTRACT}/opt/kata/share/kata-containers/kata-containers-initrd.img" \
     "${BUILD_DIR}/external/kata-initrd.img"
 cp -Lf "${KATA_EXTRACT}/opt/kata/share/kata-containers/kata-containers.img" \
@@ -55,20 +64,6 @@ cp -f "${KATA_EXTRACT}/opt/kata/share/kata-containers/root_hash_base.txt" \
     "${BUILD_DIR}/external/kata-root-hash.txt"
 cp -f "${KATA_EXTRACT}/opt/kata/share/defaults/kata-containers/runtime-rs/configuration-dragonball.toml" \
     "${BUILD_DIR}/external/configuration-dragonball.toml"
-if [ -s "${BUILD_DIR}/external/kata-vmlinux.bin" ]; then
-    before="$(du -h "${BUILD_DIR}/external/kata-vmlinux.bin" | awk '{print $1}')"
-    if command -v x86_64-linux-musl-strip >/dev/null 2>&1; then
-        x86_64-linux-musl-strip -g "${BUILD_DIR}/external/kata-vmlinux.bin" 2>/dev/null || true
-    elif command -v strip >/dev/null 2>&1; then
-        strip -g "${BUILD_DIR}/external/kata-vmlinux.bin" 2>/dev/null || true
-    elif command -v objcopy >/dev/null 2>&1; then
-        objcopy --strip-debug "${BUILD_DIR}/external/kata-vmlinux.bin" 2>/dev/null || true
-    else
-        echo "WARN: no strip/objcopy found; Kata guest kernel remains unstripped" >&2
-    fi
-    after="$(du -h "${BUILD_DIR}/external/kata-vmlinux.bin" | awk '{print $1}')"
-    echo "    stripped kernel debug symbols: ${before} -> ${after}"
-fi
 chmod 0755 "${BUILD_DIR}/external/containerd-shim-kata-v2" 2>/dev/null || true
 
 for artifact in containerd-shim-kata-v2 kata-vmlinux.bin kata-initrd.img kata-image.img kata-root-hash.txt configuration-dragonball.toml; do

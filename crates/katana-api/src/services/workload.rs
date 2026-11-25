@@ -4,14 +4,18 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_stream::stream;
+use tokio::io::AsyncReadExt;
+use tokio::sync::broadcast;
 use tokio_stream::Stream;
 use tonic::{Request, Response, Status};
 use tracing::info;
 
+use katana_controller::ReconcileTrigger;
 use katana_proto::workload::workload_service_server::WorkloadService;
 use katana_proto::workload::*;
+use katana_runtime::error::KatanaRuntimeError;
 use katana_runtime::runtime::{RuntimeManager, WorkloadSummary};
-use katana_runtime::vm::BlockDevice;
+use katana_runtime::vm::VolumeMount;
 use katana_scheduler::ResourceScheduler;
 use katana_secrets::policy::PolicyStore;
 use katana_storage::StorageManager;
@@ -27,6 +31,7 @@ pub struct WorkloadServiceImpl {
     policy_store: Arc<PolicyStore>,
     dev_mode: bool,
     scheduler: Arc<ResourceScheduler>,
+    reconcile_tx: broadcast::Sender<ReconcileTrigger>,
 }
 
 impl WorkloadServiceImpl {
@@ -37,6 +42,7 @@ impl WorkloadServiceImpl {
         policy_store: Arc<PolicyStore>,
         dev_mode: bool,
         scheduler: Arc<ResourceScheduler>,
+        reconcile_tx: broadcast::Sender<ReconcileTrigger>,
     ) -> Self {
         Self {
             runtime,
@@ -45,14 +51,22 @@ impl WorkloadServiceImpl {
             policy_store,
             dev_mode,
             scheduler,
+            reconcile_tx,
         }
     }
 }
 
 // ── Error helpers ─────────────────────────────────────────────────────────────
 
-fn runtime_err(e: katana_runtime::error::KatanaRuntimeError) -> Status {
-    Status::internal(e.to_string())
+fn runtime_err(error: KatanaRuntimeError) -> Status {
+    let message = error.to_string();
+    match error {
+        KatanaRuntimeError::InvalidWorkload(_) => Status::invalid_argument(message),
+        KatanaRuntimeError::WorkloadNotFound(_) => Status::not_found(message),
+        KatanaRuntimeError::WorkloadNotRunning(_) => Status::failed_precondition(message),
+        KatanaRuntimeError::WorkloadExists { .. } => Status::already_exists(message),
+        _ => Status::internal(message),
+    }
 }
 
 fn tenant_err(e: katana_tenant::error::TenantError) -> Status {
@@ -67,7 +81,10 @@ fn storage_err(e: katana_storage::StorageError) -> Status {
 
 fn summary_to_info(s: WorkloadSummary) -> WorkloadInfo {
     let state = match s.state.as_str() {
-        "Creating" => WorkloadState::Creating,
+        "Pending" => WorkloadState::Pending,
+        "Pulling" => WorkloadState::Pulling,
+        "Starting" => WorkloadState::Creating,
+        "Stopping" => WorkloadState::Stopping,
         "Running" => WorkloadState::Running,
         "Stopped" => WorkloadState::Stopped,
         "Failed" => WorkloadState::Failed,
@@ -93,7 +110,7 @@ fn summary_to_info(s: WorkloadSummary) -> WorkloadInfo {
         workload_id: s.vm_id,
         name: s.workload_name,
         tenant: s.tenant,
-        image: String::new(),
+        image: s.image,
         state,
         resources: Some(KataResources {
             vcpus: s.vcpus,
@@ -115,6 +132,7 @@ impl WorkloadService for WorkloadServiceImpl {
         req: Request<CreateWorkloadRequest>,
     ) -> Result<Response<CreateWorkloadResponse>, Status> {
         let r = req.into_inner();
+        self.runtime.validate_workload(&r).map_err(runtime_err)?;
 
         // Attestation gate: require at least one policy unless dev_mode.
         if !self.dev_mode && self.policy_store.list_policies(&r.tenant).await.is_empty() {
@@ -133,9 +151,8 @@ impl WorkloadService for WorkloadServiceImpl {
 
         let netns_path = PathBuf::from(format!("/var/run/netns/{}", tenant_record.netns_name));
 
-        // Resolve storage mounts → block devices.
-        let mut block_devices: Vec<BlockDevice> = Vec::new();
-        let mut attached_volume_ids: Vec<String> = Vec::new();
+        // Resolve volume IDs and verify tenant ownership before recording the spec.
+        let mut volume_mounts = Vec::new();
         for (index, mount) in r.storage_mounts.iter().enumerate() {
             let vol = self
                 .storage
@@ -150,12 +167,6 @@ impl WorkloadService for WorkloadServiceImpl {
                 )));
             }
 
-            let block_device = self
-                .storage
-                .prepare_block_device(&vol.id)
-                .await
-                .map_err(storage_err)?;
-
             let guest_path =
                 if !mount.mount_path.is_empty() && mount.mount_path.starts_with("/dev/") {
                     PathBuf::from(&mount.mount_path)
@@ -163,57 +174,23 @@ impl WorkloadService for WorkloadServiceImpl {
                     guest_disk_path(index)
                 };
 
-            if let Err(e) = self
-                .storage
-                .attach_volume(
-                    &vol.id,
-                    &r.name,
-                    &guest_path.to_string_lossy(),
-                    mount.read_only,
-                )
-                .await
-            {
-                for volume_id in attached_volume_ids {
-                    let _ = self.storage.detach_volume(&volume_id, &r.name).await;
-                }
-                return Err(storage_err(e));
-            }
-            attached_volume_ids.push(vol.id.clone());
-
-            block_devices.push(BlockDevice {
-                path: block_device.device_path,
+            volume_mounts.push(VolumeMount {
+                volume_id: vol.id,
                 guest_path,
                 read_only: mount.read_only,
-                serial: block_device.volume_id,
             });
         }
 
-        // Use the first storage mount's path as the rootfs, or fall back to
-        // the kata guest rootfs embedded in the system.
-        let rootfs_path = PathBuf::from("/var/lib/katana/kata-rootfs");
-
-        info!(
-            tenant = %r.tenant,
-            workload = %r.name,
-            image = %r.image,
-            "creating workload"
-        );
-
-        let workload_name = r.name.clone();
-        let vm_id = match self
+        let vm_id = self
             .runtime
-            .create_workload(r, &netns_path, &rootfs_path, block_devices)
+            .create_workload(r, &netns_path, volume_mounts)
             .await
-        {
-            Ok(vm_id) => vm_id,
-            Err(e) => {
-                for volume_id in attached_volume_ids {
-                    let _ = self.storage.detach_volume(&volume_id, &workload_name).await;
-                }
-                return Err(runtime_err(e));
-            }
-        };
+            .map_err(runtime_err)?;
 
+        info!(vm_id, "workload queued");
+        let _ = self
+            .reconcile_tx
+            .send(ReconcileTrigger::ResourceCreated(vm_id.clone()));
         Ok(Response::new(CreateWorkloadResponse { workload_id: vm_id }))
     }
 
@@ -240,23 +217,12 @@ impl WorkloadService for WorkloadServiceImpl {
     ) -> Result<Response<DeleteWorkloadResponse>, Status> {
         let r = req.into_inner();
 
-        let summary = self
-            .runtime
-            .get_workload(&r.workload_id)
+        // Finish cleanup even if the caller disconnects while a task is starting.
+        let runtime = Arc::clone(&self.runtime);
+        tokio::spawn(async move { runtime.delete_workload(&r.workload_id).await })
             .await
+            .map_err(|error| Status::internal(error.to_string()))?
             .map_err(runtime_err)?;
-
-        self.runtime
-            .delete_workload(&r.workload_id)
-            .await
-            .map_err(runtime_err)?;
-
-        for volume_id in summary.volume_ids {
-            let _ = self
-                .storage
-                .detach_volume(&volume_id, &summary.workload_name)
-                .await;
-        }
 
         Ok(Response::new(DeleteWorkloadResponse {}))
     }
@@ -340,60 +306,44 @@ impl WorkloadService for WorkloadServiceImpl {
     ) -> Result<Response<Self::ExecInWorkloadStream>, Status> {
         let r = req.into_inner();
 
-        // Look up the vsock CID for the workload.
-        let vsock_cid = self
+        let mut child = self
             .runtime
-            .get_vsock_cid(&r.workload_id)
+            .exec_workload(&r.workload_id, &r.command)
             .await
-            .ok_or_else(|| Status::not_found(format!("workload '{}' not found", r.workload_id)))?;
+            .map_err(runtime_err)?;
+        let (Some(mut stdout), Some(mut stderr)) = (child.stdout.take(), child.stderr.take())
+        else {
+            return Err(Status::internal("workload exec stream unavailable"));
+        };
 
-        let workload_id = r.workload_id.clone();
-        let command = r.command.clone();
-
-        let s = async_stream::stream! {
-            // Connect to kata-agent via AF_VSOCK.
-            let agent = match katana_runtime::agent::AgentClient::connect(vsock_cid).await {
-                Ok(a) => a,
-                Err(e) => {
-                    yield Err(Status::internal(format!("agent connect failed: {e}")));
-                    return;
-                }
-            };
-
-            // Send exec request and get the output stream.
-            let exec_stream = match agent.exec(&workload_id, command, vec![]).await {
-                Ok(s) => s,
-                Err(e) => {
-                    yield Err(Status::internal(format!("exec failed: {e}")));
-                    return;
-                }
-            };
-
-            // Stream output chunks back to the caller.
-            // ExecStream is not Send, so use block_in_place to read synchronously.
-            loop {
-                let chunk = tokio::task::block_in_place(|| exec_stream.read_chunk());
-                match chunk {
-                    Some(data) => {
-                        yield Ok(ExecEvent {
-                            stdout: data,
-                            stderr: vec![],
-                            exit_code: 0,
-                            exited: false,
-                        });
+        let s = async_stream::try_stream! {
+            let (mut stdout_open, mut stderr_open) = (true, true);
+            let (mut stdout_buf, mut stderr_buf) = ([0; 4096], [0; 4096]);
+            while stdout_open || stderr_open {
+                let (read, is_stdout) = tokio::select! {
+                    read = stdout.read(&mut stdout_buf), if stdout_open => (read, true),
+                    read = stderr.read(&mut stderr_buf), if stderr_open => (read, false),
+                };
+                let count = read.map_err(|e| Status::internal(format!("read exec output: {e}")))?;
+                if is_stdout {
+                    stdout_open = count != 0;
+                    if stdout_open {
+                        yield ExecEvent { stdout: stdout_buf[..count].to_vec(), ..Default::default() };
                     }
-                    None => {
-                        // Stream ended — signal exit.
-                        yield Ok(ExecEvent {
-                            stdout: vec![],
-                            stderr: vec![],
-                            exit_code: 0,
-                            exited: true,
-                        });
-                        return;
+                } else {
+                    stderr_open = count != 0;
+                    if stderr_open {
+                        yield ExecEvent { stderr: stderr_buf[..count].to_vec(), ..Default::default() };
                     }
                 }
             }
+            let status = child.wait().await.map_err(|e| Status::internal(format!("wait for exec: {e}")))?;
+            use std::os::unix::process::ExitStatusExt;
+            yield ExecEvent {
+                exit_code: status.code().unwrap_or_else(|| 128 + status.signal().unwrap_or_default()),
+                exited: true,
+                ..Default::default()
+            };
         };
 
         Ok(Response::new(Box::pin(s)))

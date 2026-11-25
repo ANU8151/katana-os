@@ -1,6 +1,7 @@
 #![deny(unsafe_code)]
 
 pub mod boot_meta;
+pub mod cgroup;
 pub mod config;
 pub mod disk_layout;
 pub mod error;
