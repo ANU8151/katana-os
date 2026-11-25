@@ -1,18 +1,14 @@
-//! Integration test for NAS module — runs entirely in /tmp, no root needed.
+//! Integration tests for the NAS module using temporary directories.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use katana_storage::config::StorageConfig;
 use katana_storage::nas::record::*;
 use katana_storage::nas::secret::{NasCredentials, SecretStore};
 
-fn test_config() -> StorageConfig {
-    let base = PathBuf::from("/tmp/katana-nas-test");
-    let _ = std::fs::remove_dir_all(&base);
-    std::fs::create_dir_all(&base).unwrap();
-
+fn test_config(base: &Path) -> StorageConfig {
     StorageConfig {
-        tenant_data_dir: base.clone(),
+        tenant_data_dir: base.to_path_buf(),
         dm_device_prefix: "ik-test-".to_string(),
         luks_cipher: "aes-xts-plain64".to_string(),
         luks_key_bits: 256,
@@ -29,8 +25,8 @@ fn test_config() -> StorageConfig {
 fn test_nas_store_crud() {
     let rt = tokio::runtime::Runtime::new().unwrap();
     rt.block_on(async {
-        let cfg = test_config();
-        let store = NasStore::new(cfg.tenant_data_dir.clone()).unwrap();
+        let temp_dir = tempfile::tempdir().unwrap();
+        let store = NasStore::new(temp_dir.path().to_path_buf()).unwrap();
 
         // Insert a NAS record
         let record = NasRecord {
@@ -74,7 +70,7 @@ fn test_nas_store_crud() {
         assert!(dup_result.is_err());
 
         // Verify persistence — re-load from disk
-        let store2 = NasStore::new(cfg.tenant_data_dir.clone()).unwrap();
+        let store2 = NasStore::new(temp_dir.path().to_path_buf()).unwrap();
         let reloaded = store2.get("tenant-a", "media-share").await.unwrap();
         assert_eq!(reloaded.id, "nas-001");
 
@@ -92,10 +88,8 @@ fn test_nas_store_crud() {
 fn test_nas_store_multiple_tenants() {
     let rt = tokio::runtime::Runtime::new().unwrap();
     rt.block_on(async {
-        let base = PathBuf::from("/tmp/katana-nas-test-multi");
-        let _ = std::fs::remove_dir_all(&base);
-        std::fs::create_dir_all(&base).unwrap();
-        let store = NasStore::new(base).unwrap();
+        let temp_dir = tempfile::tempdir().unwrap();
+        let store = NasStore::new(temp_dir.path().to_path_buf()).unwrap();
 
         // Two tenants, each with a NAS
         for (tenant, name) in &[("alpha", "share-1"), ("beta", "share-2")] {
@@ -137,17 +131,9 @@ fn test_nas_store_multiple_tenants() {
 fn test_secret_store_crud() {
     let rt = tokio::runtime::Runtime::new().unwrap();
     rt.block_on(async {
-        let base = PathBuf::from("/tmp/katana-nas-test-secrets");
-        let _ = std::fs::remove_dir_all(&base);
-        std::fs::create_dir_all(&base).unwrap();
-
-        let cfg = StorageConfig {
-            tenant_data_dir: base.clone(),
-            tpm_enabled: false,
-            ..test_config()
-        };
-
-        let store = SecretStore::new(base);
+        let temp_dir = tempfile::tempdir().unwrap();
+        let cfg = test_config(temp_dir.path());
+        let store = SecretStore::new(temp_dir.path().to_path_buf());
 
         // Store credentials (no TPM in test)
         let creds = NasCredentials {
