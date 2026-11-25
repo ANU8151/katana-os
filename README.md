@@ -622,10 +622,10 @@ Primary installation commands:
 | Command | Description |
 |---|---|
 | `workload create --tenant <t> --file <f>` | Create a Kata/Dragonball microVM workload |
-| `workload list [--tenant <t>]` | List workloads |
-| `workload delete --tenant <t> <name>` | Delete a workload |
-| `workload stats --tenant <t> <name>` | Show workload resource stats |
-| `workload exec --tenant <t> <name> -- <cmd…>` | Exec command in workload; streams stdout over vsock |
+| `workload list [--tenant <t>]` | List workloads and their IDs |
+| `workload delete [--tenant <t>] <name-or-id>` | Delete a workload |
+| `workload stats [--tenant <t>] <name-or-id>` | Show workload resource stats |
+| `workload exec [--tenant <t>] <name-or-id> -- <cmd…>` | Execute a command in a workload |
 
 ### `network` — Network management
 

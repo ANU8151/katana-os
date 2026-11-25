@@ -1,7 +1,9 @@
 use std::collections::HashMap;
 
 use clap::Subcommand;
+use katana_proto::workload::{ListWorkloadsRequest, WorkloadInfo};
 use serde::Serialize;
+use uuid::Uuid;
 
 use crate::client::KatanaClient;
 use crate::error::{KatanaError, Result};
@@ -32,9 +34,9 @@ pub enum WorkloadCmd {
         /// Workload name/ID
         name: String,
 
-        /// Tenant name
+        /// Limit workload name lookup to this tenant
         #[arg(long)]
-        tenant: String,
+        tenant: Option<String>,
 
         /// Skip confirmation
         #[arg(long)]
@@ -46,9 +48,9 @@ pub enum WorkloadCmd {
         /// Workload name/ID
         name: String,
 
-        /// Tenant name
+        /// Limit workload name lookup to this tenant
         #[arg(long)]
-        tenant: String,
+        tenant: Option<String>,
 
         /// Update interval in seconds
         #[arg(long, default_value = "2")]
@@ -60,9 +62,9 @@ pub enum WorkloadCmd {
         /// Workload name/ID
         name: String,
 
-        /// Tenant name
+        /// Limit workload name lookup to this tenant
         #[arg(long)]
-        tenant: String,
+        tenant: Option<String>,
 
         /// Command and arguments
         #[arg(last = true, required = true)]
@@ -80,6 +82,7 @@ pub struct WorkloadListEntry {
     pub tier: String,
     pub vsock_cid: String,
     pub age: String,
+    pub id: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -96,6 +99,7 @@ impl Printable for WorkloadList {
             "TIER",
             "VSOCK CID",
             "AGE",
+            "ID",
         ]);
         for w in &self.0 {
             table.add_row(vec![
@@ -107,6 +111,7 @@ impl Printable for WorkloadList {
                 comfy_table::Cell::new(&w.tier),
                 comfy_table::Cell::new(&w.vsock_cid),
                 comfy_table::Cell::new(&w.age),
+                comfy_table::Cell::new(&w.id),
             ]);
         }
         println!("{table}");
@@ -210,18 +215,10 @@ pub async fn handle(cmd: WorkloadCmd, client: &mut KatanaClient, fmt: OutputForm
         }
 
         WorkloadCmd::List { tenant } => {
-            let resp = client
-                .workload
-                .list_workloads(katana_proto::workload::ListWorkloadsRequest {
-                    tenant: tenant.unwrap_or_default(),
-                })
-                .await
-                .map_err(KatanaError::from)?
-                .into_inner();
+            let workloads = list_workloads(client, tenant.as_deref()).await?;
 
-            let entries: Vec<WorkloadListEntry> = resp
-                .workloads
-                .iter()
+            let entries: Vec<WorkloadListEntry> = workloads
+                .into_iter()
                 .map(|w| {
                     let state_str = match w.state {
                         1 => "Creating",
@@ -242,14 +239,15 @@ pub async fn handle(cmd: WorkloadCmd, client: &mut KatanaClient, fmt: OutputForm
                         .unwrap_or((0, "n/a".to_string()));
 
                     WorkloadListEntry {
-                        name: w.name.clone(),
-                        tenant: w.tenant.clone(),
+                        name: w.name,
+                        tenant: w.tenant,
                         state: state_str.to_string(),
                         vcpus,
                         ram,
                         tier: tier_str.to_string(),
                         vsock_cid: "n/a".to_string(),
                         age: format_age_ns(w.created_at_ns),
+                        id: w.workload_id,
                     }
                 })
                 .collect();
@@ -262,17 +260,23 @@ pub async fn handle(cmd: WorkloadCmd, client: &mut KatanaClient, fmt: OutputForm
             tenant,
             force,
         } => {
-            if !force
-                && !output::confirm(&format!("Delete workload '{name}' in tenant '{tenant}'?"))
-            {
-                println!("Aborted.");
-                return Ok(());
+            let workload_id = resolve_workload_id(client, &name, tenant.as_deref()).await?;
+            if !force {
+                let target = if workload_id == name {
+                    name.clone()
+                } else {
+                    format!("{name} ({workload_id})")
+                };
+                if !output::confirm(&format!("Delete workload '{target}'?")) {
+                    println!("Aborted.");
+                    return Ok(());
+                }
             }
 
             client
                 .workload
                 .delete_workload(katana_proto::workload::DeleteWorkloadRequest {
-                    workload_id: name.clone(),
+                    workload_id,
                     force,
                 })
                 .await
@@ -283,13 +287,14 @@ pub async fn handle(cmd: WorkloadCmd, client: &mut KatanaClient, fmt: OutputForm
 
         WorkloadCmd::Stats {
             name,
-            tenant: _,
+            tenant,
             interval,
         } => {
+            let workload_id = resolve_workload_id(client, &name, tenant.as_deref()).await?;
             let mut stream = client
                 .workload
                 .get_workload_stats(katana_proto::workload::WorkloadStatsRequest {
-                    workload_id: name,
+                    workload_id,
                     interval_ms: interval * 1000,
                 })
                 .await
@@ -332,13 +337,14 @@ pub async fn handle(cmd: WorkloadCmd, client: &mut KatanaClient, fmt: OutputForm
 
         WorkloadCmd::Exec {
             name,
-            tenant: _,
+            tenant,
             command,
         } => {
+            let workload_id = resolve_workload_id(client, &name, tenant.as_deref()).await?;
             let mut stream = client
                 .workload
                 .exec_in_workload(katana_proto::workload::ExecRequest {
-                    workload_id: name,
+                    workload_id,
                     command,
                     tty: true,
                 })
@@ -391,6 +397,60 @@ pub async fn handle(cmd: WorkloadCmd, client: &mut KatanaClient, fmt: OutputForm
     }
 
     Ok(())
+}
+
+async fn list_workloads(
+    client: &mut KatanaClient,
+    tenant: Option<&str>,
+) -> Result<Vec<WorkloadInfo>> {
+    let response = client
+        .workload
+        .list_workloads(ListWorkloadsRequest {
+            tenant: tenant.unwrap_or_default().to_string(),
+        })
+        .await
+        .map_err(KatanaError::from)?;
+    Ok(response.into_inner().workloads)
+}
+
+async fn resolve_workload_id(
+    client: &mut KatanaClient,
+    target: &str,
+    tenant: Option<&str>,
+) -> Result<String> {
+    if Uuid::try_parse(target).is_ok() {
+        return Ok(target.to_string());
+    }
+
+    let tenant = tenant.filter(|tenant| !tenant.is_empty());
+    let workloads = list_workloads(client, tenant).await?;
+    if workloads
+        .iter()
+        .any(|workload| workload.workload_id == target)
+    {
+        return Ok(target.to_string());
+    }
+
+    let mut matches = workloads
+        .into_iter()
+        .filter(|workload| workload.name == target);
+    let scope = tenant.map_or_else(String::new, |tenant| format!(" in tenant '{tenant}'"));
+    match (matches.next(), matches.next()) {
+        (None, _) => Err(KatanaError::Other(format!(
+            "workload '{target}' not found{scope}"
+        ))),
+        (Some(workload), None) => Ok(workload.workload_id),
+        (Some(_), Some(_)) => {
+            let hint = if tenant.is_some() {
+                "use a workload ID"
+            } else {
+                "specify --tenant or use a workload ID"
+            };
+            Err(KatanaError::Other(format!(
+                "workload name '{target}' is ambiguous{scope}; {hint}"
+            )))
+        }
+    }
 }
 
 fn format_age_ns(ns: u64) -> String {

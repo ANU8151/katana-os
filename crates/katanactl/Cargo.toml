@@ -19,6 +19,7 @@ comfy-table = "7.1"
 clap_complete = "4.5"
 rpassword = { workspace = true }
 chrono = { workspace = true }
+uuid = { workspace = true }
 hex = "0.4"
 sha2 = { workspace = true }
 tower = "0.4"
