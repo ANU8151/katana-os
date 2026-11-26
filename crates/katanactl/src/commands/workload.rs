@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use clap::Subcommand;
-use katana_proto::workload::{ListWorkloadsRequest, WorkloadInfo};
+use katana_proto::workload::{ListWorkloadsRequest, WorkloadInfo, WorkloadStatsEvent};
 use serde::Serialize;
 use uuid::Uuid;
 
@@ -196,6 +196,15 @@ pub async fn handle(cmd: WorkloadCmd, client: &mut KatanaClient, fmt: OutputForm
                 })
                 .unwrap_or_default();
 
+            let ports: Vec<String> = if doc["ports"].is_null() {
+                Vec::new()
+            } else {
+                serde_yaml::from_value(doc["ports"].clone())
+                    .map_err(|error| KatanaError::Other(format!("ports: {error}")))?
+            };
+            katana_common::workload_ports::parse_published_ports(&ports)
+                .map_err(KatanaError::Other)?;
+
             let resp = client
                 .workload
                 .create_workload(katana_proto::workload::CreateWorkloadRequest {
@@ -207,6 +216,7 @@ pub async fn handle(cmd: WorkloadCmd, client: &mut KatanaClient, fmt: OutputForm
                     tier,
                     resources,
                     storage_mounts,
+                    ports,
                 })
                 .await
                 .map_err(KatanaError::from)?
@@ -224,17 +234,7 @@ pub async fn handle(cmd: WorkloadCmd, client: &mut KatanaClient, fmt: OutputForm
             let entries: Vec<WorkloadListEntry> = workloads
                 .into_iter()
                 .map(|w| {
-                    use katana_proto::workload::WorkloadState;
-                    let state_str = match WorkloadState::try_from(w.state) {
-                        Ok(WorkloadState::Creating) => "Creating",
-                        Ok(WorkloadState::Running) => "Running",
-                        Ok(WorkloadState::Stopped) => "Stopped",
-                        Ok(WorkloadState::Failed) => "Failed",
-                        Ok(WorkloadState::Pending) => "Pending",
-                        Ok(WorkloadState::Pulling) => "Pulling",
-                        Ok(WorkloadState::Stopping) => "Stopping",
-                        _ => "Unknown",
-                    };
+                    let state_str = workload_state_label(w.state);
                     let tier_str = match w.resources.as_ref().map(|_| 0).unwrap_or(0) {
                         1 => "Burstable",
                         2 => "BestEffort",
@@ -303,7 +303,7 @@ pub async fn handle(cmd: WorkloadCmd, client: &mut KatanaClient, fmt: OutputForm
                 .workload
                 .get_workload_stats(katana_proto::workload::WorkloadStatsRequest {
                     workload_id,
-                    interval_ms: interval * 1000,
+                    interval_ms: interval.saturating_mul(1000),
                 })
                 .await
                 .map_err(KatanaError::from)?
@@ -315,30 +315,14 @@ pub async fn handle(cmd: WorkloadCmd, client: &mut KatanaClient, fmt: OutputForm
             loop {
                 tokio::select! {
                     msg = stream.message() => {
-                        match msg {
-                            Ok(Some(event)) => {
-                                eprint!(
-                                    "\rCPU {:.1}%  RAM {}/{} MiB  DISK R:{} W:{} bytes  NET RX:{} TX:{}   ",
-                                    event.cpu_usage_pct,
-                                    event.memory_used_mb,
-                                    event.memory_limit_mb,
-                                    event.disk_read_bytes,
-                                    event.disk_write_bytes,
-                                    event.net_rx_bytes,
-                                    event.net_tx_bytes,
-                                );
-                            }
-                            Ok(None) => break,
-                            Err(e) => {
-                                eprintln!("\nStream error: {e}");
-                                break;
-                            }
-                        }
+                        let Some(event) = msg.map_err(KatanaError::from)? else { break; };
+                        let line = format_stats(&event, fmt)?;
+                        use std::io::Write;
+                        let mut out = std::io::stdout().lock();
+                        out.write_all(line.as_bytes())?;
+                        out.flush()?;
                     }
-                    _ = &mut ctrl_c => {
-                        eprintln!();
-                        break;
-                    }
+                    _ = &mut ctrl_c => break,
                 }
             }
         }
@@ -407,6 +391,81 @@ pub async fn handle(cmd: WorkloadCmd, client: &mut KatanaClient, fmt: OutputForm
     Ok(())
 }
 
+#[derive(Serialize)]
+struct StatsSample<'a> {
+    workload_id: &'a str,
+    cpu_usage_pct: f32,
+    memory_used_mb: u64,
+    memory_limit_mb: u64,
+    disk_read_bytes: u64,
+    disk_write_bytes: u64,
+    net_rx_bytes: u64,
+    net_tx_bytes: u64,
+    timestamp_ns: u64,
+}
+
+fn format_stats(event: &WorkloadStatsEvent, format: OutputFormat) -> Result<String> {
+    let sample = StatsSample {
+        workload_id: &event.workload_id,
+        cpu_usage_pct: event.cpu_usage_pct,
+        memory_used_mb: event.memory_used_mb,
+        memory_limit_mb: event.memory_limit_mb,
+        disk_read_bytes: event.disk_read_bytes,
+        disk_write_bytes: event.disk_write_bytes,
+        net_rx_bytes: event.net_rx_bytes,
+        net_tx_bytes: event.net_tx_bytes,
+        timestamp_ns: event.timestamp_ns,
+    };
+    match format {
+        OutputFormat::Table => Ok(format!(
+            "CPU {:.1}%  RAM {}/{} MiB  DISK R:{} W:{} bytes  NET RX:{} TX:{} bytes\n",
+            sample.cpu_usage_pct,
+            sample.memory_used_mb,
+            sample.memory_limit_mb,
+            sample.disk_read_bytes,
+            sample.disk_write_bytes,
+            sample.net_rx_bytes,
+            sample.net_tx_bytes
+        )),
+        OutputFormat::Json => serde_json::to_string(&sample)
+            .map(|json| format!("{json}\n"))
+            .map_err(|error| KatanaError::Other(error.to_string())),
+        OutputFormat::Yaml => serde_yaml::to_string(&sample)
+            .map(|yaml| format!("---\n{yaml}"))
+            .map_err(|error| KatanaError::Other(error.to_string())),
+    }
+}
+
+#[cfg(test)]
+mod stats_tests {
+    use super::*;
+
+    #[test]
+    fn formats_live_sample_as_table_json_and_yaml() {
+        let event = WorkloadStatsEvent {
+            workload_id: "app".into(),
+            cpu_usage_pct: 12.5,
+            memory_used_mb: 42,
+            memory_limit_mb: 256,
+            disk_read_bytes: 123,
+            disk_write_bytes: 456,
+            net_rx_bytes: 789,
+            net_tx_bytes: 10,
+            timestamp_ns: 200,
+        };
+        let table = format_stats(&event, OutputFormat::Table).unwrap();
+        assert!(table.contains("CPU 12.5%  RAM 42/256 MiB"));
+        assert!(table.contains("NET RX:789 TX:10"));
+        let json: serde_json::Value =
+            serde_json::from_str(&format_stats(&event, OutputFormat::Json).unwrap()).unwrap();
+        let yaml: serde_json::Value =
+            serde_yaml::from_str(&format_stats(&event, OutputFormat::Yaml).unwrap()).unwrap();
+        assert_eq!(json, yaml);
+        assert_eq!(json["disk_write_bytes"], 456);
+        assert_eq!(json["timestamp_ns"], 200);
+    }
+}
+
 async fn list_workloads(
     client: &mut KatanaClient,
     tenant: Option<&str>,
@@ -458,6 +517,20 @@ async fn resolve_workload_id(
                 "workload name '{target}' is ambiguous{scope}; {hint}"
             )))
         }
+    }
+}
+
+pub(crate) fn workload_state_label(state: i32) -> &'static str {
+    use katana_proto::workload::WorkloadState;
+    match WorkloadState::try_from(state) {
+        Ok(WorkloadState::Creating) => "Creating",
+        Ok(WorkloadState::Running) => "Running",
+        Ok(WorkloadState::Stopped) => "Stopped",
+        Ok(WorkloadState::Failed) => "Failed",
+        Ok(WorkloadState::Pending) => "Pending",
+        Ok(WorkloadState::Pulling) => "Pulling",
+        Ok(WorkloadState::Stopping) => "Stopping",
+        _ => "Unknown",
     }
 }
 

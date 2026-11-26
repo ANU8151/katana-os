@@ -41,6 +41,8 @@ message CreateWorkloadRequest {
     WorkloadTier tier = 6;
     KataResources resources = 7;
     repeated StorageMount storage_mounts = 8;
+    // host:guest[/tcp|udp]. TCP is the default.
+    repeated string ports = 9;
 }
 
 message CreateWorkloadResponse {
@@ -70,6 +72,8 @@ message WorkloadInfo {
     WorkloadState state = 5;
     KataResources resources = 6;
     uint64 created_at_ns = 7;
+    string ip = 8;
+    repeated string ports = 9;
 }
 
 message ListWorkloadsResponse {

@@ -98,17 +98,15 @@ impl TenantStore {
 
     /// Remove a tenant record from memory and disk.
     pub fn remove(&mut self, id: Uuid) -> TenantResult<TenantRecord> {
-        let record = self
-            .tenants
-            .remove(&id)
-            .ok_or(TenantError::NotFound { id: id.to_string() })?;
-
-        let path = self.record_path(id);
-        if path.exists() {
-            std::fs::remove_file(&path).map_err(TenantError::Io)?;
+        self.get(id)?;
+        match std::fs::remove_file(self.record_path(id)) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
         }
-
-        Ok(record)
+        self.tenants
+            .remove(&id)
+            .ok_or(TenantError::NotFound { id: id.to_string() })
     }
 
     /// Get a tenant record by ID.

@@ -578,7 +578,7 @@ Primary installation commands:
 | `get machinestatus` | Show the current boot phase in the selected output format |
 | `machine platform` | Show detected platform (qemu, hetzner, digitalocean, vmware) |
 | `machine stats` | Live CPU/RAM/disk utilisation |
-| `machine logs [--tail N] [--follow]` | Stream node logs |
+| `machine logs [--service <name>] [--tail N] [--follow]` | Stream supervised node service logs |
 | `machine dmesg [--tail N]` | Stream kernel ring buffer |
 | `machine mounts` | List active mounts |
 | `machine df [--path P]` | Disk usage |
@@ -627,7 +627,7 @@ Primary installation commands:
 | `workload create --tenant <t> --file <f>` | Create a Kata/Dragonball microVM workload |
 | `workload list [--tenant <t>]` | List workloads and their IDs |
 | `workload delete [--tenant <t>] <name-or-id>` | Delete a workload |
-| `workload stats [--tenant <t>] <name-or-id>` | Show workload resource stats |
+| `workload stats [--tenant <t>] <name-or-id> [--format table\|json\|yaml]` | Stream workload CPU, memory, disk, and network counters |
 | `workload exec [--tenant <t>] <name-or-id> -- <cmd…>` | Execute a command in a workload |
 
 `workload list` shows the VM ID in the `ID` column and as `id` in JSON and YAML.
@@ -769,6 +769,12 @@ Bearer auth is accepted through `--token` or `KATANA_FACTORY_AUTH_TOKEN`.
 | `compose up -f <stack.yaml>` | Reconcile a Stack (`[+]` created, `[=]` unchanged) |
 | `compose down -f <stack.yaml>` | Destroy a Stack and all its resources |
 
+Workloads get an IPv4 address on their tenant's bridge. To expose services on
+the node's IPv4 addresses, set `ports` on a Stack workload or in the
+`workload create` manifest. For example, `ports: ["8080:80", "5353:53/udp"]`
+publishes TCP port 80 and UDP port 53. Host bindings are unique per protocol
+and are removed with the workload.
+
 ### `template` — Manifest generation
 
 | Command | Description |
@@ -795,11 +801,14 @@ Bearer auth is accepted through `--token` or `KATANA_FACTORY_AUTH_TOKEN`.
 katanactl completion bash   # or zsh, fish, powershell
 ```
 
-### `tui` — Interactive terminal UI
+### `tui` / `dashboard` — Interactive terminal UI
 
 ```bash
-katanactl tui   # opens the full Katana terminal UI against the active context
+katanactl dashboard
 ```
+
+Use `1`–`5` or `Tab` to switch views, `j`/`k` to move, `r` to refresh,
+and `q` or `Esc` to quit.
 
 ## License
 

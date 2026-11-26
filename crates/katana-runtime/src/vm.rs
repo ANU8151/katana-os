@@ -5,6 +5,8 @@ use serde::{Deserialize, Serialize};
 use tracing::info;
 
 use crate::error::{KatanaRuntimeError, Result};
+use crate::network::WorkloadNetwork;
+use katana_common::workload_ports::PublishedPort;
 
 // ── Types ────────────────────────────────────────────────────────────────────
 
@@ -129,6 +131,13 @@ pub struct MicroVm {
     pub(crate) launch_attempted: bool,
     pub(crate) deleting: bool,
     pub netns_path: PathBuf,
+    #[serde(default)]
+    pub(crate) network: Option<WorkloadNetwork>,
+    #[serde(default)]
+    pub(crate) ports: Vec<PublishedPort>,
+    // Separates ownership of the workload namespace from legacy launch state.
+    #[serde(default)]
+    pub(crate) network_attempted: bool,
     pub cgroup_path: PathBuf,
     pub(crate) volume_mounts: Vec<VolumeMount>,
     #[serde(skip)]
@@ -174,25 +183,31 @@ impl MicroVm {
     pub fn setup_cgroup(&self) -> Result<CgroupGuard> {
         let path = &self.cgroup_path;
 
-        std::fs::create_dir_all(path).map_err(|e| {
-            KatanaRuntimeError::CgroupSetup(format!("mkdir {}: {e}", path.display()))
+        let configure = || -> std::io::Result<CgroupGuard> {
+            let root = std::path::Path::new("/sys/fs/cgroup");
+            let parents: Vec<_> = path
+                .ancestors()
+                .skip(1)
+                .take_while(|parent| parent.starts_with(root))
+                .collect();
+            for parent in parents.into_iter().rev() {
+                std::fs::create_dir_all(parent)?;
+                std::fs::write(parent.join("cgroup.subtree_control"), "+cpu +memory +io")?;
+            }
+            std::fs::create_dir_all(path)?;
+            let guard = CgroupGuard::new(path.clone());
+            std::fs::write(path.join("cpu.weight"), self.tier.cpu_weight().to_string())?;
+            let mem_bytes = u64::from(self.memory_mb_max) * 1024 * 1024;
+            std::fs::write(path.join("memory.max"), mem_bytes.to_string())?;
+            if self.tier == WorkloadTier::Guaranteed {
+                let min_bytes = u64::from(self.memory_mb_min) * 1024 * 1024;
+                std::fs::write(path.join("memory.min"), min_bytes.to_string())?;
+            }
+            Ok(guard)
+        };
+        let guard = configure().map_err(|error| {
+            KatanaRuntimeError::CgroupSetup(format!("{}: {error}", path.display()))
         })?;
-
-        // Set CPU weight based on tier.
-        let weight_path = path.join("cpu.weight");
-        let _ = std::fs::write(&weight_path, self.tier.cpu_weight().to_string());
-
-        // Set memory limit.
-        let mem_max_path = path.join("memory.max");
-        let mem_bytes = (self.memory_mb_max as u64) * 1024 * 1024;
-        let _ = std::fs::write(&mem_max_path, mem_bytes.to_string());
-
-        // Set memory.min for guaranteed tier.
-        if self.tier == WorkloadTier::Guaranteed {
-            let mem_min_path = path.join("memory.min");
-            let min_bytes = (self.memory_mb_min as u64) * 1024 * 1024;
-            let _ = std::fs::write(&mem_min_path, min_bytes.to_string());
-        }
 
         info!(
             vm_id = %self.id,
@@ -201,7 +216,7 @@ impl MicroVm {
             "cgroup configured"
         );
 
-        Ok(CgroupGuard::new(path.clone()))
+        Ok(guard)
     }
 
     pub fn cleanup_cgroup(&mut self) -> Result<()> {

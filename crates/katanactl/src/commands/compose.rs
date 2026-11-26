@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 
 use clap::Subcommand;
+use katana_common::workload_ports::parse_published_ports;
 use serde::{Deserialize, Serialize};
 
 use crate::client::KatanaClient;
@@ -33,9 +34,9 @@ pub struct Stack {
     pub tenant: TenantSpec,
     #[serde(default)]
     pub volumes: Vec<VolumeSpec>,
-    #[serde(default)]
+    #[serde(default, alias = "gateway_rules")]
     pub gateway_rules: Vec<GatewayRuleSpec>,
-    #[serde(default)]
+    #[serde(default, alias = "attestation_policies")]
     pub attestation_policies: Vec<AttestationPolicySpec>,
     #[serde(default)]
     pub workloads: Vec<WorkloadSpec>,
@@ -123,6 +124,8 @@ pub struct WorkloadSpec {
     pub resources: Option<KataResourcesSpec>,
     #[serde(default)]
     pub storage_mounts: Vec<StorageMountSpec>,
+    #[serde(default)]
+    pub ports: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -167,10 +170,27 @@ fn read_stack(file: &str) -> Result<Stack> {
         path: file.into(),
         reason: e.to_string(),
     })?;
-    serde_yaml::from_str(&yaml).map_err(|e| KatanaError::InvalidFile {
+    let stack: Stack = serde_yaml::from_str(&yaml).map_err(|e| KatanaError::InvalidFile {
         path: file.into(),
         reason: format!("YAML parse: {e}"),
-    })
+    })?;
+    let mut bindings = std::collections::HashSet::new();
+    for workload in &stack.workloads {
+        let ports =
+            parse_published_ports(&workload.ports).map_err(|reason| KatanaError::InvalidFile {
+                path: file.into(),
+                reason: format!("workload {}: {reason}", workload.name),
+            })?;
+        for port in ports {
+            if !bindings.insert(port.binding()) {
+                return Err(KatanaError::InvalidFile {
+                    path: file.into(),
+                    reason: format!("duplicate host binding {}/{}", port.host, port.protocol),
+                });
+            }
+        }
+    }
+    Ok(stack)
 }
 
 async fn reconcile_up(client: &mut KatanaClient, stack: &Stack) -> Result<()> {
@@ -450,7 +470,7 @@ async fn ensure_workloads(
     let existing = client
         .workload
         .list_workloads(katana_proto::workload::ListWorkloadsRequest {
-            tenant: stack.tenant.name.clone(),
+            tenant: String::new(),
         })
         .await
         .map_err(KatanaError::from)?
@@ -458,7 +478,26 @@ async fn ensure_workloads(
         .workloads;
 
     for spec in &stack.workloads {
-        if let Some(workload) = existing.iter().find(|w| w.name == spec.name) {
+        let tenant = spec.tenant.as_deref().unwrap_or(&stack.tenant.name);
+        if let Some(workload) = existing
+            .iter()
+            .find(|w| w.name == spec.name && w.tenant == tenant)
+        {
+            let bindings = |ports: &[String]| {
+                let mut ports = parse_published_ports(ports)
+                    .unwrap_or_default()
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>();
+                ports.sort_unstable();
+                ports
+            };
+            if bindings(&workload.ports) != bindings(&spec.ports) {
+                return Err(KatanaError::Other(format!(
+                    "workload {tenant}/{} already exists with different ports; delete it before applying port changes", spec.name
+                )));
+            }
+
             println!("[=] Workload {} unchanged", spec.name);
             if workload.state == katana_proto::workload::WorkloadState::Failed as i32 {
                 println!("    workload is present but failed; delete it before reconciling");
@@ -516,6 +555,7 @@ async fn create_workload(
                     balloon: r.balloon,
                 }),
             storage_mounts,
+            ports: spec.ports.clone(),
         })
         .await
         .map_err(KatanaError::from)?

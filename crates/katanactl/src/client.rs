@@ -110,6 +110,7 @@ async fn connect_tls(
 }
 
 /// Aggregated gRPC client with all service stubs.
+#[derive(Clone)]
 pub struct KatanaClient {
     pub machine: MachineServiceClient<Channel>,
     pub network: NetworkServiceClient<Channel>,

@@ -45,7 +45,10 @@ pub fn allocate_subnet(config: &TenantEngineConfig, used: &[Ipv4Net]) -> TenantR
         })?;
 
     for candidate in subnets {
-        if !used.contains(&candidate) {
+        if !used
+            .iter()
+            .any(|used| crate::bridge::overlaps(candidate, *used))
+        {
             return Ok(candidate);
         }
     }
@@ -276,7 +279,7 @@ fn create_vxlan_netlink(iface: &str, vni: u32) -> TenantResult<()> {
 /// Move an interface into a named network namespace via RTM_NEWLINK + IFLA_NET_NS_FD.
 fn move_iface_to_netns(iface: &str, netns_name: &str) -> TenantResult<()> {
     let ifindex = get_ifindex(iface)?;
-    let netns_path = format!("/var/run/netns/{netns_name}");
+    let netns_path = crate::netns::path(netns_name);
     let ns_file = std::fs::File::open(&netns_path).map_err(|e| TenantError::Namespace {
         message: format!("open netns {netns_name}: {e}"),
     })?;

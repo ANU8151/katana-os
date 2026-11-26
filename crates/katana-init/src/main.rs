@@ -201,8 +201,8 @@ fn node_configured_from_state(state: &std::path::Path) -> bool {
 fn spawn_katana_network() -> anyhow::Result<tokio::process::Child> {
     let child = tokio::process::Command::new("/usr/local/bin/katana-network")
         .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::inherit())
-        .stderr(std::process::Stdio::inherit())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
         .spawn()?;
     let pid = child.id().unwrap_or(0);
     kmsg(&format!("katana-network spawned pid={pid}"));

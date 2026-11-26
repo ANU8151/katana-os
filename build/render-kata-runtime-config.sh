@@ -101,7 +101,7 @@ awk \
         next
     }
     section == "[runtime]" && /^internetworking_model[[:space:]]*=/ {
-        print "internetworking_model = \"none\""
+        print "internetworking_model = \"tcfilter\""
         next
     }
     section == "[hypervisor.dragonball]" && /^shared_fs[[:space:]]*=/ {
@@ -134,7 +134,7 @@ for required in \
     '[runtime]' \
     'hypervisor_name = "dragonball"' \
     'agent_name = "kata"' \
-    'internetworking_model = "none"' \
+    'internetworking_model = "tcfilter"' \
     'use_passfd_io = true'; do
     if ! grep -Fqx "${required}" "${TEMP_CONFIG}"; then
         echo "ERROR: rendered Kata 4.x config is missing: ${required}" >&2

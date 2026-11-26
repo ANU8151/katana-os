@@ -670,7 +670,12 @@ impl ServiceControllerRunner {
         Ok(SpawnedService { child, pid })
     }
 
-    pub(super) fn adopt_child(runtime: &mut ServiceRuntime, child: Child) -> u32 {
+    pub(super) fn adopt_child(
+        runtime: &mut ServiceRuntime,
+        name: &'static str,
+        mut child: Child,
+    ) -> u32 {
+        attach_output_pipes(name, &mut child);
         runtime.adopt_child(child)
     }
 
@@ -1063,26 +1068,38 @@ fn service_dependencies(entry: ServiceEntry) -> Vec<ResourceDependency> {
 }
 
 fn attach_output_pipes(service: &'static str, child: &mut Child) {
-    if let Some(stdout) = child.stdout.take() {
-        tokio::spawn(async move {
-            let mut lines = tokio::io::BufReader::new(stdout).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                info!(service, "{}", line);
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    tokio::spawn(async move {
+        let log = crate::log_rotate::ServiceLog::new(service);
+        let mut stdout = stdout.map(|pipe| tokio::io::BufReader::new(pipe).lines());
+        let mut stderr = stderr.map(|pipe| tokio::io::BufReader::new(pipe).lines());
+        while stdout.is_some() || stderr.is_some() {
+            tokio::select! {
+                line = async { stdout.as_mut()?.next_line().await.ok().flatten() }, if stdout.is_some() => {
+                    match line {
+                        Some(line) => {
+                            info!(service, "{}", line);
+                            log.append(&line, "info").await;
+                        }
+                        None => stdout = None,
+                    }
+                }
+                line = async { stderr.as_mut()?.next_line().await.ok().flatten() }, if stderr.is_some() => {
+                    match line {
+                        Some(line) => {
+                            let level = log_service_stderr(service, &line);
+                            log.append(&line, level).await;
+                        }
+                        None => stderr = None,
+                    }
+                }
             }
-        });
-    }
-
-    if let Some(stderr) = child.stderr.take() {
-        tokio::spawn(async move {
-            let mut lines = tokio::io::BufReader::new(stderr).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                log_service_stderr(service, &line);
-            }
-        });
-    }
+        }
+    });
 }
 
-fn log_service_stderr(service: &'static str, line: &str) {
+fn log_service_stderr(service: &'static str, line: &str) -> &'static str {
     let lowercase = line.to_ascii_lowercase();
     if lowercase.contains("level=info")
         || lowercase.contains("\"level\":\"info\"")
@@ -1090,14 +1107,17 @@ fn log_service_stderr(service: &'static str, line: &str) {
         || lowercase.contains("\"level\":\"debug\"")
     {
         info!(service, "{}", line);
+        "info"
     } else if lowercase.contains("level=error")
         || lowercase.contains("\"level\":\"error\"")
         || lowercase.contains("level=fatal")
         || lowercase.contains("\"level\":\"fatal\"")
     {
         error!(service, "{}", line);
+        "error"
     } else {
         warn!(service, "{}", line);
+        "warn"
     }
 }
 

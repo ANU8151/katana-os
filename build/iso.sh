@@ -714,19 +714,22 @@ for ubin in losetup blockdev wipefs; do
         || true
 done
 
-# iproute2 — temporary helper for declarative network controllers not yet moved
-# to native netlink. The production DHCP path no longer depends on this.
-copy_elf /usr/sbin/ip 2>/dev/null \
-    || copy_elf /sbin/ip 2>/dev/null \
-    || copy_elf /usr/bin/ip 2>/dev/null \
-    || echo "  WARN: iproute2 'ip' not found — advanced network controllers unavailable" >&2
-
-# nftables — kernel firewall management for production deployments.
-for nft_candidate in /usr/sbin/nft /sbin/nft /usr/bin/nft; do
-    if [ -f "${nft_candidate}" ]; then
-        copy_elf "${nft_candidate}"
-        break
+# iproute2 and nftables configure tenant bridges, workload links and published ports.
+for workload_tool in ip nft; do
+    tool_path="$(command -v "${workload_tool}" || true)"
+    if [ -z "${tool_path}" ]; then
+        for candidate in "/usr/sbin/${workload_tool}" "/sbin/${workload_tool}" "/usr/bin/${workload_tool}"; do
+            if [ -f "${candidate}" ]; then
+                tool_path="${candidate}"
+                break
+            fi
+        done
     fi
+    if [ -z "${tool_path}" ]; then
+        echo "ERROR: ${workload_tool} is required to build an ISO with workload networking." >&2
+        exit 1
+    fi
+    copy_elf "${tool_path}"
 done
 
 # grub-editenv — needed by katana-bootloader for A/B slot management at runtime.

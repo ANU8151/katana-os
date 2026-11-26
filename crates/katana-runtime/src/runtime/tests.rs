@@ -25,6 +25,19 @@ async fn queued_workload_survives_api_restart_and_deletes_without_containerd() {
         .unwrap()
     };
     let runtime = open_runtime();
+    let tenant = TenantRecord {
+        id: Uuid::new_v4(),
+        name: "tenant".into(),
+        subnet: "10.42.0.0/24".parse().unwrap(),
+        vni: 42,
+        netns_name: "test".into(),
+        ca_fingerprint: String::new(),
+        created_at: Default::default(),
+        health: katana_tenant::store::TenantHealth::Healthy,
+        max_vcpus: 0,
+        max_memory_mb: 0,
+        max_storage_gib: 0,
+    };
     let request = CreateWorkloadRequest {
         name: "demo".into(),
         tenant: "tenant".into(),
@@ -32,7 +45,7 @@ async fn queued_workload_survives_api_restart_and_deletes_without_containerd() {
         ..Default::default()
     };
     let id = runtime
-        .create_workload(request.clone(), Path::new("/var/run/netns/test"), vec![])
+        .create_workload(request.clone(), &tenant, vec![])
         .await
         .unwrap();
     let record = state_dir.join(format!("{id}.json"));
@@ -44,9 +57,7 @@ async fn queued_workload_survives_api_restart_and_deletes_without_containerd() {
     assert_eq!(summary.state, "Pending");
     assert_eq!(summary.image, request.image);
     assert!(matches!(
-        runtime
-            .create_workload(request, Path::new("/var/run/netns/test"), vec![])
-            .await,
+        runtime.create_workload(request, &tenant, vec![]).await,
         Err(KatanaRuntimeError::WorkloadExists { .. })
     ));
 

@@ -7,7 +7,9 @@ pub mod agent;
 pub mod config;
 pub mod containerd;
 pub mod error;
+mod network;
 pub mod runtime;
+pub mod stats;
 pub mod vm;
 
 pub use runtime::RuntimeManager;

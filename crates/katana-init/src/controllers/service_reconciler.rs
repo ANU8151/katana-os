@@ -721,8 +721,10 @@ impl ServiceReconciler {
             }
 
             let old = self.service_runner.services[idx].state.clone();
+            let service = &mut self.service_runner.services[idx];
             let pid = ServiceControllerRunner::adopt_child(
-                &mut self.service_runner.services[idx].runtime,
+                &mut service.runtime,
+                service.entry.name,
                 child,
             );
             self.service_runner.services[idx].state = ServiceState::Running { pid };

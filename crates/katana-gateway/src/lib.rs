@@ -5,6 +5,7 @@ pub mod error;
 pub mod loader;
 pub mod maps;
 pub mod proxy;
+pub mod published_ports;
 pub mod router;
 pub mod rules;
 pub mod tc;

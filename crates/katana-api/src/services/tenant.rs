@@ -4,15 +4,18 @@ use tonic::{Request, Response, Status};
 
 use katana_proto::tenant::tenant_service_server::TenantService;
 use katana_proto::tenant::*;
+use katana_runtime::runtime::WorkloadSummary;
+use katana_runtime::RuntimeManager;
 use katana_tenant::TenantManager;
 
 pub struct TenantServiceImpl {
     manager: Arc<TenantManager>,
+    runtime: Arc<RuntimeManager>,
 }
 
 impl TenantServiceImpl {
-    pub fn new(manager: Arc<TenantManager>) -> Self {
-        Self { manager }
+    pub fn new(manager: Arc<TenantManager>, runtime: Arc<RuntimeManager>) -> Self {
+        Self { manager, runtime }
     }
 }
 
@@ -51,13 +54,34 @@ impl TenantService for TenantServiceImpl {
     ) -> Result<Response<DeleteTenantResponse>, Status> {
         let r = req.into_inner();
 
-        self.manager
-            .delete(&r.tenant_id, r.force)
-            .await
-            .map_err(|e| match &e {
-                katana_tenant::TenantError::NotFound { .. } => Status::not_found(e.to_string()),
-                _ => Status::internal(e.to_string()),
-            })?;
+        let manager = Arc::clone(&self.manager);
+        let runtime = Arc::clone(&self.runtime);
+        tokio::spawn(async move {
+            let _lifecycle = manager.lock_workload_lifecycle().await;
+            let tenant = manager
+                .get_status(&r.tenant_id)
+                .await
+                .map_err(tenant_error)?;
+            let id = tenant.id.to_string();
+            let workloads = runtime.list_workloads(None).await;
+            let workloads: Vec<_> = workloads
+                .iter()
+                .filter(|workload| belongs_to(workload, &tenant.name, &id))
+                .collect();
+            if !r.force && !workloads.is_empty() {
+                return Err(Status::failed_precondition("tenant still has workloads"));
+            }
+            for workload in workloads {
+                match runtime.delete_workload(&workload.vm_id).await {
+                    Ok(())
+                    | Err(katana_runtime::error::KatanaRuntimeError::WorkloadNotFound(_)) => {}
+                    Err(error) => return Err(Status::internal(error.to_string())),
+                }
+            }
+            manager.delete(&id, r.force).await.map_err(tenant_error)
+        })
+        .await
+        .map_err(|error| Status::internal(error.to_string()))??;
 
         Ok(Response::new(DeleteTenantResponse {}))
     }
@@ -67,14 +91,15 @@ impl TenantService for TenantServiceImpl {
         _req: Request<ListTenantsRequest>,
     ) -> Result<Response<ListTenantsResponse>, Status> {
         let records = self.manager.list().await;
+        let workloads = self.runtime.list_workloads(None).await;
 
         let tenants = records
             .into_iter()
             .map(|r| TenantStatus {
                 tenant_id: r.id.to_string(),
+                vm_count: running_count(&workloads, &r.name, &r.id.to_string()),
                 name: r.name,
                 network_cidr: r.subnet.to_string(),
-                vm_count: 0,
                 cpu_used: 0.0,
                 ram_used_gib: 0.0,
                 storage_used_gib: 0.0,
@@ -103,11 +128,12 @@ impl TenantService for TenantServiceImpl {
                 _ => Status::internal(e.to_string()),
             })?;
 
+        let workloads = self.runtime.list_workloads(None).await;
         let status = TenantStatus {
             tenant_id: record.id.to_string(),
+            vm_count: running_count(&workloads, &record.name, &record.id.to_string()),
             name: record.name,
             network_cidr: record.subnet.to_string(),
-            vm_count: 0,
             cpu_used: 0.0,
             ram_used_gib: 0.0,
             storage_used_gib: 0.0,
@@ -149,4 +175,22 @@ fn store_health_to_proto(h: katana_tenant::store::TenantHealth) -> i32 {
         katana_tenant::store::TenantHealth::Degraded => 1,
         katana_tenant::store::TenantHealth::Failed => 2,
     }
+}
+
+fn tenant_error(error: katana_tenant::TenantError) -> Status {
+    match error {
+        katana_tenant::TenantError::NotFound { .. } => Status::not_found(error.to_string()),
+        _ => Status::internal(error.to_string()),
+    }
+}
+
+fn belongs_to(workload: &WorkloadSummary, name: &str, id: &str) -> bool {
+    workload.tenant == name || workload.tenant == id
+}
+
+fn running_count(workloads: &[WorkloadSummary], name: &str, id: &str) -> u32 {
+    workloads
+        .iter()
+        .filter(|workload| workload.state == "Running" && belongs_to(workload, name, id))
+        .count() as u32
 }

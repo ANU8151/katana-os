@@ -158,6 +158,7 @@ async fn main() -> anyhow::Result<()> {
         .await
         .map_err(|e| anyhow::anyhow!("runtime manager: {e}"))?,
     );
+    runtime_manager.restore_networks(&tenant_manager).await;
 
     // ── Start controller runtime ──────────────────────────────────────────────
     let (dep_graph, resource_store, reconcile_tx) = {
@@ -301,10 +302,12 @@ async fn main() -> anyhow::Result<()> {
         Arc::clone(&storage_manager),
         Arc::clone(&policy_store),
         dev_mode,
-        Arc::clone(&resource_scheduler),
         reconcile_tx.clone(),
     );
-    let tenant_impl = services::tenant::TenantServiceImpl::new(Arc::clone(&tenant_manager));
+    let tenant_impl = services::tenant::TenantServiceImpl::new(
+        Arc::clone(&tenant_manager),
+        Arc::clone(&runtime_manager),
+    );
     let resource_impl = services::resource::ResourceServiceImpl::new(
         Arc::clone(&resource_scheduler),
         Arc::clone(&runtime_manager),
@@ -392,12 +395,14 @@ async fn main() -> anyhow::Result<()> {
                     Arc::clone(&storage_manager),
                     Arc::clone(&policy_store),
                     dev_mode,
-                    Arc::clone(&resource_scheduler),
                     reconcile_tx.clone(),
                 ),
             ))
             .add_service(TenantServiceServer::new(
-                services::tenant::TenantServiceImpl::new(Arc::clone(&tenant_manager)),
+                services::tenant::TenantServiceImpl::new(
+                    Arc::clone(&tenant_manager),
+                    Arc::clone(&runtime_manager),
+                ),
             ))
             .add_service(ResourceServiceServer::new(
                 services::resource::ResourceServiceImpl::new(

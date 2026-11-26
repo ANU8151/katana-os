@@ -253,7 +253,11 @@ bundle_host_tool() {
             echo "       Install cryptsetup (for example: apt install cryptsetup-bin, apk add cryptsetup)." >&2
             exit 1
         fi
-        echo "WARN: ${name} not found — storage feature may be unavailable" >&2
+        if [ "${KATANA_IMAGE_VARIANT}" = "production" ] && { [ "${name}" = "ip" ] || [ "${name}" = "nft" ]; }; then
+            echo "ERROR: ${name} is required to build a production rootfs with workload networking." >&2
+            exit 1
+        fi
+        echo "WARN: ${name} not found — feature may be unavailable" >&2
         return 0
     fi
 
@@ -473,6 +477,7 @@ fi
 # iproute2 — temporary helper for declarative network controllers not yet moved
 # to native netlink. The production DHCP path no longer depends on this.
 bundle_host_tool ip /usr/sbin/ip /sbin/ip /usr/bin/ip
+bundle_host_tool nft /usr/sbin/nft /sbin/nft /usr/bin/nft
 
 
 # ── Step C3: Bundle network firmware ─────────────────────────────────────────

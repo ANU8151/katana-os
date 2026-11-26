@@ -584,6 +584,11 @@ pub fn build_oci_spec(vm: &MicroVm) -> Result<serde_json::Value> {
     let memory_limit = (vm.memory_mb_max as i64) * 1024 * 1024;
     let cpu_quota = (vm.vcpus as i64) * 100_000;
     let cpu_shares = vm.tier.cpu_weight() as u64;
+    let capabilities = if vm.ports.iter().any(|port| port.guest < 1024) {
+        &["CAP_NET_BIND_SERVICE"][..]
+    } else {
+        &[][..]
+    };
 
     let args: Vec<String> = if vm.command.is_empty() {
         vec!["/bin/sh".to_string()]
@@ -699,7 +704,8 @@ pub fn build_oci_spec(vm: &MicroVm) -> Result<serde_json::Value> {
             "env": env,
             // Kata's agent requires an explicit capability policy to start a process.
             "capabilities": {
-                "bounding": [], "effective": [], "permitted": [], "inheritable": [], "ambient": []
+                "bounding": capabilities, "effective": capabilities, "permitted": capabilities,
+                "inheritable": [], "ambient": []
             },
             "cwd": "/"
         },

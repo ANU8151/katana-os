@@ -7,7 +7,9 @@ pub mod disk_layout;
 pub mod error;
 pub mod installer_artifact;
 pub mod machine_config;
+pub mod service_logs;
 pub mod types;
+pub mod workload_ports;
 
 pub use error::{KatanaError, Result};
 pub use types::WorkloadTier;

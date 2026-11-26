@@ -92,8 +92,6 @@ pub struct MachineServiceImpl {
     pub resource_store: Arc<ResourceStore>,
     /// Fan-out connection pool for `x-katana-nodes` header support.
     pub fanout_pool: FanOutPool,
-    /// Previous CPU snapshot for delta-based utilisation calculation.
-    prev_cpu: Arc<tokio::sync::Mutex<Option<CpuSnapshot>>>,
 }
 
 impl MachineServiceImpl {
@@ -119,7 +117,6 @@ impl MachineServiceImpl {
             data_root,
             resource_store,
             fanout_pool,
-            prev_cpu: Arc::new(tokio::sync::Mutex::new(None)),
         }
     }
 }
@@ -368,83 +365,32 @@ impl MachineService for MachineServiceImpl {
 
     async fn logs(&self, req: Request<LogsRequest>) -> Result<Response<Self::LogsStream>, Status> {
         let params = req.into_inner();
-        let tail = params.tail.max(1) as usize;
-        let service_filter = params.service.clone();
-        let follow = params.follow;
-
-        // If service is specified, read from /run/katana/<service>.log;
-        // otherwise read from katana-api's own log.
-        let log_path = if service_filter.is_empty() {
-            "/run/katana/katana-api.log".to_string()
+        let tail = if params.tail <= 0 {
+            50
         } else {
-            format!("/run/katana/{}.log", service_filter)
+            params.tail.min(10_000) as usize
         };
-
-        let service_name = if service_filter.is_empty() {
-            "katana-api".to_string()
-        } else {
-            service_filter.clone()
-        };
-
-        let log_data = tokio::fs::read_to_string(&log_path)
-            .await
-            .unwrap_or_default();
-
-        let lines: Vec<String> = log_data
-            .lines()
-            .rev()
-            .take(tail)
-            .map(|s| s.to_string())
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-            .collect();
-
-        let historical_ts = now_ns();
-
-        let stream = async_stream::stream! {
-            for line in &lines {
-                let level = parse_log_level(line);
-                yield Ok(LogEvent {
-                    service: service_name.clone(),
-                    level,
-                    message: line.clone(),
-                    timestamp_ns: historical_ts,
-                });
-            }
-            if follow {
-                use tokio::io::{AsyncReadExt, AsyncSeekExt};
-                if let Ok(mut file) = tokio::fs::File::open(&log_path).await {
-                    let _ = file.seek(std::io::SeekFrom::End(0)).await;
-                    let mut partial = String::new();
-                    let mut poll_interval = tokio::time::interval(Duration::from_millis(250));
-                    loop {
-                        poll_interval.tick().await;
-                        let mut chunk = vec![0u8; 4096];
-                        match file.read(&mut chunk).await {
-                            Ok(0) => continue,
-                            Ok(n) => {
-                                partial.push_str(&String::from_utf8_lossy(&chunk[..n]));
-                                while let Some(pos) = partial.find('\n') {
-                                    let line = partial[..pos].to_string();
-                                    partial = partial[pos + 1..].to_string();
-                                    let level = parse_log_level(&line);
-                                    yield Ok(LogEvent {
-                                        service: service_name.clone(),
-                                        level,
-                                        message: line,
-                                        timestamp_ns: now_ns(),
-                                    });
-                                }
-                            }
-                            Err(_) => break,
-                        }
-                    }
+        let stream = async_stream::try_stream! {
+            let mut logs = super::service_logs::ServiceLogs::default();
+            let mut tail = Some(tail);
+            loop {
+                let service = params.service.clone();
+                let (reader, result) = tokio::task::spawn_blocking(move || {
+                    let result = logs.read(&katana_common::service_logs::SERVICE_LOG_DIRS, &service, tail);
+                    (logs, result)
+                }).await.map_err(|error| Status::internal(format!("read service logs: {error}")))?;
+                logs = reader;
+                for event in result.map_err(|error| Status::internal(format!("read service logs: {error}")))? {
+                    yield event;
                 }
+                if !params.follow {
+                    break;
+                }
+                tail = None;
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
             }
         };
-
-        Ok(Response::new(Box::pin(stream) as Self::LogsStream))
+        Ok(Response::new(Box::pin(stream)))
     }
 
     async fn get_boot_phase(
@@ -603,9 +549,9 @@ impl MachineService for MachineServiceImpl {
         req: Request<StatsRequest>,
     ) -> Result<Response<Self::StatsStream>, Status> {
         let interval_ms = req.into_inner().interval_ms.max(500);
-        let prev_cpu_arc = Arc::clone(&self.prev_cpu);
 
         let stream = async_stream::stream! {
+            let mut previous: Option<CpuSnapshot> = None;
             let mut interval = tokio::time::interval(Duration::from_millis(interval_ms as u64));
             loop {
                 interval.tick().await;
@@ -619,8 +565,7 @@ impl MachineService for MachineServiceImpl {
 
                 let cpu_pct = {
                     let cur = read_proc_stat_cpu();
-                    let mut guard = prev_cpu_arc.lock().await;
-                    let pct = match (&*guard, &cur) {
+                    let pct = match (&previous, &cur) {
                         (Some(prev), Some(cur)) => {
                             let td = cur.total().saturating_sub(prev.total());
                             let bd = cur.busy().saturating_sub(prev.busy());
@@ -628,7 +573,7 @@ impl MachineService for MachineServiceImpl {
                         }
                         _ => 0.0,
                     };
-                    *guard = cur;
+                    previous = cur;
                     pct
                 };
 
@@ -1463,19 +1408,6 @@ async fn count_processes() -> u32 {
         }
     }
     count
-}
-
-fn parse_log_level(line: &str) -> i32 {
-    let l = line.to_ascii_uppercase();
-    if l.contains("ERROR") {
-        4
-    } else if l.contains("WARN") {
-        3
-    } else if l.contains("DEBUG") {
-        1
-    } else {
-        2
-    }
 }
 
 fn now_ns() -> u64 {

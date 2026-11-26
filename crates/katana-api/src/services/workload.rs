@@ -3,7 +3,6 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use async_stream::stream;
 use tokio::io::AsyncReadExt;
 use tokio::sync::broadcast;
 use tokio_stream::Stream;
@@ -16,7 +15,6 @@ use katana_proto::workload::*;
 use katana_runtime::error::KatanaRuntimeError;
 use katana_runtime::runtime::{RuntimeManager, WorkloadSummary};
 use katana_runtime::vm::VolumeMount;
-use katana_scheduler::ResourceScheduler;
 use katana_secrets::policy::PolicyStore;
 use katana_storage::StorageManager;
 use katana_tenant::TenantManager;
@@ -30,7 +28,6 @@ pub struct WorkloadServiceImpl {
     storage: Arc<StorageManager>,
     policy_store: Arc<PolicyStore>,
     dev_mode: bool,
-    scheduler: Arc<ResourceScheduler>,
     reconcile_tx: broadcast::Sender<ReconcileTrigger>,
 }
 
@@ -41,7 +38,6 @@ impl WorkloadServiceImpl {
         storage: Arc<StorageManager>,
         policy_store: Arc<PolicyStore>,
         dev_mode: bool,
-        scheduler: Arc<ResourceScheduler>,
         reconcile_tx: broadcast::Sender<ReconcileTrigger>,
     ) -> Self {
         Self {
@@ -50,7 +46,6 @@ impl WorkloadServiceImpl {
             storage,
             policy_store,
             dev_mode,
-            scheduler,
             reconcile_tx,
         }
     }
@@ -64,7 +59,9 @@ fn runtime_err(error: KatanaRuntimeError) -> Status {
         KatanaRuntimeError::InvalidWorkload(_) => Status::invalid_argument(message),
         KatanaRuntimeError::WorkloadNotFound(_) => Status::not_found(message),
         KatanaRuntimeError::WorkloadNotRunning(_) => Status::failed_precondition(message),
-        KatanaRuntimeError::WorkloadExists { .. } => Status::already_exists(message),
+        KatanaRuntimeError::WorkloadExists { .. } | KatanaRuntimeError::PortInUse(_) => {
+            Status::already_exists(message)
+        }
         _ => Status::internal(message),
     }
 }
@@ -120,6 +117,8 @@ fn summary_to_info(s: WorkloadSummary) -> WorkloadInfo {
             balloon: false,
         }),
         created_at_ns,
+        ip: s.ip,
+        ports: s.ports,
     }
 }
 
@@ -142,14 +141,12 @@ impl WorkloadService for WorkloadServiceImpl {
             )));
         }
 
-        // Resolve tenant → get netns path.
+        let _tenant_lifecycle = self.tenants.lock_workload_lifecycle().await;
         let tenant_record = self
             .tenants
             .get_status(&r.tenant)
             .await
             .map_err(tenant_err)?;
-
-        let netns_path = PathBuf::from(format!("/var/run/netns/{}", tenant_record.netns_name));
 
         // Resolve volume IDs and verify tenant ownership before recording the spec.
         let mut volume_mounts = Vec::new();
@@ -183,7 +180,7 @@ impl WorkloadService for WorkloadServiceImpl {
 
         let vm_id = self
             .runtime
-            .create_workload(r, &netns_path, volume_mounts)
+            .create_workload(r, &tenant_record, volume_mounts)
             .await
             .map_err(runtime_err)?;
 
@@ -234,64 +231,37 @@ impl WorkloadService for WorkloadServiceImpl {
         req: Request<WorkloadStatsRequest>,
     ) -> Result<Response<Self::GetWorkloadStatsStream>, Status> {
         let r = req.into_inner();
-        let workload_id = r.workload_id.clone();
-        let interval_ms = if r.interval_ms > 0 {
-            r.interval_ms
-        } else {
+        let workload_id = r.workload_id;
+        let interval = Duration::from_millis(u64::from(if r.interval_ms == 0 {
             1000
-        };
-
-        let scheduler = Arc::clone(&self.scheduler);
-        let s = stream! {
-            let mut prev_cpu: Option<(u64, std::time::Instant)> = None;
+        } else {
+            r.interval_ms.max(100)
+        }));
+        let runtime = Arc::clone(&self.runtime);
+        let initial = runtime
+            .workload_stats(&workload_id)
+            .await
+            .map_err(runtime_err)?;
+        let started = std::time::Instant::now();
+        let s = async_stream::try_stream! {
+            let mut previous = (initial.cpu_usec, started);
             loop {
-                tokio::time::sleep(Duration::from_millis(interval_ms as u64)).await;
-
-                let ts_ns = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_nanos() as u64;
-
-                let usage = scheduler.get_workload_usage(&workload_id).await;
-
-                let cpu_pct = if let Ok(ref u) = usage {
-                    let now = std::time::Instant::now();
-                    let pct = prev_cpu.map(|(p, t)| {
-                        let elapsed_us = now.duration_since(t).as_micros() as u64;
-                        let delta = u.cpu_usage_usec.saturating_sub(p);
-                        if elapsed_us > 0 {
-                            (delta as f32 / elapsed_us as f32) * 100.0
-                        } else {
-                            0.0
-                        }
-                    }).unwrap_or(0.0);
-                    prev_cpu = Some((u.cpu_usage_usec, now));
-                    pct
-                } else {
-                    0.0
-                };
-
-                let (memory_used_mb, memory_limit_mb) = usage.as_ref().map(|u| {
-                    (
-                        u.memory_current_bytes / (1024 * 1024),
-                        u.memory_peak_bytes / (1024 * 1024),
-                    )
-                }).unwrap_or((0, 0));
-
-                let (disk_read_bytes, disk_write_bytes) =
-                    scheduler.get_workload_io(&workload_id).await.unwrap_or((0, 0));
-
-                yield Ok(WorkloadStatsEvent {
+                tokio::time::sleep(interval).await;
+                let stats = runtime.workload_stats(&workload_id).await.map_err(runtime_err)?;
+                let now = std::time::Instant::now();
+                let cpu_usage_pct = katana_runtime::stats::cpu_percent(previous.0, stats.cpu_usec, now.duration_since(previous.1));
+                previous = (stats.cpu_usec, now);
+                yield WorkloadStatsEvent {
                     workload_id: workload_id.clone(),
-                    cpu_usage_pct: cpu_pct,
-                    memory_used_mb,
-                    memory_limit_mb,
-                    disk_read_bytes,
-                    disk_write_bytes,
-                    net_rx_bytes: 0,
-                    net_tx_bytes: 0,
-                    timestamp_ns: ts_ns,
-                });
+                    cpu_usage_pct,
+                    memory_used_mb: stats.memory_current / (1024 * 1024),
+                    memory_limit_mb: stats.memory_limit / (1024 * 1024),
+                    disk_read_bytes: stats.disk_read,
+                    disk_write_bytes: stats.disk_write,
+                    net_rx_bytes: stats.net_rx,
+                    net_tx_bytes: stats.net_tx,
+                    timestamp_ns: SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos() as u64,
+                };
             }
         };
 

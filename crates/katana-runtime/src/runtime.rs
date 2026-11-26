@@ -1,9 +1,9 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -16,9 +16,13 @@ use uuid::Uuid;
 use crate::config::DragonballConfig;
 use crate::containerd::{ContainerdClient, TaskStatus};
 use crate::error::{KatanaRuntimeError, Result};
+use crate::network::{self, WorkloadNetwork};
+use crate::stats::WorkloadStats;
 use crate::vm::{BlockDevice, MicroVm, VmState, VolumeMount, WorkloadTier};
+use katana_common::workload_ports::parse_published_ports;
 use katana_proto::workload::CreateWorkloadRequest;
 use katana_storage::{StorageError, StorageManager};
+use katana_tenant::{store::TenantRecord, TenantManager};
 
 const MIN_TASK_LAUNCH_TIMEOUT_MS: u64 = 600_000;
 const KVM_API_VERSION: i32 = 12;
@@ -305,6 +309,8 @@ pub struct WorkloadSummary {
     pub vsock_cid: u32,
     pub started_at: Option<Instant>,
     pub volume_ids: Vec<String>,
+    pub ip: String,
+    pub ports: Vec<String>,
 }
 
 fn log_virt_mode_for_workload(vm_id: &str, mode: VirtMode) {
@@ -492,6 +498,7 @@ impl RuntimeManager {
     }
 
     pub fn validate_workload(&self, req: &CreateWorkloadRequest) -> Result<()> {
+        parse_published_ports(&req.ports).map_err(KatanaRuntimeError::InvalidWorkload)?;
         for (field, value) in [("tenant", req.tenant.as_str()), ("name", req.name.as_str())] {
             if value.trim().is_empty()
                 || matches!(value, "." | "..")
@@ -540,15 +547,51 @@ impl RuntimeManager {
         Ok(())
     }
 
+    /// Upgrade records written before workloads had their own namespaces.
+    pub async fn restore_networks(&self, tenants: &TenantManager) {
+        let workloads = self.vms.write().await;
+        let mut used = HashSet::new();
+        let mut legacy = Vec::new();
+        for workload in workloads.values() {
+            let vm = workload.vm.lock().await;
+            if let Some(network) = vm.network {
+                used.insert(network.ip);
+            } else if !vm.deleting {
+                legacy.push(Arc::clone(workload));
+            }
+        }
+        for workload in legacy {
+            let mut vm = workload.vm.lock().await;
+            let result = async {
+                let id = workload_uuid(&vm.id)?;
+                let tenant = tenants.get_status(&vm.tenant).await?;
+                let network = WorkloadNetwork::allocate(tenant.vni, tenant.subnet, &used)?;
+                vm.network = Some(network);
+                vm.netns_path = network::netns_path(id);
+                self.persist(&vm)?;
+                used.insert(network.ip);
+                Result::Ok(())
+            }
+            .await;
+            if let Err(error) = result {
+                vm.network = None;
+                warn!(vm_id = %vm.id, %error, "could not restore workload network allocation");
+            }
+        }
+    }
+
     /// Validate and record a workload for the controller to launch.
     pub async fn create_workload(
         &self,
         req: CreateWorkloadRequest,
-        tenant_netns: &Path,
+        tenant: &TenantRecord,
         volume_mounts: Vec<VolumeMount>,
     ) -> Result<String> {
         self.validate_workload(&req)?;
-        let id = Uuid::new_v4().to_string();
+        let uuid = Uuid::new_v4();
+        let id = uuid.to_string();
+        let ports =
+            parse_published_ports(&req.ports).map_err(KatanaRuntimeError::InvalidWorkload)?;
         let tier = match req.tier {
             1 => WorkloadTier::Burstable,
             2 => WorkloadTier::BestEffort,
@@ -559,6 +602,32 @@ impl RuntimeManager {
         let cgroup_path = PathBuf::from("/sys/fs/cgroup/katana")
             .join(&req.tenant)
             .join(&req.name);
+        let mut vms = self.vms.write().await;
+        let mut used = HashSet::new();
+        for existing in vms.values() {
+            let existing = existing.vm.lock().await;
+            if existing.cgroup_path == cgroup_path {
+                return Err(KatanaRuntimeError::WorkloadExists {
+                    tenant: req.tenant,
+                    name: req.name,
+                });
+            }
+            if let Some(port) = ports.iter().find(|port| {
+                existing
+                    .ports
+                    .iter()
+                    .any(|bound| bound.binding() == port.binding())
+            }) {
+                return Err(KatanaRuntimeError::PortInUse(format!(
+                    "{}/{}",
+                    port.host, port.protocol
+                )));
+            }
+            if let Some(network) = existing.network {
+                used.insert(network.ip);
+            }
+        }
+        let network = WorkloadNetwork::allocate(tenant.vni, tenant.subnet, &used)?;
         let vm = MicroVm {
             id: id.clone(),
             tenant: req.tenant,
@@ -582,22 +651,16 @@ impl RuntimeManager {
             env: req.env.into_iter().collect(),
             launch_attempted: false,
             deleting: false,
-            netns_path: tenant_netns.to_path_buf(),
+            netns_path: network::netns_path(uuid),
+            network: Some(network),
+            ports,
+            network_attempted: false,
             cgroup_path,
             volume_mounts,
             block_devices: Vec::new(),
             cgroup_guard: None,
         };
 
-        let mut vms = self.vms.write().await;
-        for existing in vms.values() {
-            if existing.vm.lock().await.cgroup_path == vm.cgroup_path {
-                return Err(KatanaRuntimeError::WorkloadExists {
-                    tenant: vm.tenant,
-                    name: vm.workload_name,
-                });
-            }
-        }
         self.persist(&vm)?;
         vms.insert(id.clone(), Arc::new(Workload::new(vm)));
         Ok(id)
@@ -657,6 +720,17 @@ impl RuntimeManager {
         image: &str,
         attempted: bool,
     ) -> Result<()> {
+        let uuid = workload_uuid(id)?;
+        let (network, ports, network_attempted) = {
+            let vm = workload.vm.lock().await;
+            (
+                vm.network.ok_or_else(|| {
+                    KatanaRuntimeError::Network("tenant network allocation unavailable".into())
+                })?,
+                vm.ports.clone(),
+                vm.network_attempted,
+            )
+        };
         let ctd = tokio::select! {
             biased;
             _ = workload.cancel_pull.notified() => return Ok(()),
@@ -672,8 +746,11 @@ impl RuntimeManager {
                 result = ctd.task_status(id) => result?,
             };
             if let TaskStatus::Running { pid } = status {
-                self.record_running(workload, &ctd, pid).await;
-                return Ok(());
+                if network_attempted && network::exists(uuid) {
+                    network.restore_rules(uuid, &ports)?;
+                    self.record_running(workload, &ctd, pid).await;
+                    return Ok(());
+                }
             }
         }
 
@@ -686,6 +763,9 @@ impl RuntimeManager {
         if attempted {
             remove_containerd_resources(&ctd, id).await?;
             workload.vm.lock().await.cleanup_cgroup()?;
+        }
+        if network_attempted {
+            network::clean_up(uuid)?;
         }
 
         let mounts = {
@@ -706,10 +786,12 @@ impl RuntimeManager {
             let oci = crate::containerd::build_oci_spec(&vm)?;
             let bytes = serde_json::to_vec(&oci)
                 .map_err(|error| KatanaRuntimeError::Serialization(error.to_string()))?;
-            if !vm.launch_attempted {
+            if !vm.launch_attempted || !vm.network_attempted {
+                let before = (vm.launch_attempted, vm.network_attempted);
                 vm.launch_attempted = true;
+                vm.network_attempted = true;
                 if let Err(error) = self.persist(&vm) {
-                    vm.launch_attempted = false;
+                    (vm.launch_attempted, vm.network_attempted) = before;
                     return Err(error);
                 }
             }
@@ -717,17 +799,27 @@ impl RuntimeManager {
             bytes
         };
 
-        let result = self
-            .start_containerd_task(workload, &ctd, id, image, oci_bytes)
-            .await;
+        let result = async {
+            tokio::task::spawn_blocking(move || network.prepare(uuid, &ports))
+                .await
+                .map_err(io::Error::other)??;
+            self.start_containerd_task(workload, &ctd, id, image, oci_bytes)
+                .await
+        }
+        .await;
         match result {
             Ok(Some(pid)) => self.record_running(workload, &ctd, pid).await,
             Ok(None) => {}
             Err(error) => {
                 if let Err(cleanup) = remove_containerd_resources(&ctd, id).await {
                     warn!(vm_id = id, error = %cleanup, "failed to clean up containerd after launch");
-                } else if let Err(cleanup) = workload.vm.lock().await.cleanup_cgroup() {
-                    warn!(vm_id = id, error = %cleanup, "failed to clean up cgroup after launch");
+                } else {
+                    if let Err(cleanup) = workload.vm.lock().await.cleanup_cgroup() {
+                        warn!(vm_id = id, error = %cleanup, "failed to clean up cgroup after launch");
+                    }
+                    if let Err(cleanup) = network::clean_up(uuid) {
+                        warn!(vm_id = id, error = %cleanup, "failed to clean up network after launch");
+                    }
                 }
                 return Err(error);
             }
@@ -856,12 +948,16 @@ impl RuntimeManager {
     }
 
     async fn finish_delete(&self, workload: &Workload, id: &str) -> Result<()> {
-        let (attempted, mounts) = {
+        let (attempted, network_attempted, mounts) = {
             let vm = workload.vm.lock().await;
             if matches!(vm.state, VmState::Stopped) {
                 return Ok(());
             }
-            (vm.launch_attempted, vm.volume_mounts.clone())
+            (
+                vm.launch_attempted,
+                vm.network_attempted,
+                vm.volume_mounts.clone(),
+            )
         };
         if attempted {
             let ctd = self.containerd_client().await?;
@@ -870,6 +966,9 @@ impl RuntimeManager {
 
         if attempted {
             workload.vm.lock().await.cleanup_cgroup()?;
+        }
+        if network_attempted {
+            network::clean_up(workload_uuid(id)?)?;
         }
         for mount in mounts {
             match self.storage.detach_volume(&mount.volume_id, id).await {
@@ -927,6 +1026,12 @@ impl RuntimeManager {
             state: vm.state.to_string(),
             vcpus: vm.vcpus,
             memory_mb: vm.memory_mb_max,
+            ip: vm
+                .network
+                .filter(|_| matches!(vm.state, VmState::Running { .. }))
+                .map(|network| network.ip.to_string())
+                .unwrap_or_default(),
+            ports: vm.ports.iter().map(ToString::to_string).collect(),
             vsock_cid: vm.vsock_cid,
             started_at: match vm.state {
                 VmState::Running { started_at, .. } => Some(started_at),
@@ -938,6 +1043,29 @@ impl RuntimeManager {
                 .map(|mount| mount.volume_id.clone())
                 .collect(),
         }
+    }
+
+    pub async fn workload_stats(&self, id: &str) -> Result<WorkloadStats> {
+        let workload = self.workload(id).await?;
+        let (pid, cgroup_path, memory_mb) = {
+            let vm = workload.vm.lock().await;
+            let VmState::Running { pid, .. } = vm.state else {
+                return Err(KatanaRuntimeError::WorkloadNotRunning(id.to_owned()));
+            };
+            (pid, vm.cgroup_path.clone(), vm.memory_mb_max)
+        };
+        let uuid = workload_uuid(id)?;
+        Ok(tokio::task::spawn_blocking(move || {
+            crate::stats::read(
+                pid,
+                &cgroup_path,
+                &uuid.to_string(),
+                memory_mb,
+                &network::interface_path(uuid),
+            )
+        })
+        .await
+        .map_err(io::Error::other)??)
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<VmEvent> {
@@ -992,6 +1120,10 @@ impl RuntimeManager {
             }
         }
     }
+}
+
+fn workload_uuid(id: &str) -> Result<Uuid> {
+    Uuid::parse_str(id).map_err(|error| KatanaRuntimeError::Serialization(error.to_string()))
 }
 
 #[cfg(test)]

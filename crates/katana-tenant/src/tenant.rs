@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use chrono::Utc;
 use ipnet::Ipv4Net;
-use tokio::sync::RwLock;
+use tokio::sync::{Mutex, MutexGuard, RwLock};
 use tracing::{error, info, warn};
 use uuid::Uuid;
 
@@ -17,6 +17,7 @@ use crate::vxlan;
 pub struct TenantManager {
     config: TenantEngineConfig,
     store: Arc<RwLock<TenantStore>>,
+    workload_lifecycle: Mutex<()>,
 }
 
 impl TenantManager {
@@ -26,6 +27,7 @@ impl TenantManager {
         let manager = Self {
             config,
             store: Arc::new(RwLock::new(store)),
+            workload_lifecycle: Mutex::new(()),
         };
 
         // Reconcile on startup: ensure namespaces and VXLAN interfaces exist
@@ -63,13 +65,16 @@ impl TenantManager {
 
         // Allocate subnet.
         let subnet = if let Some(cidr) = network_cidr {
-            cidr.parse::<Ipv4Net>().map_err(|e| TenantError::Network {
-                message: format!("invalid CIDR {cidr}: {e}"),
-            })?
+            cidr.parse::<Ipv4Net>()
+                .map_err(|e| TenantError::Network {
+                    message: format!("invalid CIDR {cidr}: {e}"),
+                })?
+                .trunc()
         } else {
             let used = store.allocated_subnets();
             vxlan::allocate_subnet(&self.config, &used)?
         };
+        crate::bridge::validate_subnet(subnet, &store.allocated_subnets())?;
 
         // Allocate VNI.
         let used_vnis = store.allocated_vnis();
@@ -106,6 +111,14 @@ impl TenantManager {
             }
         };
 
+        if let Err(error) = crate::bridge::ensure(vni, subnet) {
+            let _ = crate::bridge::delete(vni);
+            let _ = TenantCa::delete(&id_str, &self.config.pki_dir);
+            let _ = vxlan::teardown_vxlan(vni, &netns_name);
+            let _ = crate::netns::delete_netns(&netns_name);
+            return Err(error);
+        }
+
         // Step 4: Insert BPF isolation entry (best-effort).
         let bpf_entry = BpfTenantEntry {
             vni,
@@ -126,7 +139,7 @@ impl TenantManager {
             name: name.clone(),
             subnet,
             vni,
-            netns_name,
+            netns_name: netns_name.clone(),
             ca_fingerprint: ca.fingerprint().to_string(),
             created_at: Utc::now(),
             health: TenantHealth::Healthy,
@@ -135,10 +148,23 @@ impl TenantManager {
             max_storage_gib,
         };
 
-        store.insert(record)?;
+        if let Err(error) = store.insert(record) {
+            let _ = crate::bridge::delete(vni);
+            let _ = TenantCa::delete(&id_str, &self.config.pki_dir);
+            let _ = vxlan::teardown_vxlan(vni, &netns_name);
+            let _ = crate::netns::delete_netns(&netns_name);
+            let _ = crate::isolation::remove_bpf_entry(vni);
+            let _ = crate::isolation::remove_bpf_ifindex_entries(vni, Some(tunnel.ifindex));
+            return Err(error);
+        }
 
         info!(tenant_id = %id_str, %name, %subnet, vni, "tenant created");
         Ok(id_str)
+    }
+
+    /// Serialize workload creation against tenant teardown.
+    pub async fn lock_workload_lifecycle(&self) -> MutexGuard<'_, ()> {
+        self.workload_lifecycle.lock().await
     }
 
     /// Resolve a tenant ID string that may be either a UUID or a name.
@@ -155,6 +181,7 @@ impl TenantManager {
         let id = self.resolve_id(tenant_id).await?;
 
         let mut store = self.store.write().await;
+        crate::bridge::delete(store.get(id)?.vni)?;
         let record = store.remove(id)?;
 
         info!(
@@ -258,6 +285,10 @@ impl TenantManager {
 
         for record in tenants {
             let id_str = record.id.to_string();
+
+            if let Err(error) = crate::bridge::ensure(record.vni, record.subnet) {
+                warn!(tenant_id = %id_str, %error, "tenant bridge reconciliation failed");
+            }
 
             // Re-create namespace if missing.
             if !crate::netns::netns_exists(&record.netns_name) {

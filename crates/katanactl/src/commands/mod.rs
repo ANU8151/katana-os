@@ -108,5 +108,6 @@ pub enum Command {
     Inspect(inspect::InspectCmd),
 
     /// Open the interactive Katana terminal UI
+    #[command(visible_alias = "dashboard")]
     Tui,
 }

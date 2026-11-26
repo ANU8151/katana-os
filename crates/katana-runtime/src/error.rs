@@ -26,6 +26,15 @@ pub enum KatanaRuntimeError {
     #[error("invalid workload spec: {0}")]
     InvalidWorkload(String),
 
+    #[error("workload networking: {0}")]
+    Network(String),
+
+    #[error(transparent)]
+    Tenant(#[from] katana_tenant::TenantError),
+
+    #[error("host port {0} is already published")]
+    PortInUse(String),
+
     #[error("kata-agent timeout for VM {vm_id} after {elapsed_ms}ms")]
     AgentTimeout { vm_id: String, elapsed_ms: u64 },
 
