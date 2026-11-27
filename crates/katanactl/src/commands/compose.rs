@@ -165,7 +165,7 @@ pub async fn handle(cmd: ComposeCmd, client: &mut KatanaClient) -> Result<()> {
     }
 }
 
-fn read_stack(file: &str) -> Result<Stack> {
+pub(super) fn read_stack(file: &str) -> Result<Stack> {
     let yaml = std::fs::read_to_string(file).map_err(|e| KatanaError::InvalidFile {
         path: file.into(),
         reason: e.to_string(),

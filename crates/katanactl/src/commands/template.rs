@@ -77,12 +77,18 @@ workloads:
 
 #[cfg(test)]
 mod tests {
-    use super::stack_template;
-    use crate::commands::compose::Stack;
+    use super::{handle, TemplateCmd};
+    use crate::commands::compose::read_stack;
 
     #[test]
-    fn stack_template_deserializes_with_volume_mounts() {
-        let stack: Stack = serde_yaml::from_str(stack_template()).unwrap();
+    fn template_stack_output_round_trips_through_compose_parser() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stack.yaml");
+        handle(TemplateCmd::Stack {
+            output: Some(path.clone()),
+        })
+        .unwrap();
+        let stack = read_stack(path.to_str().unwrap()).unwrap();
         assert_eq!(stack.volumes.len(), 1);
         assert_eq!(stack.gateway_rules.len(), 1);
         assert_eq!(stack.attestation_policies.len(), 1);
@@ -92,8 +98,12 @@ mod tests {
         assert_eq!(mounts.len(), 1);
         assert_eq!(mounts[0].volume, stack.volumes[0].name);
         assert_eq!(mounts[0].mount_path, "/dev/vdb");
-        let round_trip: Stack =
-            serde_yaml::from_str(&serde_yaml::to_string(&stack).unwrap()).unwrap();
+        let round_trip_path = dir.path().join("round-trip.yaml");
+        std::fs::write(&round_trip_path, serde_yaml::to_string(&stack).unwrap()).unwrap();
+        let round_trip = read_stack(round_trip_path.to_str().unwrap()).unwrap();
+        assert_eq!(round_trip.api_version, stack.api_version);
+        assert_eq!(round_trip.kind, stack.kind);
+        assert_eq!(round_trip.tenant, stack.tenant);
         assert_eq!(round_trip.workloads, stack.workloads);
         assert_eq!(round_trip.gateway_rules, stack.gateway_rules);
         assert_eq!(round_trip.attestation_policies, stack.attestation_policies);

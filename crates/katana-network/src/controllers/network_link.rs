@@ -579,4 +579,24 @@ pub(crate) fn is_virtual_iface(name: &str) -> bool {
         || name.starts_with("bond")
         || name.starts_with("br-")
         || name.starts_with("vlan")
+        || name.starts_with("vxlan")
+        || name
+            .strip_prefix("ktb")
+            .or_else(|| name.strip_prefix("ktw"))
+            .is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_virtual_iface;
+
+    #[test]
+    fn workload_links_cannot_replace_the_dhcp_uplink() {
+        for iface in ["ktb3e8", "ktw012345abcdef", "vxlan1000"] {
+            assert!(is_virtual_iface(iface), "{iface}");
+        }
+        for iface in ["eth0", "enp0s3", "ktbridge"] {
+            assert!(!is_virtual_iface(iface), "{iface}");
+        }
+    }
 }

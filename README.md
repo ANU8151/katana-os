@@ -184,9 +184,16 @@ qemu-system-x86_64 -m 2G -smp 2 -enable-kvm -cpu host \
 
 ### Production Testing (QEMU UEFI, Talos-style mTLS)
 
-ISO and PXE images are maintenance boot media. Production installation supplies `machine.install.image`; the maintenance environment pulls and verifies that installer OCI image before writing the virtual disk. The resulting disk then boots through the dm-verity-protected rootfs flow. Both scripts pass `-cpu host,+vmx` to QEMU for nested KVM support.
+The factory ISO boots into maintenance mode under OVMF. A generated
+MachineConfig with `--install-disk /dev/vda` uses the signed installer embedded
+in the attached ISO. An explicit `machine.install.image` selects the online OCI
+installer path. The installer writes the configuration to `KATANA_STATE` and
+the installed disk boots through the dm-verity-protected rootfs.
 
 ```bash
+# Install from build/dist/katana-qemu.iso, reboot, and test nginx on a nested Kata VM
+./scripts/test-qemu-e2e.sh
+
 # CI-safe QEMU integration test — install phase + boot phase + mTLS bootstrap
 sudo ./tests/qemu_testing_flow.sh
 
