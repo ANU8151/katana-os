@@ -2,12 +2,14 @@
 #![no_main]
 
 mod common;
+mod policy;
+mod tenant_policy;
 mod tc_egress;
 
 use aya_ebpf::{
     bindings::xdp_action,
     macros::{map, xdp},
-    maps::{Array, HashMap},
+    maps::{HashMap, PerCpuArray},
     programs::XdpContext,
 };
 
@@ -15,32 +17,35 @@ use common::*;
 
 // ── BPF maps ─────────────────────────────────────────────────────────
 
-#[map]
+#[map(name = "tenant_vni_map")]
 static TENANT_VNI_MAP: HashMap<u32, TenantVniEntry> =
-    HashMap::with_max_entries(1024, 0);
+    HashMap::pinned(1024, 0);
 
-#[map]
-static TENANT_IFINDEX_MAP: HashMap<u32, u32> = HashMap::with_max_entries(4096, 0);
+#[map(name = "tenant_ifindex_map")]
+static TENANT_IFINDEX_MAP: HashMap<u32, u32> = HashMap::pinned(4096, 0);
 
-#[map]
-static TENANT_VNI_IFINDEX_MAP: HashMap<u32, u32> = HashMap::with_max_entries(4096, 0);
+#[map(name = "tenant_vni_ifindex_map")]
+static TENANT_VNI_IFINDEX_MAP: HashMap<u32, u32> = HashMap::pinned(4096, 0);
 
-#[map]
+#[map(name = "rate_limit_map")]
 static RATE_LIMIT_MAP: HashMap<u32, RateLimitEntry> =
-    HashMap::with_max_entries(65536, 0);
+    HashMap::pinned(65536, 0);
 
-#[map]
+#[map(name = "conn_track_map")]
 static CONN_TRACK_MAP: HashMap<ConnTrackKey, ConnTrackEntry> =
-    HashMap::with_max_entries(65536, 0);
+    HashMap::pinned(65536, 0);
 
-#[map]
-static DNAT_MAP: HashMap<u32, DnatEntry> = HashMap::with_max_entries(1024, 0);
+#[map(name = "dnat_map")]
+static DNAT_MAP: HashMap<u32, DnatEntry> = HashMap::pinned(1024, 0);
 
-#[map]
-static STATS_MAP: Array<u64> = Array::with_max_entries(3, 0);
+#[map(name = "stats_map")]
+static STATS_MAP: PerCpuArray<u64> = PerCpuArray::pinned(3, 0);
 
-#[map]
-static BLOCKLIST_MAP: HashMap<u32, u8> = HashMap::with_max_entries(4096, 0);
+#[map(name = "blocklist_map")]
+static BLOCKLIST_MAP: HashMap<u32, u8> = HashMap::pinned(4096, 0);
+
+#[map(name = "rules_map")]
+static RULES_MAP: HashMap<[u32; 2], policy::TenantRules> = HashMap::pinned(2048, 0);
 
 // ── XDP ingress program ─────────────────────────────────────────────
 
@@ -65,8 +70,8 @@ fn try_xdp_ingress(ctx: &XdpContext) -> Result<u32, ()> {
 
     // 2. Parse IPv4 header.
     let ip = unsafe { ptr_at::<Ipv4Hdr>(ctx, ETH_HDR_LEN)? };
-    let src_ip = unsafe { (*ip).src_addr };
-    let dst_ip = unsafe { (*ip).dst_addr };
+    let src_ip = unsafe { u32::from_be((*ip).src_addr) };
+    let dst_ip = unsafe { u32::from_be((*ip).dst_addr) };
     let protocol = unsafe { (*ip).protocol };
     let pkt_len = ctx.data_end() - ctx.data();
 
@@ -114,7 +119,7 @@ fn try_xdp_ingress(ctx: &XdpContext) -> Result<u32, ()> {
                                 if let Ok(inner_ip) = unsafe {
                                     ptr_at::<Ipv4Hdr>(ctx, inner_eth_offset + ETH_HDR_LEN)
                                 } {
-                                    let inner_src = unsafe { (*inner_ip).src_addr };
+                                    let inner_src = unsafe { u32::from_be((*inner_ip).src_addr) };
                                     if !tenant.ip_in_subnet(inner_src) {
                                         increment_stat(STAT_PACKETS_DROPPED);
                                         return Ok(xdp_action::XDP_DROP);

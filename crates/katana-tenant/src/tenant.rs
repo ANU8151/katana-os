@@ -91,14 +91,11 @@ impl TenantManager {
         })?;
 
         // Step 2: Setup VXLAN overlay.
-        let tunnel = match vxlan::setup_vxlan(vni, subnet, &netns_name) {
-            Ok(tunnel) => tunnel,
-            Err(e) => {
-                warn!(tenant_id = %id_str, error = %e, "VXLAN setup failed, cleaning up netns");
-                let _ = crate::netns::delete_netns(&netns_name);
-                return Err(e);
-            }
-        };
+        if let Err(e) = vxlan::setup_vxlan(vni, subnet, &netns_name) {
+            warn!(tenant_id = %id_str, error = %e, "VXLAN setup failed, cleaning up netns");
+            let _ = crate::netns::delete_netns(&netns_name);
+            return Err(e);
+        }
 
         // Step 3: Generate tenant CA.
         let ca = match TenantCa::generate(&id_str, &self.config.pki_dir) {
@@ -129,10 +126,6 @@ impl TenantManager {
         if let Err(e) = crate::isolation::insert_bpf_entry(&bpf_entry) {
             warn!(tenant_id = %id_str, error = %e, "BPF entry insertion failed (non-fatal)");
         }
-        if let Err(e) = crate::isolation::insert_bpf_ifindex_entries(vni, tunnel.ifindex) {
-            warn!(tenant_id = %id_str, ifindex = tunnel.ifindex, error = %e, "BPF ifindex insertion failed (non-fatal)");
-        }
-
         // Step 5: Persist tenant record.
         let record = TenantRecord {
             id: tenant_id,
@@ -154,10 +147,12 @@ impl TenantManager {
             let _ = vxlan::teardown_vxlan(vni, &netns_name);
             let _ = crate::netns::delete_netns(&netns_name);
             let _ = crate::isolation::remove_bpf_entry(vni);
-            let _ = crate::isolation::remove_bpf_ifindex_entries(vni, Some(tunnel.ifindex));
             return Err(error);
         }
 
+        if let Err(error) = katana_gateway::control::sync_interfaces() {
+            warn!(tenant_id = %id_str, %error, "failed to reconcile BPF after creating tenant");
+        }
         info!(tenant_id = %id_str, %name, %subnet, vni, "tenant created");
         Ok(id_str)
     }
@@ -195,8 +190,8 @@ impl TenantManager {
         if let Err(e) = crate::isolation::remove_bpf_entry(record.vni) {
             warn!(tenant_id, error = %e, "BPF entry removal failed");
         }
-        if let Err(e) = crate::isolation::remove_bpf_ifindex_entries(record.vni, None) {
-            warn!(tenant_id, error = %e, "BPF ifindex entry removal failed");
+        if let Err(error) = katana_gateway::control::sync_interfaces() {
+            warn!(tenant_id, %error, "failed to reconcile BPF after deleting tenant");
         }
 
         // Step 2: Delete PKI (best-effort).
@@ -303,32 +298,34 @@ impl TenantManager {
                 }
 
                 // Re-create VXLAN.
-                match vxlan::setup_vxlan(record.vni, record.subnet, &record.netns_name) {
-                    Ok(tunnel) => {
-                        if let Err(e) =
-                            crate::isolation::insert_bpf_ifindex_entries(record.vni, tunnel.ifindex)
-                        {
-                            warn!(tenant_id = %id_str, ifindex = tunnel.ifindex, error = %e, "BPF ifindex reconciliation skipped");
-                        }
-                    }
-                    Err(e) => {
-                        error!(tenant_id = %id_str, error = %e, "VXLAN reconciliation failed");
-                    }
+                if let Err(error) =
+                    vxlan::setup_vxlan(record.vni, record.subnet, &record.netns_name)
+                {
+                    error!(tenant_id = %id_str, %error, "VXLAN reconciliation failed");
                 }
             }
 
-            // Re-insert BPF entry (best-effort).
-            let bpf_entry = BpfTenantEntry {
-                vni: record.vni,
-                tenant_id: id_str.clone(),
-                subnet: record.subnet,
-                flags: 0b11,
-            };
-            if let Err(e) = crate::isolation::insert_bpf_entry(&bpf_entry) {
-                warn!(tenant_id = %id_str, error = %e, "BPF reconciliation skipped");
-            }
+            sync_bpf_tenant(record);
         }
 
         info!("tenant reconciliation complete");
+    }
+
+    pub async fn sync_bpf(&self) {
+        for record in self.store.read().await.list() {
+            sync_bpf_tenant(record);
+        }
+    }
+}
+
+fn sync_bpf_tenant(record: &TenantRecord) {
+    let entry = BpfTenantEntry {
+        vni: record.vni,
+        tenant_id: record.id.to_string(),
+        subnet: record.subnet,
+        flags: 0b11,
+    };
+    if let Err(error) = crate::isolation::insert_bpf_entry(&entry) {
+        warn!(tenant_id = %record.id, %error, "BPF tenant reconciliation skipped");
     }
 }

@@ -11,11 +11,20 @@ use katana_tenant::TenantManager;
 pub struct TenantServiceImpl {
     manager: Arc<TenantManager>,
     runtime: Arc<RuntimeManager>,
+    gateway: Arc<katana_gateway::RuleEngine>,
 }
 
 impl TenantServiceImpl {
-    pub fn new(manager: Arc<TenantManager>, runtime: Arc<RuntimeManager>) -> Self {
-        Self { manager, runtime }
+    pub fn new(
+        manager: Arc<TenantManager>,
+        runtime: Arc<RuntimeManager>,
+        gateway: Arc<katana_gateway::RuleEngine>,
+    ) -> Self {
+        Self {
+            manager,
+            runtime,
+            gateway,
+        }
     }
 }
 
@@ -33,6 +42,7 @@ impl TenantService for TenantServiceImpl {
             Some(r.network_cidr)
         };
 
+        let _lifecycle = self.manager.lock_workload_lifecycle().await;
         let tenant_id = self
             .manager
             .create(
@@ -56,6 +66,7 @@ impl TenantService for TenantServiceImpl {
 
         let manager = Arc::clone(&self.manager);
         let runtime = Arc::clone(&self.runtime);
+        let gateway = Arc::clone(&self.gateway);
         tokio::spawn(async move {
             let _lifecycle = manager.lock_workload_lifecycle().await;
             let tenant = manager
@@ -78,6 +89,10 @@ impl TenantService for TenantServiceImpl {
                     Err(error) => return Err(Status::internal(error.to_string())),
                 }
             }
+            gateway
+                .remove_tenant(tenant.vni)
+                .await
+                .map_err(|error| Status::internal(error.to_string()))?;
             manager.delete(&id, r.force).await.map_err(tenant_error)
         })
         .await

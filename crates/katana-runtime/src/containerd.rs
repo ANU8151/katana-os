@@ -4,6 +4,8 @@
 //! to run OCI containers with the `io.containerd.kata.v2` runtime.
 
 use std::collections::HashMap;
+use std::io;
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use containerd_client::services::v1::snapshots::{
@@ -19,8 +21,10 @@ use containerd_client::tonic::transport::Channel;
 use containerd_client::tonic::{Code, Request, Status};
 use containerd_client::types::Mount;
 use prost_types::Any;
+use serde::Deserialize;
 use sha2::{Digest as Sha2Digest, Sha256};
-use tracing::info;
+use tracing::{info, warn};
+use uuid::Uuid;
 
 use crate::error::{KatanaRuntimeError, Result};
 use crate::vm::{MicroVm, WorkloadTierExt};
@@ -35,6 +39,66 @@ pub const SNAPSHOTTER: &str = "overlayfs";
 
 const OCI_SPEC_TYPE_URL: &str = "types.containerd.io/opencontainers/runtime-spec/1/Spec";
 const NS_HEADER: &str = "containerd-namespace";
+const SHIM_STATE_DIR: &str = "/run/containerd/io.containerd.runtime.v2.task";
+const KATA_SHIM_BINARY: &str = "/usr/bin/containerd-shim-kata-v2";
+const DEFAULT_CAPABILITIES: &[&str] = &[
+    "CAP_CHOWN",
+    "CAP_DAC_OVERRIDE",
+    "CAP_FSETID",
+    "CAP_FOWNER",
+    "CAP_SETGID",
+    "CAP_SETUID",
+    "CAP_NET_BIND_SERVICE",
+    "CAP_KILL",
+];
+
+#[derive(Deserialize)]
+pub(crate) struct ImageConfig {
+    rootfs: ImageRootfs,
+    config: Option<ImageProcessConfig>,
+}
+
+#[derive(Deserialize)]
+struct ImageRootfs {
+    diff_ids: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct ImageProcessConfig {
+    entrypoint: Option<Vec<String>>,
+    cmd: Option<Vec<String>>,
+}
+
+impl ImageConfig {
+    pub(crate) fn snapshot_parent(&self) -> Result<String> {
+        if self.rootfs.diff_ids.is_empty() {
+            return Err(KatanaRuntimeError::ContainerdApi(
+                "image has no layers".into(),
+            ));
+        }
+        Ok(compute_chain_id(&self.rootfs.diff_ids))
+    }
+
+    fn process_args(&self, vm: &MicroVm) -> Result<Vec<String>> {
+        if !vm.command.is_empty() {
+            return Ok(vm.command.clone());
+        }
+
+        let mut args = Vec::new();
+        if let Some(config) = &self.config {
+            args.extend(config.entrypoint.iter().flatten().cloned());
+            args.extend(config.cmd.iter().flatten().cloned());
+        }
+        if args.first().is_none_or(String::is_empty) {
+            return Err(KatanaRuntimeError::InvalidWorkload(format!(
+                "image {} has no executable in Entrypoint or Cmd; specify a workload command",
+                vm.image
+            )));
+        }
+        Ok(args)
+    }
+}
 
 /// Status of a containerd task.
 #[derive(Debug, Clone, PartialEq)]
@@ -146,8 +210,8 @@ impl ContainerdClient {
         Ok(())
     }
 
-    /// Compute the overlayfs snapshot parent key for an image.
-    async fn get_snapshot_parent(&self, image_ref: &str) -> Result<String> {
+    /// Read the config for the same image manifest used to unpack the snapshot.
+    pub(crate) async fn image_config(&self, image_ref: &str) -> Result<ImageConfig> {
         // 1. Get image to find manifest digest.
         let mut images = ImagesClient::new(self.channel.clone());
         let image = images
@@ -169,12 +233,12 @@ impl ContainerdClient {
 
         // 2. Read the top-level manifest/index from content store.
         let top_bytes = self.read_content(&top_digest).await?;
-        let top_manifest: serde_json::Value = serde_json::from_slice(&top_bytes)
+        let mut manifest: serde_json::Value = serde_json::from_slice(&top_bytes)
             .map_err(|e| KatanaRuntimeError::ContainerdApi(format!("manifest parse: {e}")))?;
 
         // 3. Resolve manifest list → platform-specific manifest if needed.
         //    OCI image index has "manifests" array; Docker manifest list has same structure.
-        let manifest_digest = if let Some(manifests) = top_manifest["manifests"].as_array() {
+        if let Some(manifests) = manifest["manifests"].as_array() {
             // Multi-arch index: pick linux/amd64.
             let platform_digest = manifests
                 .iter()
@@ -182,7 +246,7 @@ impl ContainerdClient {
                     let os = m["platform"]["os"].as_str().unwrap_or("");
                     let arch = m["platform"]["architecture"].as_str().unwrap_or("");
                     if os == "linux" && arch == "amd64" {
-                        m["digest"].as_str().map(|s| s.to_string())
+                        m["digest"].as_str()
                     } else {
                         None
                     }
@@ -194,45 +258,19 @@ impl ContainerdClient {
                 })?;
 
             // Read the platform-specific manifest.
-            let manifest_bytes = self.read_content(&platform_digest).await?;
-            let _manifest: serde_json::Value = serde_json::from_slice(&manifest_bytes)
+            let manifest_bytes = self.read_content(platform_digest).await?;
+            manifest = serde_json::from_slice(&manifest_bytes)
                 .map_err(|e| KatanaRuntimeError::ContainerdApi(format!("manifest parse: {e}")))?;
-            (platform_digest, manifest_bytes)
-        } else {
-            (top_digest, top_bytes)
-        };
-
-        let (_, manifest_bytes) = manifest_digest;
-        let manifest: serde_json::Value = serde_json::from_slice(&manifest_bytes)
-            .map_err(|e| KatanaRuntimeError::ContainerdApi(format!("manifest parse: {e}")))?;
-
-        // 4. Find config digest and read image config.
-        let config_digest = manifest["config"]["digest"]
-            .as_str()
-            .ok_or_else(|| {
-                KatanaRuntimeError::ContainerdApi("manifest has no config digest".into())
-            })?
-            .to_string();
-
-        let config_bytes = self.read_content(&config_digest).await?;
-        let config: serde_json::Value = serde_json::from_slice(&config_bytes)
-            .map_err(|e| KatanaRuntimeError::ContainerdApi(format!("config parse: {e}")))?;
-
-        // 5. Extract DiffIDs and compute chain ID.
-        let diff_ids: Vec<String> = config["rootfs"]["diff_ids"]
-            .as_array()
-            .ok_or_else(|| KatanaRuntimeError::ContainerdApi("no diff_ids in config".into()))?
-            .iter()
-            .filter_map(|v| v.as_str().map(|s| s.to_string()))
-            .collect();
-
-        if diff_ids.is_empty() {
-            return Err(KatanaRuntimeError::ContainerdApi(
-                "image has no layers".into(),
-            ));
         }
 
-        Ok(compute_chain_id(&diff_ids))
+        // 4. Find config digest and read image config.
+        let config_digest = manifest["config"]["digest"].as_str().ok_or_else(|| {
+            KatanaRuntimeError::ContainerdApi("manifest has no config digest".into())
+        })?;
+
+        let config_bytes = self.read_content(config_digest).await?;
+        serde_json::from_slice(&config_bytes)
+            .map_err(|e| KatanaRuntimeError::ContainerdApi(format!("config parse: {e}")))
     }
 
     /// Read content bytes from containerd's content store by digest.
@@ -277,13 +315,7 @@ impl ContainerdClient {
     /// Prepare a writable overlayfs snapshot for a container.
     ///
     /// Returns the mounts that should be passed to `create_task`.
-    pub async fn prepare_snapshot(
-        &self,
-        container_id: &str,
-        image_ref: &str,
-    ) -> Result<Vec<Mount>> {
-        let parent = self.get_snapshot_parent(image_ref).await?;
-
+    pub async fn prepare_snapshot(&self, container_id: &str, parent: String) -> Result<Vec<Mount>> {
         let mut client = SnapshotsClient::new(self.channel.clone());
 
         // Remove stale snapshot if it exists.
@@ -434,64 +466,63 @@ impl ContainerdClient {
 
     /// Query current task status.
     pub async fn task_status(&self, container_id: &str) -> Result<TaskStatus> {
-        let mut client = TasksClient::new(self.channel.clone());
-        let resp = client
-            .get(self.with_ns(containerd_client::services::v1::GetRequest {
-                container_id: container_id.to_string(),
-                exec_id: String::new(),
-            })?)
-            .await;
+        Ok(self
+            .get_task_status(container_id)
+            .await?
+            .unwrap_or(TaskStatus::Stopped))
+    }
 
-        match resp {
-            Err(s) if s.code() == containerd_client::tonic::Code::NotFound => {
-                Ok(TaskStatus::Stopped)
-            }
+    async fn get_task_status(&self, container_id: &str) -> Result<Option<TaskStatus>> {
+        let mut client = TasksClient::new(self.channel.clone());
+        let mut request = self.with_ns(containerd_client::services::v1::GetRequest {
+            container_id: container_id.to_string(),
+            exec_id: String::new(),
+        })?;
+        request.set_timeout(Duration::from_secs(5));
+
+        match client.get(request).await {
+            Err(s) if s.code() == Code::NotFound => Ok(None),
             Err(s) => Err(KatanaRuntimeError::ContainerdApi(s.to_string())),
             Ok(r) => {
                 // containerd status: UNKNOWN=0, CREATED=1, RUNNING=2, STOPPED=3, PAUSED=4
                 let Some(process) = r.into_inner().process else {
-                    return Ok(TaskStatus::Unknown);
+                    return Ok(Some(TaskStatus::Unknown));
                 };
-                Ok(match process.status {
+                Ok(Some(match process.status {
                     2 => TaskStatus::Running { pid: process.pid },
                     3 => TaskStatus::Stopped,
                     1 => TaskStatus::Created,
                     _ => TaskStatus::Unknown,
-                })
+                }))
             }
         }
     }
 
-    /// Stop a running task and remove its record. A missing task is already stopped.
-    pub async fn stop_task(&self, container_id: &str) -> Result<()> {
-        if self.task_status(container_id).await? == TaskStatus::Created {
-            return self.delete_task(container_id).await;
-        }
+    /// Stop a running task and delete its record. A vanished task may still have a live shim.
+    pub(crate) async fn stop_task(&self, container_id: &str) -> Result<bool> {
+        let mut status = self.get_task_status(container_id).await?;
         for (signal, grace) in [(15, Duration::from_secs(3)), (9, Duration::from_secs(1))] {
-            if self.task_status(container_id).await? == TaskStatus::Stopped {
-                return self.delete_task(container_id).await;
-            }
-            if let Err(error) = self.kill_task(container_id, signal).await {
-                if self.task_status(container_id).await? == TaskStatus::Stopped {
+            match status {
+                None => return Ok(false),
+                Some(TaskStatus::Created | TaskStatus::Stopped) => {
                     return self.delete_task(container_id).await;
                 }
-                return Err(error);
+                _ => self.kill_task(container_id, signal).await?,
             }
             let deadline = Instant::now() + grace;
             while Instant::now() < deadline {
-                if self.task_status(container_id).await? == TaskStatus::Stopped {
-                    return self.delete_task(container_id).await;
+                status = self.get_task_status(container_id).await?;
+                match status {
+                    None => return Ok(false),
+                    Some(TaskStatus::Stopped) => return self.delete_task(container_id).await,
+                    _ => tokio::time::sleep(Duration::from_millis(100)).await,
                 }
-                tokio::time::sleep(Duration::from_millis(100)).await;
             }
         }
-        if self.task_status(container_id).await? != TaskStatus::Stopped {
-            return Err(KatanaRuntimeError::VmStop {
-                vm_id: container_id.to_string(),
-                reason: "task still present after SIGKILL".into(),
-            });
-        }
-        self.delete_task(container_id).await
+        Err(KatanaRuntimeError::VmStop {
+            vm_id: container_id.to_string(),
+            reason: "task still present after SIGKILL".into(),
+        })
     }
 
     async fn kill_task(&self, container_id: &str, signal: u32) -> Result<()> {
@@ -505,19 +536,57 @@ impl ContainerdClient {
             })?)
             .await
             .map(|_| ())
-            .or_else(ignore_not_found)
+            .map_err(|status| KatanaRuntimeError::ContainerdApi(status.to_string()))
     }
 
     /// Delete the task record.
-    async fn delete_task(&self, container_id: &str) -> Result<()> {
+    async fn delete_task(&self, container_id: &str) -> Result<bool> {
         let mut client = TasksClient::new(self.channel.clone());
-        client
-            .delete(self.with_ns(DeleteTaskRequest {
-                container_id: container_id.to_string(),
-            })?)
-            .await
-            .map(|_| ())
-            .or_else(ignore_not_found)
+        let mut request = self.with_ns(DeleteTaskRequest {
+            container_id: container_id.to_string(),
+        })?;
+        request.set_timeout(Duration::from_secs(5));
+        match client.delete(request).await {
+            Ok(_) => Ok(true),
+            Err(status) if status.code() == Code::NotFound => Ok(false),
+            Err(status) => Err(KatanaRuntimeError::ContainerdApi(status.to_string())),
+        }
+    }
+
+    pub(crate) fn kill_kata_shim(&self, id: Uuid) -> Result<()> {
+        let bundle = Path::new(SHIM_STATE_DIR)
+            .join(&self.namespace)
+            .join(id.to_string());
+        match kill_kata_shim(
+            &bundle,
+            &self.namespace,
+            &id.to_string(),
+            Path::new(KATA_SHIM_BINARY),
+        ) {
+            Ok(true) => {
+                info!(vm_id = %id, "sent SIGKILL to Kata shim");
+                Ok(())
+            }
+            Ok(false) => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(KatanaRuntimeError::VmStop {
+                vm_id: id.to_string(),
+                reason: format!("terminate Kata shim: {error}"),
+            }),
+        }
+    }
+
+    /// After host-side SIGKILL, allow containerd time to handle the shim disconnect.
+    pub(crate) async fn delete_disconnected_task(&self, id: &str) -> Result<()> {
+        loop {
+            match self.delete_task(id).await {
+                Ok(_) => return Ok(()),
+                Err(error) => {
+                    tracing::debug!(vm_id = id, %error, "waiting for containerd to release task");
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+            }
+        }
     }
 
     /// Remove the writable snapshot.
@@ -541,6 +610,44 @@ impl ContainerdClient {
             .await
             .map(|_| ())
             .or_else(ignore_not_found)
+    }
+}
+
+fn kill_kata_shim(bundle: &Path, namespace: &str, id: &str, binary: &Path) -> io::Result<bool> {
+    use rustix::process::{pidfd_open, pidfd_send_signal, Pid, PidfdFlags, Signal};
+
+    let pid = std::fs::read_to_string(bundle.join("shim.pid"))?;
+    let pid = pid
+        .trim()
+        .parse::<i32>()
+        .ok()
+        .filter(|pid| *pid > 0)
+        .and_then(Pid::from_raw)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid Kata shim PID"))?;
+    // Pin the process before verifying its identity so PID reuse cannot redirect SIGKILL.
+    let pidfd = match pidfd_open(pid, PidfdFlags::empty()) {
+        Ok(fd) => fd,
+        Err(rustix::io::Errno::SRCH) => return Ok(false),
+        Err(error) => return Err(error.into()),
+    };
+    let proc = Path::new("/proc").join(pid.as_raw_pid().to_string());
+    let exe = std::fs::read_link(proc.join("exe"))?;
+    let command = std::fs::read(proc.join("cmdline"))?;
+    let args: Vec<_> = command.split(|byte| *byte == 0).collect();
+    let has_arg =
+        |key: &[u8], value: &str| args.windows(2).any(|arg| arg == [key, value.as_bytes()]);
+    if exe != binary || !has_arg(b"-id", id) || !has_arg(b"-namespace", namespace) {
+        warn!(
+            vm_id = id,
+            pid = pid.as_raw_pid(),
+            "ignoring stale Kata shim PID file"
+        );
+        return Ok(false);
+    }
+    match pidfd_send_signal(pidfd, Signal::KILL) {
+        Ok(()) => Ok(true),
+        Err(rustix::io::Errno::SRCH) => Ok(false),
+        Err(error) => Err(error.into()),
     }
 }
 
@@ -577,24 +684,26 @@ fn compute_chain_id(diff_ids: &[String]) -> String {
 }
 
 /// Build the OCI runtime spec for a kata/Dragonball workload.
-pub fn build_oci_spec(vm: &MicroVm) -> Result<serde_json::Value> {
-    use nix::sys::stat::stat as nix_stat;
+pub(crate) fn build_oci_spec(
+    vm: &MicroVm,
+    image_config: &ImageConfig,
+) -> Result<serde_json::Value> {
     use std::os::unix::fs::FileTypeExt;
 
+    build_oci_spec_with_block_probe(vm, image_config, |path| {
+        std::fs::metadata(path).map(|metadata| metadata.file_type().is_block_device())
+    })
+}
+
+pub(crate) fn build_oci_spec_with_block_probe(
+    vm: &MicroVm,
+    image_config: &ImageConfig,
+    is_block_device: impl Fn(&Path) -> io::Result<bool>,
+) -> Result<serde_json::Value> {
     let memory_limit = (vm.memory_mb_max as i64) * 1024 * 1024;
     let cpu_quota = (vm.vcpus as i64) * 100_000;
     let cpu_shares = vm.tier.cpu_weight() as u64;
-    let capabilities = if vm.ports.iter().any(|port| port.guest < 1024) {
-        &["CAP_NET_BIND_SERVICE"][..]
-    } else {
-        &[][..]
-    };
-
-    let args: Vec<String> = if vm.command.is_empty() {
-        vec!["/bin/sh".to_string()]
-    } else {
-        vm.command.clone()
-    };
+    let args = image_config.process_args(vm)?;
     let mut env: Vec<String> = vm
         .env
         .iter()
@@ -611,40 +720,35 @@ pub fn build_oci_spec(vm: &MicroVm) -> Result<serde_json::Value> {
           "options": ["nosuid","noexec","nodev","ro"] }),
         serde_json::json!({ "destination": "/dev",   "type": "tmpfs",   "source": "tmpfs",
           "options": ["nosuid","strictatime","mode=755","size=65536k"] }),
+        serde_json::json!({ "destination": "/dev/shm", "type": "tmpfs", "source": "shm",
+          "options": ["nosuid", "noexec", "nodev", "mode=1777", "size=65536k"] }),
     ];
 
-    // Block device entries.
-    let mut linux_devices: Vec<serde_json::Value> = Vec::new();
-    let mut cgroup_devices: Vec<serde_json::Value> = Vec::new();
-
     for (i, bd) in vm.block_devices.iter().enumerate() {
-        let metadata = std::fs::metadata(&bd.path).map_err(|e| {
-            KatanaRuntimeError::BlockDeviceSetup(format!("metadata {}: {e}", bd.path.display()))
-        })?;
         let dest = if bd.guest_path.as_os_str().is_empty() {
             format!("/dev/katana-volume-{i}")
         } else {
             bd.guest_path.to_string_lossy().into_owned()
         };
-
         if !dest.starts_with('/') {
             return Err(KatanaRuntimeError::BlockDeviceSetup(format!(
                 "volume {} guest path must be absolute: {dest}",
                 bd.serial
             )));
         }
-
-        let mut options = vec!["rbind", "nosuid", "noexec"];
-        options.push(if bd.read_only { "ro" } else { "rw" });
-
-        mounts.push(serde_json::json!({
-            "destination": dest,
-            "type": "bind",
-            "source": bd.path.to_string_lossy(),
-            "options": options
-        }));
-
-        if !metadata.file_type().is_block_device() {
+        if mounts.iter().any(|mount| {
+            mount["destination"]
+                .as_str()
+                .is_some_and(|path| Path::new(path) == Path::new(&dest))
+        }) {
+            return Err(KatanaRuntimeError::BlockDeviceSetup(format!(
+                "duplicate mount destination for volume {}: {dest}",
+                bd.serial
+            )));
+        }
+        if !is_block_device(&bd.path).map_err(|e| {
+            KatanaRuntimeError::BlockDeviceSetup(format!("metadata {}: {e}", bd.path.display()))
+        })? {
             return Err(KatanaRuntimeError::BlockDeviceSetup(format!(
                 "volume {} must be exposed as a host block device before Kata attach: {}",
                 bd.serial,
@@ -652,35 +756,15 @@ pub fn build_oci_spec(vm: &MicroVm) -> Result<serde_json::Value> {
             )));
         }
 
-        // Host loop/dm devices are declared as OCI block devices. The kata shim
-        // consumes these entries and hot-plugs them into the guest as virtio
-        // disks at the requested /dev/vd* path.
-        let stat = nix_stat(&bd.path).map_err(|e| {
-            KatanaRuntimeError::BlockDeviceSetup(format!("stat {}: {e}", bd.path.display()))
-        })?;
-
-        let major = nix::sys::stat::major(stat.st_rdev);
-        let minor = nix::sys::stat::minor(stat.st_rdev);
-        let access = if bd.read_only { "r" } else { "rwm" };
-
-        // linux.devices entry.
-        linux_devices.push(serde_json::json!({
-            "path": dest,
-            "type": "b",
-            "major": major,
-            "minor": minor,
-            "fileMode": if bd.read_only { 0o440u32 } else { 0o660u32 },
-            "uid": 0,
-            "gid": 0
-        }));
-
-        // cgroup devices allowlist entry.
-        cgroup_devices.push(serde_json::json!({
-            "allow": true,
-            "type": "b",
-            "major": major,
-            "minor": minor,
-            "access": access
+        // Kata hotplugs the bind source and creates the guest-side mount.
+        // It bind-mounts the raw node under /dev and mounts ext4 elsewhere.
+        // An OCI LinuxDevice at the same destination makes the agent mknod
+        // over the mount it just created.
+        mounts.push(serde_json::json!({
+            "destination": dest,
+            "type": "bind",
+            "source": bd.path.to_string_lossy(),
+            "options": ["bind", "nosuid", "noexec", if bd.read_only { "ro" } else { "rw" }]
         }));
     }
 
@@ -704,7 +788,8 @@ pub fn build_oci_spec(vm: &MicroVm) -> Result<serde_json::Value> {
             "env": env,
             // Kata's agent requires an explicit capability policy to start a process.
             "capabilities": {
-                "bounding": capabilities, "effective": capabilities, "permitted": capabilities,
+                "bounding": DEFAULT_CAPABILITIES, "effective": DEFAULT_CAPABILITIES,
+                "permitted": DEFAULT_CAPABILITIES,
                 "inheritable": [], "ambient": []
             },
             "cwd": "/"
@@ -723,9 +808,9 @@ pub fn build_oci_spec(vm: &MicroVm) -> Result<serde_json::Value> {
             "resources": {
                 "cpu": { "shares": cpu_shares, "quota": cpu_quota, "period": 100000u64 },
                 "memory": { "limit": memory_limit },
-                "devices": cgroup_devices
+                "devices": []
             },
-            "devices": linux_devices
+            "devices": []
         },
         "annotations": {
             "io.katacontainers.config.hypervisor.name": "dragonball",
@@ -735,12 +820,4 @@ pub fn build_oci_spec(vm: &MicroVm) -> Result<serde_json::Value> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn cleanup_accepts_missing_containerd_resources_only() {
-        assert!(ignore_not_found(Status::not_found("no task")).is_ok());
-        assert!(ignore_not_found(Status::permission_denied("cannot delete")).is_err());
-    }
-}
+mod tests;

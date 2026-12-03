@@ -1918,6 +1918,7 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.18",
  "tokio",
+ "tokio-stream",
  "tracing",
 ]
 
@@ -1991,6 +1992,7 @@ dependencies = [
  "hyper-util",
  "ipnet",
  "katana-common",
+ "nix",
  "rustls",
  "rustls-pemfile",
  "serde",
@@ -2131,6 +2133,7 @@ dependencies = [
  "nix",
  "prost 0.13.5",
  "prost-types 0.11.9",
+ "rustix 1.1.4",
  "serde",
  "serde_json",
  "serde_yaml",
@@ -2211,6 +2214,7 @@ dependencies = [
  "ipnet",
  "katana-common",
  "katana-crypto",
+ "katana-gateway",
  "nix",
  "rcgen",
  "serde",
@@ -3727,6 +3731,7 @@ dependencies = [
  "futures-core",
  "pin-project-lite",
  "tokio",
+ "tokio-util",
 ]
 
 [[package]]

@@ -357,7 +357,7 @@ impl StorageManager {
 
     /// Close an encrypted volume mapper and detach its loop device.
     pub async fn close_volume(&self, volume_id: &str) -> Result<()> {
-        let (canonical_id, backing_path, dm_name, mount_path, encrypted) = {
+        let (canonical_id, backing_path, dm_name, encrypted) = {
             let store = self.store.read().await;
             let canonical_id = store.resolve_volume_id(volume_id)?;
             let vol = store.get_volume(&canonical_id)?;
@@ -365,7 +365,6 @@ impl StorageManager {
                 canonical_id,
                 vol.backing_path.clone(),
                 vol.dm_name.clone(),
-                vol.mount_path.clone(),
                 vol.encrypted,
             )
         };
@@ -374,9 +373,6 @@ impl StorageManager {
             return Ok(());
         }
 
-        if let Some(mount_path) = mount_path {
-            let _ = crypt::umount(&mount_path);
-        }
         if let Some(dm_name) = dm_name {
             let mapper_path = PathBuf::from(format!("/dev/mapper/{dm_name}"));
             if mapper_path.exists() {
@@ -528,11 +524,8 @@ impl StorageManager {
 
         vol.attached_to.retain(|w| w != workload_id);
 
-        // If no more attachments, unmount and transition to Detached.
+        // Kata unmounts the guest destination during task teardown.
         if vol.attached_to.is_empty() {
-            if let Some(ref mount_path) = vol.mount_path {
-                let _ = crypt::umount(mount_path);
-            }
             vol.mount_path = None;
             vol.state = VolumeState::Detached;
 
@@ -774,19 +767,14 @@ impl StorageManager {
     }
 }
 
-/// Return the used GiB for a volume by querying the mounted filesystem via statvfs.
-///
-/// Returns 0 when the volume is not mounted or the stat call fails.
+/// Return the space allocated to the sparse volume backing file in GiB.
 pub fn volume_used_gib(record: &crate::volume::VolumeRecord) -> u64 {
-    let Some(ref mount_path) = record.mount_path else {
-        return 0;
-    };
-    nix::sys::statvfs::statvfs(mount_path.as_os_str())
-        .map(|stat| {
-            let used_blocks = stat.blocks().saturating_sub(stat.blocks_free());
-            let bytes = used_blocks.saturating_mul(stat.block_size());
-            bytes / (1024 * 1024 * 1024)
-        })
+    use std::os::unix::fs::MetadataExt;
+
+    record
+        .backing_path
+        .metadata()
+        .map(|metadata| metadata.blocks() / (1024 * 1024 * 1024 / 512))
         .unwrap_or(0)
 }
 

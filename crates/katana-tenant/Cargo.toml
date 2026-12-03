@@ -6,6 +6,7 @@ edition = "2021"
 [dependencies]
 katana-common = { workspace = true }
 katana-crypto = { workspace = true }
+katana-gateway = { workspace = true }
 nix = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }

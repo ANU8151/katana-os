@@ -1,6 +1,6 @@
 #![allow(unsafe_code)]
 
-use aya::maps::{Array as AyaArray, HashMap as AyaHashMap, MapData};
+use aya::maps::{HashMap as AyaHashMap, MapData, PerCpuArray as AyaArray};
 use tokio::sync::Mutex;
 use tracing::info;
 
@@ -61,8 +61,10 @@ unsafe impl aya::Pod for ConnTrackEntry {}
 pub struct DnatEntry {
     pub orig_dst_ip: u32,
     pub orig_dst_port: u16,
+    pub _pad1: u16,
     pub new_dst_ip: u32,
     pub new_dst_port: u16,
+    pub _pad2: u16,
 }
 
 unsafe impl aya::Pod for DnatEntry {}
@@ -97,17 +99,17 @@ pub struct GatewayMaps {
 impl GatewayMaps {
     /// Extract all maps from a loaded eBPF object.
     pub fn from_bpf(bpf: &mut aya::Ebpf) -> Result<Self> {
-        let tenant_vni = take_hash_map(bpf, "TENANT_VNI_MAP")?;
-        let tenant_ifindex = take_hash_map(bpf, "TENANT_IFINDEX_MAP")?;
-        let tenant_vni_ifindex = take_hash_map(bpf, "TENANT_VNI_IFINDEX_MAP")?;
-        let rate_limit = take_hash_map(bpf, "RATE_LIMIT_MAP")?;
-        let conn_track = take_hash_map(bpf, "CONN_TRACK_MAP")?;
-        let dnat = take_hash_map(bpf, "DNAT_MAP")?;
-        let blocklist = take_hash_map(bpf, "BLOCKLIST_MAP")?;
+        let tenant_vni = take_hash_map(bpf, "tenant_vni_map")?;
+        let tenant_ifindex = take_hash_map(bpf, "tenant_ifindex_map")?;
+        let tenant_vni_ifindex = take_hash_map(bpf, "tenant_vni_ifindex_map")?;
+        let rate_limit = take_hash_map(bpf, "rate_limit_map")?;
+        let conn_track = take_hash_map(bpf, "conn_track_map")?;
+        let dnat = take_hash_map(bpf, "dnat_map")?;
+        let blocklist = take_hash_map(bpf, "blocklist_map")?;
 
         let stats_map = bpf
-            .take_map("STATS_MAP")
-            .ok_or_else(|| GatewayError::MapNotFound("STATS_MAP".into()))?;
+            .take_map("stats_map")
+            .ok_or_else(|| GatewayError::MapNotFound("stats_map".into()))?;
         let stats: AyaArray<MapData, u64> = stats_map
             .try_into()
             .map_err(|e| GatewayError::MapError(format!("{e}")))?;
@@ -142,25 +144,13 @@ impl GatewayMaps {
         Ok(())
     }
 
-    pub async fn bind_tenant_ifindex(&self, ifindex: u32, vni: u32) -> Result<()> {
-        let mut by_ifindex = self.tenant_ifindex.lock().await;
-        by_ifindex
-            .insert(ifindex, vni, 0)
-            .map_err(|e| GatewayError::MapError(format!("bind tenant ifindex: {e}")))?;
-        let mut by_vni = self.tenant_vni_ifindex.lock().await;
-        by_vni
-            .insert(vni, ifindex, 0)
-            .map_err(|e| GatewayError::MapError(format!("bind tenant redirect ifindex: {e}")))?;
-        info!(ifindex, vni, "tenant interface bound to VNI");
-        Ok(())
-    }
-
-    pub async fn unbind_tenant_ifindex(&self, ifindex: u32, vni: u32) -> Result<()> {
-        let mut by_ifindex = self.tenant_ifindex.lock().await;
-        let _ = by_ifindex.remove(&ifindex);
-        let mut by_vni = self.tenant_vni_ifindex.lock().await;
-        let _ = by_vni.remove(&vni);
-        info!(ifindex, vni, "tenant interface unbound from VNI");
+    pub(crate) async fn sync_interfaces(
+        &self,
+        by_ifindex: impl Iterator<Item = (u32, u32)>,
+        by_vni: impl Iterator<Item = (u32, u32)>,
+    ) -> Result<()> {
+        sync_index(&mut *self.tenant_ifindex.lock().await, by_ifindex)?;
+        sync_index(&mut *self.tenant_vni_ifindex.lock().await, by_vni)?;
         Ok(())
     }
 
@@ -221,15 +211,7 @@ impl GatewayMaps {
 
     pub async fn get_stats(&self) -> Result<GatewayStats> {
         let map = self.stats.lock().await;
-        let packets_passed = map.get(&STAT_PACKETS_PASSED, 0).unwrap_or(0);
-        let packets_dropped = map.get(&STAT_PACKETS_DROPPED, 0).unwrap_or(0);
-        let bytes_passed = map.get(&STAT_BYTES_PASSED, 0).unwrap_or(0);
-
-        Ok(GatewayStats {
-            packets_passed,
-            packets_dropped,
-            bytes_passed,
-        })
+        stats(&map)
     }
 
     // ── Connection tracking ──────────────────────────────────────────
@@ -255,10 +237,9 @@ impl GatewayMaps {
 
         // Collect keys to remove (can't modify map while iterating).
         let mut stale_keys = Vec::new();
-        let now_ns = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos() as u64)
-            .unwrap_or(0);
+        let now = nix::time::clock_gettime(nix::time::ClockId::CLOCK_MONOTONIC)
+            .map_err(|error| GatewayError::MapError(format!("read monotonic clock: {error}")))?;
+        let now_ns = now.tv_sec() as u64 * 1_000_000_000 + now.tv_nsec() as u64;
 
         for result in map.iter() {
             match result {
@@ -295,4 +276,38 @@ fn take_hash_map<K: aya::Pod, V: aya::Pod>(
 fn format_ip(ip: u32) -> String {
     let bytes = ip.to_be_bytes();
     format!("{}.{}.{}.{}", bytes[0], bytes[1], bytes[2], bytes[3])
+}
+
+fn sync_index(
+    map: &mut AyaHashMap<MapData, u32, u32>,
+    desired: impl Iterator<Item = (u32, u32)>,
+) -> Result<()> {
+    let desired: std::collections::HashMap<_, _> = desired.collect();
+    let current = map
+        .iter()
+        .collect::<std::result::Result<std::collections::HashMap<_, _>, _>>()
+        .map_err(crate::pinned::map_error)?;
+    for (&key, &value) in &desired {
+        if current.get(&key) != Some(&value) {
+            map.insert(key, value, 0)
+                .map_err(crate::pinned::map_error)?;
+        }
+    }
+    for key in current.keys().filter(|key| !desired.contains_key(key)) {
+        map.remove(key).map_err(crate::pinned::map_error)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn stats(map: &AyaArray<MapData, u64>) -> Result<GatewayStats> {
+    let counter = |index| {
+        map.get(&index, 0)
+            .map(|values| values.iter().copied().sum())
+            .map_err(crate::pinned::map_error)
+    };
+    Ok(GatewayStats {
+        packets_passed: counter(STAT_PACKETS_PASSED)?,
+        packets_dropped: counter(STAT_PACKETS_DROPPED)?,
+        bytes_passed: counter(STAT_BYTES_PASSED)?,
+    })
 }

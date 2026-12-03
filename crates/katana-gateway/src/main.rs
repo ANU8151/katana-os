@@ -1,17 +1,18 @@
 use std::sync::Arc;
 
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::Mutex;
 use tracing::{error, info, warn};
 
 use katana_gateway::config::GatewayConfig;
+use katana_gateway::control::{SOCKET, STATUS_PATH, SYNC_INTERFACES};
 use katana_gateway::loader::EbpfLoader;
 use katana_gateway::maps::GatewayMaps;
 use katana_gateway::proxy;
 use katana_gateway::router::TenantRouter;
-use katana_gateway::rules::RuleEngine;
 use katana_gateway::tls;
 
-const GATEWAY_READY_SOCKET: &str = "/run/katana/gateway.sock";
-const GATEWAY_STATUS_PATH: &str = "/run/katana/gateway-status.json";
+type DataPlane = Arc<Mutex<(EbpfLoader, Arc<GatewayMaps>)>>;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -31,10 +32,7 @@ async fn main() -> anyhow::Result<()> {
     info!("katana-gateway starting");
 
     // ── Load config ──────────────────────────────────────────────────
-    let cfg = GatewayConfig::load("/etc/katana/gateway.yaml").unwrap_or_else(|_| {
-        info!("using default gateway configuration");
-        GatewayConfig::default()
-    });
+    let cfg = GatewayConfig::load_node();
 
     info!(
         iface = %cfg.uplink_interface,
@@ -42,25 +40,31 @@ async fn main() -> anyhow::Result<()> {
         "configuration loaded"
     );
 
-    // ── Load eBPF programs ───────────────────────────────────────────
-    // _ebpf_loader must stay alive for the entire process lifetime —
-    // dropping it detaches all XDP/TC programs from the interface.
-    let (_ebpf_loader, maps, _rule_engine) = match EbpfLoader::load(&cfg) {
-        Ok((loader, maps)) => {
+    let (plane, maps) = match EbpfLoader::load(&cfg) {
+        Ok((mut loader, maps)) => {
+            loader.reconcile_interfaces(&maps).await?;
             let maps = Arc::new(maps);
-            let engine = Arc::new(RuleEngine::with_maps(maps.clone()));
+            let plane = Arc::new(Mutex::new((loader, maps.clone())));
             info!("eBPF programs loaded and attached");
-            (Some(loader), Some(maps), engine)
+            (Some(plane), Some(maps))
         }
-        Err(e) => {
-            warn!(error = %e, "eBPF not available — running in userspace-only mode");
-            let engine = Arc::new(RuleEngine::standalone());
-            (None, None, engine)
+        Err(error) => {
+            warn!(%error, "eBPF not available — running in userspace-only mode");
+            (None, None)
         }
     };
 
     publish_gateway_status(maps.is_some())?;
-    spawn_readiness_socket().await?;
+    spawn_control_socket(plane.clone()).await?;
+    if let Some(plane) = plane {
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
+            loop {
+                interval.tick().await;
+                reconcile_interfaces(&plane).await;
+            }
+        });
+    }
 
     // ── Build TLS config ─────────────────────────────────────────────
     let tls_cfg =
@@ -131,21 +135,44 @@ fn publish_gateway_status(ebpf_loaded: bool) -> anyhow::Result<()> {
         "ebpf_loaded": ebpf_loaded,
         "mode": if ebpf_loaded { "ebpf" } else { "userspace-degraded" },
     });
-    let tmp = format!("{GATEWAY_STATUS_PATH}.{}.tmp", std::process::id());
+    let tmp = format!("{STATUS_PATH}.{}.tmp", std::process::id());
     std::fs::write(&tmp, serde_json::to_vec(&status)?)?;
-    std::fs::rename(tmp, GATEWAY_STATUS_PATH)?;
+    std::fs::rename(tmp, STATUS_PATH)?;
     Ok(())
 }
 
-async fn spawn_readiness_socket() -> anyhow::Result<()> {
-    let _ = tokio::fs::remove_file(GATEWAY_READY_SOCKET).await;
-    let listener = tokio::net::UnixListener::bind(GATEWAY_READY_SOCKET)?;
+async fn spawn_control_socket(plane: Option<DataPlane>) -> anyhow::Result<()> {
+    let _ = tokio::fs::remove_file(SOCKET).await;
+    let listener = tokio::net::UnixListener::bind(SOCKET)?;
     tokio::spawn(async move {
-        while let Ok((stream, _)) = listener.accept().await {
-            drop(stream);
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let plane = plane.clone();
+            tokio::spawn(async move {
+                let request =
+                    tokio::time::timeout(std::time::Duration::from_secs(1), stream.read_u8()).await;
+                if matches!(request, Ok(Ok(SYNC_INTERFACES))) {
+                    let ok = match plane {
+                        Some(plane) => reconcile_interfaces(&plane).await,
+                        None => true,
+                    };
+                    let _ = stream.write_u8(u8::from(!ok)).await;
+                }
+            });
         }
     });
     Ok(())
+}
+
+async fn reconcile_interfaces(plane: &DataPlane) -> bool {
+    let mut guard = plane.lock().await;
+    let (loader, maps) = &mut *guard;
+    match loader.reconcile_interfaces(maps).await {
+        Ok(()) => true,
+        Err(error) => {
+            warn!(%error, "failed to reconcile BPF tenant interfaces");
+            false
+        }
+    }
 }
 
 /// Periodically clean up stale connection tracking entries.

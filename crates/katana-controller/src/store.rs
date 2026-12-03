@@ -7,6 +7,8 @@ use serde::{de::DeserializeOwned, Serialize};
 use tokio::sync::{broadcast, RwLock};
 use tracing::{debug, warn};
 
+use crate::runtime::EVENT_QUEUE_CAPACITY;
+
 /// Unique key for a resource in the store.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ResourceKey {
@@ -84,7 +86,7 @@ impl StoreInner {
     fn channel_for(&mut self, kind: &str) -> broadcast::Sender<ResourceEvent> {
         self.kind_channels
             .entry(kind.to_string())
-            .or_insert_with(|| broadcast::channel(256).0)
+            .or_insert_with(|| broadcast::channel(EVENT_QUEUE_CAPACITY).0)
             .clone()
     }
 

@@ -58,6 +58,8 @@ impl Controller for TenantController {
                         missing, "netns missing for some tenants — reconciling"
                     );
                     self.tenant.reconcile().await;
+                } else {
+                    self.tenant.sync_bpf().await;
                 }
 
                 Ok(ReconcileResult::Requeue(std::time::Duration::from_secs(60)))

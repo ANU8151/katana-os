@@ -62,7 +62,7 @@ impl Default for GatewayConfig {
             tls_cert_path: PathBuf::from("/var/lib/katana/pki/gateway.crt"),
             tls_key_path: PathBuf::from("/var/lib/katana/pki/gateway.key"),
             ca_cert_path: PathBuf::from("/var/lib/katana/pki/ca.crt"),
-            bpf_map_dir: PathBuf::from("/sys/fs/bpf/katana"),
+            bpf_map_dir: PathBuf::from(crate::pinned::MAP_DIR),
             xdp_mode: XdpMode::SkbMode,
             default_rate_limit_pps: 10_000,
             conn_track_timeout_secs: 300,
@@ -73,6 +73,10 @@ impl Default for GatewayConfig {
 }
 
 impl GatewayConfig {
+    pub fn load_node() -> Self {
+        Self::load("/etc/katana/gateway.yaml").unwrap_or_default()
+    }
+
     /// Load config from a YAML file, falling back to defaults.
     pub fn load(path: &str) -> Result<Self, Box<dyn std::error::Error>> {
         let content = std::fs::read_to_string(path)?;

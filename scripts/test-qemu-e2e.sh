@@ -183,8 +183,7 @@ k -f json machine boot-status | tee "$run/boot-status.json"
 pass
 
 step="Deploy nginx in a Dragonball microVM"
-# Run nginx in a single process with root-owned tmp directories. Katana grants
-# CAP_NET_BIND_SERVICE for the published guest port and no identity-changing caps.
+# Use the image defaults so the stock entrypoint starts the nginx master and workers.
 cat >"$run/stack.yaml" <<'YAML'
 apiVersion: katana.io/v1
 kind: Stack
@@ -195,31 +194,6 @@ workloads:
   - name: nginx
     image: docker.io/library/nginx:alpine
     ports: ["8080:80"]
-    command:
-      - /bin/sh
-      - -ec
-      - |
-        cat > /tmp/e2e-nginx.conf <<'NGINX'
-        user root root;
-        master_process off;
-        daemon off;
-        error_log /dev/stderr;
-        pid /tmp/e2e-nginx.pid;
-        events {}
-        http {
-          access_log off;
-          client_body_temp_path /tmp/e2e-client;
-          proxy_temp_path /tmp/e2e-proxy;
-          fastcgi_temp_path /tmp/e2e-fastcgi;
-          uwsgi_temp_path /tmp/e2e-uwsgi;
-          scgi_temp_path /tmp/e2e-scgi;
-          server {
-            listen 80;
-            location / { return 200 "katana-nginx-e2e\n"; }
-          }
-        }
-        NGINX
-        exec nginx -c /tmp/e2e-nginx.conf
 YAML
 if [[ -n ${NGINX_IMAGE:-} ]]; then
     # Serialize the override as a JSON string, which is also a YAML scalar.
@@ -256,9 +230,10 @@ http_ready() {
     curl -fsS --noproxy 127.0.0.1 --max-time 3 --output "$run/http.txt" --write-out '%{http_code}\n' \
         "http://127.0.0.1:$http_port/" >"$run/http-status.log" 2>"$run/http.err" &&
         grep -Fxq 200 "$run/http-status.log" &&
-        grep -Fxq 'katana-nginx-e2e' "$run/http.txt"
+        grep -Fq 'Welcome to nginx!' "$run/http.txt"
 }
 retry 30 http_ready
+k workload exec --tenant nginx-e2e nginx -- /bin/busybox cat /proc/1/comm | grep -Fxq nginx
 printf 'HTTP %s from node port 8080 (host port %s)\n' "$(<"$run/http-status.log")" "$http_port"
 cat "$run/http.txt"
 timeout --preserve-status --signal=INT --kill-after=3s 5s \
@@ -283,10 +258,21 @@ printf 'Aggregate log lines %s, containerd log lines %s\n' \
     "$(wc -l <"$run/machine-logs.txt")" "$(wc -l <"$run/containerd-logs.txt")"
 pass
 
-step="Delete the stack and confirm the host port closes"
+step="Delete the stack and confirm workload and network cleanup"
+workload_id=$(jq -er '.[] | select(.name == "nginx") | .id' "$run/workloads.json")
+link_id=${workload_id//-/}
+workload_link=ktw${link_id:0:12}
 k compose down --file "$run/stack.yaml" | tee "$run/compose-down.log"
+k -f json workload list --tenant nginx-e2e | jq -e 'length == 0' >/dev/null
+k -f json network list | jq -e --arg link "$workload_link" 'all(.[]; .name != $link)' >/dev/null
 if curl -sS --noproxy 127.0.0.1 --max-time 3 "http://127.0.0.1:$http_port/" >/dev/null 2>&1; then
     fail "The published port still serves requests"
+fi
+pass
+
+step="Check block controllers kept up with store events"
+if grep -E '(event queue lagged|reconcile queue full).*"controller":"block\.' "$run/disk.serial.log"; then
+    fail "A block controller reported an event backlog"
 fi
 pass
 echo "QEMU E2E passed. Evidence in $run"

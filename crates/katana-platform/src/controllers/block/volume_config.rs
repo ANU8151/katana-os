@@ -61,6 +61,10 @@ impl Controller for VolumeConfigController {
         &[RES_SYSTEM_DISK, RES_DISCOVERED_VOLUME]
     }
 
+    fn coalesce_store_events(&self) -> bool {
+        true
+    }
+
     fn outputs(&self) -> &'static [&'static str] {
         &[RES_VOLUME_CONFIG, RES_MOUNT_REQUEST]
     }

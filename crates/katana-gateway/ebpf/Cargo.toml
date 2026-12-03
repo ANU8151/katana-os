@@ -9,7 +9,6 @@ path = "src/xdp_main.rs"
 
 [dependencies]
 aya-ebpf = "0.1"
-aya-log-ebpf = "0.1"
 
 [profile.release]
 lto = true

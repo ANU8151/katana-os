@@ -108,6 +108,15 @@ fn rules(id: Uuid, vni: u32, ip: Ipv4Addr, ports: &[PublishedPort]) -> String {
             port.protocol, port.host, port.guest,
         );
     }
+    script.push_str("    }\n    chain mark_published {\n        type filter hook postrouting priority filter; policy accept;\n");
+    for port in ports {
+        let mark = crate::policy::PUBLISHED_PORT_MARK | u32::from(port.host);
+        let _ = writeln!(
+            script,
+            r#"        oifname "{bridge}" ip daddr {ip} ct status dnat meta l4proto {} ct original proto-dst {} {} dport {} meta mark set meta mark & 0x7fff0000 | 0x{mark:08x}"#,
+            port.protocol, port.host, port.protocol, port.guest,
+        );
+    }
     let _ = writeln!(
         script,
         "    }}\n    chain postrouting {{\n        type nat hook postrouting priority srcnat; policy accept;\n        iifname \"{bridge}\" oifname != \"ktb*\" ip saddr {ip} masquerade\n    }}\n}}"
@@ -152,6 +161,8 @@ mod tests {
             "iifname != \"ktb*\" fib daddr type local tcp dport 8080 dnat to 10.42.0.2:80"
         ));
         assert!(script.contains("fib daddr type local udp dport 5353 dnat to 10.42.0.2:53"));
+        assert!(script.contains("type filter hook postrouting priority filter"));
+        assert!(script.contains("ct original proto-dst 8080 tcp dport 80 meta mark set meta mark & 0x7fff0000 | 0x80001f90"));
         assert!(
             script.contains("iifname \"ktb3e8\" oifname != \"ktb*\" ip saddr 10.42.0.2 masquerade")
         );

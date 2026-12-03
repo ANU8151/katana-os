@@ -25,6 +25,8 @@ use katana_storage::{StorageError, StorageManager};
 use katana_tenant::{store::TenantRecord, TenantManager};
 
 const MIN_TASK_LAUNCH_TIMEOUT_MS: u64 = 600_000;
+const GRACEFUL_STOP_TIMEOUT: Duration = Duration::from_secs(12);
+const CONTAINERD_CLEANUP_TIMEOUT: Duration = Duration::from_secs(15);
 const KVM_API_VERSION: i32 = 12;
 #[cfg(target_env = "musl")]
 type IoctlRequest = libc::c_int;
@@ -327,16 +329,41 @@ fn log_virt_mode_for_workload(vm_id: &str, mode: VirtMode) {
     }
 }
 
-async fn remove_containerd_resources(ctd: &ContainerdClient, vm_id: &str) -> Result<()> {
-    tokio::time::timeout(Duration::from_secs(12), async {
-        ctd.stop_task(vm_id).await?;
+async fn remove_containerd_resources(
+    ctd: &ContainerdClient,
+    workload: &Workload,
+    vm_id: &str,
+) -> Result<()> {
+    let stopped = tokio::time::timeout(GRACEFUL_STOP_TIMEOUT, ctd.stop_task(vm_id)).await;
+    if !matches!(stopped, Ok(Ok(true))) {
+        let reason = match stopped {
+            Ok(Ok(_)) => "task not found".to_owned(),
+            Ok(Err(error)) => error.to_string(),
+            Err(_) => "graceful task stop timed out".to_owned(),
+        };
+        warn!(vm_id, %reason, "forcing workload teardown");
+        ctd.kill_kata_shim(workload_uuid(vm_id)?)?;
+        // Dragonball is in-process, and any remaining children are scoped to the workload.
+        workload.vm.lock().await.cleanup_cgroup()?;
+        tokio::time::timeout(
+            CONTAINERD_CLEANUP_TIMEOUT,
+            ctd.delete_disconnected_task(vm_id),
+        )
+        .await
+        .map_err(|_| KatanaRuntimeError::VmStop {
+            vm_id: vm_id.to_string(),
+            reason: "timed out deleting task after forced shutdown".into(),
+        })??;
+    }
+
+    tokio::time::timeout(CONTAINERD_CLEANUP_TIMEOUT, async {
         ctd.delete_container(vm_id).await?;
         ctd.remove_snapshot(vm_id).await
     })
     .await
     .map_err(|_| KatanaRuntimeError::VmStop {
         vm_id: vm_id.to_string(),
-        reason: "timed out removing containerd resources".into(),
+        reason: "timed out deleting container metadata and snapshot".into(),
     })?
 }
 
@@ -686,7 +713,8 @@ impl RuntimeManager {
         let Ok(_operation) = workload.operation.try_lock() else {
             return Ok(());
         };
-        if workload.vm.lock().await.deleting {
+        let deleting = workload.vm.lock().await.deleting;
+        if deleting {
             return self.finish_delete(&workload, id).await;
         }
         let (image, attempted) = {
@@ -743,14 +771,16 @@ impl RuntimeManager {
             let status = tokio::select! {
                 biased;
                 _ = workload.cancel_pull.notified() => return Ok(()),
-                result = ctd.task_status(id) => result?,
+                result = ctd.task_status(id) => result,
             };
-            if let TaskStatus::Running { pid } = status {
-                if network_attempted && network::exists(uuid) {
+            match status {
+                Ok(TaskStatus::Running { pid }) if network_attempted && network::exists(uuid) => {
                     network.restore_rules(uuid, &ports)?;
                     self.record_running(workload, &ctd, pid).await;
                     return Ok(());
                 }
+                Err(error) => warn!(vm_id = id, %error, "could not recover previous task"),
+                _ => {}
             }
         }
 
@@ -761,13 +791,24 @@ impl RuntimeManager {
         }
 
         if attempted {
-            remove_containerd_resources(&ctd, id).await?;
+            remove_containerd_resources(&ctd, workload, id).await?;
             workload.vm.lock().await.cleanup_cgroup()?;
         }
         if network_attempted {
             network::clean_up(uuid)?;
         }
 
+        let image_config = tokio::select! {
+            biased;
+            _ = workload.cancel_pull.notified() => return Ok(()),
+            result = tokio::time::timeout(Duration::from_secs(30), ctd.image_config(image)) => {
+                result.map_err(|_| KatanaRuntimeError::VmStart {
+                    vm_id: id.to_string(),
+                    reason: "timed out reading OCI image config".into(),
+                })??
+            }
+        };
+        let snapshot_parent = image_config.snapshot_parent()?;
         let mounts = {
             let vm = workload.vm.lock().await;
             if vm.deleting {
@@ -783,7 +824,7 @@ impl RuntimeManager {
             }
             vm.state = VmState::Starting;
             vm.block_devices = devices;
-            let oci = crate::containerd::build_oci_spec(&vm)?;
+            let oci = crate::containerd::build_oci_spec(&vm, &image_config)?;
             let bytes = serde_json::to_vec(&oci)
                 .map_err(|error| KatanaRuntimeError::Serialization(error.to_string()))?;
             if !vm.launch_attempted || !vm.network_attempted {
@@ -803,7 +844,7 @@ impl RuntimeManager {
             tokio::task::spawn_blocking(move || network.prepare(uuid, &ports))
                 .await
                 .map_err(io::Error::other)??;
-            self.start_containerd_task(workload, &ctd, id, image, oci_bytes)
+            self.start_containerd_task(workload, &ctd, id, image, snapshot_parent, oci_bytes)
                 .await
         }
         .await;
@@ -811,7 +852,7 @@ impl RuntimeManager {
             Ok(Some(pid)) => self.record_running(workload, &ctd, pid).await,
             Ok(None) => {}
             Err(error) => {
-                if let Err(cleanup) = remove_containerd_resources(&ctd, id).await {
+                if let Err(cleanup) = remove_containerd_resources(&ctd, workload, id).await {
                     warn!(vm_id = id, error = %cleanup, "failed to clean up containerd after launch");
                 } else {
                     if let Err(cleanup) = workload.vm.lock().await.cleanup_cgroup() {
@@ -859,6 +900,7 @@ impl RuntimeManager {
         ctd: &ContainerdClient,
         id: &str,
         image: &str,
+        snapshot_parent: String,
         oci_bytes: Vec<u8>,
     ) -> Result<Option<u32>> {
         let virt_mode = self.current_virt_mode().await;
@@ -870,7 +912,7 @@ impl RuntimeManager {
         let launch_timeout =
             Duration::from_millis(self.config.boot_timeout_ms.max(MIN_TASK_LAUNCH_TIMEOUT_MS));
         tokio::time::timeout(launch_timeout, async {
-            let mounts = ctd.prepare_snapshot(id, image).await?;
+            let mounts = ctd.prepare_snapshot(id, snapshot_parent).await?;
             ctd.create_container(id, image, id, oci_bytes, runtime)
                 .await?;
             if workload.vm.lock().await.deleting {
@@ -961,7 +1003,7 @@ impl RuntimeManager {
         };
         if attempted {
             let ctd = self.containerd_client().await?;
-            remove_containerd_resources(&ctd, id).await?;
+            remove_containerd_resources(&ctd, workload, id).await?;
         }
 
         if attempted {

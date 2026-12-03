@@ -240,7 +240,27 @@ async fn main() -> anyhow::Result<()> {
     }
 
     // ── Initialize gateway rule engine ─────────────────────────────────
-    let gateway_rule_engine = Arc::new(katana_gateway::RuleEngine::standalone());
+    let pinned_gateway_maps = katana_gateway::pinned::PinnedMaps::new(
+        katana_gateway::GatewayConfig::load_node().bpf_map_dir,
+    );
+    let gateway_rule_engine = Arc::new(katana_gateway::RuleEngine::open(
+        PathBuf::from("/run/katana/gateway-rules.json"),
+        pinned_gateway_maps.clone(),
+    )?);
+    {
+        let rules = Arc::clone(&gateway_rule_engine);
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(5));
+            loop {
+                interval.tick().await;
+                if katana_gateway::control::ebpf_loaded() {
+                    if let Err(error) = rules.reconcile().await {
+                        tracing::warn!(%error, "failed to reconcile pinned gateway rules");
+                    }
+                }
+            }
+        });
+    }
 
     // ── Initialize secrets / attestation ─────────────────────────────────
     let secrets_config = katana_secrets::config::SecretsConfig {
@@ -307,6 +327,7 @@ async fn main() -> anyhow::Result<()> {
     let tenant_impl = services::tenant::TenantServiceImpl::new(
         Arc::clone(&tenant_manager),
         Arc::clone(&runtime_manager),
+        Arc::clone(&gateway_rule_engine),
     );
     let resource_impl = services::resource::ResourceServiceImpl::new(
         Arc::clone(&resource_scheduler),
@@ -317,7 +338,11 @@ async fn main() -> anyhow::Result<()> {
     .with_store(Arc::clone(&resource_store))
     .with_dep_graph(dep_graph.clone());
     let storage_impl = services::storage::StorageServiceImpl::new(Arc::clone(&storage_manager));
-    let gateway_impl = services::gateway::GatewayServiceImpl::new(Arc::clone(&gateway_rule_engine));
+    let gateway_impl = services::gateway::GatewayServiceImpl::new(
+        Arc::clone(&gateway_rule_engine),
+        Arc::clone(&tenant_manager),
+        pinned_gateway_maps.clone(),
+    );
     let attestation_impl = services::attestation::AttestationServiceImpl::new(
         Arc::clone(&attestation_verifier),
         Arc::clone(&policy_store),
@@ -402,6 +427,7 @@ async fn main() -> anyhow::Result<()> {
                 services::tenant::TenantServiceImpl::new(
                     Arc::clone(&tenant_manager),
                     Arc::clone(&runtime_manager),
+                    Arc::clone(&gateway_rule_engine),
                 ),
             ))
             .add_service(ResourceServiceServer::new(
@@ -418,7 +444,11 @@ async fn main() -> anyhow::Result<()> {
                 services::storage::StorageServiceImpl::new(Arc::clone(&storage_manager)),
             ))
             .add_service(GatewayServiceServer::new(
-                services::gateway::GatewayServiceImpl::new(Arc::clone(&gateway_rule_engine)),
+                services::gateway::GatewayServiceImpl::new(
+                    Arc::clone(&gateway_rule_engine),
+                    Arc::clone(&tenant_manager),
+                    pinned_gateway_maps.clone(),
+                ),
             ))
             .add_service(AttestationServiceServer::new(
                 services::attestation::AttestationServiceImpl::new(

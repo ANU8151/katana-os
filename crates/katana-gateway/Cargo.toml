@@ -14,6 +14,7 @@ path = "src/main.rs"
 # Workspace
 katana-common = { workspace = true }
 aya = { workspace = true }
+nix = { workspace = true, features = ["time"] }
 tokio = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }

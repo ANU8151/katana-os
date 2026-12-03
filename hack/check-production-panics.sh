@@ -12,20 +12,14 @@ crates/katana-trustd/src
 crates/katana-runtime/src
 "
 
-matches="$(rg -n '\b(unwrap|expect|panic!)\b' ${paths} \
+matches="$(rg -n '\b(unwrap|expect)\s*\(|\bpanic!' ${paths} \
     --glob '!**/tests/**' \
-    --glob '!**/*test*' || true)"
+    --glob '!**/tests.rs' \
+    --glob '!**/*_tests.rs' || true)"
 
-# Keep this allowlist intentionally narrow. These are unit-test assertions in
-# a module-local #[cfg(test)] block; production daemon paths should not grow new
-# unchecked abort points.
-filtered="$(printf '%s\n' "${matches}" \
-    | grep -v 'crates/katana-init/src/controllers/service_reconciler.rs:.*expect("state mount")' \
-    || true)"
-
-if [ -n "${filtered}" ]; then
+if [ -n "${matches}" ]; then
     echo "production panic hardening check failed:" >&2
-    printf '%s\n' "${filtered}" >&2
+    printf '%s\n' "${matches}" >&2
     exit 1
 fi
 

@@ -89,6 +89,7 @@ pub struct VolumeRecord {
     pub state: VolumeState,
     pub dm_name: Option<String>,
     pub backing_path: PathBuf,
+    /// Workload guest destination recorded by the attachment.
     pub mount_path: Option<PathBuf>,
     pub attached_to: Vec<String>,
     pub tpm_handle: Option<u32>,

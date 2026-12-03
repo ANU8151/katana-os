@@ -1,8 +1,11 @@
 #![allow(unsafe_code)]
 
+use aya::programs::tc::SchedClassifierLink;
 use aya::programs::tc::TcAttachType;
+use aya::programs::SchedClassifier;
 use aya::programs::{tc, Xdp, XdpFlags};
-use aya::Ebpf;
+use aya::{Ebpf, EbpfLoader as AyaLoader};
+use std::collections::HashMap;
 use std::path::Path;
 use tracing::info;
 
@@ -19,7 +22,8 @@ static EBPF_BYTES: &[u8] =
 pub struct EbpfLoader {
     /// Holds the loaded eBPF object. Programs remain attached as long as
     /// this object is alive; dropping it detaches all programs.
-    _ebpf: Ebpf,
+    ebpf: Ebpf,
+    tenant_links: HashMap<u32, (SchedClassifierLink, SchedClassifierLink)>,
 }
 
 impl EbpfLoader {
@@ -36,7 +40,10 @@ impl EbpfLoader {
 
         let iface = &cfg.uplink_interface;
 
-        let mut ebpf = Ebpf::load(EBPF_BYTES)
+        std::fs::create_dir_all(&cfg.bpf_map_dir)?;
+        let mut ebpf = AyaLoader::new()
+            .map_pin_path(&cfg.bpf_map_dir)
+            .load(EBPF_BYTES)
             .map_err(|e| GatewayError::EbpfLoad(format!("Ebpf::load: {e}")))?;
 
         // ── Attach XDP program ───────────────────────────────────────
@@ -102,27 +109,78 @@ impl EbpfLoader {
 
         info!(iface, "TC ingress program attached");
 
-        // ── Pin the tenant VNI map for sharing with katana-tenant ──
-        pin_map(
-            &mut ebpf,
-            "TENANT_VNI_MAP",
-            &cfg.bpf_map_dir.join("tenant_vni_map"),
-        )?;
-        pin_map(
-            &mut ebpf,
-            "TENANT_IFINDEX_MAP",
-            &cfg.bpf_map_dir.join("tenant_ifindex_map"),
-        )?;
-        pin_map(
-            &mut ebpf,
-            "TENANT_VNI_IFINDEX_MAP",
-            &cfg.bpf_map_dir.join("tenant_vni_ifindex_map"),
-        )?;
+        for name in ["tenant_ingress", "tenant_egress"] {
+            classifier(&mut ebpf, name)?
+                .load()
+                .map_err(|error| GatewayError::EbpfLoad(format!("{name}: {error}")))?;
+        }
 
         // ── Extract maps ─────────────────────────────────────────────
         let maps = GatewayMaps::from_bpf(&mut ebpf)?;
 
-        Ok((Self { _ebpf: ebpf }, maps))
+        Ok((
+            Self {
+                ebpf,
+                tenant_links: HashMap::new(),
+            },
+            maps,
+        ))
+    }
+
+    /// Attach policy at the host end of workload veths. These hooks cover
+    /// routed, host-originated, and same-bridge traffic.
+    pub async fn reconcile_interfaces(&mut self, maps: &GatewayMaps) -> Result<()> {
+        let interfaces = tenant_interfaces(Path::new("/sys/class/net"))?;
+        self.tenant_links.retain(|index, _| {
+            interfaces
+                .iter()
+                .any(|entry| entry.workload && entry.index == *index)
+        });
+
+        let mut result = Ok(());
+        for interface in interfaces.iter().filter(|entry| entry.workload) {
+            if self.tenant_links.contains_key(&interface.index) {
+                continue;
+            }
+            match self.attach_workload(&interface.name) {
+                Ok(links) => {
+                    self.tenant_links.insert(interface.index, links);
+                }
+                Err(error) => {
+                    result = Err(error);
+                }
+            }
+        }
+
+        maps.sync_interfaces(
+            interfaces.iter().map(|entry| (entry.index, entry.vni)),
+            interfaces
+                .iter()
+                .filter(|entry| !entry.workload)
+                .map(|entry| (entry.vni, entry.index)),
+        )
+        .await?;
+        result
+    }
+
+    fn attach_workload(
+        &mut self,
+        iface: &str,
+    ) -> Result<(SchedClassifierLink, SchedClassifierLink)> {
+        let _ = tc::qdisc_add_clsact(iface);
+        let ingress = attach(
+            &mut self.ebpf,
+            "tenant_ingress",
+            iface,
+            TcAttachType::Egress,
+        )?;
+        let egress = attach(
+            &mut self.ebpf,
+            "tenant_egress",
+            iface,
+            TcAttachType::Ingress,
+        )?;
+        Ok((ingress, egress))
     }
 
     /// Check if eBPF bytecode is available (non-empty).
@@ -131,22 +189,68 @@ impl EbpfLoader {
     }
 }
 
-fn pin_map(ebpf: &mut Ebpf, map_name: &str, pin_path: &Path) -> Result<()> {
-    let map = ebpf
-        .map_mut(map_name)
-        .ok_or_else(|| GatewayError::MapNotFound(map_name.into()))?;
-    if let Some(parent) = pin_path.parent() {
-        std::fs::create_dir_all(parent)?;
+fn classifier<'a>(bpf: &'a mut Ebpf, name: &str) -> Result<&'a mut SchedClassifier> {
+    bpf.program_mut(name)
+        .ok_or_else(|| GatewayError::EbpfLoad(format!("{name} program not found")))?
+        .try_into()
+        .map_err(|error| GatewayError::EbpfLoad(format!("{name}: {error}")))
+}
+
+fn attach(
+    bpf: &mut Ebpf,
+    name: &str,
+    iface: &str,
+    hook: TcAttachType,
+) -> Result<SchedClassifierLink> {
+    let program = classifier(bpf, name)?;
+    program
+        .attach(iface, hook)
+        .and_then(|id| program.take_link(id))
+        .map_err(|error| GatewayError::ProgramAttach(format!("{name} on {iface}: {error}")))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct TenantInterface {
+    name: String,
+    vni: u32,
+    index: u32,
+    workload: bool,
+}
+
+fn tenant_interfaces(root: &Path) -> Result<Vec<TenantInterface>> {
+    let mut interfaces = Vec::new();
+    for entry in std::fs::read_dir(root)? {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let path = entry.path();
+        let vni = if name.starts_with("ktw") {
+            std::fs::read_link(path.join("master"))
+                .ok()
+                .and_then(|master| {
+                    master
+                        .file_name()
+                        .and_then(|name| bridge_vni(name.to_str()?))
+                })
+        } else if path.join("bridge").is_dir() {
+            bridge_vni(&name)
+        } else {
+            None
+        };
+        if let (Some(vni), Ok(index)) = (vni, std::fs::read_to_string(path.join("ifindex"))) {
+            if let Ok(index) = index.trim().parse() {
+                interfaces.push(TenantInterface {
+                    workload: name.starts_with("ktw"),
+                    name,
+                    vni,
+                    index,
+                });
+            }
+        }
     }
-    if let Err(e) = map.pin(pin_path) {
-        tracing::warn!(
-            map = map_name,
-            path = ?pin_path,
-            error = %e,
-            "failed to pin BPF map (may already exist)"
-        );
-    } else {
-        info!(map = map_name, path = ?pin_path, "BPF map pinned");
-    }
-    Ok(())
+    Ok(interfaces)
+}
+
+fn bridge_vni(name: &str) -> Option<u32> {
+    let vni = u32::from_str_radix(name.strip_prefix("ktb")?, 16).ok()?;
+    (vni > 0 && vni < (1 << 24)).then_some(vni)
 }

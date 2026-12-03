@@ -42,6 +42,11 @@ pub trait Controller: Send + Sync + 'static {
         &[]
     }
 
+    /// Coalesce store changes into a reconcile for controllers that reread their inputs.
+    fn coalesce_store_events(&self) -> bool {
+        false
+    }
+
     /// Resource types this controller creates / mutates (outputs).
     fn outputs(&self) -> &'static [&'static str] {
         &[]

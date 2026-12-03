@@ -60,6 +60,10 @@ impl Controller for SystemDiskController {
         &[RES_DISCOVERED_VOLUME]
     }
 
+    fn coalesce_store_events(&self) -> bool {
+        true
+    }
+
     fn outputs(&self) -> &'static [&'static str] {
         &[RES_SYSTEM_DISK]
     }

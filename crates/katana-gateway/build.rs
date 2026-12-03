@@ -18,14 +18,9 @@ fn main() {
     println!("cargo:rerun-if-changed=ebpf/target/bpfel-unknown-none/release/katana-gateway-ebpf");
 
     let manifest_dir = std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR not set");
-    let prebuilt = Path::new(&manifest_dir)
-        .join("ebpf")
-        .join("target")
-        .join("bpfel-unknown-none")
-        .join("release")
-        .join("katana-gateway-ebpf");
-
-    let src_dir = Path::new(&manifest_dir).join("ebpf").join("src");
+    let ebpf_dir = Path::new(&manifest_dir).join("ebpf");
+    let prebuilt = ebpf_dir.join("target/bpfel-unknown-none/release/katana-gateway-ebpf");
+    let src_dir = ebpf_dir.join("src");
 
     // 1. If a non-empty pre-built binary exists and is newer than the eBPF
     // source, use it. Otherwise rebuild so verifier-sensitive changes, like
@@ -41,20 +36,15 @@ fn main() {
     // 2. Try to compile with nightly + build-std.
     let llvm_lib = home_dir().join(".rustup/toolchains/nightly-x86_64-unknown-linux-gnu/lib");
     let status = Command::new("cargo")
+        .current_dir(&ebpf_dir)
+        .env_remove("CARGO_ENCODED_RUSTFLAGS")
+        .env_remove("RUSTC")
+        .env_remove("RUSTDOC")
         .args([
             "+nightly",
             "build",
-            "--manifest-path",
-            prebuilt
-                .parent()
-                .unwrap()
-                .parent()
-                .unwrap()
-                .parent()
-                .unwrap()
-                .join("Cargo.toml")
-                .to_str()
-                .unwrap(),
+            "--target-dir",
+            "target",
             "--target",
             "bpfel-unknown-none",
             "-Z",

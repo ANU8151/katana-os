@@ -63,6 +63,7 @@ impl WorkloadNetwork {
     }
 
     pub fn restore_rules(self, id: Uuid, ports: &[PublishedPort]) -> Result<()> {
+        katana_gateway::control::sync_interfaces()?;
         published_ports::install(id, self.vni, self.ip, ports)?;
         Ok(())
     }
@@ -80,6 +81,9 @@ pub(crate) fn clean_up(id: Uuid) -> Result<()> {
     } else {
         Ok(())
     };
+    if let Err(error) = katana_gateway::control::sync_interfaces() {
+        tracing::warn!(%error, "failed to reconcile BPF after removing workload interface");
+    }
     let namespace = netns::delete_netns(&namespace_name(id));
     rules?;
     link?;
@@ -104,15 +108,4 @@ pub(crate) fn interface_path(id: Uuid) -> PathBuf {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn allocation_skips_gateway_and_assigned_ips_and_detects_exhaustion() {
-        let subnet = "10.100.0.0/29".parse().unwrap();
-        let used = (2..=5).map(|n| Ipv4Addr::new(10, 100, 0, n)).collect();
-        let network = WorkloadNetwork::allocate(42, subnet, &used).unwrap();
-        assert_eq!(network.ip, Ipv4Addr::new(10, 100, 0, 6));
-        assert!(WorkloadNetwork::allocate(42, "10.100.0.0/30".parse().unwrap(), &used).is_err());
-    }
-}
+mod tests;

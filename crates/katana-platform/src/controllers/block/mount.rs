@@ -113,6 +113,10 @@ impl Controller for MountController {
         &[RES_MOUNT_REQUEST]
     }
 
+    fn coalesce_store_events(&self) -> bool {
+        true
+    }
+
     fn outputs(&self) -> &'static [&'static str] {
         &[RES_MOUNT_STATUS]
     }

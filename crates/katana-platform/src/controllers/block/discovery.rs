@@ -236,6 +236,10 @@ impl Controller for DiscoveryController {
         &[RES_BLOCK_DEVICE]
     }
 
+    fn coalesce_store_events(&self) -> bool {
+        true
+    }
+
     fn outputs(&self) -> &'static [&'static str] {
         &[RES_DISCOVERED_VOLUME]
     }

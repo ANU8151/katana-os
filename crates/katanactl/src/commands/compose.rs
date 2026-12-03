@@ -698,9 +698,23 @@ fn gateway_rule_matches(
         && rule.action == action(&spec.action)
         && rule.src_cidr == spec.src_cidr
         && rule.dst_cidr == spec.dst_cidr
-        && rule.proto == spec.proto
-        && rule.port_range == spec.port_range
+        && rule_protocol(&rule.proto) == rule_protocol(&spec.proto)
+        && rule_ports(&rule.port_range) == rule_ports(&spec.port_range)
         && rule.priority == spec.priority
+}
+
+fn rule_protocol(value: &str) -> String {
+    match value.to_ascii_lowercase().as_str() {
+        "tcp" => "6".into(),
+        "udp" => "17".into(),
+        "icmp" => "1".into(),
+        "any" => String::new(),
+        _ => value.to_string(),
+    }
+}
+
+fn rule_ports(value: &str) -> (&str, &str) {
+    value.split_once('-').unwrap_or((value, value))
 }
 
 fn rule_label(spec: &GatewayRuleSpec) -> String {

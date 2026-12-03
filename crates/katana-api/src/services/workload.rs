@@ -1,4 +1,5 @@
-use std::path::PathBuf;
+use std::collections::HashSet;
+use std::path::{Component, Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -150,6 +151,7 @@ impl WorkloadService for WorkloadServiceImpl {
 
         // Resolve volume IDs and verify tenant ownership before recording the spec.
         let mut volume_mounts = Vec::new();
+        let mut mount_destinations = HashSet::new();
         for (index, mount) in r.storage_mounts.iter().enumerate() {
             let vol = self
                 .storage
@@ -164,12 +166,13 @@ impl WorkloadService for WorkloadServiceImpl {
                 )));
             }
 
-            let guest_path =
-                if !mount.mount_path.is_empty() && mount.mount_path.starts_with("/dev/") {
-                    PathBuf::from(&mount.mount_path)
-                } else {
-                    guest_disk_path(index)
-                };
+            let guest_path = storage_mount_path(&mount.mount_path, index)?;
+            if !mount_destinations.insert(guest_path.clone()) {
+                return Err(Status::invalid_argument(format!(
+                    "duplicate storage mount destination {}",
+                    guest_path.display()
+                )));
+            }
 
             volume_mounts.push(VolumeMount {
                 volume_id: vol.id,
@@ -320,7 +323,27 @@ impl WorkloadService for WorkloadServiceImpl {
     }
 }
 
-fn guest_disk_path(index: usize) -> PathBuf {
-    let suffix = (b'b' + index.min(24) as u8) as char;
-    PathBuf::from(format!("/dev/vd{suffix}"))
+fn storage_mount_path(requested: &str, index: usize) -> Result<PathBuf, Status> {
+    if requested.is_empty() {
+        let suffix = (b'b' + index.min(24) as u8) as char;
+        return Ok(PathBuf::from(format!("/dev/vd{suffix}")));
+    }
+
+    let path = Path::new(requested);
+    let normalized: PathBuf = path.components().collect();
+    if !path.is_absolute()
+        || requested.as_bytes().contains(&0)
+        || path
+            .components()
+            .any(|component| component == Component::ParentDir)
+        || matches!(normalized.to_str(), Some("/" | "/dev" | "/proc" | "/sys"))
+    {
+        return Err(Status::invalid_argument(format!(
+            "invalid storage mount destination {requested:?}"
+        )));
+    }
+    Ok(normalized)
 }
+
+#[cfg(test)]
+mod tests;
