@@ -1,18 +1,7 @@
 # Architecture
 
-## Features
-
-- **API management.** Operators use `katanactl` over mTLS. Production media omit SSH and a host shell.
-- **Workload isolation.** Katana Runtime runs OCI workloads in Kata Containers 4.4.0 micro-VMs using containerd, runtime-rs, Dragonball and KVM. It attaches LUKS2-backed workload volumes to guests as block devices or mounted filesystems.
-- **Multi-Tenancy**: Per-tenant network isolation (netns, VXLAN) and encrypted storage.
-- **Attestation and storage.** Katana uses the node's TPM 2.0 for attestation and TPM-backed secret storage. A virtualized Katana node can use a vTPM 2.0 exposed by its hypervisor. Workload volume encryption uses dm-crypt/LUKS2 with Katana's volume key derivation.
-- **Networking.** The eBPF L4 gateway applies tenant ingress and egress policy on the packet path, including published workload ports. `katana-network` reconciles interfaces, addressing, routes and DNS independently of PID 1.
-- **Machine Runtime**: Custom Rust PID 1 (`katana-machine`) with declarative service supervision and a resource graph. Network, API, and trust services remain separate daemons; dashboard, shutdown, and poweroff are multicall hardlink entrypoints.
-- **A/B upgrades.** `katana-bootloader` manages GRUB/systemd-boot slot switching across the ROOT/VERITY A/B layout. The maintenance ISO carries a signed offline installer. Online installs and upgrades can use signed installer OCI images.
-- **Image Factory**: `katana-factory` builds ISO, UKI, PXE, raw disk, and installer OCI artifacts from a content-addressed schematic. Factory metadata exposes a Talos-style boot-assets manifest, artifact matrix, and installer image reference for the same schematic/version contract.
-- **System Extensions**: Runtime service YAML remains supported under `/etc/katana/extensions.d/`. Factory system extensions are OCI overlays resolved by signed catalog digest, composed into generated rootfs/initrd, and reported through `machine sbom`, `ExtensionStatus`, and support bundles with image/digest provenance.
-- **VM Auto-Restart**: `RuntimeManager` supervises workloads and automatically restarts crashed VMs via containerd re-create flow.
-- **Exec Streaming**: `workload exec` runs commands through the containerd Kata shim, streams stdout and stderr, and returns the command's exit status.
+See the [overview](../README.md#architecture) for the major layers and
+[Security](SECURITY.md) for the trust boundaries.
 
 ## Project Structure
 
@@ -20,7 +9,7 @@
 |-------|------|
 | `katanactl` | CLI client — manages the OS via gRPC |
 | `katana-api` | Runtime gRPC services and maintenance endpoints |
-| `katana-machine` | PID 1/controller runtime: mounts, resource reconciliation, service supervision, graceful shutdown |
+| `katana-init` | Builds `katana-machine`, the PID 1 binary for mounts, resource reconciliation, service supervision and graceful shutdown |
 | `katana-network` | Network daemon: NIC link, DHCP, connectivity controllers |
 | `katana-pki` | PKI oneshot binary: CA + leaf cert generation on boot |
 | `katana-dashboard` | Five-tab Ratatui UI on the VGA console, exposed as a `katana-machine` multicall entrypoint |
@@ -61,14 +50,18 @@ katanactl CLI ──gRPC/mTLS──► katana-api ──► manager crates ─�
                                       Linux 6.12 guest + kata-agent
 ```
 
-**Boot sequence:**
-1. Firmware/GRUB → kernel + small zstd initrd → `katana-loader`; live media supplies `/katana/rootfs.squashfs` plus its verity tree, while installed systems use A/B slot partitions.
-2. `katana-machine` (PID 1): mounts proc/sys/dev/cgroup, STATE disk (LUKS2), scans PCI for NIC/storage drivers
-3. Spawns `katana-dashboard` (TUI on VGA console) and `katana-network` daemon early
-4. `katana-network` continuously reconciles link/DHCP/connectivity state and writes `/run/katana/network-state.json` plus readiness markers
-5. `katana-pki` oneshot runs: generates CA (or uses operator CA from config) + leaf certs
-6. `ServiceReconciler` starts and supervises: `ntpd`, `containerd`, `katana-trustd`, `katana-gateway`, `katana-api`
-7. On first boot without a configuration, maintenance mode exposes CA discovery on TCP 50000 and accepts `apply-config` over TLS on TCP 50001.
+### Boot sequence
+
+1. UEFI or GRUB loads the kernel and small zstd initrd. `katana-loader` verifies and mounts the root. Live media supplies `/katana/rootfs.squashfs` and its verity tree. Installed nodes use the A/B root and verity partitions.
+2. `katana-machine` (PID 1) mounts the system filesystems and available STATE, then starts the console and supervises the separate network daemon. Dashboard, shutdown and poweroff are multicall hardlink entrypoints.
+3. `katana-network` continuously reconciles network state and writes `/run/katana/network-state.json` and readiness markers. `katana-pki` issues leaf certificates using the configured or locally generated CA.
+4. The service reconciler supervises `ntpd`, `containerd`, `katana-trustd`, `katana-gateway` and `katana-api` as the node becomes ready.
+
+Without an applied configuration, the node enters [maintenance mode](QUICKSTART.md#install-and-connect).
+At runtime, Kata attaches encrypted workload storage as a raw block device or
+mounted filesystem. The runtime monitors workloads and can recreate crashed VMs
+through containerd. `workload exec` streams output from the command run through
+the Kata shim and reports its exit status.
 
 `katana-machine` also writes an atomic live resource snapshot to
 `/run/katana/machine-resources.json`. `katana-api` exposes that graph through
@@ -89,7 +82,9 @@ Runtime service commands are deliberately ephemeral. `machine service-start`,
 reconcile loop only; persistent desired state must be changed through
 MachineConfig.
 
-**Network architecture:** `katana-network` runs as a supervised daemon, owns all network state, and communicates readiness to PID 1 via filesystem markers in `/run/katana/network/`. This decouples network stack churn (DHCP renewals, link flaps) from the service supervisor loop.
+`katana-network` reports readiness to PID 1 through `/run/katana/network/`.
+The gateway applies tenant L4 rules on the packet path, including published
+workload ports. See the [Stack policy fields](STACK_SPEC.md#gatewayrules).
 
 ## MachineConfig v1 contract
 
@@ -147,19 +142,15 @@ machine:
       timeout_secs: 300
 ```
 
-`katanactl machine gen-config` and `katanactl config generate` build this YAML
-from the shared `katana-common` schema rather than hand-written templates.
+`katanactl gen config` and `katanactl config generate` use the shared
+`katana-common` schema. This example includes optional pins supplied by the factory.
 `machine.install.schematic_id` and `machine.factory.schematic.id` should match
 to preserve the Talos-like guarantee that the live boot artifacts and installer
 OCI came from the same schematic.
 
 ## Resource and extension contracts
 
-- **Resource graph first:** PID 1 publishes `MachineConfig`, `BootMetadata`,
-  `FactoryArtifact`, `NetworkLink`, `NetworkLease`, `NetworkAddress`,
-  `StateDisk`, `PkiIdentity`, `RuntimeClass`, `UpgradeHealthPolicy`,
-  `RuntimeStatus`, and `Service` resources through
-  `/run/katana/machine-resources.json` and `ResourceService`.
-- **Extension provenance:** factory extensions come from versioned catalogs and
-  are reported with image/digest/version provenance through resources, SBOM, and
-  support bundles.
+Factory extensions are OCI overlays selected from signed versioned catalogs
+and composed into the rootfs or initrd. `ExtensionStatus`, `machine sbom` and
+support bundles carry their image, digest and version. Runtime service YAML
+can still be loaded from `/etc/katana/extensions.d/`.

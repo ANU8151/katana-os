@@ -1,13 +1,21 @@
 # katanactl command reference
 
-Global options include `--config <kataconfig>`, `--node <endpoint>` and `--nodes n1,n2`. Commands that render structured output use `--format table|json|yaml`, with format support varying by command. Commands marked *local* run without a node gRPC connection.
+Use `--config <kataconfig>` to load your saved endpoint and mTLS credentials.
+`--node <endpoint>` overrides the runtime endpoint, while `--nodes n1,n2`
+selects multiple targets for commands that support fan-out. Structured output
+uses `--format table|json|yaml` where supported. Use a subcommand's `--help`
+for its full option list.
 
 ## Primary installation commands
 
 | Command | Description |
 |---|---|
-| `gen config <cluster> <endpoint> --install-disk D` | *local* — generate MachineConfig and kataconfig; USB boots resolve the signed installer directly from the ISO, while Factory pinning is optional |
-| `apply-config --insecure --nodes <IP> --file <machineconfig>` | Apply config in maintenance mode using explicit first-use CA trust; node installs and reboots. Both `apply-config` forms accept `-f` for `--file`. |
+| `gen config <cluster> <endpoint> --install-disk <disk>` | Generate MachineConfig and `kataconfig` locally. The node can use the signed installer on the ISO or [pull from a factory registry](QUICKSTART.md#install-from-a-factory-registry). |
+| `apply-config --insecure --node <IP> --file <machineconfig>` | Apply MachineConfig over maintenance TLS with first-use CA trust. With an install disk configured, the node installs and reboots. |
+| `machine apply-config --insecure --node <IP> --token <token> --file <provisioning.yaml> [--dry-run]` | Token-based maintenance RPC for a `v1alpha1` provisioning document. `--dry-run` validates without queuing installation. |
+
+Both `apply-config` forms accept `--nodes` and `-f` for `--file`. See
+[maintenance trust](SECURITY.md#maintenance-trust) for certificate verification.
 
 ## `machine` — Node management
 
@@ -16,7 +24,7 @@ Global options include `--config <kataconfig>`, `--node <endpoint>` and `--nodes
 | `machine version` | Show node Katana version and build hash |
 | `machine phase` | Show current boot phase |
 | `get machinestatus` | Show the current boot phase in the selected output format |
-| `machine platform` | Show detected platform (qemu, hetzner, digitalocean, vmware) |
+| `machine platform` | Show the detected platform and hardware details |
 | `machine stats` | Live CPU/RAM/disk utilisation |
 | `machine logs [--service <name>] [--tail N] [--follow]` | Stream supervised node service logs |
 | `machine dmesg [--tail N] [--follow]` | Stream kernel ring buffer |
@@ -37,18 +45,16 @@ Global options include `--config <kataconfig>`, `--node <endpoint>` and `--nodes
 | `machine events [--follow]` | Replay system events |
 | `machine reboot [--force]` | Reboot the node. Use `--force` to skip the prompt. |
 | `machine shutdown` | Shutdown the node |
-| `machine upgrade <installer-oci-ref> [--stage] [--preserve]` | Verify and apply a signed installer OCI payload to the inactive A/B slot. See [OTA upgrades](OPERATIONS.md#ab-ota-upgrades). |
-| `machine rotate-ca --ca-cert <cert.pem> --ca-key <key.pem>` | Rotate the API CA |
+| `machine upgrade <installer-oci-ref> [--stage]` | Verify and apply a signed installer OCI payload to the inactive A/B slot. See [OTA upgrades](OPERATIONS.md#ab-ota-upgrades). |
 | `machine reset [--wipe-data]` | Factory reset |
 | `machine maintenance [--enter\|--exit]` | Enter/exit maintenance mode |
-| `machine gen-config <cluster> <endpoint> [--install-disk D] [--installer-image REF --installer-public-key HEX --schematic-id ID --factory-version V --factory-url URL --factory-variant production\|debug --extension EXT] [--out DIR]` | *local* — generate canonical MachineConfig v1 YAML + `kataconfig`; installer image pinning is optional |
-| `machine apply-config --node <IP> --token <token> --file <f> [--dry-run]` | Validate or queue a `v1alpha1` provisioning document over maintenance TLS. Use global `--ca` to pin the node CA or explicit `--insecure` for first-use trust. Phase 1 records the install plan for PID 1. |
-| `apply-config --insecure --nodes <IP> --file <f>` | Apply MachineConfig over maintenance TLS using first-use trust. Both `apply-config` and `machine apply-config` accept `--node` or `--nodes`. |
+| `machine gen-config <cluster> <endpoint> [--install-disk D] [--installer-image REF --installer-public-key HEX --schematic-id ID --factory-version V --factory-url URL --factory-variant production\|debug --extension EXT] [--out DIR]` | Generate MachineConfig v1 and `kataconfig` locally. Set `--factory-version v1.0.0` when pinning a v1.0.0 installer. |
 | `machine config --file <f>` | Apply MachineConfig via authenticated mTLS API |
-| `machine bootstrap --node <IP>` | Fetch CA cert from maintenance endpoint |
-| `machine issue-cert --node <IP> --ca <node-ca.crt> --client-id <id> --role <r> --bootstrap-token <token>` | Issue a leaf cert over pinned maintenance TLS |
 | `machine support-bundle [-o file]` | Write a redacted API-only support bundle |
 | `machine recover [-o file]` | Write a redacted disaster recovery report from META/resources |
+
+See [Security](SECURITY.md#runtime-access-and-pki) for CA rotation and
+[maintenance trust](SECURITY.md#maintenance-trust) for certificate issuance.
 
 ## `tenant` — Tenant lifecycle
 
@@ -165,7 +171,8 @@ See [measured boot and attestation](SECURITY.md#measured-boot-and-attestation) f
 
 | Command | Description |
 |---|---|
-| `config generate <cluster> <endpoint> [--output-dir DIR]` | *local* — Generate MachineConfig and kataconfig |
+| `config generate <cluster> <endpoint> [--output-dir DIR]` | Generate MachineConfig and `kataconfig` locally. The output directory defaults to the current directory. |
+| `config migrate --file <config.yaml> [--output <path>] [--report]` | Normalize older MachineConfig to the current schema. Without `--output`, write the result to stdout. |
 
 ## `factory` — Image Factory discovery
 
@@ -184,13 +191,13 @@ Bearer auth is accepted through `--token` or `KATANA_FACTORY_AUTH_TOKEN`.
 | `factory job <job-id>` | Show an asynchronous factory build job |
 | `factory wait-job <job-id> [--timeout-secs N] [--interval-secs N]` | Poll an asynchronous factory build job until it reaches a terminal state |
 | `factory download <schematic-id> <version> <format> [--output PATH]` | Download a generated artifact to disk |
-| `factory schematic-template [--version V --platform P --extension E --kernel-arg A]` | Generate a schematic document locally |
+| `factory schematic-template --version v1.0.0 [--platform P] [--extension E] [--kernel-arg A]` | Generate a schematic document locally for the specified release. |
 
 ## `ctx` — Context management (local)
 
 | Command | Description |
 |---|---|
-| `ctx add <name> <endpoint>... [--node IP]...` | Add a named context with optional default target nodes. Use global `--config C` to select the configuration file. |
+| `ctx add <name> <endpoint>... [--node IP]...` | Add a named context. The first endpoint is primary. `--node` here saves a default target in the context. Use `--config C` to select the file and see [maintenance trust](SECURITY.md#maintenance-trust) to import an existing runtime identity. |
 | `ctx use <name>` | Switch active context |
 | `ctx list` | List all contexts |
 | `ctx remove <name>` | Remove a context |

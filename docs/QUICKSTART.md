@@ -1,96 +1,93 @@
 # Install Katana OS
 
-Use matching amd64 ISO and operator CLI artifacts from the [Katana OS releases](https://github.com/ANU8151/katana-os/releases). The standard maintenance ISO carries a signed offline installer. Keep it attached until installation completes.
+Use matching amd64 installation media and operator CLI from the
+[Katana OS releases](https://github.com/ANU8151/katana-os/releases). The standard
+ISO carries a signed offline installer. Keep the ISO attached until installation
+finishes. See [factory builds](FACTORY.md#build-the-distribution) for local media.
 
 ## Prepare the node
 
-| Environment | Setup |
-| --- | --- |
-| Bare metal | Boot `katana-metal.iso` from USB or virtual media in UEFI mode. Use Secure Boot Off for the standard ISO, enable CPU virtualization, and identify the whole target disk. Typical targets are `/dev/nvme0n1` or `/dev/sda`. |
-| Hyper-V | Use a Generation 2 VM with `katana-metal.iso` attached to the virtual DVD drive and a separate virtual disk. Use Secure Boot Off for the standard ISO. Expose nested CPU virtualization for Kata, attach a reachable virtual switch, and enable a vTPM 2.0 for TPM-backed features. Check the actual target device from the node before writing it. |
-| QEMU | Boot `katana-qemu.iso` under OVMF, attach a writable VirtIO disk such as `/dev/vda`, and use KVM with nested virtualization for Kata. Make the maintenance CA discovery, maintenance TLS and runtime API ports reachable. The [QEMU E2E harness](../scripts/test-qemu-e2e.sh) shows UEFI firmware, installer media and loopback port forwarding for an isolated VM. |
+| Environment | Boot and virtualization | Typical install disk |
+| --- | --- | --- |
+| Hyper-V | Create a Generation 2 VM with a virtual DVD drive, a separate virtual disk and a reachable virtual switch. Boot `katana-metal.iso` with Secure Boot disabled. Expose nested virtualization for Kata and enable a vTPM for TPM-backed features. | `/dev/sda` |
+| QEMU | Boot `katana-qemu.iso` in UEFI mode with OVMF and Secure Boot disabled. Use KVM with nested virtualization for Kata. Attach a separate writable disk. | `/dev/vda` for VirtIO block or `/dev/sda` for SCSI |
+| Bare metal | Boot `katana-metal.iso` from USB or virtual media in UEFI mode. Disable Secure Boot for the standard ISO and enable hardware virtualization. | `/dev/nvme0n1` for NVMe or `/dev/sda` for SATA/SCSI |
 
-Use the firmware console to read the maintenance IP and CA fingerprint. TCP 50000 serves CA discovery, TCP 50001 serves maintenance TLS and TCP 50051 serves the installed API. When forwarding ports, pass explicit host ports to the bootstrap and apply commands and generate the `kataconfig` for the forwarded runtime API endpoint.
-
-To build release-matched local artifacts, run `make -C build factory-dist FACTORY_BASE_VERSION=v1.0.0-rc.1`. See [factory build and signing](FACTORY.md#build-the-distribution) for output paths and signing keys.
+Read the maintenance IP from the node console. From your workstation, reach the
+node on TCP 50000 for CA discovery, 50001 for maintenance TLS and 50051 for the
+installed API. Use direct access or forward the two maintenance ports at the same
+port numbers for the commands below. Generate `kataconfig` with the runtime
+address and port you will actually use. The [QEMU E2E harness](../scripts/test-qemu-e2e.sh)
+also shows how to use separately assigned forwarding ports with pinned trust.
 
 ## Install and connect
 
-1. On your workstation, extract the matching `katanactl` release binary for your platform and put it on your `PATH`. Find the node's maintenance IP on its console. Set the IP and the **whole disk** you intend to erase in the following example. `gen config` creates `katana-metal/machineconfig.yaml` and the mTLS client configuration `katana-metal/kataconfig`. Keep both files private.
-
-   ```bash
-   NODE=192.0.2.10
-   INSTALL_DISK=/dev/nvme0n1
-   katanactl gen config katana-metal "https://${NODE}:50051" \
-     --install-disk "$INSTALL_DISK"
-   katanactl machine bootstrap --node "$NODE" --out katana-metal/maintenance-ca.crt
-   ```
-
-2. Compare the printed CA fingerprint with the fingerprint from the node's boot console. Applying the configuration verifies the ISO's signed installer and **overwrites the selected disk**. Let installation finish, then boot from the installed disk. Remove the ISO if the machine starts from it again.
-
-   ```bash
-   katanactl --ca katana-metal/maintenance-ca.crt apply-config \
-     --node "$NODE" --file katana-metal/machineconfig.yaml
-   katanactl --config katana-metal/kataconfig machine phase
-   ```
-
-3. Once the phase is `Running`, generate and deploy the demo Stack. The node needs registry access to pull the demo image. Check the workload list until `app` reaches `Running`.
-
-   ```bash
-   katanactl template stack --output katana-compose.yaml
-   katanactl --config katana-metal/kataconfig compose up --file katana-compose.yaml
-   katanactl --config katana-metal/kataconfig workload list --tenant demo
-   ```
-
-4. Remove the demo. `compose down` also deletes its declared volume and data.
-
-   ```bash
-   katanactl --config katana-metal/kataconfig compose down --file katana-compose.yaml
-   ```
-
-## First-use trust and online installation
+Put `katanactl` (or `katanactl.exe` on Windows) on your workstation's `PATH`.
+Set the node IP and the **whole disk to erase**. Confirm the disk against the
+node's inventory before running `apply-config`.
 
 ```bash
 NODE=192.0.2.10
-katanactl gen config katana-prod "https://${NODE}:50051" \
-  --install-disk /dev/vda
-# → for a USB/Ventoy boot, the signed installer bundle is resolved directly
-#   from the attached Katana ISO, without a factory or registry connection.
-
+INSTALL_DISK=/dev/sda
+katanactl gen config katana-demo "https://${NODE}:50051" \
+  --install-disk "$INSTALL_DISK"
 katanactl apply-config --insecure --node "$NODE" \
-  --file katana-prod/machineconfig.yaml
-# → explicit first-use trust, signed installer verification, disk write, reboot.
-
-katanactl --config katana-prod/kataconfig machine version
+  --file katana-demo/machineconfig.yaml
 ```
 
-For maintenance `apply-config`, `--insecure` accepts the discovered CA on first
-use, prints its fingerprint and pins it for the request. The installer still
-verifies the signed payload. The [pinned setup above](#install-and-connect) uses `machine bootstrap`
-and `--ca` to verify the fingerprint before applying configuration.
+`gen config` generates the runtime PKI and embeds it in
+`katana-demo/machineconfig.yaml` and `katana-demo/kataconfig`. Keep both files
+private. `apply-config --insecure` discovers the temporary maintenance CA and
+uses it for that TLS request. Use this first-use trust flow on a trusted
+provisioning network. For fingerprint verification before submitting the
+configuration, see [maintenance trust](SECURITY.md#maintenance-trust).
 
-For an online Factory-pinned install, add `--factory <URL>`,
-`--schematic-id <ID>`, and `--version <VERSION>` to `gen config`. That path resolves and verifies the OCI
-installer instead of the ISO-local bundle.
-
-## Manage contexts and mTLS credentials
-
-`gen config` writes `machineconfig.yaml` with node PKI material and a private `kataconfig` containing the client CA, certificate and key. Use the generated configuration to connect or override only its endpoint with `--node`. To load a different context, use `--context` for one invocation or `ctx use` to change the active context.
+The node verifies the signed installer, overwrites the target disk and reboots.
+Boot from the installed disk, detaching the ISO if the machine boots it again.
+Check the phase over mTLS using the generated context.
 
 ```bash
-katanactl --config katana-prod/kataconfig ctx list
-katanactl --config katana-prod/kataconfig ctx use katana-prod
-katanactl --config katana-prod/kataconfig --context katana-prod machine version
-katanactl --config katana-prod/kataconfig --node "$NODE" machine version
+katanactl --config katana-demo/kataconfig machine phase
 ```
 
-An existing CA and client identity can populate a context. Use `--crt`, `--key` and `--ca` on `ctx add`. Use `--cert` and `--key` together when overriding runtime client credentials on a command. Keep CA and client private keys on authorized systems.
+When the phase is `Running`, [deploy the demo Stack](../README.md#3-deploy-the-demo-stack).
+The node needs registry access to pull workload images. See
+[troubleshooting](OPERATIONS.md#troubleshooting) for install and connection failures.
+
+## Install from a factory registry
+
+To select an online installer, add the factory URL, schematic ID and concrete
+version. `gen config` writes an `amd64` / `metal` / `uki-v1` factory contract,
+so use a registered schematic with those fields for this example. For a QEMU
+factory schematic, align the generated `machine.factory.schematic` fields with
+the [factory contract](ARCHITECTURE.md#machineconfig-v1-contract) before applying.
+The CLI resolves the installer reference and verification key from the factory.
+The node then pulls and verifies the signed OCI installer.
 
 ```bash
-katanactl --config kataconfig ctx add katana-prod "https://${NODE}:50051" \
-  --crt client.crt --key client.key --ca ca.crt
-katanactl --node "https://${NODE}:50051" --ca ca.crt \
-  --cert client.crt --key client.key machine version
+SCHEMATIC_ID='<schematic-id>'
+katanactl gen config katana-online "https://${NODE}:50051" \
+  --install-disk "$INSTALL_DISK" --factory https://factory.example.com \
+  --schematic-id "$SCHEMATIC_ID" --version v1.0.0
+katanactl apply-config --insecure --node "$NODE" \
+  --file katana-online/machineconfig.yaml
 ```
 
-See the [CLI reference](CLI.md#ctx--context-management-local) for context commands and the [operations guide](OPERATIONS.md#troubleshooting) for connection and boot failures.
+See [factory installer requirements](FACTORY.md#installer-oci-and-factory-flow)
+for registry access and signing.
+
+## Manage contexts
+
+`--config` selects the generated context file. Within a file containing multiple
+contexts, use `--context` for one command or `ctx use` to change the default.
+Keep `--config` when overriding the node so the CLI can load the context's mTLS
+credentials. The override address must match the node certificate.
+
+```bash
+katanactl --config katana-demo/kataconfig ctx list
+katanactl --config katana-demo/kataconfig ctx use katana-demo
+katanactl --config katana-demo/kataconfig --context katana-demo machine version
+katanactl --config katana-demo/kataconfig --node "$NODE" machine version
+```
+
+See the [context command reference](CLI.md#ctx--context-management-local).

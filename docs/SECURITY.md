@@ -26,13 +26,67 @@ To require cosign verification on a node, set `machine.install.image_cosign_publ
 
 ## Runtime access and PKI
 
-**Security model:** mTLS is mandatory — `build_tls_config()` hard-fails if certs are absent. Client identity is verified via DNS/URI SAN entries (not Subject CN). Installation and upgrades verify signed OCI payloads before disk writes; disk boot mounts a dm-verity-verified rootfs. Dev mode (`katana.dev=1` on kernel cmdline or `KATANA_DEV=1` env) is the only API bypass and emits a `WARN` per request. PKI bootstrap failure halts boot.
+The installed API requires mTLS and checks client identity using DNS or URI
+subject alternative names. `katanactl gen config` generates the runtime CA and
+operator identity and embeds them in the installation files. The node uses the
+configured CA to issue its server certificate. The CLI reads the CA and client
+identity from `kataconfig`. Protect both generated files as credentials.
+For local development, `katana.dev=1` on the kernel command line or
+`KATANA_DEV=1` enables plaintext gRPC. Production API startup requires valid
+TLS material.
 
-**CA rotation:** 4-phase zero-downtime rotation (AddNewCA → ReissueLeaf → SwapPrimary → RemoveOld). State persisted to `/var/lib/katana/pki/ca-rotation.json` for crash recovery.
+CA rotation adds the new CA, reissues the leaf certificate, swaps the primary
+CA and removes the old one. Katana persists rotation state in
+`/var/lib/katana/pki/ca-rotation.json` for crash recovery. An administrator starts
+rotation with `katanactl machine rotate-ca --ca-cert new-ca.pem --ca-key new-ca-key.pem`.
 
 - **No-shell production rootfs:** build scripts reject `/bin/sh`, `/bin/ash`,
   and `/bin/bash` in production images. `machine.factory.variant=debug` is a
   distinct contract and must not be signed or published as production.
+
+## Maintenance trust
+
+The temporary CA used during installation is separate from the runtime PKI.
+The standard `apply-config --insecure` flow trusts the discovered CA for the
+maintenance request. For out-of-band verification, fetch the temporary CA and
+compare its SHA-256 fingerprint with the node console before sending the
+configuration. The following example uses the file created in
+[Quick Start](QUICKSTART.md#install-and-connect).
+
+```bash
+NODE=192.0.2.10
+katanactl machine bootstrap --node "$NODE"
+# Verify the printed fingerprint on the node console before proceeding.
+katanactl --ca node-ca.crt apply-config --node "$NODE" \
+  --file katana-demo/machineconfig.yaml
+```
+
+`machine bootstrap` writes `node-ca.crt` and leaves `kataconfig` alone. If CA
+discovery and maintenance TLS use separately forwarded host ports, use the
+discovery `host:port` for bootstrap and the TLS `host:port` for apply. The CLI
+verifies the temporary TLS server name as `localhost`.
+
+For maintenance certificate issuance, use the verified temporary CA and the
+token shown on the node console. Set `BOOTSTRAP_TOKEN` in your shell before
+running the command.
+
+```bash
+katanactl --ca node-ca.crt machine issue-cert --node "$NODE" \
+  --client-id ops-laptop --role os:operator --bootstrap-token "$BOOTSTRAP_TOKEN"
+```
+
+To import an existing runtime identity into a context, use `ctx add` with
+`--crt`, `--key` and `--ca`. To override identity for one runtime invocation,
+pair the global `--cert` and `--key` flags and use `--ca` for the runtime CA.
+
+## Factory TLS
+
+For a direct TLS listener, set `KATANA_FACTORY_TLS_CERT` and
+`KATANA_FACTORY_TLS_KEY` to the factory server's PEM files. Behind a
+TLS-terminating ingress, leave the direct listener settings unset, set
+`KATANA_FACTORY_TRUST_FORWARDED_PROTO=1` and have the ingress set
+`X-Forwarded-Proto: https`. Keep the backend reachable only through trusted
+infrastructure. See [installer OCI and factory flow](FACTORY.md#installer-oci-and-factory-flow).
 
 ## Measured boot and attestation
 
@@ -47,14 +101,13 @@ tokens after policy verification.
 Bind verification to the expected factory lock and boot measurements as well as the quote signature and enrolled AK. The machine quote workflow can replay supported SHA-256 event logs and check the PCR policy. See the [attestation commands](CLI.md#attestation--tpm2-attestation).
 
 ```bash
-# On a TPM2 node, provision a machine AK for measured-boot quotes.
+# In a TPM2 test environment with a shell, provision a machine AK.
 sudo hack/provision-tpm-ak.sh
 
-# From an operator machine, request a signed TPM quote and verify with the AK public key
-# plus the AK enrollment registry digest.
+# On the workstation, use public AK and enrollment files from the node.
 KATANACTL=build/dist/katanactl \
-KATANACTL_NODE_ARGS="--context katana-prod" \
-AK_PUBLIC=/var/lib/katana/tpm/ak.pub \
-AK_REGISTRY=/var/lib/katana/tpm/ak-registry.json \
+KATANACTL_NODE_ARGS="--config katana-demo/kataconfig" \
+AK_PUBLIC=./ak.pub \
+AK_REGISTRY=./ak-registry.json \
 hack/smoke-tpm-quote.sh
 ```

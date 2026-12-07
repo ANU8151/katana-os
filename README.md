@@ -2,8 +2,6 @@
 
 [Releases](https://github.com/ANU8151/katana-os/releases) · [Quick Start](#quick-start) · [Documentation](#documentation-index)
 
-Release candidate `v1.0.0-rc.1`
-
 Katana OS runs OCI containers in isolated micro-VMs on an immutable Linux
 6.12.47 host. Manage nodes and workloads through `katanactl` over mTLS.
 Production images omit a host shell and SSH.
@@ -34,29 +32,34 @@ Production images omit a host shell and SSH.
 Use `katana-metal.iso` for bare metal or Hyper-V, or `katana-qemu.iso` for QEMU
 with OVMF. Boot in UEFI mode with Secure Boot off for the standard ISO. Enable
 hardware virtualization and expose nested virtualization when running as a VM.
-Keep the ISO attached during installation. See the [platform setup guide](docs/QUICKSTART.md#prepare-the-node).
+Keep the ISO attached during installation. See the [platform setup guide](docs/QUICKSTART.md#prepare-the-node)
+and [factory build instructions](docs/FACTORY.md#build-the-distribution) for local artifacts.
 
 ### 2. Install and connect
 
 Put the matching `katanactl` binary on your workstation's `PATH`. Use the
-maintenance IP shown on the node console and choose the **whole disk to erase**.
+maintenance IP shown on the node console. Set the **whole disk to erase**. Use
+the device the node reports, such as `/dev/sda` for Hyper-V or SCSI-backed QEMU,
+`/dev/vda` for VirtIO QEMU, or `/dev/nvme0n1` for bare-metal NVMe.
 
 ```bash
 NODE=192.0.2.10
-INSTALL_DISK=/dev/nvme0n1
+INSTALL_DISK=/dev/sda
 katanactl gen config katana-demo "https://${NODE}:50051" \
   --install-disk "$INSTALL_DISK"
-katanactl machine bootstrap --node "$NODE" --out katana-demo/maintenance-ca.crt
+katanactl apply-config --insecure --node "$NODE" --file katana-demo/machineconfig.yaml
 ```
 
-Compare the printed CA fingerprint with the node console. Applying the
-configuration verifies the signed installer and **overwrites the selected disk**.
-After installation, boot from the installed disk and wait for `Running`.
+`katanactl` generates the runtime PKI and embeds the mTLS credentials in the
+generated files. On a trusted provisioning network, `apply-config --insecure`
+automatically trusts the maintenance CA on first use. The node verifies the
+signed installer before writing the disk. See [maintenance trust](docs/SECURITY.md#maintenance-trust)
+for fingerprint verification before install.
+
+Boot from the installed disk after installation and wait for `Running`.
 Keep `machineconfig.yaml` and `kataconfig` private.
 
 ```bash
-katanactl --ca katana-demo/maintenance-ca.crt apply-config \
-  --node "$NODE" --file katana-demo/machineconfig.yaml
 katanactl --config katana-demo/kataconfig machine phase
 ```
 

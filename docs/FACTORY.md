@@ -2,10 +2,13 @@
 
 ## Build the distribution
 
-For local factory artifact generation, `make -C build factory-dist` first builds
-the OS runtime binaries (`katana-machine`, `katana-network`, `katana-api`,
-`katana-trustd`, and related boot services) and the standalone operator CLI.
-It produces these files.
+Build the runtime, signed maintenance media and standalone operator CLI for a
+specific release. See the [build prerequisites](OPERATIONS.md#prerequisites)
+and install `gcc-mingw-w64-x86-64` for the Windows CLI on Debian or Ubuntu.
+
+```bash
+make -C build factory-dist FACTORY_BASE_VERSION=v1.0.0
+```
 
 ```text
 build/dist/katana-qemu.iso
@@ -17,7 +20,7 @@ build/dist/katanactl
 build/dist/katanactl.exe
 ```
 
-`sudo make -C build factory-dist-raw` additionally writes
+`sudo make -C build factory-dist-raw FACTORY_BASE_VERSION=v1.0.0` additionally writes
 `build/dist/katana-qemu.raw.img` and `build/dist/katana-metal.raw.img`.
 The Make targets use deterministic development signing keys by default; override
 `FACTORY_SOURCE_SIGNING_KEY_HEX` and `FACTORY_OUTPUT_SIGNING_KEY_HEX` outside local testing.
@@ -31,7 +34,7 @@ For local web-wizard development, use staged assets and the explicit in-process
 imager fallback. This does not require access to the Docker daemon:
 
 ```bash
-export KATANA_FACTORY_VERSIONS=v0.1.0
+export KATANA_FACTORY_VERSIONS=v1.0.0
 export KATANA_FACTORY_LOCAL_MODE=1
 export KATANA_FACTORY_IMAGER_LOCAL=1
 export KATANA_FACTORY_TRUSTED_PUBLIC_KEY_HEX="$(cat build/_factory/assets/installer-public-key.hex)"
@@ -39,12 +42,9 @@ export KATANA_FACTORY_SIGNING_KEY_HEX="$(openssl rand -hex 32)"
 cargo run -p katana-factory
 ```
 
-Production Factory workers execute `katana-imager:<version>` containers and
-must have permission to access their configured container runtime socket.
-
-Production model builds run in a release-specific
-`ghcr.io/anu8151/katana-imager:<version>` container. Publish it alongside the
-base boot-assets image for each Katana release. `katana-factory
+Production factory workers need access to the container runtime socket to run
+`ghcr.io/anu8151/katana-imager:<version>`. Publish the imager alongside the
+base boot-assets image for each release. `katana-factory
 stage-base-assets` creates the signed kernel/initrd/rootfs/verity directory and
 `Dockerfile.base` packages it as a normal Docker image. This release path builds
 OS assets only; it skips UKI, ESP, and ISO packaging:
@@ -66,7 +66,7 @@ printf '%s' "$CR_PAT" | sudo docker login ghcr.io -u "$CR_USER" --password-stdin
 sudo docker push ghcr.io/anu8151/katana-imager:v1.0.0
 ```
 
-Tagged CI builds publish the imager with the workflow `GITHUB_TOKEN`.
+The tag workflow has a job to publish the imager with the workflow `GITHUB_TOKEN`.
 Override the image with
 `KATANA_FACTORY_IMAGER_IMAGE_TEMPLATE=registry.example.com/katana/imager:{version}`.
 The default base source is also versioned as `ghcr.io/anu8151/katana:{version}`;
@@ -86,9 +86,6 @@ export KATANA_FACTORY_SIGNING_KEY_HEX='<factory-ed25519-private-key>'
 export KATANA_FACTORY_VERIFY_PUBLIC_KEY_HEX='<factory-ed25519-public-key>'
 export KATANA_FACTORY_TRUSTED_PUBLIC_KEY_HEX='<base-installer-public-key>'
 export KATANA_FACTORY_REGISTRY_HOST=factory.example.com
-# Direct TLS listener (omit behind a TLS-terminating ingress)
-export KATANA_FACTORY_TLS_CERT=/etc/katana-factory/tls.crt
-export KATANA_FACTORY_TLS_KEY=/etc/katana-factory/tls.key
 export KATANA_FACTORY_REQUIRE_HTTPS=1
 # Protect API, UI, downloads, and OCI pulls. Health/readiness remain probeable.
 export KATANA_FACTORY_AUTH_TOKEN='<long-random-bearer-token>'
@@ -116,7 +113,7 @@ export KATANA_FACTORY_CHANNELS=stable=v1.0.0,beta=v1.1.0-beta.1
 cargo run -p katana-factory
 ```
 
-Run the API examples from a separate shell after the factory is ready. Set
+Run the API examples from a separate shell after the factory is ready. Export
 `KATANA_FACTORY_AUTH_TOKEN` there to the configured operator token.
 
 ```bash
@@ -131,8 +128,7 @@ curl -sS -X POST https://factory.example.com/api/v1/schematics \
   -d '{"architecture":"amd64","platform":"metal","boot_model":"uki-v1","customization":{"system_extensions":[],"kernel_args":[]}}'
 # {"id":"<schematic-id>","installer_image":"factory.example.com/metal-installer/<schematic-id>:v1.0.0"}
 
-SCHEMATIC_ID='<schematic-id>'
-JOB_ID='<job-id>'
+SCHEMATIC_ID='<schematic-id>' # from the create-schematic response
 curl -fLO "https://factory.example.com/api/v1/image/${SCHEMATIC_ID}/v1.0.0/iso" \
   -H "authorization: Bearer ${KATANA_FACTORY_AUTH_TOKEN}"
 curl -fsS "https://factory.example.com/api/v1/artifacts/${SCHEMATIC_ID}/v1.0.0/installer-oci" \
@@ -140,23 +136,17 @@ curl -fsS "https://factory.example.com/api/v1/artifacts/${SCHEMATIC_ID}/v1.0.0/i
 curl -fsS "https://factory.example.com/api/v1/boot-assets/${SCHEMATIC_ID}/v1.0.0" \
   -H "authorization: Bearer ${KATANA_FACTORY_AUTH_TOKEN}"
 
-katanactl factory boot-assets "$SCHEMATIC_ID" v1.0.0 \
-  --factory https://factory.example.com \
-  --token "${KATANA_FACTORY_AUTH_TOKEN}"
+katanactl factory boot-assets "$SCHEMATIC_ID" v1.0.0 --factory https://factory.example.com
 
 katanactl factory submit-job "$SCHEMATIC_ID" v1.0.0 installer-oci \
-  --factory https://factory.example.com \
-  --token "${KATANA_FACTORY_AUTH_TOKEN}"
+  --factory https://factory.example.com
 
+JOB_ID='<job-id>' # from the submit-job response
 katanactl factory wait-job "$JOB_ID" \
-  --factory https://factory.example.com \
-  --timeout-secs 600 \
-  --token "${KATANA_FACTORY_AUTH_TOKEN}"
+  --factory https://factory.example.com --timeout-secs 600
 
 katanactl factory download "$SCHEMATIC_ID" v1.0.0 iso \
-  --factory https://factory.example.com \
-  --output katana-metal.iso \
-  --token "${KATANA_FACTORY_AUTH_TOKEN}"
+  --factory https://factory.example.com --output katana-metal.iso
 
 katanactl --format json factory schematic-template \
   --version v1.0.0 \
@@ -173,12 +163,12 @@ curl -sS -X POST https://factory.example.com/api/v1/jobs \
 
 Set `KATANA_FACTORY_COSIGN_PUBLIC_KEY` to additionally require cosign signatures when the factory pulls base or extension images.
 The factory serializes concurrent builds for the same schematic and format, verifies persisted schematic hashes on lookup, and returns JSON errors for API and registry failures. `/readyz` and `/api/v1/catalog` expose artifact cache, CDN, channel, Ed25519, and cosign state so CI/CD can assert the release pipeline before publishing.
-Behind a TLS-terminating ingress, omit `KATANA_FACTORY_TLS_CERT`/`KATANA_FACTORY_TLS_KEY`, set `KATANA_FACTORY_TRUST_FORWARDED_PROTO=1`, and preserve `X-Forwarded-Proto: https`.
+See [factory TLS](SECURITY.md#factory-tls) for direct TLS or a terminating ingress.
 
 Talos-compatible discovery and download routes are also available:
 
 ```bash
-export KATANA_FACTORY_VERSIONS=v1.0.0,v1.1.0 # optional; otherwise registry tags are discovered
+export KATANA_FACTORY_VERSIONS=v1.0.0 # optional; otherwise registry tags are discovered
 SCHEMATIC_ID='<schematic-id>'
 curl -fsS https://factory.example.com/versions
 curl -fsS https://factory.example.com/version/v1.0.0/extensions/official
