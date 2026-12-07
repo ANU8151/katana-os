@@ -1,0 +1,1244 @@
+use std::collections::{HashMap, HashSet};
+use std::fs::{self, OpenOptions};
+use std::io;
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use nix::libc;
+use tokio::sync::{broadcast, Mutex, Notify, RwLock};
+use tracing::{info, warn};
+use uuid::Uuid;
+
+use crate::config::DragonballConfig;
+use crate::containerd::output::{OutputDrains, TaskOutput};
+use crate::containerd::{ContainerdClient, TaskStatus};
+use crate::error::{KatanaRuntimeError, Result};
+use crate::network::{self, WorkloadNetwork};
+use crate::stats::WorkloadStats;
+use crate::vm::{BlockDevice, MicroVm, VmState, VolumeMount, WorkloadTier};
+use katana_common::workload_ports::parse_published_ports;
+use katana_proto::workload::CreateWorkloadRequest;
+use katana_storage::{StorageError, StorageManager};
+use katana_tenant::{store::TenantRecord, TenantManager};
+
+const MIN_TASK_LAUNCH_TIMEOUT_MS: u64 = 600_000;
+const GRACEFUL_STOP_TIMEOUT: Duration = Duration::from_secs(12);
+const CONTAINERD_CLEANUP_TIMEOUT: Duration = Duration::from_secs(15);
+const KVM_API_VERSION: i32 = 12;
+#[cfg(target_env = "musl")]
+type IoctlRequest = libc::c_int;
+#[cfg(not(target_env = "musl"))]
+type IoctlRequest = libc::c_ulong;
+const KVM_GET_API_VERSION: IoctlRequest = 0xAE00 as IoctlRequest;
+const KVM_CREATE_VM: IoctlRequest = 0xAE01 as IoctlRequest;
+const KVM_RECOVERY_WINDOW: Duration = Duration::from_secs(10);
+const KVM_RECOVERY_INTERVAL: Duration = Duration::from_millis(500);
+
+/// Virtualization mode detected at runtime startup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VirtMode {
+    /// Direct hardware KVM — bare-metal or full KVM passthrough.
+    HardwareAccelerated,
+    /// KVM device present but an ioctl preflight indicates strict
+    /// nested-virtualization constraints from a parent hypervisor. Kata config
+    /// is patched to skip the nested-environment guard at startup.
+    NestedCompatibility,
+    /// `/dev/kvm` not accessible.  Workloads fall back to `io.containerd.runc.v2`.
+    RuncFallback,
+}
+
+impl VirtMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::HardwareAccelerated => "hardware-accelerated",
+            Self::NestedCompatibility => "nested-compatibility",
+            Self::RuncFallback => "runc-fallback",
+        }
+    }
+
+    pub fn display_label(self) -> &'static str {
+        match self {
+            Self::HardwareAccelerated => "Active (Hardware Accelerated)",
+            Self::NestedCompatibility => "Active (Nested Compatibility Mode)",
+            Self::RuncFallback => "Unavailable (Fallback: Native runc)",
+        }
+    }
+}
+
+fn nested_kata_config(content: &str) -> Option<String> {
+    const DRAGONBALL_SECTION: &str = "[hypervisor.dragonball]";
+    let mut found = false;
+    let mut dragonball = false;
+    let mut patched = String::with_capacity(content.len());
+    for line in content.lines() {
+        let trimmed = line.trim_start();
+        let key = trimmed
+            .trim_start_matches('#')
+            .split_once('=')
+            .map(|(key, _)| key.trim());
+        if key == Some("disable_block_device_use") {
+            continue;
+        }
+        if trimmed.starts_with('[') {
+            dragonball = trimmed == DRAGONBALL_SECTION;
+        }
+        if dragonball
+            && !trimmed.starts_with('#')
+            && matches!(key, Some("disable_nesting_checks" | "enable_iommu"))
+        {
+            continue;
+        }
+        patched.push_str(line);
+        patched.push('\n');
+        if trimmed == DRAGONBALL_SECTION {
+            found = true;
+            patched.push_str("disable_nesting_checks = true\n");
+        }
+    }
+    found.then_some(patched)
+}
+
+fn patch_kata_config_for_nested() -> bool {
+    const CONFIG_PATH: &str = "/etc/kata-containers/runtime-rs/configuration.toml";
+    let content = match std::fs::read_to_string(CONFIG_PATH) {
+        Ok(c) => c,
+        Err(e) => {
+            warn!(error = %e, path = CONFIG_PATH, "nested KVM: cannot read Kata config for patching");
+            return false;
+        }
+    };
+    let Some(patched) = nested_kata_config(&content) else {
+        warn!(path = CONFIG_PATH, "missing Dragonball hypervisor section");
+        return false;
+    };
+    match std::fs::write(CONFIG_PATH, &patched) {
+        Ok(()) => {
+            info!(
+                path = CONFIG_PATH,
+                "Kata config patched for nested KVM compatibility (disable_nesting_checks=true)"
+            );
+            true
+        }
+        Err(e) => {
+            warn!(error = %e, path = CONFIG_PATH, "failed to patch Kata config for nested KVM");
+            false
+        }
+    }
+}
+
+fn write_virt_state(mode: VirtMode) {
+    let _ = std::fs::create_dir_all("/run/katana");
+    if let Err(e) = std::fs::write("/run/katana/virt-state", mode.as_str()) {
+        warn!(error = %e, "failed to write /run/katana/virt-state");
+    }
+}
+
+/// Probe KVM availability and determine the appropriate virtualization mode.
+///
+/// Side effects:
+/// - If `NestedCompatibility`: patches the Dragonball runtime configuration.
+/// - Always writes `/run/katana/virt-state` with the mode string.
+pub fn probe_kvm_mode() -> VirtMode {
+    probe_kvm_mode_with_logging(true)
+}
+
+fn probe_kvm_mode_with_logging(log_unavailable: bool) -> VirtMode {
+    let kvm = match OpenOptions::new().read(true).write(true).open("/dev/kvm") {
+        Ok(f) => f,
+        Err(e) => {
+            if log_unavailable {
+                warn!(
+                    reason = %format!("cannot open /dev/kvm: {e}"),
+                    "KVM unavailable — workloads will use native runc isolation (io.containerd.runc.v2)"
+                );
+            }
+            write_virt_state(VirtMode::RuncFallback);
+            return VirtMode::RuncFallback;
+        }
+    };
+
+    // SAFETY: KVM_GET_API_VERSION is a read-only ioctl on a valid /dev/kvm fd.
+    let api_version = unsafe { libc::ioctl(kvm.as_raw_fd(), KVM_GET_API_VERSION, 0) };
+    if api_version < 0 {
+        let err = std::io::Error::last_os_error();
+        let errno = err.raw_os_error().unwrap_or(0);
+        if errno == libc::EINVAL {
+            warn!(
+                "KVM_GET_API_VERSION returned EINVAL (errno 22) — parent hypervisor enforces \
+                 strict nested virt constraints; patching Kata config for NestedCompatibility mode"
+            );
+            if patch_kata_config_for_nested() {
+                write_virt_state(VirtMode::NestedCompatibility);
+                return VirtMode::NestedCompatibility;
+            }
+            warn!("Kata config patch failed — falling back to native runc isolation");
+            write_virt_state(VirtMode::RuncFallback);
+            return VirtMode::RuncFallback;
+        }
+        if log_unavailable {
+            warn!(
+                reason = %format!("KVM_GET_API_VERSION failed: {err}"),
+                errno,
+                "KVM unavailable — falling back to native runc isolation"
+            );
+        }
+        write_virt_state(VirtMode::RuncFallback);
+        return VirtMode::RuncFallback;
+    }
+
+    if api_version != KVM_API_VERSION {
+        if log_unavailable {
+            warn!(
+                api_version,
+                expected = KVM_API_VERSION,
+                "unexpected KVM API version — falling back to native runc isolation"
+            );
+        }
+        write_virt_state(VirtMode::RuncFallback);
+        return VirtMode::RuncFallback;
+    }
+
+    // SAFETY: KVM_CREATE_VM probes whether the kernel will allow VM creation.
+    let vm_fd = unsafe { libc::ioctl(kvm.as_raw_fd(), KVM_CREATE_VM, 0) };
+    if vm_fd < 0 {
+        let err = std::io::Error::last_os_error();
+        let errno = err.raw_os_error().unwrap_or(0);
+        warn!(
+            reason = %format!("KVM_CREATE_VM preflight failed: {err}"),
+            errno,
+            "KVM API v12 is available but VM creation is constrained; patching Kata config for NestedCompatibility mode"
+        );
+        if patch_kata_config_for_nested() {
+            write_virt_state(VirtMode::NestedCompatibility);
+            info!(
+                previous = "runc-fallback",
+                mode = "nested-compatibility",
+                runtime = "Dragonball",
+                "Dynamically promoted runtime capability from runc-fallback to Dragonball (Nested Compat) via virt-state rewrite."
+            );
+            return VirtMode::NestedCompatibility;
+        }
+        warn!("Kata config patch failed — falling back to native runc isolation");
+        write_virt_state(VirtMode::RuncFallback);
+        return VirtMode::RuncFallback;
+    }
+
+    // SAFETY: vm_fd was returned by KVM_CREATE_VM and is owned by this scope.
+    unsafe { libc::close(vm_fd) };
+
+    info!("KVM hardware acceleration available (HardwareAccelerated mode)");
+    write_virt_state(VirtMode::HardwareAccelerated);
+    VirtMode::HardwareAccelerated
+}
+
+async fn refresh_virt_mode_if_fallback(
+    virt_mode: &RwLock<VirtMode>,
+    log_unavailable: bool,
+) -> VirtMode {
+    let mut current = virt_mode.write().await;
+    if *current != VirtMode::RuncFallback {
+        return *current;
+    }
+
+    let observed = probe_kvm_mode_with_logging(log_unavailable);
+    if observed != VirtMode::RuncFallback {
+        info!(
+            previous = current.as_str(),
+            mode = observed.as_str(),
+            label = observed.display_label(),
+            "VIRTUALIZATION: KVM became available after startup; promoting runtime capability"
+        );
+        *current = observed;
+    }
+    observed
+}
+
+async fn watch_kvm_recovery(virt_mode: Arc<RwLock<VirtMode>>) {
+    let deadline = Instant::now() + KVM_RECOVERY_WINDOW;
+    let mut interval = tokio::time::interval(KVM_RECOVERY_INTERVAL);
+
+    loop {
+        interval.tick().await;
+        if refresh_virt_mode_if_fallback(&virt_mode, false).await != VirtMode::RuncFallback {
+            return;
+        }
+        if Instant::now() >= deadline {
+            warn!(
+                seconds = KVM_RECOVERY_WINDOW.as_secs(),
+                "KVM remained unavailable during startup recovery window; future workload launches will still re-probe lazily"
+            );
+            return;
+        }
+    }
+}
+
+// ── Events ─────────────────────────────────────────────────────────────────
+
+/// Lifecycle events emitted by the RuntimeManager.
+#[derive(Debug, Clone)]
+pub enum VmEvent {
+    Started {
+        vm_id: String,
+        tenant: String,
+        workload: String,
+        pid: u32,
+    },
+    Stopped {
+        vm_id: String,
+        tenant: String,
+        exit_code: Option<i32>,
+    },
+    Failed {
+        vm_id: String,
+        tenant: String,
+        reason: String,
+    },
+}
+
+/// Summary of a running workload, returned by list_workloads().
+#[derive(Debug, Clone)]
+pub struct WorkloadSummary {
+    pub vm_id: String,
+    pub tenant: String,
+    pub workload_name: String,
+    pub image: String,
+    pub state: String,
+    pub vcpus: u32,
+    pub memory_mb: u32,
+    pub vsock_cid: u32,
+    pub started_at: Option<Instant>,
+    pub volume_ids: Vec<String>,
+    pub ip: String,
+    pub ports: Vec<String>,
+}
+
+fn log_virt_mode_for_workload(vm_id: &str, mode: VirtMode) {
+    match mode {
+        VirtMode::HardwareAccelerated => info!(vm_id, "workload: KVM hardware acceleration active"),
+        VirtMode::NestedCompatibility => warn!(
+            vm_id,
+            "workload: nested KVM compatibility mode — Kata config patched, using vCPU blocks"
+        ),
+        VirtMode::RuncFallback => warn!(
+            vm_id,
+            "workload: KVM unavailable — using native runc isolation (io.containerd.runc.v2)"
+        ),
+    }
+}
+
+async fn remove_containerd_resources(
+    ctd: &ContainerdClient,
+    workload: &Workload,
+    vm_id: &str,
+) -> Result<()> {
+    let stopped = tokio::time::timeout(GRACEFUL_STOP_TIMEOUT, ctd.stop_task(vm_id)).await;
+    if !matches!(stopped, Ok(Ok(true))) {
+        let reason = match stopped {
+            Ok(Ok(_)) => "task not found".to_owned(),
+            Ok(Err(error)) => error.to_string(),
+            Err(_) => "graceful task stop timed out".to_owned(),
+        };
+        warn!(vm_id, %reason, "forcing workload teardown");
+        ctd.kill_kata_shim(workload_uuid(vm_id)?)?;
+        // Dragonball is in-process, and any remaining children are scoped to the workload.
+        workload.vm.lock().await.cleanup_cgroup()?;
+        tokio::time::timeout(
+            CONTAINERD_CLEANUP_TIMEOUT,
+            ctd.delete_disconnected_task(vm_id),
+        )
+        .await
+        .map_err(|_| KatanaRuntimeError::VmStop {
+            vm_id: vm_id.to_string(),
+            reason: "timed out deleting task after forced shutdown".into(),
+        })??;
+    }
+
+    if let Some(drains) = workload.output.lock().await.take() {
+        drains.finish().await;
+    }
+    if let Err(error) = TaskOutput::for_workload(workload_uuid(vm_id)?)
+        .remove()
+        .await
+    {
+        warn!(vm_id, %error, "could not remove workload FIFOs");
+    }
+
+    tokio::time::timeout(CONTAINERD_CLEANUP_TIMEOUT, async {
+        ctd.delete_container(vm_id).await?;
+        ctd.remove_snapshot(vm_id).await
+    })
+    .await
+    .map_err(|_| KatanaRuntimeError::VmStop {
+        vm_id: vm_id.to_string(),
+        reason: "timed out deleting container metadata and snapshot".into(),
+    })?
+}
+
+struct Workload {
+    vm: Mutex<MicroVm>,
+    operation: Mutex<()>,
+    output: Mutex<Option<OutputDrains>>,
+    cancel_pull: Notify,
+}
+
+impl Workload {
+    fn new(vm: MicroVm) -> Self {
+        Self {
+            vm: Mutex::new(vm),
+            operation: Mutex::new(()),
+            output: Mutex::new(None),
+            cancel_pull: Notify::new(),
+        }
+    }
+}
+
+/// Manages the lifecycle of all Dragonball microVMs.
+pub struct RuntimeManager {
+    vms: RwLock<HashMap<String, Arc<Workload>>>,
+    state_dir: PathBuf,
+    storage: Arc<StorageManager>,
+    config: DragonballConfig,
+    event_tx: broadcast::Sender<VmEvent>,
+    cid_counter: AtomicU32,
+    containerd: RwLock<Option<Arc<crate::containerd::ContainerdClient>>>,
+    /// Virtualization mode promoted dynamically when KVM appears after startup.
+    pub virt_mode: Arc<RwLock<VirtMode>>,
+}
+
+impl RuntimeManager {
+    /// Create a new RuntimeManager with the given configuration.
+    ///
+    /// Probes KVM availability at startup and keeps a bounded recovery watcher
+    /// alive for late misc-device registration. Workload launches also re-probe
+    /// lazily while the runtime remains in fallback mode.
+    pub async fn new(
+        cfg: DragonballConfig,
+        state_dir: PathBuf,
+        storage: Arc<StorageManager>,
+    ) -> Result<Self> {
+        let initial_virt_mode = probe_kvm_mode();
+        info!(
+            mode = initial_virt_mode.as_str(),
+            label = initial_virt_mode.display_label(),
+            "VIRTUALIZATION: {}",
+            initial_virt_mode.display_label()
+        );
+        let virt_mode = Arc::new(RwLock::new(initial_virt_mode));
+        if initial_virt_mode == VirtMode::RuncFallback {
+            tokio::spawn(watch_kvm_recovery(Arc::clone(&virt_mode)));
+        }
+
+        let containerd = match crate::containerd::ContainerdClient::connect_with_retry(
+            crate::containerd::CONTAINERD_ADDR,
+            crate::containerd::NAMESPACE,
+            Duration::from_secs(30),
+            Duration::from_millis(500),
+        )
+        .await
+        {
+            Ok(c) => {
+                info!("connected to containerd");
+                Some(Arc::new(c))
+            }
+            Err(e) => {
+                warn!(error = %e, "containerd unavailable — workload operations will fail until containerd is reachable");
+                None
+            }
+        };
+
+        Self::load(cfg, state_dir, storage, virt_mode, containerd)
+    }
+
+    fn load(
+        cfg: DragonballConfig,
+        state_dir: PathBuf,
+        storage: Arc<StorageManager>,
+        virt_mode: Arc<RwLock<VirtMode>>,
+        containerd: Option<Arc<ContainerdClient>>,
+    ) -> Result<Self> {
+        // Workload records survive API restarts during the boot. Their runtime
+        // handles (network namespaces, block devices and tasks) are boot-local.
+        fs::create_dir_all(&state_dir)?;
+        let mut vms = HashMap::new();
+        let mut next_cid = cfg.vsock_cid_base;
+        for entry in fs::read_dir(&state_dir)? {
+            let path = entry?.path();
+            if path.extension().and_then(|value| value.to_str()) != Some("json") {
+                continue;
+            }
+            let mut vm: MicroVm = serde_json::from_slice(&fs::read(&path)?).map_err(|error| {
+                KatanaRuntimeError::Serialization(format!("{}: {error}", path.display()))
+            })?;
+            if vm.deleting {
+                vm.state = VmState::Stopping;
+            }
+            next_cid = next_cid.max(vm.vsock_cid.saturating_add(1));
+            vms.insert(vm.id.clone(), Arc::new(Workload::new(vm)));
+        }
+
+        let (event_tx, _) = broadcast::channel(256);
+        Ok(Self {
+            vms: RwLock::new(vms),
+            state_dir,
+            storage,
+            config: cfg,
+            event_tx,
+            cid_counter: AtomicU32::new(next_cid),
+            containerd: RwLock::new(containerd),
+            virt_mode,
+        })
+    }
+
+    async fn current_virt_mode(&self) -> VirtMode {
+        refresh_virt_mode_if_fallback(&self.virt_mode, true).await
+    }
+
+    /// Return the containerd client, or an error if containerd is unavailable.
+    async fn containerd_client(&self) -> Result<Arc<crate::containerd::ContainerdClient>> {
+        if let Some(client) = self.containerd.read().await.clone() {
+            return Ok(client);
+        }
+
+        let client = Arc::new(
+            crate::containerd::ContainerdClient::connect_with_retry(
+                crate::containerd::CONTAINERD_ADDR,
+                crate::containerd::NAMESPACE,
+                Duration::from_secs(10),
+                Duration::from_millis(500),
+            )
+            .await?,
+        );
+        *self.containerd.write().await = Some(Arc::clone(&client));
+        info!("connected to containerd");
+        Ok(client)
+    }
+
+    fn persist(&self, vm: &MicroVm) -> Result<()> {
+        let path = self.state_dir.join(format!("{}.json", vm.id));
+        let temp = self.state_dir.join(format!(".{}.tmp", Uuid::new_v4()));
+        let result = (|| -> Result<()> {
+            let file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&temp)?;
+            serde_json::to_writer(file, vm)
+                .map_err(|error| KatanaRuntimeError::Serialization(error.to_string()))?;
+            fs::rename(&temp, path)?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(temp);
+        }
+        result
+    }
+
+    pub fn validate_workload(&self, req: &CreateWorkloadRequest) -> Result<()> {
+        parse_published_ports(&req.ports).map_err(KatanaRuntimeError::InvalidWorkload)?;
+        crate::identity::validate_user(&req.user)?;
+        if let Some(capabilities) = &req.capabilities {
+            for value in capabilities.add.iter().chain(&capabilities.drop) {
+                crate::identity::normalize_capability(value)?;
+            }
+        }
+        for (field, value) in [("tenant", req.tenant.as_str()), ("name", req.name.as_str())] {
+            if value.trim().is_empty()
+                || matches!(value, "." | "..")
+                || value.contains(['/', '\\', '\0'])
+                || value.len() > 255
+            {
+                return Err(KatanaRuntimeError::InvalidWorkload(format!(
+                    "{field} must be a single path component"
+                )));
+            }
+        }
+        if req.image.is_empty()
+            || req.image.starts_with('-')
+            || req
+                .image
+                .chars()
+                .any(|ch| ch.is_whitespace() || ch.is_control())
+        {
+            return Err(KatanaRuntimeError::InvalidWorkload(
+                "image must be a container image reference".into(),
+            ));
+        }
+        if !(0..=2).contains(&req.tier) {
+            return Err(KatanaRuntimeError::InvalidWorkload(
+                "unknown workload tier".into(),
+            ));
+        }
+        if let Some(res) = &req.resources {
+            let default = u64::from(self.config.default_memory_mb);
+            let min = if res.memory_mb_min == 0 {
+                default
+            } else {
+                res.memory_mb_min
+            };
+            let max = if res.memory_mb_max == 0 {
+                default
+            } else {
+                res.memory_mb_max
+            };
+            if min > max || max > u64::from(u32::MAX) {
+                return Err(KatanaRuntimeError::InvalidWorkload(
+                    "memory limits must fit in 32 bits and minimum must not exceed maximum".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Upgrade records written before workloads had their own namespaces.
+    pub async fn restore_networks(&self, tenants: &TenantManager) {
+        let workloads = self.vms.write().await;
+        let mut used = HashSet::new();
+        let mut legacy = Vec::new();
+        for workload in workloads.values() {
+            let vm = workload.vm.lock().await;
+            if let Some(network) = vm.network {
+                used.insert(network.ip);
+            } else if !vm.deleting {
+                legacy.push(Arc::clone(workload));
+            }
+        }
+        for workload in legacy {
+            let mut vm = workload.vm.lock().await;
+            let result = async {
+                let id = workload_uuid(&vm.id)?;
+                let tenant = tenants.get_status(&vm.tenant).await?;
+                let network = WorkloadNetwork::allocate(tenant.vni, tenant.subnet, &used)?;
+                vm.network = Some(network);
+                vm.netns_path = network::netns_path(id);
+                self.persist(&vm)?;
+                used.insert(network.ip);
+                Result::Ok(())
+            }
+            .await;
+            if let Err(error) = result {
+                vm.network = None;
+                warn!(vm_id = %vm.id, %error, "could not restore workload network allocation");
+            }
+        }
+    }
+
+    /// Validate and record a workload for the controller to launch.
+    pub async fn create_workload(
+        &self,
+        req: CreateWorkloadRequest,
+        tenant: &TenantRecord,
+        volume_mounts: Vec<VolumeMount>,
+    ) -> Result<String> {
+        self.validate_workload(&req)?;
+        let uuid = Uuid::new_v4();
+        let id = uuid.to_string();
+        let ports =
+            parse_published_ports(&req.ports).map_err(KatanaRuntimeError::InvalidWorkload)?;
+        let tier = match req.tier {
+            1 => WorkloadTier::Burstable,
+            2 => WorkloadTier::BestEffort,
+            _ => WorkloadTier::Guaranteed,
+        };
+        let resources = req.resources.unwrap_or_default();
+        let default_if_zero = |value, default| if value == 0 { default } else { value };
+        let cgroup_path = PathBuf::from("/sys/fs/cgroup/katana")
+            .join(&req.tenant)
+            .join(&req.name);
+        let mut vms = self.vms.write().await;
+        let mut used = HashSet::new();
+        for existing in vms.values() {
+            let existing = existing.vm.lock().await;
+            if existing.cgroup_path == cgroup_path {
+                return Err(KatanaRuntimeError::WorkloadExists {
+                    tenant: req.tenant,
+                    name: req.name,
+                });
+            }
+            if let Some(port) = ports.iter().find(|port| {
+                existing
+                    .ports
+                    .iter()
+                    .any(|bound| bound.binding() == port.binding())
+            }) {
+                return Err(KatanaRuntimeError::PortInUse(format!(
+                    "{}/{}",
+                    port.host, port.protocol
+                )));
+            }
+            if let Some(network) = existing.network {
+                used.insert(network.ip);
+            }
+        }
+        let network = WorkloadNetwork::allocate(tenant.vni, tenant.subnet, &used)?;
+        let vm = MicroVm {
+            id: id.clone(),
+            tenant: req.tenant,
+            workload_name: req.name,
+            state: VmState::Pending,
+            vcpus: default_if_zero(resources.vcpus, self.config.default_vcpus),
+            memory_mb_min: default_if_zero(
+                resources.memory_mb_min as u32,
+                self.config.default_memory_mb,
+            ),
+            memory_mb_max: default_if_zero(
+                resources.memory_mb_max as u32,
+                self.config.default_memory_mb,
+            ),
+            hugepages: resources.hugepages,
+            balloon: resources.balloon,
+            tier,
+            vsock_cid: self.cid_counter.fetch_add(1, Ordering::SeqCst),
+            image: req.image,
+            command: req.command,
+            env: req.env.into_iter().collect(),
+            user: req.user,
+            capabilities: req
+                .capabilities
+                .map(|capabilities| crate::identity::CapabilityChanges {
+                    add: capabilities.add,
+                    drop: capabilities.drop,
+                })
+                .unwrap_or_default(),
+            launch_attempted: false,
+            deleting: false,
+            netns_path: network::netns_path(uuid),
+            network: Some(network),
+            ports,
+            network_attempted: false,
+            cgroup_path,
+            volume_mounts,
+            block_devices: Vec::new(),
+            cgroup_guard: None,
+        };
+
+        self.persist(&vm)?;
+        vms.insert(id.clone(), Arc::new(Workload::new(vm)));
+        Ok(id)
+    }
+
+    async fn workload(&self, id: &str) -> Result<Arc<Workload>> {
+        self.vms
+            .read()
+            .await
+            .get(id)
+            .cloned()
+            .ok_or_else(|| KatanaRuntimeError::WorkloadNotFound(id.to_string()))
+    }
+
+    /// Reconcile a queued or failed workload. An independent operation lock
+    /// keeps concurrent reconcile events from creating duplicate tasks.
+    pub async fn reconcile_workload(&self, id: &str) -> Result<()> {
+        let workload = match self.workload(id).await {
+            Ok(workload) => workload,
+            Err(KatanaRuntimeError::WorkloadNotFound(_)) => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        let Ok(_operation) = workload.operation.try_lock() else {
+            return Ok(());
+        };
+        let deleting = workload.vm.lock().await.deleting;
+        if deleting {
+            return self.finish_delete(&workload, id).await;
+        }
+        let (image, attempted) = {
+            let mut vm = workload.vm.lock().await;
+            if vm.deleting || !matches!(vm.state, VmState::Pending | VmState::Failed(_)) {
+                return Ok(());
+            }
+            vm.state = VmState::Pulling;
+            (vm.image.clone(), vm.launch_attempted)
+        };
+
+        let result = self.launch_workload(&workload, id, &image, attempted).await;
+        if let Err(error) = &result {
+            let mut vm = workload.vm.lock().await;
+            if !vm.deleting {
+                vm.state = VmState::Failed(error.to_string());
+                let _ = self.event_tx.send(VmEvent::Failed {
+                    vm_id: id.to_string(),
+                    tenant: vm.tenant.clone(),
+                    reason: error.to_string(),
+                });
+            }
+        }
+        result
+    }
+
+    async fn launch_workload(
+        &self,
+        workload: &Arc<Workload>,
+        id: &str,
+        image: &str,
+        attempted: bool,
+    ) -> Result<()> {
+        let uuid = workload_uuid(id)?;
+        let (network, ports, network_attempted) = {
+            let vm = workload.vm.lock().await;
+            (
+                vm.network.ok_or_else(|| {
+                    KatanaRuntimeError::Network("tenant network allocation unavailable".into())
+                })?,
+                vm.ports.clone(),
+                vm.network_attempted,
+            )
+        };
+        let ctd = tokio::select! {
+            biased;
+            _ = workload.cancel_pull.notified() => return Ok(()),
+            result = self.containerd_client() => result?,
+        };
+
+        if attempted {
+            // The previous launch may have completed in containerd even if
+            // the API process never observed its result.
+            let status = tokio::select! {
+                biased;
+                _ = workload.cancel_pull.notified() => return Ok(()),
+                result = ctd.task_status(id) => result,
+            };
+            match status {
+                Ok(TaskStatus::Running { pid }) if network_attempted && network::exists(uuid) => {
+                    let mut output = workload.output.lock().await;
+                    if output.is_none() {
+                        match TaskOutput::for_workload(uuid).attach().await {
+                            Ok(drains) => *output = Some(drains),
+                            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                            Err(error) => {
+                                warn!(vm_id = id, %error, "could not resume workload output")
+                            }
+                        }
+                    }
+                    drop(output);
+                    if let Err(error) = ctd.close_stdin(id, "").await {
+                        warn!(vm_id = id, %error, "could not close recovered workload stdin");
+                    }
+                    network.restore_rules(uuid, &ports)?;
+                    self.record_running(workload, &ctd, pid).await;
+                    return Ok(());
+                }
+                Err(error) => warn!(vm_id = id, %error, "could not recover previous task"),
+                _ => {}
+            }
+        }
+
+        tokio::select! {
+            biased;
+            _ = workload.cancel_pull.notified() => return Ok(()),
+            result = ctd.ensure_image(image) => result?,
+        }
+
+        if attempted {
+            remove_containerd_resources(&ctd, workload, id).await?;
+            workload.vm.lock().await.cleanup_cgroup()?;
+        }
+        if network_attempted {
+            network::clean_up(uuid)?;
+        }
+
+        let image_config = tokio::select! {
+            biased;
+            _ = workload.cancel_pull.notified() => return Ok(()),
+            result = tokio::time::timeout(Duration::from_secs(30), ctd.image_config(image)) => {
+                result.map_err(|_| KatanaRuntimeError::VmStart {
+                    vm_id: id.to_string(),
+                    reason: "timed out reading OCI image config".into(),
+                })??
+            }
+        };
+        let snapshot_parent = image_config.snapshot_parent()?;
+        let mounts = {
+            let vm = workload.vm.lock().await;
+            if vm.deleting {
+                return Ok(());
+            }
+            vm.volume_mounts.clone()
+        };
+        let devices = self.prepare_volume_mounts(id, &mounts).await?;
+        {
+            let mut vm = workload.vm.lock().await;
+            if vm.deleting {
+                return Ok(());
+            }
+            vm.state = VmState::Starting;
+            vm.block_devices = devices;
+            if !vm.launch_attempted || !vm.network_attempted {
+                let before = (vm.launch_attempted, vm.network_attempted);
+                vm.launch_attempted = true;
+                vm.network_attempted = true;
+                if let Err(error) = self.persist(&vm) {
+                    (vm.launch_attempted, vm.network_attempted) = before;
+                    return Err(error);
+                }
+            }
+            vm.cgroup_guard = Some(vm.setup_cgroup()?);
+        }
+
+        let result = async {
+            tokio::task::spawn_blocking(move || network.prepare(uuid, &ports))
+                .await
+                .map_err(io::Error::other)??;
+            self.start_containerd_task(workload, &ctd, id, image, snapshot_parent, &image_config)
+                .await
+        }
+        .await;
+        match result {
+            Ok(Some(pid)) => self.record_running(workload, &ctd, pid).await,
+            Ok(None) => {}
+            Err(error) => {
+                if let Err(cleanup) = remove_containerd_resources(&ctd, workload, id).await {
+                    warn!(vm_id = id, error = %cleanup, "failed to clean up containerd after launch");
+                } else {
+                    if let Err(cleanup) = workload.vm.lock().await.cleanup_cgroup() {
+                        warn!(vm_id = id, error = %cleanup, "failed to clean up cgroup after launch");
+                    }
+                    if let Err(cleanup) = network::clean_up(uuid) {
+                        warn!(vm_id = id, error = %cleanup, "failed to clean up network after launch");
+                    }
+                }
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
+    async fn prepare_volume_mounts(
+        &self,
+        id: &str,
+        mounts: &[VolumeMount],
+    ) -> Result<Vec<BlockDevice>> {
+        let mut devices = Vec::with_capacity(mounts.len());
+        for mount in mounts {
+            let device = self.storage.prepare_block_device(&mount.volume_id).await?;
+            self.storage
+                .attach_volume(
+                    &mount.volume_id,
+                    id,
+                    &mount.guest_path.to_string_lossy(),
+                    mount.read_only,
+                )
+                .await?;
+            devices.push(BlockDevice {
+                path: device.device_path,
+                guest_path: mount.guest_path.clone(),
+                read_only: mount.read_only,
+                serial: mount.volume_id.clone(),
+            });
+        }
+        Ok(devices)
+    }
+
+    async fn start_containerd_task(
+        &self,
+        workload: &Workload,
+        ctd: &ContainerdClient,
+        id: &str,
+        image: &str,
+        snapshot_parent: String,
+        image_config: &crate::containerd::ImageConfig,
+    ) -> Result<Option<u32>> {
+        let virt_mode = self.current_virt_mode().await;
+        let runtime = if virt_mode == VirtMode::RuncFallback {
+            crate::containerd::RUNC_RUNTIME
+        } else {
+            crate::containerd::KATA_RUNTIME
+        };
+        let launch_timeout =
+            Duration::from_millis(self.config.boot_timeout_ms.max(MIN_TASK_LAUNCH_TIMEOUT_MS));
+        tokio::time::timeout(launch_timeout, async {
+            let mounts = ctd.prepare_snapshot(id, snapshot_parent).await?;
+            let user = image_config.user(&workload.vm.lock().await.user).to_owned();
+            let cwd = PathBuf::from(image_config.working_dir()?);
+            let snapshot = mounts.clone();
+            let user = tokio::task::spawn_blocking(move || {
+                crate::identity::prepare_process_rootfs(&user, &cwd, &snapshot)
+            })
+            .await
+            .map_err(io::Error::other)??;
+            let (oci_bytes, owned_volumes) = {
+                let vm = workload.vm.lock().await;
+                if vm.deleting {
+                    return Ok(None);
+                }
+                let oci = crate::containerd::build_oci_spec(&vm, image_config, &user)?;
+                let bytes = serde_json::to_vec(&oci)
+                    .map_err(|error| KatanaRuntimeError::Serialization(error.to_string()))?;
+                let volumes = vm
+                    .block_devices
+                    .iter()
+                    .filter(|device| device.needs_filesystem_owner(&user))
+                    .cloned()
+                    .collect::<Vec<_>>();
+                (bytes, volumes)
+            };
+            for volume in owned_volumes {
+                self.storage
+                    .set_block_volume_owner(&volume.serial, id, volume.path, user.uid(), user.gid())
+                    .await?;
+            }
+            ctd.create_container(id, image, id, oci_bytes, runtime)
+                .await?;
+            if workload.vm.lock().await.deleting {
+                return Ok(None);
+            }
+            log_virt_mode_for_workload(id, virt_mode);
+            let stdin = crate::containerd::StdinFifo::for_runtime(runtime)?;
+            let output = TaskOutput::for_workload(workload_uuid(id)?);
+            let (keepers, drains) = output.prepare().await?;
+            *workload.output.lock().await = Some(drains);
+            let pid = ctd.create_task(id, mounts, stdin.as_ref(), &output).await?;
+            if workload.vm.lock().await.deleting {
+                return Ok(None);
+            }
+            ctd.start_process(id, "", stdin).await.map_err(|status| {
+                KatanaRuntimeError::ContainerdApi(format!("start task {id}: {status}"))
+            })?;
+            drop(keepers);
+            info!(container_id = id, "containerd task started");
+            Ok(Some(pid))
+        })
+        .await
+        .map_err(|_| KatanaRuntimeError::VmStart {
+            vm_id: id.to_string(),
+            reason: format!(
+                "containerd task launch timed out after {}ms",
+                launch_timeout.as_millis()
+            ),
+        })?
+    }
+
+    async fn record_running(
+        &self,
+        workload: &Arc<Workload>,
+        ctd: &Arc<ContainerdClient>,
+        pid: u32,
+    ) {
+        let mut vm = workload.vm.lock().await;
+        if vm.deleting {
+            return;
+        }
+        if let Some(guard) = vm.cgroup_guard.as_mut() {
+            guard.disarm();
+        }
+        let started_at = Instant::now();
+        vm.state = VmState::Running { pid, started_at };
+        let _ = self.event_tx.send(VmEvent::Started {
+            vm_id: vm.id.clone(),
+            tenant: vm.tenant.clone(),
+            workload: vm.workload_name.clone(),
+            pid,
+        });
+
+        tokio::spawn(Self::supervise(
+            Arc::clone(workload),
+            Arc::clone(ctd),
+            self.event_tx.clone(),
+            vm.id.clone(),
+            started_at,
+        ));
+        info!(vm_id = %vm.id, tenant = %vm.tenant, workload = %vm.workload_name, "workload running");
+    }
+
+    /// Stop and remove a workload. Mark deletion before waiting on a launch,
+    /// so an in-flight pull can be canceled and reconcilers leave it alone.
+    pub async fn delete_workload(&self, id: &str) -> Result<()> {
+        let workload = self.workload(id).await?;
+        {
+            let mut vm = workload.vm.lock().await;
+            if !vm.deleting {
+                vm.deleting = true;
+                if let Err(error) = self.persist(&vm) {
+                    vm.deleting = false;
+                    return Err(error);
+                }
+                vm.state = VmState::Stopping;
+            }
+        }
+        workload.cancel_pull.notify_one();
+
+        let _operation = workload.operation.lock().await;
+        self.finish_delete(&workload, id).await
+    }
+
+    async fn finish_delete(&self, workload: &Workload, id: &str) -> Result<()> {
+        let (attempted, network_attempted, mounts) = {
+            let vm = workload.vm.lock().await;
+            if matches!(vm.state, VmState::Stopped) {
+                return Ok(());
+            }
+            (
+                vm.launch_attempted,
+                vm.network_attempted,
+                vm.volume_mounts.clone(),
+            )
+        };
+        if attempted {
+            let ctd = self.containerd_client().await?;
+            remove_containerd_resources(&ctd, workload, id).await?;
+        }
+
+        if attempted {
+            workload.vm.lock().await.cleanup_cgroup()?;
+        }
+        if network_attempted {
+            network::clean_up(workload_uuid(id)?)?;
+        }
+        for mount in mounts {
+            match self.storage.detach_volume(&mount.volume_id, id).await {
+                Ok(()) | Err(StorageError::VolumeNotFound { .. }) => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+
+        let tenant = {
+            let mut vm = workload.vm.lock().await;
+            match fs::remove_file(self.state_dir.join(format!("{id}.json"))) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+            vm.state = VmState::Stopped;
+            vm.tenant.clone()
+        };
+        self.vms.write().await.remove(id);
+
+        let _ = self.event_tx.send(VmEvent::Stopped {
+            vm_id: id.to_string(),
+            tenant,
+            exit_code: Some(0),
+        });
+        info!(vm_id = id, "workload deleted");
+        Ok(())
+    }
+
+    /// List all workloads, optionally filtered by tenant.
+    pub async fn list_workloads(&self, tenant: Option<&str>) -> Vec<WorkloadSummary> {
+        let workloads: Vec<_> = self.vms.read().await.values().cloned().collect();
+        let mut summaries = Vec::with_capacity(workloads.len());
+        for workload in workloads {
+            let vm = workload.vm.lock().await;
+            if tenant.is_none_or(|tenant| vm.tenant == tenant) {
+                summaries.push(Self::summary(&vm));
+            }
+        }
+        summaries
+    }
+
+    pub async fn get_workload(&self, id: &str) -> Result<WorkloadSummary> {
+        let workload = self.workload(id).await?;
+        let vm = workload.vm.lock().await;
+        Ok(Self::summary(&vm))
+    }
+
+    fn summary(vm: &MicroVm) -> WorkloadSummary {
+        WorkloadSummary {
+            vm_id: vm.id.clone(),
+            tenant: vm.tenant.clone(),
+            workload_name: vm.workload_name.clone(),
+            image: vm.image.clone(),
+            state: vm.state.to_string(),
+            vcpus: vm.vcpus,
+            memory_mb: vm.memory_mb_max,
+            ip: vm
+                .network
+                .filter(|_| matches!(vm.state, VmState::Running { .. }))
+                .map(|network| network.ip.to_string())
+                .unwrap_or_default(),
+            ports: vm.ports.iter().map(ToString::to_string).collect(),
+            vsock_cid: vm.vsock_cid,
+            started_at: match vm.state {
+                VmState::Running { started_at, .. } => Some(started_at),
+                _ => None,
+            },
+            volume_ids: vm
+                .volume_mounts
+                .iter()
+                .map(|mount| mount.volume_id.clone())
+                .collect(),
+        }
+    }
+
+    pub async fn workload_stats(&self, id: &str) -> Result<WorkloadStats> {
+        let workload = self.workload(id).await?;
+        let (pid, cgroup_path, memory_mb) = {
+            let vm = workload.vm.lock().await;
+            let VmState::Running { pid, .. } = vm.state else {
+                return Err(KatanaRuntimeError::WorkloadNotRunning(id.to_owned()));
+            };
+            (pid, vm.cgroup_path.clone(), vm.memory_mb_max)
+        };
+        let uuid = workload_uuid(id)?;
+        Ok(tokio::task::spawn_blocking(move || {
+            crate::stats::read(
+                pid,
+                &cgroup_path,
+                &uuid.to_string(),
+                memory_mb,
+                &network::interface_path(uuid),
+            )
+        })
+        .await
+        .map_err(io::Error::other)??)
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<VmEvent> {
+        self.event_tx.subscribe()
+    }
+
+    pub async fn exec_workload(
+        &self,
+        id: &str,
+        command: &[String],
+    ) -> Result<crate::containerd::TaskExec> {
+        if command.first().is_none_or(String::is_empty) {
+            return Err(KatanaRuntimeError::InvalidWorkload(
+                "exec requires a command".into(),
+            ));
+        }
+        let workload = self.workload(id).await?;
+        workload.vm.lock().await.require_running_for_exec()?;
+        self.containerd_client().await?.exec_task(id, command).await
+    }
+
+    async fn supervise(
+        workload: Arc<Workload>,
+        ctd: Arc<ContainerdClient>,
+        events: broadcast::Sender<VmEvent>,
+        id: String,
+        generation: Instant,
+    ) {
+        loop {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            let status = ctd.task_status(&id).await;
+            let mut vm = workload.vm.lock().await;
+            if !matches!(vm.state, VmState::Running { started_at, .. } if started_at == generation)
+            {
+                return;
+            }
+            match status {
+                Ok(TaskStatus::Stopped) => {
+                    let reason = "containerd task stopped unexpectedly".to_string();
+                    vm.state = VmState::Failed(reason.clone());
+                    let _ = events.send(VmEvent::Failed {
+                        vm_id: id,
+                        tenant: vm.tenant.clone(),
+                        reason,
+                    });
+                    return;
+                }
+                Err(error) => warn!(vm_id = %id, %error, "containerd task status check failed"),
+                _ => {}
+            }
+        }
+    }
+}
+
+fn workload_uuid(id: &str) -> Result<Uuid> {
+    Uuid::parse_str(id).map_err(|error| KatanaRuntimeError::Serialization(error.to_string()))
+}
+
+#[cfg(test)]
+mod tests;

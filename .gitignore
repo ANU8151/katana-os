@@ -9,14 +9,38 @@ target/
 
 # Build artifacts
 build/_build/
+build/_build-current/
+build/_factory/
 build/dist/
+build/dist-current/
+build/iso_root/
+build/kernel/*
+!build/kernel/Dockerfile
 build/squashfs-root/
+build/efiboot.img
+build/initrd
+build/katana-amd64.iso
+build/katana-serial.log
+build/*.log
+build/rootfs.squashfs
+build/systemd-bootx64.efi
+build/vmlinuz
+build/linux-*.tar.xz
+build/linux-image*
+build/linux-modules*
+build/firmware.list
+*.o
 
 # Downloaded packages
 *.deb
 
 # Test logs and runtime files (generated at runtime)
 test/*.log
+tests/**/*.log
+tests/**/*.pcap
+tests/**/*.img
+pics/
+
 test/qemu.log
 test/qemu-serial.log
 
@@ -24,6 +48,12 @@ test/qemu-serial.log
 /tmp/ironkata-prod-test-certs/
 /tmp/ironkata-test/
 
+# Local generated cluster/test state
+test-cluster/
+
 # Editor / OS
 *.orig
 *~
+
+# Local assistant/tool state
+.claude/

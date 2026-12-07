@@ -1,0 +1,21 @@
+[package]
+name = "katana-gateway-ebpf"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+authors = ["Giorgi Nizharadze"]
+
+[[bin]]
+name = "katana-gateway-ebpf"
+path = "src/xdp_main.rs"
+
+[dependencies]
+aya-ebpf = "0.1"
+
+[profile.release]
+lto = true
+opt-level = 3
+panic = "abort"
+
+[workspace]
+# Prevent this crate from being part of the parent workspace.

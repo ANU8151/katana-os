@@ -1,23 +1,33 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/ironkata-common",
-    "crates/ironkata-proto",
-    "crates/ironkata-crypto",
-    "crates/ironkata-api",
-    "crates/ironkata-tenant",
-    "crates/ironkata-runtime",
-    "crates/ironkata-scheduler",
-    "crates/ironkata-storage",
-    "crates/ironkata-gateway",
-    "crates/ironkata-init",
-    "crates/ironkata-secrets",
-    "crates/ironkata-controller",
-    "crates/ironkata-platform",
-    "crates/ironkata-bootloader",
-    "crates/ironkata-trustd",
-    "crates/katactl",
+    "crates/katana-common",
+    "crates/katana-proto",
+    "crates/katana-crypto",
+    "crates/katana-api",
+    "crates/katana-tenant",
+    "crates/katana-runtime",
+    "crates/katana-scheduler",
+    "crates/katana-storage",
+    "crates/katana-gateway",
+    "crates/katana-loader",
+    "crates/katana-init",
+    "crates/katana-pki",
+    "crates/katana-network",
+    "crates/katana-installer",
+    "crates/katana-dashboard",
+    "crates/katana-secrets",
+    "crates/katana-controller",
+    "crates/katana-platform",
+    "crates/katana-bootloader",
+    "crates/katana-trustd",
+    "crates/katana-factory",
+    "crates/katanactl",
 ]
+
+[workspace.package]
+license = "Apache-2.0"
+authors = ["Giorgi Nizharadze"]
 
 [workspace.dependencies]
 # Async runtime
@@ -41,7 +51,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 
 # Linux syscalls
-nix = { version = "0.29", features = ["fs", "hostname", "mount", "process", "sched", "signal", "net"] }
+nix = { version = "0.29", features = ["fs", "hostname", "mount", "process", "sched", "signal", "net", "inotify"] }
 
 # TUI
 ratatui = "0.29"
@@ -67,6 +77,7 @@ uuid = { version = "1.11", features = ["v4", "serde"] }
 ipnet = { version = "2.10", features = ["serde"] }
 rtnetlink = "0.14"
 netlink-packet-route = "0.21"
+dhcproto = "0.12"
 
 # Crypto / TLS / RNG
 rustls = { version = "0.23", features = ["ring"] }
@@ -79,22 +90,24 @@ time = { version = "0.3", features = ["std"] }
 serde_json = "1.0"
 
 # Workspace crates
-ironkata-common = { path = "crates/ironkata-common" }
-ironkata-proto = { path = "crates/ironkata-proto" }
-ironkata-crypto = { path = "crates/ironkata-crypto" }
-ironkata-tenant = { path = "crates/ironkata-tenant" }
-ironkata-runtime = { path = "crates/ironkata-runtime" }
-ironkata-scheduler = { path = "crates/ironkata-scheduler" }
-ironkata-storage = { path = "crates/ironkata-storage" }
-ironkata-gateway = { path = "crates/ironkata-gateway" }
-ironkata-secrets = { path = "crates/ironkata-secrets" }
-ironkata-controller = { path = "crates/ironkata-controller" }
+katana-common = { path = "crates/katana-common" }
+katana-proto = { path = "crates/katana-proto" }
+katana-crypto = { path = "crates/katana-crypto" }
+katana-tenant = { path = "crates/katana-tenant" }
+katana-runtime = { path = "crates/katana-runtime" }
+katana-scheduler = { path = "crates/katana-scheduler" }
+katana-storage = { path = "crates/katana-storage" }
+katana-gateway = { path = "crates/katana-gateway" }
+katana-installer = { path = "crates/katana-installer" }
+katana-secrets = { path = "crates/katana-secrets" }
+katana-controller = { path = "crates/katana-controller" }
 
 # Ed25519 signatures
 ed25519-dalek = { version = "2.1", features = ["rand_core"] }
 
 # Fast hashing / KDF
 blake3 = "1.5"
+sha2 = "0.10"
 
 # Hidden password input
 rpassword = "5.0"

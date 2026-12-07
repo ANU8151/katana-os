@@ -17,7 +17,9 @@ RUN apk add --no-cache \
     clang \
     lld \
     squashfs-tools \
+    tar \
     xz \
+    zstd \
     dosfstools \
     sgdisk \
     e2fsprogs \
@@ -91,8 +93,16 @@ RUN cargo fetch --target x86_64-unknown-linux-musl
 # Now copy the full source (invalidates cache only when source changes).
 COPY crates/ crates/
 
-# Build all workspace binaries.
-RUN cargo auditable build --release --target x86_64-unknown-linux-musl --workspace
+# Build OS runtime binaries. katanactl is distributed separately by Makefile
+# targets and is intentionally not part of production rootfs media.
+RUN cargo auditable build --release --target x86_64-unknown-linux-musl \
+    -p katana-init \
+    -p katana-pki \
+    -p katana-network \
+    -p katana-api \
+    -p katana-gateway \
+    -p katana-trustd \
+    -p katana-loader
 
 # ── Stage 3: Assemble rootfs ────────────────────────────────────────────────
 
@@ -104,9 +114,9 @@ RUN cd build && \
     ./rootfs.sh /build/ironkata x86_64-unknown-linux-musl _build _build/rootfs.squashfs
 
 # ── Stage 4: Output ─────────────────────────────────────────────────────────
-# NOTE: Full image assembly (image.sh) requires loop devices and root,
-# which are not available inside Docker. image.sh should be run on the host
-# or in a privileged container. The Docker build produces:
+# NOTE: Full disk assembly (disk.sh) requires loop devices and root,
+# which are not available inside Docker. Run it on the host or in a privileged
+# container. The Docker build produces:
 #   - dist/rootfs.squashfs
 #   - dist/ikata (CLI binary)
 #   - dist/build-info.json

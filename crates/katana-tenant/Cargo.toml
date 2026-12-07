@@ -1,0 +1,23 @@
+[package]
+name = "katana-tenant"
+version = "0.1.0"
+edition = "2021"
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+katana-common = { workspace = true }
+katana-crypto = { workspace = true }
+katana-gateway = { workspace = true }
+nix = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+anyhow = { workspace = true }
+thiserror = { workspace = true }
+tracing-subscriber = { workspace = true }
+uuid = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+chrono = { workspace = true }
+ipnet = { workspace = true }
+rcgen = { workspace = true }

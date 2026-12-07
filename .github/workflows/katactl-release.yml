@@ -134,7 +134,7 @@ jobs:
           body: |
             ## katactl ${{ github.ref_name }}
 
-            CLI client for IronKata OS.
+            CLI client for Katana OS.
 
             ### Install
 

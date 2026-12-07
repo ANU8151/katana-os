@@ -1,0 +1,12 @@
+<network>
+  <name>katana-net</name>
+  <forward mode='nat'/>
+  <bridge name='katana-test-br' stp='off' delay='0'/>
+  <mac address='52:54:00:12:34:56'/>
+  <ip address='10.100.0.1' netmask='255.255.255.0'>
+    <dhcp>
+      <range start='10.100.0.100' end='10.100.0.199'/>
+      <host mac='52:54:00:ab:cd:ef' ip='10.100.0.231'/>
+    </dhcp>
+  </ip>
+</network>

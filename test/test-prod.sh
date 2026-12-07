@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# IronKata production bootstrap test — mTLS certificate issuance + mTLS API access
+# Katana production bootstrap test — mTLS certificate issuance + mTLS API access
 #
 # Tests the production bootstrap flow:
 #   1. issue-cert via internal Unix socket (no mTLS needed)
@@ -12,34 +12,34 @@
 #   bash test/test-prod.sh
 #
 #   # Remote QEMU VM (prod ISO, slot-a):
-#   IRONKATA_NODE=http://localhost:15054 \
-#   IRONKATA_INTERNAL_SOCK=<path-or-skip> \
+#   KATANA_NODE=http://localhost:15054 \
+#   KATANA_INTERNAL_SOCK=<path-or-skip> \
 #   bash test/test-prod.sh
 #
 # Environment:
-#   IRONKATA_NODE         — external TCP endpoint for mTLS tests (default: https://[::1]:50051)
-#   IRONKATA_INTERNAL_SOCK — path to internal Unix socket (default: /run/ironkata/internal.sock)
-#   KATACTL_BIN           — path to katactl binary (default: auto-detect)
+#   KATANA_NODE         — external TCP endpoint for mTLS tests (default: https://[::1]:50051)
+#   KATANA_INTERNAL_SOCK — path to internal Unix socket (default: /run/katana/internal.sock)
+#   KATANACTL_BIN           — path to katanactl binary (default: auto-detect)
 
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 
-# Auto-detect katactl binary.
-if [ -n "${KATACTL_BIN:-}" ]; then
-    IKATA="${KATACTL_BIN}"
-elif [ -f "$ROOT/target/x86_64-unknown-linux-musl/release/katactl" ]; then
-    IKATA="$ROOT/target/x86_64-unknown-linux-musl/release/katactl"
-elif [ -f "$ROOT/target/debug/katactl" ]; then
-    IKATA="$ROOT/target/debug/katactl"
+# Auto-detect katanactl binary.
+if [ -n "${KATANACTL_BIN:-}" ]; then
+    IKATA="${KATANACTL_BIN}"
+elif [ -f "$ROOT/target/x86_64-unknown-linux-musl/release/katanactl" ]; then
+    IKATA="$ROOT/target/x86_64-unknown-linux-musl/release/katanactl"
+elif [ -f "$ROOT/target/debug/katanactl" ]; then
+    IKATA="$ROOT/target/debug/katanactl"
 else
-    echo "ERROR: katactl binary not found. Run: cargo build --workspace" >&2
+    echo "ERROR: katanactl binary not found. Run: cargo build --workspace" >&2
     exit 1
 fi
 
-NODE="${IRONKATA_NODE:-https://[::1]:50051}"
-INTERNAL_SOCK="${IRONKATA_INTERNAL_SOCK:-/run/ironkata/internal.sock}"
-CERT_DIR="/tmp/ironkata-prod-test-certs"
+NODE="${KATANA_NODE:-https://[::1]:50051}"
+INTERNAL_SOCK="${KATANA_INTERNAL_SOCK:-/run/katana/internal.sock}"
+CERT_DIR="/tmp/katana-prod-test-certs"
 
 # Colour helpers
 GREEN='\033[0;32m'; RED='\033[0;31m'; YELLOW='\033[0;33m'; BLUE='\033[0;34m'; NC='\033[0m'
@@ -55,7 +55,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-echo -e "${BLUE}IronKata production bootstrap test${NC}"
+echo -e "${BLUE}Katana production bootstrap test${NC}"
 echo "  Binary : $IKATA"
 echo "  Node   : $NODE"
 echo "  Socket : $INTERNAL_SOCK"
@@ -65,10 +65,10 @@ echo "  Socket : $INTERNAL_SOCK"
 section "PREREQUISITES"
 
 if [ ! -f "$IKATA" ]; then
-    fail "katactl binary exists" "$IKATA not found"
+    fail "katanactl binary exists" "$IKATA not found"
     exit 1
 fi
-pass "katactl binary found"
+pass "katanactl binary found"
 
 HAVE_SOCKET=0
 if [ -S "${INTERNAL_SOCK}" ]; then
@@ -266,9 +266,9 @@ section "MTLS API ACCESS"
 # mTLS tests require:
 #   1. Issued client cert (from above)
 #   2. External node running in production mode (mTLS enabled)
-#   3. katactl ctx add / --cert --key --ca flags (or grpcurl)
+#   3. katanactl ctx add / --cert --key --ca flags (or grpcurl)
 #
-# katactl currently requires --node for plain gRPC; mTLS context requires ctx add.
+# katanactl currently requires --node for plain gRPC; mTLS context requires ctx add.
 # We test via grpcurl if available, otherwise skip.
 
 HAVE_GRPCURL=0
@@ -286,7 +286,7 @@ if [ $HAVE_SOCKET -eq 1 ] && [ -f "${CERT_DIR}/admin/client.crt" ] && [ $HAVE_GR
         -cacert "${CERT_DIR}/admin/ca.crt" \
         -d '{}' \
         "${GRPC_ADDR}" \
-        ironkata.machine.v1.MachineService/GetVersion 2>&1)
+        katana.machine.v1.MachineService/GetVersion 2>&1)
     if echo "$out" | grep -q '"version"'; then
         pass "grpcurl mTLS: GetVersion with admin cert"
         echo "$out" | sed 's/^/    /'
@@ -301,7 +301,7 @@ if [ $HAVE_SOCKET -eq 1 ] && [ -f "${CERT_DIR}/admin/client.crt" ] && [ $HAVE_GR
         -cacert "${CERT_DIR}/reader/ca.crt" \
         -d '{}' \
         "${GRPC_ADDR}" \
-        ironkata.machine.v1.MachineService/GetVersion 2>&1)
+        katana.machine.v1.MachineService/GetVersion 2>&1)
     if echo "$out" | grep -q '"version"'; then
         pass "grpcurl mTLS: GetVersion with reader cert"
     else

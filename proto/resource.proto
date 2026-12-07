@@ -1,6 +1,6 @@
 syntax = "proto3";
 
-package ironkata.resource.v1;
+package katana.resource.v1;
 
 service ResourceService {
     rpc GetNodeResources (NodeResourcesRequest) returns (NodeResourcesResponse);
@@ -13,6 +13,8 @@ service ResourceService {
     rpc InspectDependencies (InspectDepsRequest) returns (InspectDepsResponse);
     // Watch resources of a given type for changes (COSI-style watch).
     rpc WatchResources (WatchResourcesRequest) returns (stream ResourceEvent);
+    // Replay retained per-resource history from the durable event journal.
+    rpc GetResourceHistory (ResourceHistoryRequest) returns (ResourceHistoryResponse);
 }
 
 // ── Node resources ───────────────────────────────────────────────────────────
@@ -122,6 +124,13 @@ message WatchResourcesRequest {
     string kind = 1;
     // Namespace filter (empty = all namespaces).
     string namespace = 2;
+    // Replay only machine-resource journal events newer than this sequence.
+    // Zero means replay all retained events before switching to live polling.
+    uint64 resume_after_sequence = 3;
+    // Stable resume token returned by history/watch. When set, it takes
+    // precedence over resume_after_sequence. Current format:
+    // "machine-resource-events:<sequence>".
+    string resume_token = 4;
 }
 
 enum ResourceEventType {
@@ -135,6 +144,28 @@ message ResourceEvent {
     Resource resource = 2;
     // Previous value (only set for RESOURCE_UPDATED events).
     Resource old_resource = 3;
+    // Monotonic machine-resource journal sequence when replayed from durable
+    // PID1 history. Zero for legacy live controller events.
+    uint64 sequence = 4;
+    // Stable resume token for durable watches/history. Empty for legacy live
+    // controller events that have no persisted journal identity.
+    string resume_token = 5;
+}
+
+message ResourceHistoryRequest {
+    string kind = 1;
+    string name = 2;
+    uint64 since_sequence = 3;
+    uint32 limit = 4;
+    // Stable resume token returned by history/watch. When set, it takes
+    // precedence over since_sequence.
+    string resume_token = 5;
+}
+
+message ResourceHistoryResponse {
+    repeated ResourceEvent events = 1;
+    uint64 next_resume_sequence = 2;
+    string next_resume_token = 3;
 }
 
 // ── Controller dependency graph ───────────────────────────────────────────

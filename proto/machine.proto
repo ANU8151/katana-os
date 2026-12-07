@@ -1,6 +1,6 @@
 syntax = "proto3";
 
-package ironkata.machine.v1;
+package katana.machine.v1;
 
 service MachineService {
     rpc GetVersion (VersionRequest) returns (VersionResponse);
@@ -44,12 +44,16 @@ service MachineService {
 
     // ── Security state ────────────────────────────────────────────────────
     rpc GetSecurityState (SecurityStateRequest) returns (SecurityStateResponse);
+    // Issue a machine-level TPM2 quote over selected PCRs for remote verification.
+    rpc IssueTpmQuote (TpmQuoteRequest) returns (TpmQuoteResponse);
 
     // ── Diagnostics framework ─────────────────────────────────────────────
     rpc GetDiagnostics (DiagnosticsRequest) returns (DiagnosticsResponse);
 
     // ── Boot status (A/B confirmation) ────────────────────────────────────
     rpc GetBootStatus (BootStatusRequest) returns (BootStatusResponse);
+    // API-only disaster recovery mutations for META/A-B state.
+    rpc Recover (RecoveryRequest) returns (RecoveryResponse);
 
     // ── SBOM ──────────────────────────────────────────────────────────────
     rpc GetSbom (SbomRequest) returns (SbomResponse);
@@ -91,6 +95,7 @@ enum ApplyMode {
     NO_REBOOT = 1;
     STAGED = 2;
     DRY_RUN = 3;
+    AUTO = 4;
 }
 
 message ApplyConfigRequest {
@@ -309,6 +314,8 @@ message PlatformInfoResponse {
     string userdata = 7;
     // Node labels derived from IMDS metadata.
     map<string, string> labels = 8;
+    // True when /dev/kvm can create a VM and hardware acceleration is usable.
+    bool kvm_available = 9;
 }
 
 // ── Factory Reset ─────────────────────────────────────────────────────────
@@ -322,6 +329,32 @@ message ResetRequest {
 
 message ResetResponse {
     string message = 1;
+}
+
+// ── Disaster recovery ─────────────────────────────────────────────────────
+
+enum RecoveryAction {
+    RECOVERY_ACTION_UNSPECIFIED = 0;
+    RECOVERY_FORCE_SLOT = 1;
+    RECOVERY_CLEAR_STAGED_UPGRADE = 2;
+    RECOVERY_REQUEST_STATE_RESET = 3;
+}
+
+message RecoveryRequest {
+    RecoveryAction action = 1;
+    // Slot for RECOVERY_FORCE_SLOT: "a" or "b".
+    string slot = 2;
+    // Reboot after applying the recovery mutation.
+    bool reboot = 3;
+    // Human-readable reason written to recovery/reset markers.
+    string reason = 4;
+}
+
+message RecoveryResponse {
+    bool changed = 1;
+    string message = 2;
+    // JSON-encoded boot META record when available.
+    string boot_meta_json = 3;
 }
 
 // ── Diagnostics: dmesg ────────────────────────────────────────────────────
@@ -425,6 +458,8 @@ message ServiceStartRequest {
 message ServiceStartResponse {
     bool ok = 1;
     string message = 2;
+    bool runtime_only = 3;
+    string persistence_note = 4;
 }
 
 message ServiceStopRequest {
@@ -434,6 +469,8 @@ message ServiceStopRequest {
 message ServiceStopResponse {
     bool ok = 1;
     string message = 2;
+    bool runtime_only = 3;
+    string persistence_note = 4;
 }
 
 message ServiceRestartRequest {
@@ -443,6 +480,8 @@ message ServiceRestartRequest {
 message ServiceRestartResponse {
     bool ok = 1;
     string message = 2;
+    bool runtime_only = 3;
+    string persistence_note = 4;
 }
 
 // ── Security state ────────────────────────────────────────────────────────────
@@ -459,6 +498,26 @@ message SecurityStateResponse {
     map<uint32, string> pcr_sha256_values = 5;
     // Human-readable SecureBoot state string (e.g. "enabled", "disabled", "setup").
     string secure_boot_state = 6;
+}
+
+message TpmQuoteRequest {
+    // Caller-provided nonce/challenge. Hex is accepted with or without 0x prefix.
+    string nonce_hex = 1;
+    // PCR indices to quote from the SHA-256 bank. Defaults to 0,2,4,7,9,10.
+    repeated uint32 pcrs = 2;
+}
+
+message TpmQuoteResponse {
+    string bank = 1;
+    repeated uint32 pcrs = 2;
+    string nonce_hex = 3;
+    bytes quote_blob = 4;
+    bytes signature = 5;
+    bytes pcr_digest = 6;
+    map<uint32, string> pcr_sha256_values = 7;
+    string ak_public_pem = 8;
+    string ak_cert_pem = 9;
+    string verifier_hint = 10;
 }
 
 // ── Diagnostics framework ─────────────────────────────────────────────────────
@@ -496,6 +555,18 @@ message BootStatusResponse {
     uint32 attempt_count = 3;
     // Whether EFI variables are available on this platform.
     bool efi_available = 4;
+    // Next boot slot requested by META/bootloader policy.
+    string next_slot = 5;
+    // Last slot observed by PID1 during boot.
+    string last_boot_slot = 6;
+    // True when the KATANA-META partition was readable.
+    bool meta_available = 7;
+    // Factory schematic ID for the currently staged/active OS artifact.
+    string schematic_id = 8;
+    // Rootfs payload SHA-256 from the verified installer manifest.
+    string rootfs_sha256 = 9;
+    // dm-verity root hash from the verified installer manifest.
+    string verity_root_hash = 10;
 }
 
 // ── SBOM ─────────────────────────────────────────────────────────────────────

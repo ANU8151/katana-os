@@ -1,6 +1,6 @@
 syntax = "proto3";
 
-package ironkata.trustd.v1;
+package katana.trustd.v1;
 
 // TrustdService is served on the internal Unix socket only.
 // It manages node PKI: the CA key lives in trustd's memory; no other
@@ -20,7 +20,7 @@ service TrustdService {
 }
 
 message IssueCertRequest {
-    // Certificate subject CN (e.g. "alice", "ironkata-api")
+    // Certificate identity. If dns_sans is empty, this is emitted as a DNS SAN.
     string name = 1;
     // DNS SANs
     repeated string dns_sans = 2;

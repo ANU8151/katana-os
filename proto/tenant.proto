@@ -1,6 +1,6 @@
 syntax = "proto3";
 
-package ironkata.tenant.v1;
+package katana.tenant.v1;
 
 service TenantService {
     rpc CreateTenant (CreateTenantRequest) returns (CreateTenantResponse);
@@ -64,6 +64,9 @@ message TenantStatus {
     double ram_used_gib = 6;
     double storage_used_gib = 7;
     TenantHealth health = 8;
+    uint32 max_vcpus = 9;
+    uint64 max_memory_mb = 10;
+    uint64 max_storage_gib = 11;
 }
 
 // ── Key rotation ─────────────────────────────────────────────────────────────

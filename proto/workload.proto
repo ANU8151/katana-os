@@ -1,6 +1,6 @@
 syntax = "proto3";
 
-package ironkata.workload.v1;
+package katana.workload.v1;
 
 service WorkloadService {
     rpc CreateWorkload (CreateWorkloadRequest) returns (CreateWorkloadResponse);
@@ -32,6 +32,11 @@ message StorageMount {
     bool read_only = 3;
 }
 
+message WorkloadCapabilities {
+    repeated string add = 1;
+    repeated string drop = 2;
+}
+
 message CreateWorkloadRequest {
     string name = 1;
     string tenant = 2;
@@ -41,6 +46,11 @@ message CreateWorkloadRequest {
     WorkloadTier tier = 6;
     KataResources resources = 7;
     repeated StorageMount storage_mounts = 8;
+    // host:guest[/tcp|udp]. TCP is the default.
+    repeated string ports = 9;
+    // OCI user or user:group, using names or numeric IDs.
+    string user = 10;
+    WorkloadCapabilities capabilities = 11;
 }
 
 message CreateWorkloadResponse {
@@ -57,6 +67,9 @@ enum WorkloadState {
     WORKLOAD_STATE_RUNNING = 2;
     WORKLOAD_STATE_STOPPED = 3;
     WORKLOAD_STATE_FAILED = 4;
+    WORKLOAD_STATE_PENDING = 5;
+    WORKLOAD_STATE_PULLING = 6;
+    WORKLOAD_STATE_STOPPING = 7;
 }
 
 message WorkloadInfo {
@@ -67,6 +80,8 @@ message WorkloadInfo {
     WorkloadState state = 5;
     KataResources resources = 6;
     uint64 created_at_ns = 7;
+    string ip = 8;
+    repeated string ports = 9;
 }
 
 message ListWorkloadsResponse {

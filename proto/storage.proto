@@ -1,6 +1,6 @@
 syntax = "proto3";
 
-package ironkata.storage.v1;
+package katana.storage.v1;
 
 service StorageService {
     rpc CreateVolume (CreateVolumeRequest) returns (CreateVolumeResponse);
@@ -43,6 +43,8 @@ message CreateVolumeRequest {
     bool encrypted = 5;
     // Bind LUKS key to the STATE partition UUID (wipe STATE = crypto-wipe all volumes).
     bool lock_to_state = 6;
+    // Empty means local sparse image storage; otherwise the NAS attachment ID.
+    string nas_id = 7;
 }
 
 message CreateVolumeResponse {
@@ -89,6 +91,11 @@ message VolumeInfo {
     uint64 used_gib = 6;
     bool encrypted = 7;
     repeated string attached_to = 8;
+    string backing_path = 9;
+    string loop_device = 10;
+    string device_path = 11;
+    string backend = 12;
+    string nas_id = 13;
 }
 
 message ListVolumesResponse {
@@ -144,6 +151,11 @@ message VolumeStatsResponse {
     uint64 used_gib = 5;
     bool encrypted = 6;
     repeated string attached_to = 7;
+    string backing_path = 8;
+    string loop_device = 9;
+    string device_path = 10;
+    string backend = 11;
+    string nas_id = 12;
 }
 
 // ── NAS ──────────────────────────────────────────────────────────────────────

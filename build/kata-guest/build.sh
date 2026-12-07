@@ -1,46 +1,80 @@
 #!/bin/sh
-# IronKata OS — Extract pre-built Kata guest artifacts from kata-static.tar.zst
+# Katana OS — Extract pre-built Kata guest artifacts from kata-static.tar.zst
 #
-# Replaces the old from-source build (Linux 6.1.62 + kata-agent compilation).
-# runtime-rs ships its own Dragonball-experimental kernel and Alpine initrd.
+# Preserve the release image and its verity metadata. Rebuild the guest kernel
+# from the matching Kata sources when the release kernel lacks early dm-init.
 #
-# Usage: ./build.sh <build_dir>
-set -euo pipefail
+# Usage: sh build.sh <build_dir>
+set -eu
+
+SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+KATA_VERSION="${KATA_VERSION:-4.4.0}"
 
 BUILD_DIR="${1:?Usage: build.sh <build_dir>}"
 KATA_TAR="${BUILD_DIR}/external/kata-static.tar.zst"
-
-KERNEL_NAME="vmlinux-6.12.47-181-dragonball-experimental"
-INITRD_NAME="kata-alpine-3.22.initrd"
+KATANA_IMAGE_VARIANT="${KATANA_IMAGE_VARIANT:-production}"
 
 echo "==> Extracting Kata guest artifacts (runtime-rs)..."
 
+if ! command -v zstd >/dev/null 2>&1; then
+    echo "ERROR: zstd is required to unpack ${KATA_TAR}" >&2
+    exit 1
+fi
+
 if [ ! -f "${KATA_TAR}" ]; then
-    echo "WARN: kata-static.tar.zst not found at ${KATA_TAR}" >&2
-    echo "WARN: Creating placeholder artifacts — workloads will not start" >&2
+    if [ "${KATANA_IMAGE_VARIANT}" = "production" ]; then
+        echo "ERROR: kata-static archive not found at ${KATA_TAR}" >&2
+        echo "       Production builds must run make -C build fetch-external first." >&2
+        exit 1
+    fi
+    echo "WARN: kata-static archive not found at ${KATA_TAR}" >&2
+    echo "WARN: Creating debug/dev placeholder artifacts — workloads will not start" >&2
     touch "${BUILD_DIR}/external/kata-vmlinux.bin"
     touch "${BUILD_DIR}/external/kata-initrd.img"
+    touch "${BUILD_DIR}/external/kata-image.img"
+    touch "${BUILD_DIR}/external/kata-root-hash.txt"
     exit 0
 fi
 
-mkdir -p "${BUILD_DIR}/external/opt"
+KATA_EXTRACT="$(mktemp -d "/tmp/katana-kata-extract.XXXXXX")"
+trap 'rm -rf "${KATA_EXTRACT}"' EXIT INT TERM
 
-# Single-pass extraction of all three artifacts.
-zstdcat "${KATA_TAR}" | tar -x \
-    "./opt/kata/runtime-rs/bin/containerd-shim-kata-v2" \
-    "./opt/kata/share/kata-containers/${KERNEL_NAME}" \
-    "./opt/kata/share/kata-containers/${INITRD_NAME}" \
-    -C "${BUILD_DIR}/external/" 2>/dev/null
+tar -I zstd -xf "${KATA_TAR}" -C "${KATA_EXTRACT}"
 
-# Publish to the paths that iso.sh / rootfs.sh expect.
-cp "${BUILD_DIR}/external/opt/kata/runtime-rs/bin/containerd-shim-kata-v2" \
-   "${BUILD_DIR}/external/containerd-shim-kata-v2"
-cp "${BUILD_DIR}/external/opt/kata/share/kata-containers/${KERNEL_NAME}" \
-   "${BUILD_DIR}/external/kata-vmlinux.bin"
-cp "${BUILD_DIR}/external/opt/kata/share/kata-containers/${INITRD_NAME}" \
-   "${BUILD_DIR}/external/kata-initrd.img"
+KATA_SHARE="${KATA_EXTRACT}/opt/kata/share/kata-containers"
+KATA_KERNEL="${KATA_SHARE}/vmlinux-dragonball-experimental.container"
+if sh "${SCRIPT_DIR}/check-kernel.sh" "${KATA_KERNEL}" 2>/dev/null; then
+    cp -L "${KATA_KERNEL}" "${BUILD_DIR}/external/kata-vmlinux.bin"
+elif [ "${KATA_VERSION}" = 4.4.0 ] && \
+    [ "$(readlink "${KATA_KERNEL}")" = vmlinux-6.18.62-211-dragonball-experimental ]; then
+    sh "${SCRIPT_DIR}/build-kernel.sh" "${BUILD_DIR}"
+else
+    sh "${SCRIPT_DIR}/check-kernel.sh" "${KATA_KERNEL}"
+fi
+sh "${SCRIPT_DIR}/check-kernel.sh" "${BUILD_DIR}/external/kata-vmlinux.bin"
+
+# Publish the runtime and matching guest filesystem from the verified release.
+cp -f "${KATA_EXTRACT}/opt/kata/runtime-rs/bin/containerd-shim-kata-v2" \
+    "${BUILD_DIR}/external/containerd-shim-kata-v2"
+cp -Lf "${KATA_EXTRACT}/opt/kata/share/kata-containers/kata-containers-initrd.img" \
+    "${BUILD_DIR}/external/kata-initrd.img"
+cp -Lf "${KATA_EXTRACT}/opt/kata/share/kata-containers/kata-containers.img" \
+    "${BUILD_DIR}/external/kata-image.img"
+cp -f "${KATA_EXTRACT}/opt/kata/share/kata-containers/root_hash_base.txt" \
+    "${BUILD_DIR}/external/kata-root-hash.txt"
+cp -f "${KATA_EXTRACT}/opt/kata/share/defaults/kata-containers/runtime-rs/configuration-dragonball.toml" \
+    "${BUILD_DIR}/external/configuration-dragonball.toml"
+chmod 0755 "${BUILD_DIR}/external/containerd-shim-kata-v2" 2>/dev/null || true
+
+for artifact in containerd-shim-kata-v2 kata-vmlinux.bin kata-initrd.img kata-image.img kata-root-hash.txt configuration-dragonball.toml; do
+    if [ ! -s "${BUILD_DIR}/external/${artifact}" ]; then
+        echo "ERROR: ${artifact} was not found in ${KATA_TAR}" >&2
+        exit 1
+    fi
+done
 
 echo "==> Kata guest artifacts (runtime-rs):"
 echo "    shim:   ${BUILD_DIR}/external/containerd-shim-kata-v2 ($(du -h "${BUILD_DIR}/external/containerd-shim-kata-v2" | awk '{print $1}'), static-pie)"
-echo "    kernel: ${BUILD_DIR}/external/kata-vmlinux.bin ($(du -h "${BUILD_DIR}/external/kata-vmlinux.bin" | awk '{print $1}'), dragonball-experimental ${KERNEL_NAME#vmlinux-})"
-echo "    initrd: ${BUILD_DIR}/external/kata-initrd.img ($(du -h "${BUILD_DIR}/external/kata-initrd.img" | awk '{print $1}'), alpine ${INITRD_NAME#kata-alpine-})"
+echo "    kernel: ${BUILD_DIR}/external/kata-vmlinux.bin ($(du -h "${BUILD_DIR}/external/kata-vmlinux.bin" | awk '{print $1}'))"
+echo "    initrd: ${BUILD_DIR}/external/kata-initrd.img ($(du -h "${BUILD_DIR}/external/kata-initrd.img" | awk '{print $1}'))"
+echo "    image:  ${BUILD_DIR}/external/kata-image.img ($(du -h "${BUILD_DIR}/external/kata-image.img" | awk '{print $1}'), dm-verity)"

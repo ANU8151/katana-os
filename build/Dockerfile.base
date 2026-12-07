@@ -1,0 +1,6 @@
+# Signed Katana boot assets consumed by katana-factory.
+# Build after `make -C build factory-assets`.
+
+FROM scratch
+
+COPY build/_factory/assets/ /

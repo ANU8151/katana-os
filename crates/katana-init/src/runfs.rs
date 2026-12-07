@@ -1,0 +1,98 @@
+//! Secure helpers for `/run/katana/*` files.
+//!
+//! Several files under `/run/katana` contain privileged runtime state and
+//! credentials. Host mutations are delivered over the PID1 typed control
+//! channel; this module only hardens the remaining state files.
+//!
+//! Without permission hardening these files would be created with the
+//! current umask (typically `0022`), making them world-readable and — worse —
+//! putting them in a directory (`/run/katana`) that may be world-traversable.
+//! That is unacceptable on a multi-tenant node where workloads might share
+//! the runtime.
+//!
+//! This module enforces:
+//!   * `/run/katana/`            → mode `0700`, owned by root.
+//!   * Individual control files → mode `0600`, written via a temp-file +
+//!     rename sequence so the readable mode never widens during the write.
+//!
+//! Call [`init`] exactly once at PID-1 startup before any service starts,
+//! and use [`write_secure`] in place of `std::fs::write` for any file under
+//! `/run/katana` whose presence/contents have privileged effects.
+
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+
+use tracing::warn;
+
+/// Root of the runtime control directory.
+const RUN_KATANA: &str = "/run/katana";
+
+/// Initialise `/run/katana` with restrictive ownership/permissions.
+///
+/// Idempotent — safe to call multiple times.  Only logs (does not panic) on
+/// failure: a hostile-FS environment must not bring down PID 1, but the
+/// resulting permission warning makes the misconfiguration visible.
+pub fn init() {
+    create_root_dir(RUN_KATANA);
+}
+
+/// Create a directory with `0700` mode, replacing any inherited wider mode.
+///
+/// Used both by [`init`] and by feature-specific code that creates extra
+/// subdirectories under `/run/katana`.
+pub fn create_root_dir(path: &str) {
+    let p = Path::new(path);
+    if let Err(e) = std::fs::create_dir_all(p) {
+        warn!(path, error = %e, "runfs: failed to create directory");
+        return;
+    }
+    if let Err(e) = std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o700)) {
+        warn!(path, error = %e, "runfs: failed to chmod 0700");
+    }
+}
+
+/// Atomically write `contents` to `<RUN_KATANA>/<name>` with mode `0600`.
+///
+/// The file is written under a `.tmp.<pid>` sibling first, `chmod`ed to
+/// `0600`, then `rename`d into place.  This avoids any window during which
+/// a partially-written secret-or-control file could be read by another
+/// process — `rename` is atomic on the same filesystem, and `/run` is a
+/// single tmpfs mount so the temp and final paths share a filesystem.
+///
+/// Errors are logged but otherwise swallowed for the same reason as
+/// [`init`]: PID 1 must not panic on FS misbehaviour.
+pub fn write_secure(name: &str, contents: impl AsRef<[u8]>) {
+    if name.contains('/') || name.contains('\0') {
+        warn!(
+            name,
+            "runfs::write_secure rejected name with path separator"
+        );
+        return;
+    }
+    let final_path = format!("{RUN_KATANA}/{name}");
+    let tmp_path = format!("{RUN_KATANA}/.tmp.{}.{name}", std::process::id());
+
+    if let Err(e) = std::fs::write(&tmp_path, contents) {
+        warn!("runfs: write temporary file {tmp_path}: {e}");
+        return;
+    }
+    if let Err(e) = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600)) {
+        warn!("runfs: set mode 0600 on {tmp_path}: {e}");
+        let _ = std::fs::remove_file(&tmp_path);
+        return;
+    }
+    if let Err(e) = std::fs::rename(&tmp_path, &final_path) {
+        warn!("runfs: rename {tmp_path} to {final_path}: {e}");
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+}
+
+/// Best-effort tighten an already-created file's permissions to `0600`.
+/// Useful when a third-party (e.g. a library) creates the file and we want
+/// to harden it after the fact.
+#[allow(dead_code)] // public helper kept for callers that create files via libraries
+pub fn chmod_0600(path: &str) {
+    if let Err(e) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)) {
+        warn!(path, error = %e, "runfs: chmod 0600 failed");
+    }
+}

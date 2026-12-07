@@ -1,0 +1,45 @@
+[package]
+name = "katanactl"
+version = "0.1.0"
+edition = "2021"
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+katana-proto = { workspace = true }
+tokio = { workspace = true }
+tonic = { workspace = true }
+clap = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+anyhow = { workspace = true }
+thiserror = { workspace = true }
+serde = { workspace = true }
+serde_json = "1.0"
+serde_yaml = { workspace = true }
+comfy-table = "7.1"
+clap_complete = "4.5"
+rpassword = { workspace = true }
+chrono = { workspace = true }
+uuid = { workspace = true }
+hex = "0.4"
+sha2 = { workspace = true }
+tower = "0.4"
+hyper-util = { version = "0.1", features = ["tokio"] }
+rustls = { workspace = true }
+tokio-rustls = "0.26"
+rustls-pemfile = "2"
+tempfile = "3"
+rcgen = { workspace = true }
+time = { workspace = true }
+katana-common = { workspace = true }
+ratatui = { workspace = true }
+crossterm = { workspace = true }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+
+[dev-dependencies]
+base64 = "0.22"
+tokio-stream = { workspace = true }
+
+[target.'cfg(unix)'.dev-dependencies]
+katana-crypto = { workspace = true }

@@ -1,0 +1,76 @@
+syntax = "proto3";
+
+package katana.maintenance.v1;
+
+import "machine.proto";
+
+// MaintenanceService uses server-authenticated TLS on port 50001.
+// Port 50000 exposes only CA discovery.
+service MaintenanceService {
+    // ApplyConfig accepts a MachineConfig YAML document and applies it to the
+    // node.  Only accepted while the node is in maintenance mode; returns
+    // FAILED_PRECONDITION otherwise.
+    rpc ApplyConfig (ApplyConfigRequest) returns (ApplyConfigResponse);
+
+    // Validate and queue initial provisioning. Requires the bootstrap token
+    // and the Maintenance stage. Phase 1 records the request for PID 1.
+    rpc ApplyConfiguration (ApplyConfigurationRequest) returns (ApplyConfigurationResponse);
+
+    // GetCACert returns the node's CA certificate in PEM form so the operator
+    // can verify the SHA-256 fingerprint out-of-band before trusting the node.
+    // Available at any time (not restricted to maintenance mode).
+    rpc GetCACert (GetCACertRequest) returns (GetCACertResponse);
+
+    // IssueCertificate issues a signed client certificate for mTLS access.
+    // Only accepted while the node is in Maintenance phase and the caller
+    // provides the one-time bootstrap token printed on the serial console.
+    rpc IssueCertificate (IssueCertificateRequest) returns (IssueCertificateResponse);
+}
+
+message ApplyConfigRequest {
+    // Raw MachineConfig YAML (UTF-8, may be a multi-document stream).
+    bytes data = 1;
+}
+
+message ApplyConfigResponse {
+    // Non-fatal validation warnings (config was applied despite these).
+    repeated string warnings = 1;
+}
+
+message ApplyConfigurationRequest {
+    // One UTF-8 v1alpha1 MachineConfig document.
+    bytes data = 1;
+    // AUTO, NO_REBOOT and REBOOT queue the same Phase 1 handshake. DRY_RUN
+    // only validates. STAGED is reserved for MachineService.ApplyConfig.
+    katana.machine.v1.ApplyMode mode = 2;
+}
+
+message ApplyConfigurationResponse {
+    string status = 1;
+    repeated string diagnostics = 2;
+}
+
+message GetCACertRequest {}
+
+message GetCACertResponse {
+    // PEM-encoded CA certificate.
+    bytes ca = 1;
+}
+
+message IssueCertificateRequest {
+    // Certificate subject identifier (e.g. "alice", "ops-laptop").
+    string client_id = 1;
+    // Role stored in the cert's O field: os:admin | os:operator | os:reader.
+    string role = 2;
+    // Validity period in days (0 → default 365).
+    uint32 validity_days = 3;
+}
+
+message IssueCertificateResponse {
+    // PEM-encoded client certificate.
+    bytes client_cert_pem = 1;
+    // PEM-encoded client private key.
+    bytes client_key_pem = 2;
+    // PEM-encoded CA certificate (convenience copy for the client).
+    bytes ca_cert_pem = 3;
+}
