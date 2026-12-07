@@ -65,7 +65,8 @@ pub enum FactoryCmd {
     Artifact {
         schematic_id: String,
         version: String,
-        format: String,
+        #[arg(value_name = "FORMAT")]
+        artifact_format: String,
         #[arg(long, default_value = DEFAULT_FACTORY)]
         factory: String,
         #[arg(long)]
@@ -86,7 +87,8 @@ pub enum FactoryCmd {
     SubmitJob {
         schematic_id: String,
         version: String,
-        format: String,
+        #[arg(value_name = "FORMAT")]
+        artifact_format: String,
         #[arg(long, default_value = DEFAULT_FACTORY)]
         factory: String,
         #[arg(long)]
@@ -119,7 +121,8 @@ pub enum FactoryCmd {
     Download {
         schematic_id: String,
         version: String,
-        format: String,
+        #[arg(value_name = "FORMAT")]
+        artifact_format: String,
         #[arg(long, short)]
         output: Option<PathBuf>,
         #[arg(long)]
@@ -172,7 +175,7 @@ pub async fn handle(cmd: FactoryCmd, format: OutputFormat) -> Result<()> {
         FactoryCmd::Artifact {
             schematic_id,
             version,
-            format: artifact_format,
+            artifact_format,
             factory,
             token,
         } => {
@@ -193,7 +196,7 @@ pub async fn handle(cmd: FactoryCmd, format: OutputFormat) -> Result<()> {
         FactoryCmd::SubmitJob {
             schematic_id,
             version,
-            format: artifact_format,
+            artifact_format,
             factory,
             token,
         } => {
@@ -234,7 +237,7 @@ pub async fn handle(cmd: FactoryCmd, format: OutputFormat) -> Result<()> {
         FactoryCmd::Download {
             schematic_id,
             version,
-            format: artifact_format,
+            artifact_format,
             output,
             force,
             factory,

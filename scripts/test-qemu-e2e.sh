@@ -174,12 +174,12 @@ disk_ready() {
 }
 retry 150 disk_ready
 cat "$run/boot-phase.log"
-k -f json machine version | tee "$run/version.json"
+k --format json machine version | tee "$run/version.json"
 # Compare the configured hostname through the machine resource graph without retaining the raw config.
-k -f json get MachineConfig current |
+k --format json get MachineConfig current |
     jq -e --arg name "$hostname" '.. | objects | select(.hostname? == $name) | {hostname}' |
     tee "$run/persisted-config.json"
-k -f json machine boot-status | tee "$run/boot-status.json"
+k --format json machine boot-status | tee "$run/boot-status.json"
 pass
 
 step="Deploy nginx in a Dragonball microVM"
@@ -208,7 +208,7 @@ PY
 fi
 k compose up --file "$run/stack.yaml" | tee "$run/compose.log"
 workload_running() {
-    timeout 5s "$cli" --config "$kataconfig" -f json workload list --tenant nginx-e2e >"$run/workloads.json" 2>"$run/workloads.err" &&
+    timeout 5s "$cli" --config "$kataconfig" --format json workload list --tenant nginx-e2e >"$run/workloads.json" 2>"$run/workloads.err" &&
         jq -e 'any(.[]; .name == "nginx" and .state == "Running")' "$run/workloads.json" >/dev/null
 }
 retry 300 workload_running
@@ -217,7 +217,7 @@ grep -Eq 'workload: KVM hardware acceleration active|workload:.*nested' "$run/di
 pass
 
 step="Verify the tenant bridge, guest eth0 and default route"
-k -f json network list | tee "$run/interfaces.json"
+k --format json network list | tee "$run/interfaces.json"
 jq -e 'any(.[]; (.name | startswith("ktb")) and (.addresses | contains("10.42.0.1/24")))' "$run/interfaces.json" >/dev/null
 k workload exec --tenant nginx-e2e nginx -- /bin/busybox ip addr show dev eth0 | tee "$run/eth0.log"
 grep -Eq 'inet 10\.42\.0\.[0-9]+/24' "$run/eth0.log"
@@ -237,7 +237,7 @@ k workload exec --tenant nginx-e2e nginx -- /bin/busybox cat /proc/1/comm | grep
 printf 'HTTP %s from node port 8080 (host port %s)\n' "$(<"$run/http-status.log")" "$http_port"
 cat "$run/http.txt"
 timeout --preserve-status --signal=INT --kill-after=3s 5s \
-    "$cli" --config "$kataconfig" workload stats --tenant nginx-e2e nginx --interval 1 -f json >"$run/stats.jsonl" 2>"$run/stats.err" &
+    "$cli" --config "$kataconfig" workload stats --tenant nginx-e2e nginx --interval 1 --format json >"$run/stats.jsonl" 2>"$run/stats.err" &
 stats_pid=$!
 # Drive sustained work so a CPU sample is measured alongside populated RAM and veth counters.
 for ((request = 0; request < 40; request++)); do
@@ -263,8 +263,8 @@ workload_id=$(jq -er '.[] | select(.name == "nginx") | .id' "$run/workloads.json
 link_id=${workload_id//-/}
 workload_link=ktw${link_id:0:12}
 k compose down --file "$run/stack.yaml" | tee "$run/compose-down.log"
-k -f json workload list --tenant nginx-e2e | jq -e 'length == 0' >/dev/null
-k -f json network list | jq -e --arg link "$workload_link" 'all(.[]; .name != $link)' >/dev/null
+k --format json workload list --tenant nginx-e2e | jq -e 'length == 0' >/dev/null
+k --format json network list | jq -e --arg link "$workload_link" 'all(.[]; .name != $link)' >/dev/null
 if curl -sS --noproxy 127.0.0.1 --max-time 3 "http://127.0.0.1:$http_port/" >/dev/null 2>&1; then
     fail "The published port still serves requests"
 fi

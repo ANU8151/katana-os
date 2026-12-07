@@ -1,11 +1,11 @@
-use std::sync::Arc;
+use std::{path::Path, sync::Arc};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::Mutex;
 use tracing::{error, info, warn};
 
 use katana_gateway::config::GatewayConfig;
-use katana_gateway::control::{SOCKET, STATUS_PATH, SYNC_INTERFACES};
+use katana_gateway::control::{LoadedMarker, RUNTIME_DIR, SOCKET, STATUS_PATH, SYNC_INTERFACES};
 use katana_gateway::loader::EbpfLoader;
 use katana_gateway::maps::GatewayMaps;
 use katana_gateway::proxy;
@@ -30,6 +30,11 @@ async fn main() -> anyhow::Result<()> {
         .init();
 
     info!("katana-gateway starting");
+
+    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
+    let run_dir = Path::new(RUNTIME_DIR);
+    LoadedMarker::clear(run_dir)?;
 
     // ── Load config ──────────────────────────────────────────────────
     let cfg = GatewayConfig::load_node();
@@ -56,6 +61,11 @@ async fn main() -> anyhow::Result<()> {
 
     publish_gateway_status(maps.is_some())?;
     spawn_control_socket(plane.clone()).await?;
+    let loaded_marker = if maps.is_some() {
+        Some(LoadedMarker::publish(run_dir, &cfg)?)
+    } else {
+        None
+    };
     if let Some(plane) = plane {
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
@@ -109,17 +119,11 @@ async fn main() -> anyhow::Result<()> {
         });
     }
 
-    // ── Await SIGTERM for graceful shutdown ───────────────────────────
-    match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
-        Ok(mut sigterm) => {
-            sigterm.recv().await;
-        }
-        Err(error) => {
-            warn!(%error, "failed to install SIGTERM handler");
-        }
+    tokio::select! {
+        _ = sigterm.recv() => {},
+        _ = sigint.recv() => {},
     }
-
-    info!("received SIGTERM, shutting down");
+    drop(loaded_marker);
 
     // eBPF programs are detached when EbpfLoader is dropped.
     // Proxy listener is dropped when the task is cancelled.
@@ -129,7 +133,7 @@ async fn main() -> anyhow::Result<()> {
 }
 
 fn publish_gateway_status(ebpf_loaded: bool) -> anyhow::Result<()> {
-    std::fs::create_dir_all("/run/katana")?;
+    std::fs::create_dir_all(RUNTIME_DIR)?;
     let status = serde_json::json!({
         "ready": true,
         "ebpf_loaded": ebpf_loaded,

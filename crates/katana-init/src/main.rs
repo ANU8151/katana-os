@@ -67,6 +67,7 @@ struct NetworkAddressState {
 }
 
 async fn execute_staged_upgrade(record: &StagedUpgradeRecord) -> anyhow::Result<()> {
+    let target_slot = katana_bootloader::inactive_upgrade_slot();
     let loaded = katana_common::machine_config::load_canonical_machine_config()?;
     let config = loaded.config;
     let install = config
@@ -88,25 +89,25 @@ async fn execute_staged_upgrade(record: &StagedUpgradeRecord) -> anyhow::Result<
         &config,
         Some(&record.image),
     )?;
+    let bl = katana_bootloader::detect()
+        .map_err(|e| anyhow::anyhow!("bootloader detection failed during staged upgrade: {e}"))?;
+    let (root, verity) = target_slot.payload_devices();
     let slot_manifest = katana_installer::write_verified_slot_payload(
         &payload_dir,
-        "b",
-        "/dev/disk/by-partlabel/KATANA-ROOT-B",
-        "/dev/disk/by-partlabel/KATANA-VERITY-B",
+        &target_slot.to_string(),
+        root,
+        verity,
         &public_key,
     )?;
     persist_meta_artifact_metadata(&slot_manifest, Some(&record.image));
-    let bl = katana_bootloader::detect()
-        .map_err(|e| anyhow::anyhow!("bootloader detection failed during staged upgrade: {e}"))?;
-    bl.set_next_slot(katana_bootloader::Slot::B)
-        .await
-        .map_err(|e| {
-            anyhow::anyhow!("bootloader set_next_slot failed during staged upgrade: {e}")
-        })?;
+    bl.set_next_slot(target_slot).await.map_err(|e| {
+        anyhow::anyhow!("bootloader set_next_slot failed during staged upgrade: {e}")
+    })?;
     info!(
         image = %record.image,
         preserve = record.preserve,
-        "staged upgrade applied — will boot from slot B"
+        %target_slot,
+        "staged upgrade applied"
     );
     Ok(())
 }
@@ -1305,25 +1306,28 @@ async fn confirm_boot_when_health_policy_satisfied() {
         if boot_health_policy_satisfied(&policy) {
             match katana_bootloader::detect() {
                 Ok(bl) => {
-                    let current_slot = bl
-                        .get_active_slot()
-                        .await
-                        .unwrap_or(katana_bootloader::Slot::A);
+                    let current_slot = match katana_bootloader::current_boot_slot() {
+                        Some(slot) => slot,
+                        None => bl
+                            .get_active_slot()
+                            .await
+                            .unwrap_or(katana_bootloader::Slot::A),
+                    };
+                    if let Err(e) = bl.commit_slot(current_slot).await {
+                        warn!(error = %e, "bootloader: failed to mark slot good");
+                        return;
+                    }
                     if let Err(e) = katana_bootloader::confirm_boot(current_slot) {
                         warn!(error = %e, "boot confirmation write failed");
                     }
-                    if let Err(e) = bl.commit_slot(current_slot).await {
-                        warn!(error = %e, "bootloader: failed to mark slot good");
-                    } else {
-                        info!(
-                            slot = %current_slot,
-                            require_api = policy.require_api,
-                            require_runtime = policy.require_runtime,
-                            require_network = policy.require_network,
-                            require_workloads = policy.require_workloads,
-                            "bootloader: slot confirmed after health policy"
-                        );
-                    }
+                    info!(
+                        slot = %current_slot,
+                        require_api = policy.require_api,
+                        require_runtime = policy.require_runtime,
+                        require_network = policy.require_network,
+                        require_workloads = policy.require_workloads,
+                        "bootloader: slot confirmed after health policy"
+                    );
                     commit_meta_boot_success(&current_slot);
                     let _ = std::fs::write("/run/katana/boot-attempts", "0");
                 }
@@ -1409,22 +1413,14 @@ fn persist_meta_artifact_metadata(
 }
 
 async fn current_boot_slot() -> Option<String> {
-    if let Some(slot) = current_boot_slot_from_cmdline() {
-        return Some(slot);
+    if let Some(slot) = katana_bootloader::current_boot_slot() {
+        return Some(slot.to_string());
     }
 
     match katana_bootloader::detect() {
         Ok(bl) => bl.get_active_slot().await.ok().map(|slot| slot.to_string()),
         Err(_) => None,
     }
-}
-
-fn current_boot_slot_from_cmdline() -> Option<String> {
-    let cmdline = std::fs::read_to_string("/proc/cmdline").ok()?;
-    cmdline
-        .split_whitespace()
-        .find_map(|arg| arg.strip_prefix("katana.slot="))
-        .and_then(katana_common::boot_meta::normalize_slot)
 }
 
 fn bootloader_slot(slot: &str) -> Option<katana_bootloader::Slot> {

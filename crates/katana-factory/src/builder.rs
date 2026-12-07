@@ -25,8 +25,8 @@ const UKI_STUB_SYSTEM_PATHS: &[&str] = &[
     "/usr/lib/efi/linuxx64.efi.stub",
 ];
 const KATANA_LOADER_MUSL_BINARY: &str = "target/x86_64-unknown-linux-musl/release/katana-loader";
-const LEGACY_KATANA_LOADER_MUSL_BINARY: &str =
-    "/tmp/iron-kata-target/x86_64-unknown-linux-musl/release/katana-loader";
+const TEMP_KATANA_LOADER_MUSL_BINARY: &str =
+    "/tmp/katana-os-target/x86_64-unknown-linux-musl/release/katana-loader";
 const INITRD_INIT_PATHS: &[&str] = &["init", "utoy/utoy"];
 
 pub async fn build_image(
@@ -1721,7 +1721,7 @@ fn static_katana_loader_binary() -> Result<PathBuf, BuildError> {
         candidates.push(path);
     }
     candidates.push(workspace_root().join(KATANA_LOADER_MUSL_BINARY));
-    candidates.push(PathBuf::from(LEGACY_KATANA_LOADER_MUSL_BINARY));
+    candidates.push(PathBuf::from(TEMP_KATANA_LOADER_MUSL_BINARY));
 
     for binary in &candidates {
         if binary.is_file() {

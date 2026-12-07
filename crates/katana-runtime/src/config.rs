@@ -1,5 +1,6 @@
 use std::path::{Path, PathBuf};
 
+use katana_common::workload_resources::MIN_KATA_MEMORY_MIB;
 use serde::Deserialize;
 use tracing::warn;
 
@@ -46,7 +47,7 @@ fn default_vcpus() -> u32 {
     1
 }
 fn default_memory_mb() -> u32 {
-    256
+    MIN_KATA_MEMORY_MIB
 }
 fn default_vsock_cid_base() -> u32 {
     100

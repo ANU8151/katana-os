@@ -1726,6 +1726,8 @@ pub fn write_verified_slot_payload(
     }
     let manifest = installer_artifact::verify_payload_dir(payload_dir, public_key_hex)
         .with_context(|| format!("verify upgrade payload at {}", payload_dir.display()))?;
+    let esp_dev = katana_common::disk_layout::esp_device()
+        .context("upgrade requires an EFI or KATANA-EFI system partition")?;
     prepare_install_dir(UKI_STAGING_DIR)?;
     copy_to_file(
         &payload_file(payload_dir, installer_artifact::ROOTFS_FILE),
@@ -1738,7 +1740,6 @@ pub fn write_verified_slot_payload(
         "upgrade rootfs verity tree",
     )?;
 
-    let esp_dev = "/dev/disk/by-partlabel/EFI";
     let guard = MountGuard::mount(esp_dev, MNT_EFI, "vfat")?;
     let uki_dir = format!("{MNT_EFI}/EFI/Linux");
     fs::create_dir_all(&uki_dir)

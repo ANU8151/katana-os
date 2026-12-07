@@ -692,7 +692,7 @@ fn link_boot_disk_partitions(data: &str) -> std::io::Result<()> {
         }
         let uevent = fs::read_to_string(entry.path().join("uevent"))?;
         let Some(
-            label @ ("EFI" | "KATANA-ROOT-A" | "KATANA-VERITY-A" | "KATANA-ROOT-B"
+            label @ ("EFI" | "KATANA-EFI" | "KATANA-ROOT-A" | "KATANA-VERITY-A" | "KATANA-ROOT-B"
             | "KATANA-VERITY-B" | "KATANA-META" | "KATANA_STATE" | "KATANA_EPHEMERAL"),
         ) = partition_name_from_uevent(&uevent)
         else {

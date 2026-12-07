@@ -21,6 +21,7 @@ use crate::network::{self, WorkloadNetwork};
 use crate::stats::WorkloadStats;
 use crate::vm::{BlockDevice, MicroVm, VmState, VolumeMount, WorkloadTier};
 use katana_common::workload_ports::parse_published_ports;
+use katana_common::workload_resources::{validate_kata_memory_min, MIN_KATA_MEMORY_MIB};
 use katana_proto::workload::CreateWorkloadRequest;
 use katana_storage::{StorageError, StorageManager};
 use katana_tenant::{store::TenantRecord, TenantManager};
@@ -538,6 +539,13 @@ impl RuntimeManager {
     }
 
     pub fn validate_workload(&self, req: &CreateWorkloadRequest) -> Result<()> {
+        self.validate_workload_and_resolve_memory(req).map(|_| ())
+    }
+
+    fn validate_workload_and_resolve_memory(
+        &self,
+        req: &CreateWorkloadRequest,
+    ) -> Result<(u32, u32)> {
         parse_published_ports(&req.ports).map_err(KatanaRuntimeError::InvalidWorkload)?;
         crate::identity::validate_user(&req.user)?;
         if let Some(capabilities) = &req.capabilities {
@@ -572,25 +580,22 @@ impl RuntimeManager {
                 "unknown workload tier".into(),
             ));
         }
-        if let Some(res) = &req.resources {
-            let default = u64::from(self.config.default_memory_mb);
-            let min = if res.memory_mb_min == 0 {
-                default
-            } else {
-                res.memory_mb_min
-            };
-            let max = if res.memory_mb_max == 0 {
-                default
-            } else {
-                res.memory_mb_max
-            };
-            if min > max || max > u64::from(u32::MAX) {
-                return Err(KatanaRuntimeError::InvalidWorkload(
-                    "memory limits must fit in 32 bits and minimum must not exceed maximum".into(),
-                ));
-            }
+        let (min, max) = req
+            .resources
+            .as_ref()
+            .map(|resources| (resources.memory_mb_min, resources.memory_mb_max))
+            .unwrap_or_default();
+        validate_kata_memory_min(min).map_err(KatanaRuntimeError::InvalidWorkload)?;
+
+        let default = u64::from(self.config.default_memory_mb.max(MIN_KATA_MEMORY_MIB));
+        let min = if min == 0 { default } else { min };
+        let max = if max == 0 { default } else { max };
+        if min > max || max > u64::from(u32::MAX) {
+            return Err(KatanaRuntimeError::InvalidWorkload(
+                "memory limits must fit in 32 bits and minimum must not exceed maximum".into(),
+            ));
         }
-        Ok(())
+        Ok((min as u32, max as u32))
     }
 
     /// Upgrade records written before workloads had their own namespaces.
@@ -633,7 +638,7 @@ impl RuntimeManager {
         tenant: &TenantRecord,
         volume_mounts: Vec<VolumeMount>,
     ) -> Result<String> {
-        self.validate_workload(&req)?;
+        let (memory_mb_min, memory_mb_max) = self.validate_workload_and_resolve_memory(&req)?;
         let uuid = Uuid::new_v4();
         let id = uuid.to_string();
         let ports =
@@ -644,7 +649,6 @@ impl RuntimeManager {
             _ => WorkloadTier::Guaranteed,
         };
         let resources = req.resources.unwrap_or_default();
-        let default_if_zero = |value, default| if value == 0 { default } else { value };
         let cgroup_path = PathBuf::from("/sys/fs/cgroup/katana")
             .join(&req.tenant)
             .join(&req.name);
@@ -679,15 +683,13 @@ impl RuntimeManager {
             tenant: req.tenant,
             workload_name: req.name,
             state: VmState::Pending,
-            vcpus: default_if_zero(resources.vcpus, self.config.default_vcpus),
-            memory_mb_min: default_if_zero(
-                resources.memory_mb_min as u32,
-                self.config.default_memory_mb,
-            ),
-            memory_mb_max: default_if_zero(
-                resources.memory_mb_max as u32,
-                self.config.default_memory_mb,
-            ),
+            vcpus: if resources.vcpus == 0 {
+                self.config.default_vcpus
+            } else {
+                resources.vcpus
+            },
+            memory_mb_min,
+            memory_mb_max,
             hugepages: resources.hugepages,
             balloon: resources.balloon,
             tier,

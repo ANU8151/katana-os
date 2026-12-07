@@ -102,7 +102,7 @@ Use quoted `"host:guest"`, `"host:guest/tcp"` or `"host:guest/udp"` port mapping
 | `hugepages` | boolean | `false`. |
 | `balloon` | boolean | `false`. |
 
-Use `memory_mb_min: 256` as a recommended starting minimum for a Kata micro-VM, and size the maximum for the guest and application together. The API accepts lower values and checks that the resolved minimum does not exceed the maximum and that both fit in 32 bits. An explicit zero for vCPUs or either memory bound uses the node runtime default. Set `memory_mb_max` explicitly when raising the minimum above 256 MiB.
+Kata micro-VMs require at least 256 MiB RAM. `compose up` and the workload API reject an explicit `memory_mb_min` from 1 to 255 MiB. Zero for vCPUs or either memory bound uses the node runtime default, with a floor of 256 MiB for memory. The API checks that the resolved minimum does not exceed the maximum and that both fit in 32 bits. Set `memory_mb_max` explicitly when raising the minimum above 256 MiB.
 
 #### Storage mounts
 

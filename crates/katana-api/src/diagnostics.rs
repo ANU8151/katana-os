@@ -10,6 +10,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use katana_gateway::control::{LOADED_MARKER, RUNTIME_DIR};
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 
@@ -134,7 +135,7 @@ fn run_all_checks(pki_dir: &Path) -> Vec<(String, CheckStatus, String)> {
         check_disk_usage("/run"),
     ];
     if !maintenance {
-        checks.push(check_gateway_loaded());
+        checks.push(check_gateway_loaded(Path::new(RUNTIME_DIR)));
     }
     checks.extend(check_services(maintenance));
     checks
@@ -179,9 +180,9 @@ fn check_cert_expiry(pki_dir: &Path) -> (String, CheckStatus, String) {
     }
 }
 
-fn check_gateway_loaded() -> (String, CheckStatus, String) {
+pub(crate) fn check_gateway_loaded(run_dir: &Path) -> (String, CheckStatus, String) {
     let name = "ebpf-gateway".to_string();
-    if std::path::Path::new("/run/katana/gateway-loaded").exists() {
+    if run_dir.join(LOADED_MARKER).is_file() {
         (name, CheckStatus::Ok, "eBPF gateway loaded".to_string())
     } else {
         (
@@ -252,3 +253,6 @@ fn check_disk_usage(path: &str) -> (String, CheckStatus, String) {
         ),
     }
 }
+
+#[cfg(test)]
+mod tests;

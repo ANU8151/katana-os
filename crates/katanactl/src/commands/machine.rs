@@ -329,7 +329,7 @@ pub enum MachineCmd {
 
     /// Upgrade to a new OS image
     Upgrade {
-        /// Path or URL to the new OS image
+        /// Signed installer OCI reference (registry/repository:tag or registry/repository@sha256:digest)
         image: String,
 
         /// Preserve existing state across upgrade
