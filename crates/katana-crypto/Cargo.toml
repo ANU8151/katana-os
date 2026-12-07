@@ -2,6 +2,8 @@
 name = "katana-crypto"
 version = "0.1.0"
 edition = "2021"
+license.workspace = true
+authors.workspace = true
 
 [dependencies]
 katana-common = { workspace = true }
@@ -13,3 +15,5 @@ anyhow = { workspace = true }
 thiserror = { workspace = true }
 time = { workspace = true }
 serde_json = { workspace = true }
+ring = "0.17"
+tempfile = "3"

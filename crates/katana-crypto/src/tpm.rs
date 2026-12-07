@@ -1,8 +1,13 @@
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
+use ring::{
+    aead,
+    rand::{SecureRandom, SystemRandom},
+};
 use tracing::{info, warn};
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 /// Handle to TPM2-sealed key material.
 pub struct SealedKey {
@@ -211,95 +216,276 @@ pub fn seal_to_handle(key_material: &[u8], handle: u32) -> anyhow::Result<()> {
     Ok(())
 }
 
+const TPM_RESOURCE_MANAGER: &str = "/dev/tpmrm0";
+const SECRET_ENVELOPE: &[u8] = b"KATANA-TPM2\0\x01";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SecretSealingBackend {
+    Hardware,
+    Software,
+    Disabled,
+}
+
+impl SecretSealingBackend {
+    pub fn detect() -> Self {
+        let hardware = resource_manager_present();
+        let tooling = [
+            "tpm2_createprimary",
+            "tpm2_create",
+            "tpm2_load",
+            "tpm2_unseal",
+        ]
+        .iter()
+        .all(|program| {
+            std::env::var_os("PATH").is_some_and(|path| {
+                std::env::split_paths(&path).any(|dir| dir.join(program).is_file())
+            })
+        });
+        Self::select(hardware, tooling, Self::software_enabled())
+    }
+
+    fn select(hardware: bool, tooling: bool, allow_software: bool) -> Self {
+        match (hardware, tooling, allow_software) {
+            (true, true, _) => Self::Hardware,
+            (false, _, true) => Self::Software,
+            _ => Self::Disabled,
+        }
+    }
+
+    pub fn software_enabled() -> bool {
+        std::env::var("KATANA_TPM_INSECURE_SOFTWARE_SEAL").as_deref() == Ok("1")
+    }
+
+    pub fn log(self) {
+        match self {
+            Self::Hardware => info!(device = TPM_RESOURCE_MANAGER, "TPM2 secret sealing active"),
+            Self::Software => warn!("insecure software secret sealing active"),
+            Self::Disabled => info!(
+                device = TPM_RESOURCE_MANAGER,
+                "secret sealing unavailable (TPM2 device or tooling missing)"
+            ),
+        }
+    }
+}
+
+pub fn resource_manager_present() -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileTypeExt;
+        std::fs::metadata(TPM_RESOURCE_MANAGER)
+            .is_ok_and(|metadata| metadata.file_type().is_char_device())
+    }
+    #[cfg(not(unix))]
+    false
+}
+
+/// Seal an AES key to the node TPM and encrypt the secret with that key.
+/// The TPM only receives a fixed-size key, independent of the secret size.
 pub fn seal_to_object_files(
     data: &[u8],
     public_path: &Path,
     private_path: &Path,
 ) -> anyhow::Result<()> {
-    if !is_tpm_available() {
-        anyhow::bail!("no TPM2 device found");
-    }
-    let tmp = tempfile_dir("katana-crypto-tpm-object-seal")?;
-    let data_file = tmp.join("data.bin");
-    let primary_ctx = tmp.join("primary.ctx");
-    let tmp_pub = tmp.join("seal.pub");
-    let tmp_priv = tmp.join("seal.priv");
-    std::fs::write(&data_file, data)?;
+    let tmp = tempfile::tempdir()?;
+    let primary = tmp.path().join("primary.ctx");
+    let public = tmp.path().join("seal.pub");
+    let private = tmp.path().join("seal.priv");
+    create_object_primary(&primary)?;
 
-    run_tpm2(CommandSpec::new("tpm2_createprimary").args([
-        "-C",
-        "o",
-        "-c",
-        path_str(&primary_ctx)?,
-    ]))?;
-    let mut create = CommandSpec::new("tpm2_create").args([
-        "-C",
-        path_str(&primary_ctx)?,
-        "-i",
-        path_str(&data_file)?,
-        "-u",
-        path_str(&tmp_pub)?,
-        "-r",
-        path_str(&tmp_priv)?,
-    ]);
-    if let Some(policy_file) = configured_policy_file()? {
-        create = create.args(["-L", path_str(&policy_file)?]);
-    }
-    run_tpm2(create)?;
+    let rng = SystemRandom::new();
+    let mut key = Zeroizing::new([0u8; 32]);
+    let mut nonce = [0u8; aead::NONCE_LEN];
+    rng.fill(key.as_mut())
+        .map_err(|_| anyhow::anyhow!("generate secret encryption key"))?;
+    rng.fill(&mut nonce)
+        .map_err(|_| anyhow::anyhow!("generate secret encryption nonce"))?;
+    let mut ciphertext = Zeroizing::new(data.to_vec());
+    secret_cipher(key.as_ref())?
+        .seal_in_place_append_tag(
+            aead::Nonce::assume_unique_for_key(nonce),
+            aead::Aad::from(SECRET_ENVELOPE),
+            &mut *ciphertext,
+        )
+        .map_err(|_| anyhow::anyhow!("encrypt secret"))?;
 
-    if let Some(parent) = public_path.parent() {
-        std::fs::create_dir_all(parent)?;
+    let mut create = object_tpm_command("tpm2_create");
+    create
+        .arg("-Q")
+        .arg("-C")
+        .arg(&primary)
+        .args(["-i", "-"])
+        .arg("-u")
+        .arg(&public)
+        .arg("-r")
+        .arg(&private)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Some(policy) = configured_policy_file()? {
+        create.arg("-L").arg(policy);
     }
-    if let Some(parent) = private_path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    std::fs::copy(&tmp_pub, public_path)?;
-    std::fs::copy(&tmp_priv, private_path)?;
-    let _ = std::fs::remove_dir_all(&tmp);
+    let mut child = create.spawn()?;
+    let input = child
+        .stdin
+        .take()
+        .ok_or_else(|| anyhow::anyhow!("TPM input pipe unavailable"))
+        .and_then(|mut stdin| stdin.write_all(key.as_ref()).map_err(Into::into));
+    let output = child.wait_with_output()?;
+    tpm_output("tpm2_create", output)?;
+    input?;
+
+    let wrapped = std::fs::read(private)?;
+    let mut envelope = SECRET_ENVELOPE.to_vec();
+    envelope.extend_from_slice(&u16::try_from(wrapped.len())?.to_be_bytes());
+    envelope.extend_from_slice(&wrapped);
+    envelope.extend_from_slice(&nonce);
+    envelope.extend_from_slice(&ciphertext);
+
+    write_private_file(public_path, &std::fs::read(public)?)?;
+    write_private_file(private_path, &envelope)?;
     Ok(())
 }
 
 pub fn unseal_from_object_files(
     public_path: &Path,
     private_path: &Path,
+    pcrs: &[u32],
 ) -> anyhow::Result<Vec<u8>> {
-    if !is_tpm_available() {
-        anyhow::bail!("no TPM2 device found");
+    let tmp = tempfile::tempdir()?;
+    let primary = tmp.path().join("primary.ctx");
+    let context = tmp.path().join("seal.ctx");
+    let private = tmp.path().join("seal.priv");
+    let record = std::fs::read(private_path)?;
+    let envelope = parse_secret_envelope(&record)?;
+    let input = if let Some(envelope) = &envelope {
+        write_private_file(&private, envelope.wrapped)?;
+        &private
+    } else {
+        private_path
+    };
+
+    create_object_primary(&primary)?;
+    tpm_output(
+        "tpm2_load",
+        object_tpm_command("tpm2_load")
+            .arg("-Q")
+            .arg("-C")
+            .arg(&primary)
+            .arg("-u")
+            .arg(public_path)
+            .arg("-r")
+            .arg(input)
+            .arg("-c")
+            .arg(&context)
+            .output()?,
+    )?;
+    let mut unseal = object_tpm_command("tpm2_unseal");
+    unseal.arg("-c").arg(&context);
+    if configured_policy_file()?.is_some() {
+        let selection = pcrs
+            .iter()
+            .map(u32::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        unseal.arg("-p").arg(format!("pcr:sha256:{selection}"));
     }
-    let tmp = tempfile_dir("katana-crypto-tpm-object-unseal")?;
-    let primary_ctx = tmp.join("primary.ctx");
-    let ctx_file = tmp.join("seal.ctx");
+    let key = tpm_output("tpm2_unseal", unseal.output()?)?;
+    let Some(envelope) = envelope else {
+        // Older sealed records stored plaintext in the TPM object.
+        return Ok(key);
+    };
+    let key = Zeroizing::new(key);
+    decrypt_secret(key.as_ref(), envelope.nonce, envelope.ciphertext)
+}
 
-    run_tpm2(CommandSpec::new("tpm2_createprimary").args([
-        "-C",
-        "o",
-        "-c",
-        path_str(&primary_ctx)?,
-    ]))?;
-    run_tpm2(CommandSpec::new("tpm2_load").args([
-        "-C",
-        path_str(&primary_ctx)?,
-        "-u",
-        path_str(public_path)?,
-        "-r",
-        path_str(private_path)?,
-        "-c",
-        path_str(&ctx_file)?,
-    ]))?;
+struct SecretEnvelope<'a> {
+    wrapped: &'a [u8],
+    nonce: [u8; aead::NONCE_LEN],
+    ciphertext: &'a [u8],
+}
 
-    let output = Command::new("tpm2_unseal")
-        .args(["-c", path_str(&ctx_file)?])
-        .output()
-        .map_err(|error| anyhow::anyhow!("spawn tpm2_unseal: {error}"))?;
-    let _ = std::fs::remove_dir_all(&tmp);
+fn parse_secret_envelope(record: &[u8]) -> anyhow::Result<Option<SecretEnvelope<'_>>> {
+    let Some(body) = record.strip_prefix(SECRET_ENVELOPE) else {
+        return Ok(None);
+    };
+    let (len, body) = body
+        .split_first_chunk::<2>()
+        .ok_or_else(|| anyhow::anyhow!("truncated secret envelope"))?;
+    let (wrapped, body) = body
+        .split_at_checked(usize::from(u16::from_be_bytes(*len)))
+        .ok_or_else(|| anyhow::anyhow!("truncated TPM object"))?;
+    let (nonce, ciphertext) = body
+        .split_first_chunk::<{ aead::NONCE_LEN }>()
+        .ok_or_else(|| anyhow::anyhow!("truncated secret envelope nonce"))?;
+    Ok(Some(SecretEnvelope {
+        wrapped,
+        nonce: *nonce,
+        ciphertext,
+    }))
+}
+
+fn secret_cipher(key: &[u8]) -> anyhow::Result<aead::LessSafeKey> {
+    let key = aead::UnboundKey::new(&aead::AES_256_GCM, key)
+        .map_err(|_| anyhow::anyhow!("invalid TPM unsealed secret key"))?;
+    Ok(aead::LessSafeKey::new(key))
+}
+
+fn decrypt_secret(
+    key: &[u8],
+    nonce: [u8; aead::NONCE_LEN],
+    ciphertext: &[u8],
+) -> anyhow::Result<Vec<u8>> {
+    let mut data = Zeroizing::new(ciphertext.to_vec());
+    let plaintext = secret_cipher(key)?
+        .open_in_place(
+            aead::Nonce::assume_unique_for_key(nonce),
+            aead::Aad::from(SECRET_ENVELOPE),
+            &mut data,
+        )
+        .map_err(|_| anyhow::anyhow!("authenticate sealed secret"))?;
+    Ok(plaintext.to_vec())
+}
+
+fn object_tpm_command(program: &str) -> Command {
+    let mut command = Command::new(program);
+    command
+        .arg("-T")
+        .arg(format!("device:{TPM_RESOURCE_MANAGER}"));
+    command
+}
+
+fn create_object_primary(context: &Path) -> anyhow::Result<()> {
+    tpm_output(
+        "tpm2_createprimary",
+        object_tpm_command("tpm2_createprimary")
+            .args(["-Q", "-C", "o"])
+            .arg("-c")
+            .arg(context)
+            .output()?,
+    )?;
+    Ok(())
+}
+
+fn tpm_output(program: &str, output: std::process::Output) -> anyhow::Result<Vec<u8>> {
     if !output.status.success() {
         anyhow::bail!(
-            "tpm2_unseal {}: {}",
-            private_path.display(),
+            "{program} failed: {}",
             String::from_utf8_lossy(&output.stderr).trim()
         );
     }
     Ok(output.stdout)
+}
+
+fn write_private_file(path: &Path, data: &[u8]) -> anyhow::Result<()> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path)?.write_all(data)?;
+    Ok(())
 }
 
 pub fn unseal_from_handle(handle: u32) -> anyhow::Result<Vec<u8>> {
@@ -451,4 +637,67 @@ fn uuid_like_suffix() -> String {
 fn path_str(path: &Path) -> anyhow::Result<&str> {
     path.to_str()
         .ok_or_else(|| anyhow::anyhow!("path is not UTF-8: {}", path.display()))
+}
+
+#[cfg(test)]
+mod secret_tests {
+    use super::*;
+
+    #[test]
+    fn secret_backend_prefers_resource_manager_and_requires_explicit_fallback() {
+        use SecretSealingBackend::*;
+        assert_eq!(SecretSealingBackend::select(true, true, false), Hardware);
+        assert_eq!(SecretSealingBackend::select(true, true, true), Hardware);
+        assert_eq!(SecretSealingBackend::select(true, false, true), Disabled);
+        assert_eq!(SecretSealingBackend::select(false, true, false), Disabled);
+        assert_eq!(SecretSealingBackend::select(false, false, true), Software);
+    }
+
+    #[test]
+    fn secret_envelope_authenticates_large_values_and_accepts_legacy_objects() {
+        let key = [9; 32];
+        let nonce = [5; aead::NONCE_LEN];
+        let plaintext = vec![42; 1024];
+        let mut ciphertext = plaintext.clone();
+        secret_cipher(&key)
+            .unwrap()
+            .seal_in_place_append_tag(
+                aead::Nonce::assume_unique_for_key(nonce),
+                aead::Aad::from(SECRET_ENVELOPE),
+                &mut ciphertext,
+            )
+            .unwrap();
+        let mut record = SECRET_ENVELOPE.to_vec();
+        record.extend_from_slice(&2u16.to_be_bytes());
+        record.extend_from_slice(&[1, 2]);
+        record.extend_from_slice(&nonce);
+        record.extend_from_slice(&ciphertext);
+        let envelope = parse_secret_envelope(&record).unwrap().unwrap();
+        assert_eq!(envelope.wrapped, &[1, 2]);
+        assert_eq!(
+            decrypt_secret(&key, envelope.nonce, envelope.ciphertext).unwrap(),
+            plaintext
+        );
+        assert!(decrypt_secret(&[0; 32], envelope.nonce, envelope.ciphertext).is_err());
+        assert!(parse_secret_envelope(SECRET_ENVELOPE).is_err());
+        assert!(parse_secret_envelope(&[0, 32, 42]).unwrap().is_none());
+    }
+
+    #[test]
+    #[ignore = "requires /dev/tpmrm0 and the TPM2 tools"]
+    fn secret_round_trips_through_tpm_resource_manager() {
+        assert_eq!(
+            SecretSealingBackend::detect(),
+            SecretSealingBackend::Hardware
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let public = dir.path().join("secret.pub");
+        let private = dir.path().join("secret.priv");
+        let data = vec![42; 1024];
+        seal_to_object_files(&data, &public, &private).unwrap();
+        assert_eq!(
+            unseal_from_object_files(&public, &private, &[]).unwrap(),
+            data
+        );
+    }
 }

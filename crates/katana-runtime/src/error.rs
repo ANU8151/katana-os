@@ -20,6 +20,11 @@ pub enum KatanaRuntimeError {
     #[error("workload {0} is not running")]
     WorkloadNotRunning(String),
 
+    #[error(
+        "workload '{name}' is in '{state}' state; wait until 'Running' before executing commands"
+    )]
+    ExecNotRunning { name: String, state: String },
+
     #[error("workload {tenant}/{name} already exists")]
     WorkloadExists { tenant: String, name: String },
 

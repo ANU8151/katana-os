@@ -7,6 +7,7 @@ pub mod agent;
 pub mod config;
 pub mod containerd;
 pub mod error;
+mod identity;
 mod network;
 pub mod runtime;
 pub mod stats;

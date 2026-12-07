@@ -32,6 +32,11 @@ message StorageMount {
     bool read_only = 3;
 }
 
+message WorkloadCapabilities {
+    repeated string add = 1;
+    repeated string drop = 2;
+}
+
 message CreateWorkloadRequest {
     string name = 1;
     string tenant = 2;
@@ -43,6 +48,9 @@ message CreateWorkloadRequest {
     repeated StorageMount storage_mounts = 8;
     // host:guest[/tcp|udp]. TCP is the default.
     repeated string ports = 9;
+    // OCI user or user:group, using names or numeric IDs.
+    string user = 10;
+    WorkloadCapabilities capabilities = 11;
 }
 
 message CreateWorkloadResponse {

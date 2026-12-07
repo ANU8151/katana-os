@@ -25,6 +25,10 @@ members = [
     "crates/katanactl",
 ]
 
+[workspace.package]
+license = "Apache-2.0"
+authors = ["Giorgi Nizharadze"]
+
 [workspace.dependencies]
 # Async runtime
 tokio = { version = "1.43", features = ["full"] }

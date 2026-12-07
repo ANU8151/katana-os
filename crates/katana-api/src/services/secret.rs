@@ -5,7 +5,7 @@ use zeroize::Zeroize;
 
 use katana_proto::secret::secret_service_server::SecretService;
 use katana_proto::secret::*;
-use katana_secrets::secret::SecretManager;
+use katana_secrets::{error::SecretsError, secret::SecretManager};
 
 pub struct SecretServiceImpl {
     manager: Arc<SecretManager>,
@@ -17,6 +17,20 @@ impl SecretServiceImpl {
     }
 }
 
+fn secret_status(error: SecretsError) -> Status {
+    let message = error.to_string();
+    match error {
+        SecretsError::SealingUnavailable => Status::failed_precondition(message),
+        SecretsError::InvalidSecretName => Status::invalid_argument(message),
+        SecretsError::TokenExpired { .. } | SecretsError::TokenInvalid(_) => {
+            Status::unauthenticated(message)
+        }
+        SecretsError::AccessDenied { .. } => Status::permission_denied(message),
+        SecretsError::SecretNotFound { .. } => Status::not_found(message),
+        _ => Status::internal(message),
+    }
+}
+
 #[tonic::async_trait]
 impl SecretService for SecretServiceImpl {
     async fn create_secret(
@@ -25,7 +39,8 @@ impl SecretService for SecretServiceImpl {
     ) -> std::result::Result<Response<CreateSecretResponse>, Status> {
         let mut req = request.into_inner();
 
-        self.manager
+        let result = self
+            .manager
             .create_secret(
                 &req.tenant,
                 &req.name,
@@ -33,11 +48,9 @@ impl SecretService for SecretServiceImpl {
                 req.allowed_workloads,
                 req.rotation_interval_secs,
             )
-            .await
-            .map_err(|e| Status::internal(e.to_string()))?;
-
-        // Zeroize value bytes from proto message.
+            .await;
         req.value.zeroize();
+        result.map_err(secret_status)?;
 
         Ok(Response::new(CreateSecretResponse {
             success: true,
@@ -55,21 +68,7 @@ impl SecretService for SecretServiceImpl {
             .manager
             .get_secret(&req.token_id, &req.secret_name)
             .await
-            .map_err(|e| match &e {
-                katana_secrets::error::SecretsError::TokenExpired { .. } => {
-                    Status::unauthenticated(e.to_string())
-                }
-                katana_secrets::error::SecretsError::TokenInvalid(_) => {
-                    Status::unauthenticated(e.to_string())
-                }
-                katana_secrets::error::SecretsError::AccessDenied { .. } => {
-                    Status::permission_denied(e.to_string())
-                }
-                katana_secrets::error::SecretsError::SecretNotFound { .. } => {
-                    Status::not_found(e.to_string())
-                }
-                _ => Status::internal(e.to_string()),
-            })?;
+            .map_err(secret_status)?;
 
         // Copy value to response bytes. SecretValue will be dropped and zeroized.
         let response_bytes = secret_value.as_bytes().to_vec();
@@ -101,13 +100,12 @@ impl SecretService for SecretServiceImpl {
     ) -> std::result::Result<Response<RotateSecretResponse>, Status> {
         let mut req = request.into_inner();
 
-        self.manager
+        let result = self
+            .manager
             .rotate_secret(&req.tenant, &req.name, &req.new_value)
-            .await
-            .map_err(|e| Status::internal(e.to_string()))?;
-
-        // Zeroize value from proto.
+            .await;
         req.new_value.zeroize();
+        result.map_err(secret_status)?;
 
         Ok(Response::new(RotateSecretResponse { success: true }))
     }
@@ -132,5 +130,17 @@ impl SecretService for SecretServiceImpl {
             .collect();
 
         Ok(Response::new(ListSecretsResponse { secrets: protos }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unavailable_secret_sealing_returns_failed_precondition() {
+        let status = secret_status(SecretsError::SealingUnavailable);
+        assert_eq!(status.code(), tonic::Code::FailedPrecondition);
+        assert!(status.message().contains("/dev/tpmrm0"));
     }
 }

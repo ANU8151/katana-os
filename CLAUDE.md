@@ -282,7 +282,7 @@ All commands support `--output table|json|yaml` (`-o`) unless noted as local (no
 
 | Command | Description |
 |---|---|
-| `ctx add --name N --endpoint E --config C` | Add a named context |
+| `ctx add <name> <endpoint>... [--node IP]...` | Add a named context with optional default target nodes. Use global `--config C` to select the configuration file. |
 | `ctx use <name>` | Switch active context |
 | `ctx list` | List all contexts |
 | `ctx remove <name>` | Remove a context |

@@ -59,7 +59,9 @@ fn runtime_err(error: KatanaRuntimeError) -> Status {
     match error {
         KatanaRuntimeError::InvalidWorkload(_) => Status::invalid_argument(message),
         KatanaRuntimeError::WorkloadNotFound(_) => Status::not_found(message),
-        KatanaRuntimeError::WorkloadNotRunning(_) => Status::failed_precondition(message),
+        KatanaRuntimeError::WorkloadNotRunning(_) | KatanaRuntimeError::ExecNotRunning { .. } => {
+            Status::failed_precondition(message)
+        }
         KatanaRuntimeError::WorkloadExists { .. } | KatanaRuntimeError::PortInUse(_) => {
             Status::already_exists(message)
         }
@@ -279,25 +281,32 @@ impl WorkloadService for WorkloadServiceImpl {
     ) -> Result<Response<Self::ExecInWorkloadStream>, Status> {
         let r = req.into_inner();
 
-        let mut child = self
+        let katana_runtime::containerd::TaskExec {
+            mut stdout,
+            mut stderr,
+            mut exit,
+        } = self
             .runtime
             .exec_workload(&r.workload_id, &r.command)
             .await
             .map_err(runtime_err)?;
-        let (Some(mut stdout), Some(mut stderr)) = (child.stdout.take(), child.stderr.take())
-        else {
-            return Err(Status::internal("workload exec stream unavailable"));
-        };
 
         let s = async_stream::try_stream! {
             let (mut stdout_open, mut stderr_open) = (true, true);
             let (mut stdout_buf, mut stderr_buf) = ([0; 4096], [0; 4096]);
+            let mut exit_code = None;
             while stdout_open || stderr_open {
-                let (read, is_stdout) = tokio::select! {
-                    read = stdout.read(&mut stdout_buf), if stdout_open => (read, true),
-                    read = stderr.read(&mut stderr_buf), if stderr_open => (read, false),
+                let read = tokio::select! {
+                    status = &mut exit, if exit_code.is_none() => {
+                        exec_exit_code(status).map(|code| {
+                            exit_code = Some(code);
+                            None
+                        })
+                    }
+                    read = stdout.read(&mut stdout_buf), if stdout_open => exec_read(read, true),
+                    read = stderr.read(&mut stderr_buf), if stderr_open => exec_read(read, false),
                 };
-                let count = read.map_err(|e| Status::internal(format!("read exec output: {e}")))?;
+                let Some((count, is_stdout)) = read? else { continue };
                 if is_stdout {
                     stdout_open = count != 0;
                     if stdout_open {
@@ -310,10 +319,12 @@ impl WorkloadService for WorkloadServiceImpl {
                     }
                 }
             }
-            let status = child.wait().await.map_err(|e| Status::internal(format!("wait for exec: {e}")))?;
-            use std::os::unix::process::ExitStatusExt;
+            let exit_code = match exit_code {
+                Some(code) => code,
+                None => exec_exit_code(exit.await)?,
+            };
             yield ExecEvent {
-                exit_code: status.code().unwrap_or_else(|| 128 + status.signal().unwrap_or_default()),
+                exit_code,
                 exited: true,
                 ..Default::default()
             };
@@ -321,6 +332,22 @@ impl WorkloadService for WorkloadServiceImpl {
 
         Ok(Response::new(Box::pin(s)))
     }
+}
+
+fn exec_read(
+    read: std::io::Result<usize>,
+    is_stdout: bool,
+) -> Result<Option<(usize, bool)>, Status> {
+    read.map(|count| Some((count, is_stdout)))
+        .map_err(|error| Status::internal(format!("read exec output: {error}")))
+}
+
+fn exec_exit_code(
+    status: Result<Result<i32, KatanaRuntimeError>, tokio::sync::oneshot::error::RecvError>,
+) -> Result<i32, Status> {
+    status
+        .map_err(|error| Status::internal(format!("wait for exec: {error}")))?
+        .map_err(runtime_err)
 }
 
 fn storage_mount_path(requested: &str, index: usize) -> Result<PathBuf, Status> {

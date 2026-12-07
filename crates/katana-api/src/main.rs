@@ -263,6 +263,7 @@ async fn main() -> anyhow::Result<()> {
     }
 
     // ── Initialize secrets / attestation ─────────────────────────────────
+    katana_secrets::tpm::SecretSealingBackend::detect().log();
     let secrets_config = katana_secrets::config::SecretsConfig {
         token_signing_key_path: data_root.join("secrets/token.key"),
         secret_store_dir: data_root.join("secrets"),

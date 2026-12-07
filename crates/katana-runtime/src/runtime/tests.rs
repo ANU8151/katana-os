@@ -1,5 +1,6 @@
 use super::*;
 use crate::containerd::{build_oci_spec, ImageConfig};
+use oci_spec::runtime::User;
 
 fn vm_fixture() -> MicroVm {
     serde_json::from_value(serde_json::json!({
@@ -40,7 +41,7 @@ fn oci_process_uses_entrypoint_then_cmd_and_honors_workload_command() {
         "Entrypoint": ["/docker-entrypoint.sh"],
         "Cmd": ["nginx", "-g", "daemon off;"]
     }));
-    let spec = build_oci_spec(&vm, &image).unwrap();
+    let spec = build_oci_spec(&vm, &image, &User::default()).unwrap();
     assert_eq!(
         spec["process"]["args"],
         serde_json::json!(["/docker-entrypoint.sh", "nginx", "-g", "daemon off;"])
@@ -48,7 +49,7 @@ fn oci_process_uses_entrypoint_then_cmd_and_honors_workload_command() {
     assert_eq!(image.snapshot_parent().unwrap(), "sha256:layer");
 
     vm.command = vec!["/usr/bin/custom".into(), "--check".into()];
-    let spec = build_oci_spec(&vm, &image).unwrap();
+    let spec = build_oci_spec(&vm, &image, &User::default()).unwrap();
     assert_eq!(spec["process"]["args"], serde_json::json!(vm.command));
 }
 
@@ -59,12 +60,12 @@ fn oci_process_accepts_either_image_command_field_and_requires_an_executable() {
         serde_json::json!({ "Entrypoint": null, "Cmd": ["nginx"] }),
         serde_json::json!({ "Entrypoint": ["nginx"] }),
     ] {
-        let spec = build_oci_spec(&vm, &image_fixture(config)).unwrap();
+        let spec = build_oci_spec(&vm, &image_fixture(config), &User::default()).unwrap();
         assert_eq!(spec["process"]["args"], serde_json::json!(["nginx"]));
     }
     let image = image_fixture(serde_json::json!({ "Entrypoint": [], "Cmd": null }));
     assert!(matches!(
-        build_oci_spec(&vm, &image),
+        build_oci_spec(&vm, &image, &User::default()),
         Err(KatanaRuntimeError::InvalidWorkload(_))
     ));
 }
@@ -74,6 +75,7 @@ fn oci_process_grants_default_capabilities_without_published_ports() {
     let spec = build_oci_spec(
         &vm_fixture(),
         &image_fixture(serde_json::json!({ "Cmd": ["nginx"] })),
+        &User::default(),
     )
     .unwrap();
     let capabilities = &spec["process"]["capabilities"];
@@ -88,7 +90,13 @@ fn oci_process_grants_default_capabilities_without_published_ports() {
         "CAP_KILL"
     ]);
     for set in ["bounding", "effective", "permitted"] {
-        assert_eq!(capabilities[set], expected);
+        let caps = capabilities[set].as_array().unwrap();
+        assert_eq!(caps.len(), expected.as_array().unwrap().len());
+        assert!(expected
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|cap| caps.contains(cap)));
     }
     for set in ["ambient", "inheritable"] {
         assert_eq!(capabilities[set], serde_json::json!([]));
@@ -100,7 +108,10 @@ fn oci_spec_mounts_posix_shared_memory_by_default() {
     let vm = vm_fixture();
     let image = image_fixture(serde_json::json!({ "Cmd": ["nginx"] }));
     let spec =
-        crate::containerd::build_oci_spec_with_block_probe(&vm, &image, |_| Ok(true)).unwrap();
+        crate::containerd::build_oci_spec_with_block_probe(&vm, &image, &User::default(), |_| {
+            Ok(true)
+        })
+        .unwrap();
     let mounts = spec["mounts"].as_array().unwrap();
 
     assert_eq!(mounts.len(), 4);
@@ -132,7 +143,10 @@ fn oci_storage_mounts_hotplug_raw_and_formatted_volumes_without_linux_devices() 
     .to_vec();
     let image = image_fixture(serde_json::json!({ "Cmd": ["nginx"] }));
     let spec =
-        crate::containerd::build_oci_spec_with_block_probe(&vm, &image, |_| Ok(true)).unwrap();
+        crate::containerd::build_oci_spec_with_block_probe(&vm, &image, &User::default(), |_| {
+            Ok(true)
+        })
+        .unwrap();
     assert_eq!(spec["linux"]["devices"], serde_json::json!([]));
     assert_eq!(spec["linux"]["resources"]["devices"], serde_json::json!([]));
     let mounts = spec["mounts"].as_array().unwrap();
@@ -151,10 +165,20 @@ fn oci_storage_mounts_hotplug_raw_and_formatted_volumes_without_linux_devices() 
     );
 
     vm.block_devices[1].guest_path = "/dev//vdb".into();
-    assert!(crate::containerd::build_oci_spec_with_block_probe(&vm, &image, |_| Ok(true)).is_err());
-    assert!(
-        crate::containerd::build_oci_spec_with_block_probe(&vm, &image, |_| Ok(false)).is_err()
-    );
+    assert!(crate::containerd::build_oci_spec_with_block_probe(
+        &vm,
+        &image,
+        &User::default(),
+        |_| Ok(true)
+    )
+    .is_err());
+    assert!(crate::containerd::build_oci_spec_with_block_probe(
+        &vm,
+        &image,
+        &User::default(),
+        |_| Ok(false)
+    )
+    .is_err());
 }
 
 #[derive(Clone)]
@@ -370,4 +394,120 @@ enable_debug = false
     assert!(!hypervisor.contains("enable_iommu"));
     assert!(!patched.contains("disable_block_device_use"));
     assert_eq!(runtime.trim(), "enable_debug = false");
+}
+
+#[test]
+fn oci_process_uses_resolved_identity_image_env_and_requested_capabilities() {
+    let mut vm = vm_fixture();
+    vm.capabilities.add = vec!["NET_ADMIN".into()];
+    vm.capabilities.drop = vec!["KILL".into()];
+    vm.env.push(("APP_MODE".into(), "test".into()));
+    let image = image_fixture(serde_json::json!({
+        "Cmd": ["java"],
+        "User": "1000:1000",
+        "Env": ["PATH=/opt/java/openjdk/bin:/bin", "JAVA_HOME=/opt/java/openjdk", "APP_MODE=default"]
+    }));
+    let user = crate::identity::prepare_process_rootfs(
+        image.user(&vm.user),
+        std::path::Path::new("/"),
+        &[],
+    )
+    .unwrap();
+    let spec = build_oci_spec(&vm, &image, &user).unwrap();
+    let process = &spec["process"];
+    assert_eq!(
+        process["user"],
+        serde_json::json!({"uid": 1000, "gid": 1000})
+    );
+    assert_eq!(
+        process["env"],
+        serde_json::json!([
+            "APP_MODE=test",
+            "JAVA_HOME=/opt/java/openjdk",
+            "PATH=/opt/java/openjdk/bin:/bin"
+        ])
+    );
+    for set in [
+        "bounding",
+        "effective",
+        "permitted",
+        "inheritable",
+        "ambient",
+    ] {
+        let caps = process["capabilities"][set].as_array().unwrap();
+        assert!(caps.iter().any(|cap| cap == "CAP_NET_ADMIN"));
+        assert!(!caps.iter().any(|cap| cap == "CAP_KILL"));
+    }
+    let devices = &spec["linux"]["devices"];
+    assert_eq!(devices[0]["path"], "/dev/net/tun");
+    assert_eq!(devices[0]["type"], "c");
+    assert_eq!(devices[0]["major"], 10);
+    assert_eq!(devices[0]["minor"], 200);
+
+    vm.capabilities.drop.push("CAP_NET_ADMIN".into());
+    let spec = build_oci_spec(&vm, &image, &user).unwrap();
+    assert_eq!(spec["linux"]["devices"], serde_json::json!([]));
+}
+
+#[test]
+fn workload_exec_requires_running_state() {
+    let mut vm = vm_fixture();
+    for (state, label) in [
+        (VmState::Pulling, "Pulling"),
+        (VmState::Starting, "Creating"),
+    ] {
+        vm.state = state;
+        assert_eq!(
+            vm.require_running_for_exec().unwrap_err().to_string(),
+            format!("workload 'nginx' is in '{label}' state; wait until 'Running' before executing commands")
+        );
+    }
+    vm.state = VmState::Running {
+        pid: 1,
+        started_at: Instant::now(),
+    };
+    assert!(vm.require_running_for_exec().is_ok());
+    vm.deleting = true;
+    assert!(vm.require_running_for_exec().is_err());
+}
+
+#[test]
+fn only_writable_filesystem_mounts_receive_the_non_root_identity() {
+    let mut device = BlockDevice {
+        path: PathBuf::from("/dev/loop0"),
+        guest_path: PathBuf::from("/data"),
+        serial: "data".into(),
+        read_only: false,
+    };
+    let group_only =
+        crate::identity::prepare_process_rootfs("0:1000", std::path::Path::new("/"), &[]).unwrap();
+    assert!(device.needs_filesystem_owner(&group_only));
+    assert!(!device.needs_filesystem_owner(&User::default()));
+    device.read_only = true;
+    assert!(!device.needs_filesystem_owner(&group_only));
+    device.read_only = false;
+    device.guest_path = PathBuf::from("/dev/vdb");
+    assert!(!device.needs_filesystem_owner(&group_only));
+}
+
+#[test]
+fn oci_process_uses_image_working_directory_or_root() {
+    for (config, cwd) in [
+        (
+            serde_json::json!({"Cmd": ["redis-server"], "WorkingDir": "/data"}),
+            "/data",
+        ),
+        (
+            serde_json::json!({"Cmd": ["redis-server"], "WorkingDir": ""}),
+            "/",
+        ),
+        (serde_json::json!({"Cmd": ["redis-server"]}), "/"),
+    ] {
+        let vm = vm_fixture();
+        let image = image_fixture(config);
+        let spec = build_oci_spec(&vm, &image, &User::default()).unwrap();
+        assert_eq!(spec["process"]["cwd"], cwd);
+    }
+    let image = image_fixture(serde_json::json!({"Cmd": ["redis-server"], "WorkingDir": "data"}));
+    assert!(build_oci_spec(&vm_fixture(), &image, &User::default()).is_err());
 }

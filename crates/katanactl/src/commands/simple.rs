@@ -40,7 +40,7 @@ pub enum GenCmd {
 #[derive(Args)]
 pub struct ApplyConfigArgs {
     /// MachineConfig YAML
-    #[arg(long)]
+    #[arg(short, long)]
     pub file: String,
 
     /// Bootstrap token for a v1alpha1 provisioning document.

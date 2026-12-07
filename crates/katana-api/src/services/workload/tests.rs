@@ -27,3 +27,15 @@ fn storage_mounts_preserve_raw_and_formatted_guest_destinations() {
         assert!(storage_mount_path(request, 1).is_err(), "{request:?}");
     }
 }
+
+#[test]
+fn exec_state_guard_maps_startup_phases_to_failed_precondition() {
+    for state in ["Pulling", "Creating"] {
+        let error = super::runtime_err(super::KatanaRuntimeError::ExecNotRunning {
+            name: "redis".into(),
+            state: state.into(),
+        });
+        assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+        assert_eq!(error.message(), format!("workload 'redis' is in '{state}' state; wait until 'Running' before executing commands"));
+    }
+}

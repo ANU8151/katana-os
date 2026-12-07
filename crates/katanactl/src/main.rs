@@ -15,12 +15,19 @@ use commands::Command;
 use config::KatanaConfig;
 use output::OutputFormat;
 
+const NODE_OVERRIDE_HELP: &str = "Override node endpoint for this invocation";
+
 /// katanactl — CLI for the Katana OS control plane.
 #[derive(Parser)]
-#[command(name = "katanactl", version, about = "Katana CLI")]
+#[command(
+    name = "katanactl",
+    version,
+    about = "Katana CLI",
+    mut_subcommands(Cli::with_node_override)
+)]
 struct Cli {
     /// Output format for listing commands
-    #[arg(long, short, default_value = "table", global = true)]
+    #[arg(long, default_value = "table", global = true)]
     format: OutputFormat,
 
     /// Override active context
@@ -31,8 +38,7 @@ struct Cli {
     #[arg(long, global = true)]
     config: Option<PathBuf>,
 
-    /// Override node endpoint for this invocation
-    #[arg(long, global = true)]
+    #[arg(long, help = NODE_OVERRIDE_HELP)]
     node: Option<String>,
 
     /// Use the internal Unix socket (no TLS, local only) [Unix only]
@@ -66,6 +72,20 @@ struct Cli {
 }
 
 impl Cli {
+    fn with_node_override(command: clap::Command) -> clap::Command {
+        // `ctx add` owns its repeatable `--node` for saved context defaults.
+        if command.get_name() == "ctx" {
+            return command;
+        }
+        command.arg(
+            clap::Arg::new("node")
+                .long("node")
+                .value_name("NODE")
+                .help(NODE_OVERRIDE_HELP)
+                .global(true),
+        )
+    }
+
     fn apply_targets(&self) -> error::Result<&[String]> {
         self.nodes
             .as_deref()
@@ -332,6 +352,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn ctx_add_keeps_context_nodes_separate_from_node_override() {
+        let cli = Cli::try_parse_from([
+            "katanactl",
+            "--node",
+            "192.0.2.10",
+            "ctx",
+            "add",
+            "prod",
+            "https://192.0.2.20:50051",
+            "--node",
+            "192.0.2.20",
+            "--node",
+            "192.0.2.21",
+        ])
+        .unwrap();
+
+        assert_eq!(cli.node.as_deref(), Some("192.0.2.10"));
+        assert!(matches!(
+            cli.command,
+            Command::Ctx(commands::ctx::CtxCmd::Add { nodes, .. })
+                if nodes == ["192.0.2.20", "192.0.2.21"]
+        ));
+    }
+
+    #[test]
     fn parses_talos_style_gen_config() {
         let cli = Cli::try_parse_from([
             "katanactl",
@@ -352,21 +397,24 @@ mod tests {
     }
 
     #[test]
-    fn both_apply_paths_resolve_either_node_flag() {
+    fn both_apply_paths_accept_node_and_file_aliases() {
         for command in [&["apply-config"][..], &["machine", "apply-config"][..]] {
-            for flag in ["--node", "--nodes"] {
+            for (node_flag, file_flag) in [("--node", "--file"), ("--nodes", "-f")] {
                 let mut argv = vec!["katanactl"];
                 argv.extend_from_slice(command);
                 argv.extend([
                     "--insecure",
-                    flag,
+                    node_flag,
                     "172.20.10.2",
-                    "--file",
+                    file_flag,
                     r".\machineconfig.yaml",
+                    "--format",
+                    "json",
                 ]);
                 let cli = Cli::try_parse_from(argv).unwrap();
                 assert!(cli.insecure);
                 assert_eq!(cli.apply_targets().unwrap(), ["172.20.10.2"]);
+                assert_eq!(cli.format, OutputFormat::Json);
                 let args = match cli.command {
                     Command::ApplyConfig(args)
                     | Command::Machine(commands::machine::MachineCmd::ApplyConfig(args)) => args,
@@ -398,6 +446,18 @@ mod tests {
             Command::Machine(commands::machine::MachineCmd::ApplyConfig(
                 commands::simple::ApplyConfigArgs { file, token: Some(token), dry_run: true }
             )) if file == "provisioning.yaml" && token == "bootstrap-token"
+        ));
+    }
+
+    #[test]
+    fn machine_events_accepts_short_follow_with_output_format() {
+        let cli = Cli::try_parse_from(["katanactl", "machine", "events", "-f", "--format", "json"])
+            .unwrap();
+
+        assert_eq!(cli.format, OutputFormat::Json);
+        assert!(matches!(
+            cli.command,
+            Command::Machine(commands::machine::MachineCmd::Events { follow: true })
         ));
     }
 

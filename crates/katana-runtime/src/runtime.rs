@@ -14,6 +14,7 @@ use tracing::{info, warn};
 use uuid::Uuid;
 
 use crate::config::DragonballConfig;
+use crate::containerd::output::{OutputDrains, TaskOutput};
 use crate::containerd::{ContainerdClient, TaskStatus};
 use crate::error::{KatanaRuntimeError, Result};
 use crate::network::{self, WorkloadNetwork};
@@ -356,6 +357,16 @@ async fn remove_containerd_resources(
         })??;
     }
 
+    if let Some(drains) = workload.output.lock().await.take() {
+        drains.finish().await;
+    }
+    if let Err(error) = TaskOutput::for_workload(workload_uuid(vm_id)?)
+        .remove()
+        .await
+    {
+        warn!(vm_id, %error, "could not remove workload FIFOs");
+    }
+
     tokio::time::timeout(CONTAINERD_CLEANUP_TIMEOUT, async {
         ctd.delete_container(vm_id).await?;
         ctd.remove_snapshot(vm_id).await
@@ -370,6 +381,7 @@ async fn remove_containerd_resources(
 struct Workload {
     vm: Mutex<MicroVm>,
     operation: Mutex<()>,
+    output: Mutex<Option<OutputDrains>>,
     cancel_pull: Notify,
 }
 
@@ -378,6 +390,7 @@ impl Workload {
         Self {
             vm: Mutex::new(vm),
             operation: Mutex::new(()),
+            output: Mutex::new(None),
             cancel_pull: Notify::new(),
         }
     }
@@ -526,6 +539,12 @@ impl RuntimeManager {
 
     pub fn validate_workload(&self, req: &CreateWorkloadRequest) -> Result<()> {
         parse_published_ports(&req.ports).map_err(KatanaRuntimeError::InvalidWorkload)?;
+        crate::identity::validate_user(&req.user)?;
+        if let Some(capabilities) = &req.capabilities {
+            for value in capabilities.add.iter().chain(&capabilities.drop) {
+                crate::identity::normalize_capability(value)?;
+            }
+        }
         for (field, value) in [("tenant", req.tenant.as_str()), ("name", req.name.as_str())] {
             if value.trim().is_empty()
                 || matches!(value, "." | "..")
@@ -676,6 +695,14 @@ impl RuntimeManager {
             image: req.image,
             command: req.command,
             env: req.env.into_iter().collect(),
+            user: req.user,
+            capabilities: req
+                .capabilities
+                .map(|capabilities| crate::identity::CapabilityChanges {
+                    add: capabilities.add,
+                    drop: capabilities.drop,
+                })
+                .unwrap_or_default(),
             launch_attempted: false,
             deleting: false,
             netns_path: network::netns_path(uuid),
@@ -775,6 +802,20 @@ impl RuntimeManager {
             };
             match status {
                 Ok(TaskStatus::Running { pid }) if network_attempted && network::exists(uuid) => {
+                    let mut output = workload.output.lock().await;
+                    if output.is_none() {
+                        match TaskOutput::for_workload(uuid).attach().await {
+                            Ok(drains) => *output = Some(drains),
+                            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                            Err(error) => {
+                                warn!(vm_id = id, %error, "could not resume workload output")
+                            }
+                        }
+                    }
+                    drop(output);
+                    if let Err(error) = ctd.close_stdin(id, "").await {
+                        warn!(vm_id = id, %error, "could not close recovered workload stdin");
+                    }
                     network.restore_rules(uuid, &ports)?;
                     self.record_running(workload, &ctd, pid).await;
                     return Ok(());
@@ -817,16 +858,13 @@ impl RuntimeManager {
             vm.volume_mounts.clone()
         };
         let devices = self.prepare_volume_mounts(id, &mounts).await?;
-        let oci_bytes = {
+        {
             let mut vm = workload.vm.lock().await;
             if vm.deleting {
                 return Ok(());
             }
             vm.state = VmState::Starting;
             vm.block_devices = devices;
-            let oci = crate::containerd::build_oci_spec(&vm, &image_config)?;
-            let bytes = serde_json::to_vec(&oci)
-                .map_err(|error| KatanaRuntimeError::Serialization(error.to_string()))?;
             if !vm.launch_attempted || !vm.network_attempted {
                 let before = (vm.launch_attempted, vm.network_attempted);
                 vm.launch_attempted = true;
@@ -837,14 +875,13 @@ impl RuntimeManager {
                 }
             }
             vm.cgroup_guard = Some(vm.setup_cgroup()?);
-            bytes
-        };
+        }
 
         let result = async {
             tokio::task::spawn_blocking(move || network.prepare(uuid, &ports))
                 .await
                 .map_err(io::Error::other)??;
-            self.start_containerd_task(workload, &ctd, id, image, snapshot_parent, oci_bytes)
+            self.start_containerd_task(workload, &ctd, id, image, snapshot_parent, &image_config)
                 .await
         }
         .await;
@@ -901,7 +938,7 @@ impl RuntimeManager {
         id: &str,
         image: &str,
         snapshot_parent: String,
-        oci_bytes: Vec<u8>,
+        image_config: &crate::containerd::ImageConfig,
     ) -> Result<Option<u32>> {
         let virt_mode = self.current_virt_mode().await;
         let runtime = if virt_mode == VirtMode::RuncFallback {
@@ -913,17 +950,54 @@ impl RuntimeManager {
             Duration::from_millis(self.config.boot_timeout_ms.max(MIN_TASK_LAUNCH_TIMEOUT_MS));
         tokio::time::timeout(launch_timeout, async {
             let mounts = ctd.prepare_snapshot(id, snapshot_parent).await?;
+            let user = image_config.user(&workload.vm.lock().await.user).to_owned();
+            let cwd = PathBuf::from(image_config.working_dir()?);
+            let snapshot = mounts.clone();
+            let user = tokio::task::spawn_blocking(move || {
+                crate::identity::prepare_process_rootfs(&user, &cwd, &snapshot)
+            })
+            .await
+            .map_err(io::Error::other)??;
+            let (oci_bytes, owned_volumes) = {
+                let vm = workload.vm.lock().await;
+                if vm.deleting {
+                    return Ok(None);
+                }
+                let oci = crate::containerd::build_oci_spec(&vm, image_config, &user)?;
+                let bytes = serde_json::to_vec(&oci)
+                    .map_err(|error| KatanaRuntimeError::Serialization(error.to_string()))?;
+                let volumes = vm
+                    .block_devices
+                    .iter()
+                    .filter(|device| device.needs_filesystem_owner(&user))
+                    .cloned()
+                    .collect::<Vec<_>>();
+                (bytes, volumes)
+            };
+            for volume in owned_volumes {
+                self.storage
+                    .set_block_volume_owner(&volume.serial, id, volume.path, user.uid(), user.gid())
+                    .await?;
+            }
             ctd.create_container(id, image, id, oci_bytes, runtime)
                 .await?;
             if workload.vm.lock().await.deleting {
                 return Ok(None);
             }
             log_virt_mode_for_workload(id, virt_mode);
-            let pid = ctd.create_task(id, mounts).await?;
+            let stdin = crate::containerd::StdinFifo::for_runtime(runtime)?;
+            let output = TaskOutput::for_workload(workload_uuid(id)?);
+            let (keepers, drains) = output.prepare().await?;
+            *workload.output.lock().await = Some(drains);
+            let pid = ctd.create_task(id, mounts, stdin.as_ref(), &output).await?;
             if workload.vm.lock().await.deleting {
                 return Ok(None);
             }
-            ctd.start_task(id).await?;
+            ctd.start_process(id, "", stdin).await.map_err(|status| {
+                KatanaRuntimeError::ContainerdApi(format!("start task {id}: {status}"))
+            })?;
+            drop(keepers);
+            info!(container_id = id, "containerd task started");
             Ok(Some(pid))
         })
         .await
@@ -1118,17 +1192,15 @@ impl RuntimeManager {
         &self,
         id: &str,
         command: &[String],
-    ) -> Result<tokio::process::Child> {
+    ) -> Result<crate::containerd::TaskExec> {
         if command.first().is_none_or(String::is_empty) {
             return Err(KatanaRuntimeError::InvalidWorkload(
                 "exec requires a command".into(),
             ));
         }
         let workload = self.workload(id).await?;
-        if !matches!(workload.vm.lock().await.state, VmState::Running { .. }) {
-            return Err(KatanaRuntimeError::WorkloadNotRunning(id.to_string()));
-        }
-        self.containerd_client().await?.exec_task(id, command)
+        workload.vm.lock().await.require_running_for_exec()?;
+        self.containerd_client().await?.exec_task(id, command).await
     }
 
     async fn supervise(

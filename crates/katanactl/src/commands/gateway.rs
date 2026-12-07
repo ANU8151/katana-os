@@ -175,59 +175,21 @@ async fn handle_rules(cmd: RulesCmd, client: &mut KatanaClient, fmt: OutputForma
         }
 
         RulesCmd::Add { file } => {
-            let yaml = std::fs::read_to_string(&file).map_err(|e| KatanaError::InvalidFile {
-                path: file.into(),
-                reason: e.to_string(),
-            })?;
-
-            let doc: serde_yaml::Value =
-                serde_yaml::from_str(&yaml).map_err(|e| KatanaError::InvalidFile {
-                    path: "(stdin)".into(),
-                    reason: format!("YAML parse: {e}"),
+            let yaml =
+                std::fs::read_to_string(&file).map_err(|error| KatanaError::InvalidFile {
+                    path: file.clone().into(),
+                    reason: error.to_string(),
                 })?;
-
-            let direction = match doc["direction"]
-                .as_str()
-                .unwrap_or("ingress")
-                .to_lowercase()
-                .as_str()
-            {
-                "egress" => 1,
-                _ => 0,
-            };
-            let action = match doc["action"]
-                .as_str()
-                .unwrap_or("allow")
-                .to_lowercase()
-                .as_str()
-            {
-                "drop" => 1,
-                "dnat" => 2,
-                _ => 0,
-            };
+            let spec: super::compose::GatewayRuleSpec =
+                serde_yaml::from_str(&yaml).map_err(|error| KatanaError::InvalidFile {
+                    path: file.into(),
+                    reason: format!("YAML parse: {error}"),
+                })?;
 
             let resp = client
                 .gateway
                 .add_rule(katana_proto::gateway::AddRuleRequest {
-                    rule: Some(katana_proto::gateway::GatewayRule {
-                        rule_id: String::new(),
-                        tenant: doc["tenant"].as_str().unwrap_or("").to_string(),
-                        direction,
-                        action,
-                        src_cidr: doc["src_cidr"].as_str().unwrap_or("").to_string(),
-                        dst_cidr: doc["dst_cidr"].as_str().unwrap_or("").to_string(),
-                        proto: doc["proto"]
-                            .as_str()
-                            .map(|s| s.to_string())
-                            .or_else(|| doc["proto"].as_u64().map(|n| n.to_string()))
-                            .unwrap_or_default(),
-                        port_range: doc["port_range"]
-                            .as_str()
-                            .map(|s| s.to_string())
-                            .or_else(|| doc["port_range"].as_u64().map(|n| format!("{n}-{n}")))
-                            .unwrap_or_default(),
-                        priority: doc["priority"].as_u64().unwrap_or(100) as u32,
-                    }),
+                    rule: Some(spec.to_proto("")?),
                 })
                 .await
                 .map_err(KatanaError::from)?

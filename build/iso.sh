@@ -347,6 +347,8 @@ for ext_bin in containerd ctr virtiofsd; do
     fi
 done
 
+sh "${SCRIPT_DIR}/bundle-tpm2-tools.sh" "${ROOTFS_DIR}" "${KATANA_IMAGE_VARIANT}" "${BUILD_DIR}/external"
+
 # Copy shared-library dependencies of containerd into the rootfs (glibc builds only).
 # Static builds (containerd-static-*) have no deps — skip to avoid pipefail on ldd exit 1.
 if [ -f "${ROOTFS_DIR}/usr/local/bin/containerd" ]; then

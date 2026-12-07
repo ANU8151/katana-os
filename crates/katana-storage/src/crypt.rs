@@ -241,6 +241,47 @@ pub fn mkfs(dm_name: &str) -> Result<()> {
     Ok(())
 }
 
+/// Change the filesystem root only, leaving any existing files untouched.
+pub(crate) fn set_ext4_root_owner(device: &Path, uid: u32, gid: u32) -> Result<()> {
+    use nix::mount::{mount, umount, umount2, MntFlags, MsFlags};
+    use std::os::unix::fs::{chown, FileTypeExt};
+
+    if !std::fs::metadata(device)?.file_type().is_block_device() {
+        return Err(StorageError::InvalidVolumeRequest(format!(
+            "{} is not a block device",
+            device.display()
+        )));
+    }
+    let dir = tempfile::Builder::new()
+        .prefix("katana-volume-owner-")
+        .tempdir()?;
+    let mount_path = dir.path().join("fs");
+    std::fs::create_dir(&mount_path)?;
+    mount(
+        Some(device),
+        &mount_path,
+        Some("ext4"),
+        MsFlags::MS_NOSUID | MsFlags::MS_NODEV | MsFlags::MS_NOEXEC,
+        None::<&str>,
+    )
+    .map_err(|error| {
+        StorageError::InvalidVolumeRequest(format!("mount ext4 {}: {error}", device.display()))
+    })?;
+    let ownership = chown(&mount_path, Some(uid), Some(gid));
+    if let Err(error) = umount(&mount_path) {
+        if umount2(&mount_path, MntFlags::MNT_DETACH).is_err() {
+            // Avoid recursively removing the mounted filesystem on cleanup.
+            let _ = dir.keep();
+        }
+        return Err(StorageError::InvalidVolumeRequest(format!(
+            "unmount ext4 {}: {error}",
+            device.display()
+        )));
+    }
+    ownership?;
+    Ok(())
+}
+
 /// Mount a dm device at a given path.
 pub fn mount_volume(dm_name: &str, mount_path: &Path) -> Result<()> {
     std::fs::create_dir_all(mount_path)?;

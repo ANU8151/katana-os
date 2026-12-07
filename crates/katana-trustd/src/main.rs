@@ -25,6 +25,7 @@ async fn main() -> anyhow::Result<()> {
         .init();
 
     info!("katana-trustd starting");
+    katana_crypto::tpm::SecretSealingBackend::detect().log();
 
     let pki_dir = std::env::var("KATANA_PKI_DIR")
         .map(std::path::PathBuf::from)

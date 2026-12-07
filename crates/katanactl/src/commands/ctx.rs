@@ -29,7 +29,7 @@ pub enum CtxCmd {
         #[arg(long, default_value = "")]
         ca: String,
 
-        /// Default target node IPs for multi-node fan-out (without port)
+        /// Default target node IP for this context (repeat for multiple IPs)
         #[arg(long = "node", value_name = "IP")]
         nodes: Vec<String>,
     },

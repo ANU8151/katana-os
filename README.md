@@ -1,27 +1,66 @@
 # Katana OS
 
-Katana OS is a Talos Linux-inspired immutable operating system designed for running secure workloads. Everything is API-driven — no SSH, no shell. The system runs workloads in Kata/Dragonball microVMs with per-tenant network isolation, dm-crypt encrypted storage, and eBPF-based networking.
+Release `v1.0.0-rc.1`
+
+Katana OS is an API-managed operating system for isolated workloads. It boots an immutable, dm-verity-verified SquashFS root filesystem. Installed nodes use A/B boot slots so upgrades can stage a verified image in the inactive slot and roll back if the new boot fails its health checks.
 
 ## Features
 
-- **Immutable Design**: No SSH, no shell — everything is managed via a gRPC API with mTLS.
-- **Workload Isolation**: Runs workloads in Kata/Dragonball microVMs via runtime-rs (Rust-based Kata shim). Block devices (dm-crypt LUKS2 volumes) are hot-plugged into VMs via OCI spec bind mounts and cgroup device allowlist entries.
+- **API management.** Operators use `katanactl` over mTLS. Production media omit SSH and a host shell.
+- **Workload isolation.** Katana Runtime runs OCI workloads in Kata Containers 4.4.0 micro-VMs using containerd, runtime-rs, Dragonball and KVM. It attaches LUKS2-backed workload volumes to guests as block devices or mounted filesystems.
 - **Multi-Tenancy**: Per-tenant network isolation (netns, VXLAN) and encrypted storage.
-- **Security**: mTLS mandatory in production (hard-fail if certs missing), client authorization via X.509 SAN (`DNS:katana-operator`), TPM2-based attestation, dm-crypt encrypted STATE disk, verified A/B rootfs slots, and zero-downtime 4-phase CA rotation. Installer OCI payloads require signed manifest verification and can additionally require `cosign verify`. `workload create` is gated behind an attestation policy check. Dev mode requires explicit `katana.dev=1` on the kernel cmdline.
-- **Networking**: eBPF-based networking (XDP/TC) and L7 proxying via `katana-gateway`. A dedicated `katana-network` daemon owns NIC link monitoring, DHCP, and connectivity probing — fully decoupled from PID 1. `NetworkService` gRPC API: interface listing (CIDR addresses), DNS configuration, and WireGuard peer management via the kernel UAPI socket.
+- **Attestation and storage.** Katana uses the node's TPM 2.0 for attestation and TPM-backed secret storage. A virtualized Katana node can use a vTPM 2.0 exposed by its hypervisor. Workload volume encryption uses dm-crypt/LUKS2 with Katana's volume key derivation.
+- **Networking.** The eBPF L4 gateway applies tenant ingress and egress policy on the packet path, including published workload ports. `katana-network` reconciles interfaces, addressing, routes and DNS independently of PID 1.
 - **Machine Runtime**: Custom Rust PID 1 (`katana-machine`) with declarative service supervision and a resource graph. Network, API, and trust services remain separate daemons; dashboard, shutdown, and poweroff are multicall hardlink entrypoints.
-- **A/B Upgrades**: `katana-bootloader` manages GRUB/sd-boot slot switching over a shared ROOT/VERITY A/B layout. Install and upgrade both pull a verified installer OCI payload; upgrades accept a new signed image reference.
+- **A/B upgrades.** `katana-bootloader` manages GRUB/systemd-boot slot switching across the ROOT/VERITY A/B layout. The maintenance ISO carries a signed offline installer. Online installs and upgrades can use signed installer OCI images.
 - **Image Factory**: `katana-factory` builds ISO, UKI, PXE, raw disk, and installer OCI artifacts from a content-addressed schematic. Factory metadata exposes a Talos-style boot-assets manifest, artifact matrix, and installer image reference for the same schematic/version contract.
 - **System Extensions**: Runtime service YAML remains supported under `/etc/katana/extensions.d/`. Factory system extensions are OCI overlays resolved by signed catalog digest, composed into generated rootfs/initrd, and reported through `machine sbom`, `ExtensionStatus`, and support bundles with image/digest provenance.
 - **VM Auto-Restart**: `RuntimeManager` supervises workloads and automatically restarts crashed VMs via containerd re-create flow.
 - **Exec Streaming**: `workload exec` runs commands through the containerd Kata shim, streams stdout and stderr, and returns the command's exit status.
+
+## Quickstart
+
+1. Boot the amd64 `katana-metal.iso` from USB or virtual media in **UEFI mode with Secure Boot Off**. Enable hardware virtualization for Kata. For a virtualized node, expose nested virtualization and a vTPM 2.0 if you need TPM features. Keep the ISO attached while the node installs. To build the ISO locally, run `make -C build factory-dist FACTORY_BASE_VERSION=v1.0.0-rc.1` and use `build/dist/katana-metal.iso`.
+2. On your workstation, extract the matching `katanactl` release binary for your platform and put it on your `PATH`. Find the node's maintenance IP on its console. Set the IP and the **whole disk** you intend to erase in the following example. `gen config` creates `katana-metal/machineconfig.yaml` and the mTLS client configuration `katana-metal/kataconfig`. Keep both files private.
+
+   ```bash
+   NODE=192.0.2.10
+   INSTALL_DISK=/dev/nvme0n1
+   katanactl gen config katana-metal "https://${NODE}:50051" \
+     --install-disk "$INSTALL_DISK"
+   katanactl machine bootstrap --node "$NODE" --out katana-metal/maintenance-ca.crt
+   ```
+
+3. Compare the printed CA fingerprint with the fingerprint from the node's boot console. Applying the configuration verifies the ISO's signed installer and **overwrites the selected disk**. Let installation finish, then boot from the installed disk. Remove the ISO if the machine starts from it again.
+
+   ```bash
+   katanactl --ca katana-metal/maintenance-ca.crt apply-config \
+     --node "$NODE" --file katana-metal/machineconfig.yaml
+   katanactl --config katana-metal/kataconfig machine phase
+   ```
+
+4. Once the phase is `Running`, generate and deploy the demo Stack. The node needs registry access to pull the demo image. Check the workload list until `app` reaches `Running`.
+
+   ```bash
+   katanactl template stack --output katana-compose.yaml
+   katanactl --config katana-metal/kataconfig compose up --file katana-compose.yaml
+   katanactl --config katana-metal/kataconfig workload list --tenant demo
+   ```
+
+5. Remove the demo. `compose down` also deletes its declared volume and data.
+
+   ```bash
+   katanactl --config katana-metal/kataconfig compose down --file katana-compose.yaml
+   ```
+
+See the [Stack specification](docs/STACK_SPEC.md) for application manifests and the [operations guide](docs/OPERATIONS.md) for node and workload diagnostics.
 
 ## Project Structure
 
 | Crate | Role |
 |-------|------|
 | `katanactl` | CLI client — manages the OS via gRPC |
-| `katana-api` | Core gRPC server (10 services + maintenance endpoint) |
+| `katana-api` | Runtime gRPC services and maintenance endpoints |
 | `katana-machine` | PID 1/controller runtime: mounts, resource reconciliation, service supervision, graceful shutdown |
 | `katana-network` | Network daemon: NIC link, DHCP, connectivity controllers |
 | `katana-pki` | PKI oneshot binary: CA + leaf cert generation on boot |
@@ -29,7 +68,7 @@ Katana OS is a Talos Linux-inspired immutable operating system designed for runn
 | `katana-loader` | Small stage-1 initrd: discover live ISO/installed slots, dm-verity verify, squashfs mount, switch_root |
 | `katana-installer` | Signed OCI installer: verified A/B disk installation and upgrades |
 | `katana-bootloader` | A/B slot management (GRUB grubenv / sd-boot) |
-| `katana-gateway` | eBPF network gateway (XDP/TC) and L7 proxy |
+| `katana-gateway` | eBPF L4 gateway (XDP/TC) and L7 proxy |
 | `katana-runtime` | MicroVM lifecycle via containerd + runtime-rs shim |
 | `katana-storage` | Volume lifecycle (LUKS2, snapshots, NAS) |
 | `katana-secrets` | TPM2 attestation and secret management |
@@ -68,7 +107,7 @@ cargo build --workspace --release --target x86_64-unknown-linux-musl
 # Lint (CI enforces zero warnings)
 cargo clippy --workspace -- -D warnings
 
-# Build the full OS image
+# Build the full OS image. The build caches missing TPM2 tools from APT on Debian or Ubuntu.
 make -C build iso
 
 # Build a raw A/B disk image (requires loop-device access)
@@ -259,7 +298,7 @@ katanactl CLI ──gRPC/mTLS──► katana-api ──► manager crates ─�
 4. `katana-network` continuously reconciles link/DHCP/connectivity state and writes `/run/katana/network-state.json` plus readiness markers
 5. `katana-pki` oneshot runs: generates CA (or uses operator CA from config) + leaf certs
 6. `ServiceReconciler` starts and supervises: `ntpd`, `containerd`, `katana-trustd`, `katana-gateway`, `katana-api`
-7. If first boot (no config): enters **maintenance mode** on port 50000 — waits for `apply-config`
+7. On first boot without a configuration, maintenance mode exposes CA discovery on TCP 50000 and accepts `apply-config` over TLS on TCP 50001.
 
 `katana-machine` also writes an atomic live resource snapshot to
 `/run/katana/machine-resources.json`. `katana-api` exposes that graph through
@@ -294,15 +333,15 @@ machine:
   install:
     disk: /dev/sda
     image: factory.example.com/installer/<schematic-id>:v1.0.0
-    image_public_key: <factory-ed25519-public-key>
-    schematic_id: <schematic-id>
+    image_public_key: "<factory-ed25519-public-key>"
+    schematic_id: "<schematic-id>"
   factory:
     variant: production
     version: v1.0.0
     base_url: https://factory.example.com
     installer_image: factory.example.com/installer/<schematic-id>:v1.0.0
     schematic:
-      id: <schematic-id>
+      id: "<schematic-id>"
       architecture: amd64
       platform: metal
       boot_model: uki-v1
@@ -382,16 +421,16 @@ The factory binds outputs to a schematic, version, architecture, and platform. A
 For node consumption, expose the factory OCI endpoint behind TLS (or a TLS-terminating reverse proxy) and set `KATANA_FACTORY_REGISTRY_HOST` to that externally reachable registry host.
 
 ```bash
-export KATANA_FACTORY_SIGNING_KEY_HEX=<factory-ed25519-private-key>
-export KATANA_FACTORY_VERIFY_PUBLIC_KEY_HEX=<factory-ed25519-public-key>
-export KATANA_FACTORY_TRUSTED_PUBLIC_KEY_HEX=<base-installer-public-key>
+export KATANA_FACTORY_SIGNING_KEY_HEX='<factory-ed25519-private-key>'
+export KATANA_FACTORY_VERIFY_PUBLIC_KEY_HEX='<factory-ed25519-public-key>'
+export KATANA_FACTORY_TRUSTED_PUBLIC_KEY_HEX='<base-installer-public-key>'
 export KATANA_FACTORY_REGISTRY_HOST=factory.example.com
 # Direct TLS listener (omit behind a TLS-terminating ingress)
 export KATANA_FACTORY_TLS_CERT=/etc/katana-factory/tls.crt
 export KATANA_FACTORY_TLS_KEY=/etc/katana-factory/tls.key
 export KATANA_FACTORY_REQUIRE_HTTPS=1
 # Protect API, UI, downloads, and OCI pulls. Health/readiness remain probeable.
-export KATANA_FACTORY_AUTH_TOKEN=<long-random-bearer-token>
+export KATANA_FACTORY_AUTH_TOKEN='<long-random-bearer-token>'
 export KATANA_FACTORY_RATE_LIMIT_PER_MINUTE=120
 # Optional shared volume for multi-replica verified artifact cache.
 export KATANA_FACTORY_OBJECT_STORE_DIR=/var/lib/katana-factory/artifacts
@@ -426,26 +465,28 @@ curl -sS -X POST https://factory.example.com/api/v1/schematics \
   -d '{"architecture":"amd64","platform":"metal","boot_model":"uki-v1","customization":{"system_extensions":[],"kernel_args":[]}}'
 # {"id":"<schematic-id>","installer_image":"factory.example.com/installer/<schematic-id>:v1.0.0"}
 
-curl -fLO https://factory.example.com/api/v1/image/<schematic-id>/v1.0.0/iso \
+SCHEMATIC_ID='<schematic-id>'
+JOB_ID='<job-id>'
+curl -fLO "https://factory.example.com/api/v1/image/${SCHEMATIC_ID}/v1.0.0/iso" \
   -H "authorization: Bearer ${KATANA_FACTORY_AUTH_TOKEN}"
-curl -fsS https://factory.example.com/api/v1/artifacts/<schematic-id>/v1.0.0/installer-oci \
+curl -fsS "https://factory.example.com/api/v1/artifacts/${SCHEMATIC_ID}/v1.0.0/installer-oci" \
   -H "authorization: Bearer ${KATANA_FACTORY_AUTH_TOKEN}"
-curl -fsS https://factory.example.com/api/v1/boot-assets/<schematic-id>/v1.0.0 \
+curl -fsS "https://factory.example.com/api/v1/boot-assets/${SCHEMATIC_ID}/v1.0.0" \
   -H "authorization: Bearer ${KATANA_FACTORY_AUTH_TOKEN}"
 
-katanactl factory boot-assets <schematic-id> v1.0.0 \
+katanactl factory boot-assets "$SCHEMATIC_ID" v1.0.0 \
   --factory https://factory.example.com \
   --token "${KATANA_FACTORY_AUTH_TOKEN}"
 
-katanactl factory submit-job <schematic-id> v1.0.0 installer-oci \
+katanactl factory submit-job "$SCHEMATIC_ID" v1.0.0 installer-oci \
   --factory https://factory.example.com \
   --token "${KATANA_FACTORY_AUTH_TOKEN}"
 
-katanactl factory wait-job <job-id> \
+katanactl factory wait-job "$JOB_ID" \
   --factory https://factory.example.com \
   --timeout-secs 600
 
-katanactl factory download <schematic-id> v1.0.0 iso \
+katanactl factory download "$SCHEMATIC_ID" v1.0.0 iso \
   --factory https://factory.example.com \
   --output katana-metal.iso
 
@@ -470,12 +511,13 @@ Talos-compatible discovery and download routes are also available:
 
 ```bash
 export KATANA_FACTORY_VERSIONS=v1.0.0,v1.1.0 # optional; otherwise registry tags are discovered
+SCHEMATIC_ID='<schematic-id>'
 curl -fsS https://factory.example.com/versions
 curl -fsS https://factory.example.com/version/v1.0.0/extensions/official
-curl -fsS https://factory.example.com/image/<schematic-id>/v1.0.0/manifest.json
-curl -fLO https://factory.example.com/image/<schematic-id>/v1.0.0/metal-amd64.iso
-curl -fsS https://factory.example.com/pxe/<schematic-id>/v1.0.0/metal-amd64
-docker pull factory.example.com/metal-installer/<schematic-id>:v1.0.0
+curl -fsS "https://factory.example.com/image/${SCHEMATIC_ID}/v1.0.0/manifest.json"
+curl -fLO "https://factory.example.com/image/${SCHEMATIC_ID}/v1.0.0/metal-amd64.iso"
+curl -fsS "https://factory.example.com/pxe/${SCHEMATIC_ID}/v1.0.0/metal-amd64"
+docker pull "factory.example.com/metal-installer/${SCHEMATIC_ID}:v1.0.0"
 ```
 
 Schematics are version-independent: the schematic ID hashes customization,
@@ -522,7 +564,7 @@ hack/smoke-factory-infra.sh
 # Add SCHEMATIC_ID and BUILD=1 to force a channel build/download smoke.
 FACTORY_URL=https://factory.example.com \
 FACTORY_TOKEN="${KATANA_FACTORY_AUTH_TOKEN}" \
-SCHEMATIC_ID=<schematic-id> \
+SCHEMATIC_ID='<schematic-id>' \
 CHANNEL=stable \
 FORMAT=iso \
 BUILD=1 \
@@ -532,26 +574,27 @@ hack/smoke-factory-infra.sh
 ### Operator Installation and Upgrade
 
 ```bash
-katanactl gen config katana-prod https://<IP>:50051 \
+NODE=192.0.2.10
+katanactl gen config katana-prod "https://${NODE}:50051" \
   --install-disk /dev/vda
 # → for a USB/Ventoy boot, the signed installer bundle is resolved directly
 #   from the attached Katana ISO; Factory and network access are not required.
 
-katanactl apply-config --insecure --nodes <IP> \
+katanactl apply-config --insecure --node "$NODE" \
   --file katana-prod/machineconfig.yaml
 # → explicit first-use trust, signed installer verification, disk write, reboot.
 
 katanactl --config katana-prod/kataconfig machine version
 
 katanactl --config katana-prod/kataconfig machine upgrade \
-  --image factory.example.com/installer/<new-schematic-id>:v1.1.0
+  'factory.example.com/installer/<new-schematic-id>:v1.1.0'
 # → node verifies the new image and writes the inactive ROOT/VERITY slot
 ```
 
-`--insecure` is only the explicit maintenance-mode trust-on-first-use step. It
-prints the discovered CA fingerprint, pins that CA for the mutating request,
-and does not disable signed installer verification. For out-of-band fingerprint
-approval, use the advanced `machine bootstrap` plus global `--ca` flow.
+For maintenance `apply-config`, `--insecure` accepts the discovered CA on first
+use, prints its fingerprint and pins it for the request. The installer still
+verifies the signed payload. The [quickstart](#quickstart) uses `machine bootstrap`
+and `--ca` to verify the fingerprint before applying configuration.
 
 For an online Factory-pinned install, add `--factory <URL>`,
 `--schematic-id <ID>`, and `--version <VERSION>` to `gen config`. That path resolves and verifies the OCI
@@ -567,14 +610,14 @@ To require cosign verification on a node, set `machine.install.image_cosign_publ
 
 ## katanactl Command Reference
 
-All commands support `--format table|json|yaml` (`-f`) unless marked *local* (no gRPC connection required). Global flags: `--config <kataconfig>`, `--node <endpoint>`, `--insecure`, `--nodes n1,n2` (multi-node fan-out).
+Global options include `--config <kataconfig>`, `--node <endpoint>` and `--nodes n1,n2`. Commands that render structured output use `--format table|json|yaml`, with format support varying by command. Commands marked *local* run without a node gRPC connection.
 
 Primary installation commands:
 
 | Command | Description |
 |---|---|
 | `gen config <cluster> <endpoint> --install-disk D` | *local* — generate MachineConfig and kataconfig; USB boots resolve the signed installer directly from the ISO, while Factory pinning is optional |
-| `apply-config --insecure --nodes <IP> --file <machineconfig>` | Apply config in maintenance mode using explicit first-use CA trust; node installs and reboots |
+| `apply-config --insecure --nodes <IP> --file <machineconfig>` | Apply config in maintenance mode using explicit first-use CA trust; node installs and reboots. Both `apply-config` forms accept `-f` for `--file`. |
 
 ### `machine` — Node management
 
@@ -586,9 +629,9 @@ Primary installation commands:
 | `machine platform` | Show detected platform (qemu, hetzner, digitalocean, vmware) |
 | `machine stats` | Live CPU/RAM/disk utilisation |
 | `machine logs [--service <name>] [--tail N] [--follow]` | Stream supervised node service logs |
-| `machine dmesg [--tail N]` | Stream kernel ring buffer |
+| `machine dmesg [--tail N] [--follow]` | Stream kernel ring buffer |
 | `machine mounts` | List active mounts |
-| `machine df [--path P]` | Disk usage |
+| `machine df [<path>...]` | Show disk usage for the supplied paths or the node defaults |
 | `machine net-stats` | Network interface statistics |
 | `machine service-list` (alias `machine services`) | List supervised services and their state |
 | `machine service-start <svc>` | Start a supervised service for this boot only |
@@ -600,20 +643,20 @@ Primary installation commands:
 | `machine boot-status` | Show A/B slot boot status |
 | `machine sbom` | Show software bill of materials and installed system extensions |
 | `machine members` | Show cluster members |
-| `machine audit-log [--since T] [--limit N]` | Stream audit log |
-| `machine events [--tail N]` | Stream system events |
+| `machine audit-log [--lines N]` | Show recent audit log entries |
+| `machine events` | Replay system events |
 | `machine reboot [--force]` | Reboot the node. Use `--force` to skip the prompt. |
 | `machine shutdown` | Shutdown the node |
-| `machine upgrade --image <installer-oci-ref>` | Verify and apply a new OCI payload to the inactive A/B slot |
-| `machine rotate-ca` | 4-phase zero-downtime CA rotation |
+| `machine upgrade <installer-oci-ref>` | Verify and apply a new OCI payload to the inactive A/B slot |
+| `machine rotate-ca --ca-cert <cert.pem> --ca-key <key.pem>` | Rotate the API CA |
 | `machine reset [--wipe-data]` | Factory reset |
 | `machine maintenance [--enter\|--exit]` | Enter/exit maintenance mode |
 | `machine gen-config <cluster> <endpoint> [--install-disk D] [--installer-image REF --installer-public-key HEX --schematic-id ID --factory-version V --factory-url URL --factory-variant production\|debug --extension EXT] [--out DIR]` | *local* — generate canonical MachineConfig v1 YAML + `kataconfig`; installer image pinning is optional |
 | `machine apply-config --node <IP> --token <token> --file <f> [--dry-run]` | Validate or queue a `v1alpha1` provisioning document over maintenance TLS. Use global `--ca` to pin the node CA or explicit `--insecure` for first-use trust. Phase 1 records the install plan for PID 1. |
 | `apply-config --insecure --nodes <IP> --file <f>` | Apply MachineConfig over maintenance TLS using first-use trust. Both `apply-config` and `machine apply-config` accept `--node` or `--nodes`. |
-| `machine config-apply --file <f>` | Apply MachineConfig via authenticated mTLS API |
+| `machine config --file <f>` | Apply MachineConfig via authenticated mTLS API |
 | `machine bootstrap --node <IP>` | Fetch CA cert from maintenance endpoint |
-| `machine issue-cert --node <IP> --client-id <id> --role <r>` | Issue leaf cert via maintenance endpoint |
+| `machine issue-cert --node <IP> --ca <node-ca.crt> --client-id <id> --role <r> --bootstrap-token <token>` | Issue a leaf cert over pinned maintenance TLS |
 | `machine support-bundle [-o file]` | Write a redacted API-only support bundle |
 | `machine recover [-o file]` | Write a redacted disaster recovery report from META/resources |
 
@@ -656,11 +699,11 @@ katanactl workload exec app --tenant demo -- id
 | Command | Description |
 |---|---|
 | `network list` | List network interfaces with CIDR addresses |
-| `network set-dns --servers <s1,s2>` | Set DNS resolvers |
+| `network set-dns <server>...` | Set DNS resolvers |
 | `network flight-recorder` | Snapshot the network flight recorder |
 | `network wireguard status` | Show WireGuard interface status |
-| `network wireguard add-peer` | Add a WireGuard peer |
-| `network wireguard remove-peer` | Remove a WireGuard peer |
+| `network wireguard add-peer <pubkey> <allowed-ips>` | Add a WireGuard peer |
+| `network wireguard remove-peer <pubkey>` | Remove a WireGuard peer |
 
 ### `storage` — Volume, snapshot, and NAS
 
@@ -668,17 +711,17 @@ katanactl workload exec app --tenant demo -- id
 |---|---|
 | `storage volume create --name N --tenant T --type block --size G [--encrypted]` | Create a LUKS2 block volume |
 | `storage volume list [--tenant T]` | List volumes |
-| `storage volume delete --tenant T <name>` | Delete a volume |
-| `storage volume attach --tenant T --workload W --volume V --path P` | Hot-plug volume into a running workload |
-| `storage snapshot create --tenant T --volume V --name N` | Create a snapshot |
-| `storage snapshot list [--tenant T] [--volume V]` | List snapshots |
-| `storage snapshot restore --tenant T --snapshot S --volume V` | Restore from snapshot |
+| `storage volume delete --tenant T <volume-id>` | Delete a volume |
+| `storage volume attach --tenant T --workload W <volume-id> [--mount-path P]` | Attach a volume to a workload |
+| `storage snapshot create --tenant T <volume-id> [--name N]` | Create a snapshot |
+| `storage snapshot list [--tenant T]` | List snapshots |
+| `storage snapshot restore --tenant T <snapshot-id> [--name N]` | Restore a snapshot as a new volume |
 | `storage nas attach --tenant T --file <f>` | Attach NAS (NFS/SMB/iSCSI) |
 | `storage nas detach --tenant T <nas-id>` | Detach NAS |
 | `storage nas list [--tenant T]` | List NAS attachments |
-| `storage secret add` | Add NAS credentials |
-| `storage secret list` | List NAS credential entries |
-| `storage secret delete <id>` | Delete NAS credential |
+| `storage secret add --tenant T --secret N --username U` | Add NAS credentials |
+| `storage secret list --tenant T` | List NAS credential entries |
+| `storage secret delete --tenant T <secret>` | Delete a NAS credential |
 
 ### `gateway` — eBPF firewall
 
@@ -688,7 +731,7 @@ katanactl workload exec app --tenant demo -- id
 | `gateway rules list [--tenant T]` | List firewall rules |
 | `gateway rules add --file <f>` | Add a firewall rule from YAML |
 | `gateway rules remove <rule-id>` | Remove a firewall rule |
-| `gateway bpf maps` | Dump BPF map contents |
+| `gateway bpf maps --inspect <map>` | Inspect a pinned BPF map |
 
 ### `resources` — Resource usage and quotas
 
@@ -697,14 +740,13 @@ katanactl workload exec app --tenant demo -- id
 | `resources node` | Node CPU/RAM/disk utilisation |
 | `resources tenant <name>` | Tenant resource consumption |
 | `resources workload --tenant T <name>` | Workload resource consumption |
-| `resources quota set --tenant T --vcpus N --memory-mb M --storage-gib G` | Set tenant quota |
+| `resources quota set <tenant> --cpu N --memory G` | Set tenant vCPU and memory GiB quotas |
 
 ### `logs` — Log streaming
 
 | Command | Description |
 |---|---|
-| `logs node [--tail N] [--since T]` | Stream node logs |
-| `logs tenant <name> [--tail N]` | Stream tenant logs |
+| `logs node [--tail N] [--severity LEVEL] [--follow]` | Stream supervised node logs |
 
 ### `attestation` — TPM2 attestation
 
@@ -718,28 +760,28 @@ tokens after policy verification.
 
 | Command | Description |
 |---|---|
-| `attestation status --tenant T` | Show attestation status |
-| `attestation revoke --tenant T <token-id>` | Revoke an attestation token |
-| `attestation policy set --tenant T --file <f>` | Set an attestation policy |
-| `attestation policy get --tenant T <id>` | Get an attestation policy |
+| `attestation status --tenant T --workload W` | Show attestation status |
+| `attestation revoke --token TOKEN` | Revoke an attestation token |
+| `attestation policy set --tenant T --workload W [--pcr INDEX=HEX]` | Set an attestation policy |
+| `attestation policy get --tenant T --workload W` | Get an attestation policy |
 | `attestation policy list --tenant T` | List attestation policies |
-| `attestation policy delete --tenant T <id>` | Delete an attestation policy |
+| `attestation policy delete --tenant T --workload W` | Delete an attestation policy |
 
 ### `secret` — TPM2-sealed secrets
 
 | Command | Description |
 |---|---|
-| `secret create --tenant T --name N --file <f>` | Create a secret (TPM2-sealed at rest) |
+| `secret create --tenant T --name N` | Prompt for a secret value and create a TPM2-sealed secret |
 | `secret list --tenant T` | List secrets |
-| `secret delete --tenant T <name>` | Delete a secret |
-| `secret rotate --tenant T <name>` | Rotate a secret value |
-| `secret show --tenant T <name>` | Show secret value (requires valid attestation token) |
+| `secret delete --tenant T --name N` | Delete a secret |
+| `secret rotate --tenant T --name N` | Rotate a secret value |
+| `secret show --tenant T --name N --token TOKEN` | Show a secret using a valid attestation token |
 
 ### `config` — Local config generation
 
 | Command | Description |
 |---|---|
-| `config generate [--file <f>]` | *local* — Generate a MachineConfig YAML skeleton |
+| `config generate <cluster> <endpoint> [--output-dir DIR]` | *local* — Generate MachineConfig and kataconfig |
 
 ### `factory` — Image Factory discovery
 
@@ -764,7 +806,7 @@ Bearer auth is accepted through `--token` or `KATANA_FACTORY_AUTH_TOKEN`.
 
 | Command | Description |
 |---|---|
-| `ctx add --name N --endpoint E --config C` | Add a named context |
+| `ctx add <name> <endpoint>... [--node IP]...` | Add a named context with optional default target nodes. Use global `--config C` to select the configuration file. |
 | `ctx use <name>` | Switch active context |
 | `ctx list` | List all contexts |
 | `ctx remove <name>` | Remove a context |
@@ -773,8 +815,8 @@ Bearer auth is accepted through `--token` or `KATANA_FACTORY_AUTH_TOKEN`.
 
 | Command | Description |
 |---|---|
-| `compose up -f <stack.yaml>` | Reconcile a Stack (`[+]` created, `[=]` unchanged) |
-| `compose down -f <stack.yaml>` | Destroy a Stack and all its resources |
+| `compose up --file <stack.yaml>` | Reconcile a Stack (`[+]` created, `[=]` unchanged) |
+| `compose down --file <stack.yaml>` | Force-delete the Stack's tenant, declared volumes and associated workloads and gateway rules |
 
 Workloads get an IPv4 address on their tenant's bridge. To expose services on
 the node's IPv4 addresses, set `ports` on a Stack workload or in the
@@ -819,4 +861,4 @@ and `q` or `Esc` to quit.
 
 ## License
 
-This project is licensed under the terms of the MIT/Apache-2.0 license (see `Cargo.toml` for details).
+Katana OS is licensed under the [Apache License 2.0](LICENSE). See [NOTICE](NOTICE) for attribution.

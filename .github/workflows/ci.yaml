@@ -223,6 +223,7 @@ jobs:
             qemu-system-x86 \
             squashfs-tools \
             systemd-boot \
+            tpm2-tools \
             unzip \
             xorriso \
             zstd

@@ -1,10 +1,12 @@
 use std::path::PathBuf;
 use std::time::Instant;
 
+use oci_spec::runtime::User;
 use serde::{Deserialize, Serialize};
 use tracing::info;
 
 use crate::error::{KatanaRuntimeError, Result};
+use crate::identity::CapabilityChanges;
 use crate::network::WorkloadNetwork;
 use katana_common::workload_ports::PublishedPort;
 
@@ -68,6 +70,15 @@ pub struct BlockDevice {
     pub serial: String,
 }
 
+impl BlockDevice {
+    pub(crate) fn needs_filesystem_owner(&self, user: &User) -> bool {
+        (user.uid() != 0 || user.gid() != 0)
+            && !self.read_only
+            && !self.guest_path.as_os_str().is_empty()
+            && !self.guest_path.starts_with("/dev")
+    }
+}
+
 /// A requested mount persisted with the workload before the device is opened.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VolumeMount {
@@ -128,6 +139,10 @@ pub struct MicroVm {
     pub image: String,
     pub command: Vec<String>,
     pub env: Vec<(String, String)>,
+    #[serde(default)]
+    pub(crate) user: String,
+    #[serde(default)]
+    pub(crate) capabilities: CapabilityChanges,
     pub(crate) launch_attempted: bool,
     pub(crate) deleting: bool,
     pub netns_path: PathBuf,
@@ -147,6 +162,19 @@ pub struct MicroVm {
 }
 
 impl MicroVm {
+    pub(crate) fn require_running_for_exec(&self) -> Result<()> {
+        let state = match self.state {
+            VmState::Running { .. } if !self.deleting => return Ok(()),
+            VmState::Running { .. } => "Stopping".to_owned(),
+            VmState::Starting => "Creating".to_owned(),
+            ref state => state.to_string(),
+        };
+        Err(KatanaRuntimeError::ExecNotRunning {
+            name: self.workload_name.clone(),
+            state,
+        })
+    }
+
     pub fn vm_id(&self) -> &str {
         &self.id
     }

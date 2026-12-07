@@ -355,6 +355,33 @@ impl StorageManager {
         })
     }
 
+    /// Set ownership of a detached ext4 filesystem's root before passing its
+    /// block device to the guest. Hold the attachment lock through unmount.
+    pub async fn set_block_volume_owner(
+        &self,
+        volume_id: &str,
+        workload_id: &str,
+        device: PathBuf,
+        uid: u32,
+        gid: u32,
+    ) -> Result<()> {
+        let store = Arc::clone(&self.store);
+        let volume_id = volume_id.to_owned();
+        let workload_id = workload_id.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let store = store.blocking_write();
+            let volume = store.get_volume(&volume_id)?;
+            if volume.attached_to.as_slice() != [workload_id] {
+                return Err(StorageError::InvalidVolumeRequest(format!(
+                    "volume {volume_id} must be reserved by one workload to change its filesystem owner"
+                )));
+            }
+            crypt::set_ext4_root_owner(&device, uid, gid)
+        })
+        .await
+        .map_err(std::io::Error::other)?
+    }
+
     /// Close an encrypted volume mapper and detach its loop device.
     pub async fn close_volume(&self, volume_id: &str) -> Result<()> {
         let (canonical_id, backing_path, dm_name, encrypted) = {

@@ -5,6 +5,10 @@
 
 use std::collections::HashMap;
 use std::io;
+
+mod exec;
+pub(crate) mod output;
+pub use exec::TaskExec;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -13,13 +17,15 @@ use containerd_client::services::v1::snapshots::{
 };
 use containerd_client::services::v1::{
     container, containers_client::ContainersClient, content_client::ContentClient,
-    images_client::ImagesClient, tasks_client::TasksClient, Container, CreateContainerRequest,
-    CreateTaskRequest, DeleteContainerRequest, DeleteTaskRequest, GetImageRequest,
-    InfoRequest as ContentInfoRequest, KillRequest, ReadContentRequest, StartRequest,
+    images_client::ImagesClient, tasks_client::TasksClient, CloseIoRequest, Container,
+    CreateContainerRequest, CreateTaskRequest, DeleteContainerRequest, DeleteTaskRequest,
+    GetImageRequest, InfoRequest as ContentInfoRequest, KillRequest, ReadContentRequest,
+    StartRequest,
 };
 use containerd_client::tonic::transport::Channel;
 use containerd_client::tonic::{Code, Request, Status};
 use containerd_client::types::Mount;
+use oci_spec::runtime::{Capabilities, Capability, LinuxCapabilities, User};
 use prost_types::Any;
 use serde::Deserialize;
 use sha2::{Digest as Sha2Digest, Sha256};
@@ -27,6 +33,7 @@ use tracing::{info, warn};
 use uuid::Uuid;
 
 use crate::error::{KatanaRuntimeError, Result};
+use crate::identity::normalize_capability;
 use crate::vm::{MicroVm, WorkloadTierExt};
 
 pub const KATA_RUNTIME: &str = "io.containerd.kata.v2";
@@ -41,15 +48,15 @@ const OCI_SPEC_TYPE_URL: &str = "types.containerd.io/opencontainers/runtime-spec
 const NS_HEADER: &str = "containerd-namespace";
 const SHIM_STATE_DIR: &str = "/run/containerd/io.containerd.runtime.v2.task";
 const KATA_SHIM_BINARY: &str = "/usr/bin/containerd-shim-kata-v2";
-const DEFAULT_CAPABILITIES: &[&str] = &[
-    "CAP_CHOWN",
-    "CAP_DAC_OVERRIDE",
-    "CAP_FSETID",
-    "CAP_FOWNER",
-    "CAP_SETGID",
-    "CAP_SETUID",
-    "CAP_NET_BIND_SERVICE",
-    "CAP_KILL",
+const DEFAULT_CAPABILITIES: &[Capability] = &[
+    Capability::Chown,
+    Capability::DacOverride,
+    Capability::Fsetid,
+    Capability::Fowner,
+    Capability::Setgid,
+    Capability::Setuid,
+    Capability::NetBindService,
+    Capability::Kill,
 ];
 
 #[derive(Deserialize)]
@@ -68,6 +75,9 @@ struct ImageRootfs {
 struct ImageProcessConfig {
     entrypoint: Option<Vec<String>>,
     cmd: Option<Vec<String>>,
+    env: Option<Vec<String>>,
+    user: Option<String>,
+    working_dir: Option<String>,
 }
 
 impl ImageConfig {
@@ -78,6 +88,49 @@ impl ImageConfig {
             ));
         }
         Ok(compute_chain_id(&self.rootfs.diff_ids))
+    }
+
+    pub(crate) fn user<'a>(&'a self, workload_user: &'a str) -> &'a str {
+        if workload_user.is_empty() {
+            self.config
+                .as_ref()
+                .and_then(|config| config.user.as_deref())
+                .unwrap_or_default()
+        } else {
+            workload_user
+        }
+    }
+
+    pub(crate) fn working_dir(&self) -> Result<&str> {
+        let cwd = self
+            .config
+            .as_ref()
+            .and_then(|config| config.working_dir.as_deref())
+            .filter(|dir| !dir.is_empty())
+            .unwrap_or("/");
+        if !Path::new(cwd).is_absolute() || cwd.contains('\0') {
+            return Err(KatanaRuntimeError::InvalidWorkload(format!(
+                "invalid OCI image WorkingDir {cwd:?}"
+            )));
+        }
+        Ok(cwd)
+    }
+
+    fn process_env(&self, vm: &MicroVm) -> Vec<String> {
+        let mut env = std::collections::BTreeMap::new();
+        if let Some(image_env) = self.config.as_ref().and_then(|config| config.env.as_ref()) {
+            env.extend(image_env.iter().filter_map(|entry| entry.split_once('=')));
+        }
+        env.extend(
+            vm.env
+                .iter()
+                .map(|(name, value)| (name.as_str(), value.as_str())),
+        );
+        env.entry("PATH")
+            .or_insert("/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin");
+        env.into_iter()
+            .map(|(key, value)| format!("{key}={value}"))
+            .collect()
     }
 
     fn process_args(&self, vm: &MicroVm) -> Result<Vec<String>> {
@@ -402,17 +455,19 @@ impl ContainerdClient {
     }
 
     /// Create the task — containerd invokes the kata shim.
-    pub async fn create_task(&self, container_id: &str, rootfs: Vec<Mount>) -> Result<u32> {
+    pub(crate) async fn create_task(
+        &self,
+        container_id: &str,
+        rootfs: Vec<Mount>,
+        stdin: Option<&StdinFifo>,
+        output: &output::TaskOutput,
+    ) -> Result<u32> {
         let mut client = TasksClient::new(self.channel.clone());
         let resp = client
-            .create(self.with_ns(CreateTaskRequest {
-                container_id: container_id.to_string(),
-                rootfs,
-                ..Default::default()
-            })?)
+            .create(self.with_ns(create_task_request(container_id, rootfs, stdin, output))?)
             .await
-            .map_err(|s| {
-                KatanaRuntimeError::ContainerdApi(format!("create task {container_id}: {s}"))
+            .map_err(|status| {
+                KatanaRuntimeError::ContainerdApi(format!("create task {container_id}: {status}"))
             })?;
 
         let pid = resp.into_inner().pid;
@@ -420,48 +475,44 @@ impl ContainerdClient {
         Ok(pid)
     }
 
-    /// Start the task — boots the Dragonball microVM.
-    pub async fn start_task(&self, container_id: &str) -> Result<()> {
-        let mut client = TasksClient::new(self.channel.clone());
-        client
-            .start(self.with_ns(StartRequest {
-                container_id: container_id.to_string(),
-                exec_id: String::new(),
-            })?)
-            .await
-            .map_err(|s| {
-                KatanaRuntimeError::ContainerdApi(format!("start task {container_id}: {s}"))
-            })?;
-
-        info!(container_id, "containerd task started");
-        Ok(())
-    }
-
-    /// Run a process through the task's shim, which owns the guest agent connection.
-    pub fn exec_task(
+    /// Start a non-interactive task process and deliver EOF to its stdin.
+    pub(crate) async fn start_process(
         &self,
         container_id: &str,
-        command: &[String],
-    ) -> Result<tokio::process::Child> {
-        let exec_id = uuid::Uuid::new_v4().to_string();
-        let child = tokio::process::Command::new("/usr/local/bin/ctr")
-            .args([
-                "-n",
-                &self.namespace,
-                "tasks",
-                "exec",
-                "--exec-id",
-                &exec_id,
-                "--",
-                container_id,
-            ])
-            .args(command)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()?;
-        Ok(child)
+        exec_id: &str,
+        stdin: Option<StdinFifo>,
+    ) -> std::result::Result<(), Status> {
+        let mut client = TasksClient::new(self.channel.clone());
+        client
+            .start(
+                self.with_ns(StartRequest {
+                    container_id: container_id.into(),
+                    exec_id: exec_id.into(),
+                })
+                .map_err(|error| Status::internal(error.to_string()))?,
+            )
+            .await?;
+        drop(stdin);
+        self.close_stdin(container_id, exec_id).await
+    }
+
+    pub(crate) async fn close_stdin(
+        &self,
+        container_id: &str,
+        exec_id: &str,
+    ) -> std::result::Result<(), Status> {
+        let mut request = self
+            .with_ns(close_stdin_request(container_id, exec_id))
+            .map_err(|error| Status::internal(error.to_string()))?;
+        request.set_timeout(Duration::from_secs(5));
+        match TasksClient::new(self.channel.clone())
+            .close_io(request)
+            .await
+        {
+            Ok(_) => Ok(()),
+            Err(status) if status.code() == Code::NotFound => Ok(()),
+            Err(status) => Err(status),
+        }
     }
 
     /// Query current task status.
@@ -613,6 +664,71 @@ impl ContainerdClient {
     }
 }
 
+/// Kata's passfd transport polls stdin, and its agent creates a guest pipe
+/// even if the request omits stdin. Use a pollable FIFO and close both our
+/// writer and the shim's keeper once the container or exec has started.
+pub(crate) struct StdinFifo {
+    _dir: tempfile::TempDir,
+    path: String,
+    _writer: std::fs::File,
+}
+
+impl StdinFifo {
+    pub(crate) fn for_runtime(runtime: &str) -> Result<Option<Self>> {
+        // runc already supplies null stdin for an empty path.
+        if runtime != KATA_RUNTIME {
+            return Ok(None);
+        }
+        use std::os::unix::fs::OpenOptionsExt;
+        let dir = tempfile::Builder::new().prefix("katana-stdin-").tempdir()?;
+        let path = dir.path().join("stdin");
+        nix::unistd::mkfifo(
+            &path,
+            nix::sys::stat::Mode::S_IRUSR | nix::sys::stat::Mode::S_IWUSR,
+        )
+        .map_err(io::Error::from)?;
+        let reader = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(nix::libc::O_NONBLOCK)
+            .open(&path)?;
+        let writer = std::fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(nix::libc::O_NONBLOCK)
+            .open(&path)?;
+        drop(reader);
+        Ok(Some(Self {
+            _dir: dir,
+            path: path.to_string_lossy().into_owned(),
+            _writer: writer,
+        }))
+    }
+}
+
+fn create_task_request(
+    container_id: &str,
+    rootfs: Vec<Mount>,
+    stdin: Option<&StdinFifo>,
+    output: &output::TaskOutput,
+) -> CreateTaskRequest {
+    CreateTaskRequest {
+        container_id: container_id.to_string(),
+        rootfs,
+        stdin: stdin.map(|io| io.path.clone()).unwrap_or_default(),
+        stdout: output.stdout().to_string_lossy().into_owned(),
+        stderr: output.stderr().to_string_lossy().into_owned(),
+        terminal: false,
+        ..Default::default()
+    }
+}
+
+fn close_stdin_request(container_id: &str, exec_id: &str) -> CloseIoRequest {
+    CloseIoRequest {
+        container_id: container_id.into(),
+        exec_id: exec_id.into(),
+        stdin: true,
+    }
+}
+
 fn kill_kata_shim(bundle: &Path, namespace: &str, id: &str, binary: &Path) -> io::Result<bool> {
     use rustix::process::{pidfd_open, pidfd_send_signal, Pid, PidfdFlags, Signal};
 
@@ -687,10 +803,11 @@ fn compute_chain_id(diff_ids: &[String]) -> String {
 pub(crate) fn build_oci_spec(
     vm: &MicroVm,
     image_config: &ImageConfig,
+    user: &User,
 ) -> Result<serde_json::Value> {
     use std::os::unix::fs::FileTypeExt;
 
-    build_oci_spec_with_block_probe(vm, image_config, |path| {
+    build_oci_spec_with_block_probe(vm, image_config, user, |path| {
         std::fs::metadata(path).map(|metadata| metadata.file_type().is_block_device())
     })
 }
@@ -698,19 +815,47 @@ pub(crate) fn build_oci_spec(
 pub(crate) fn build_oci_spec_with_block_probe(
     vm: &MicroVm,
     image_config: &ImageConfig,
+    user: &User,
     is_block_device: impl Fn(&Path) -> io::Result<bool>,
 ) -> Result<serde_json::Value> {
     let memory_limit = (vm.memory_mb_max as i64) * 1024 * 1024;
     let cpu_quota = (vm.vcpus as i64) * 100_000;
     let cpu_shares = vm.tier.cpu_weight() as u64;
     let args = image_config.process_args(vm)?;
-    let mut env: Vec<String> = vm
-        .env
-        .iter()
-        .map(|(key, value)| format!("{key}={value}"))
-        .collect();
-    if !vm.env.iter().any(|(key, _)| key == "PATH") {
-        env.push("PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".into());
+    let env = image_config.process_env(vm);
+    let mut caps: Capabilities = DEFAULT_CAPABILITIES.iter().copied().collect();
+    let mut added = Capabilities::new();
+    for cap in &vm.capabilities.add {
+        let cap = normalize_capability(cap)?;
+        caps.insert(cap);
+        added.insert(cap);
+    }
+    for cap in &vm.capabilities.drop {
+        let cap = normalize_capability(cap)?;
+        caps.remove(&cap);
+        added.remove(&cap);
+    }
+    let mut capabilities = LinuxCapabilities::default();
+    capabilities.set_bounding(Some(caps.clone()));
+    capabilities.set_effective(Some(caps.clone()));
+    capabilities.set_permitted(Some(caps.clone()));
+    capabilities.set_inheritable(Some(added.clone()));
+    capabilities.set_ambient(Some(if user.uid() == 0 {
+        Capabilities::new()
+    } else {
+        added
+    }));
+
+    let mut devices = Vec::new();
+    let mut device_rules = Vec::new();
+    if caps.contains(&Capability::NetAdmin) {
+        devices.push(serde_json::json!({
+            "path": "/dev/net/tun", "type": "c", "major": 10, "minor": 200,
+            "fileMode": 0o666, "uid": 0, "gid": 0
+        }));
+        device_rules.push(serde_json::json!({
+            "allow": true, "type": "c", "major": 10, "minor": 200, "access": "rwm"
+        }));
     }
 
     // Build base mounts list.
@@ -783,16 +928,12 @@ pub(crate) fn build_oci_spec_with_block_probe(
         "ociVersion": "1.0.2-dev",
         "process": {
             "terminal": false,
-            "user": { "uid": 0, "gid": 0 },
+            "user": user,
             "args": args,
             "env": env,
             // Kata's agent requires an explicit capability policy to start a process.
-            "capabilities": {
-                "bounding": DEFAULT_CAPABILITIES, "effective": DEFAULT_CAPABILITIES,
-                "permitted": DEFAULT_CAPABILITIES,
-                "inheritable": [], "ambient": []
-            },
-            "cwd": "/"
+            "capabilities": capabilities,
+            "cwd": image_config.working_dir()?
         },
         "root": { "path": "rootfs", "readonly": false },
         "mounts": mounts,
@@ -808,9 +949,9 @@ pub(crate) fn build_oci_spec_with_block_probe(
             "resources": {
                 "cpu": { "shares": cpu_shares, "quota": cpu_quota, "period": 100000u64 },
                 "memory": { "limit": memory_limit },
-                "devices": []
+                "devices": device_rules
             },
-            "devices": []
+            "devices": devices
         },
         "annotations": {
             "io.katacontainers.config.hypervisor.name": "dragonball",

@@ -33,7 +33,7 @@ pub struct SecretsConfig {
     #[serde(default = "default_max_attestation_attempts")]
     pub max_attestation_attempts: u32,
 
-    /// Whether TPM2 is available (false = file-based fallback).
+    /// Whether to verify TPM2 quotes supplied for attestation.
     #[serde(default)]
     pub tpm_enabled: bool,
 }

@@ -342,6 +342,8 @@ case "$-" in
     *) _storage_xtrace_was_on=0; set -x ;;
 esac
 mkdir -p "${ROOTFS}/usr/sbin" "${ROOTFS}/usr/bin"
+sh "${WORKSPACE_ROOT}/build/bundle-tpm2-tools.sh" "${ROOTFS}" "${KATANA_IMAGE_VARIANT}" "${BUILD_DIR}/external"
+
 bundle_host_tool cryptsetup \
     "${BUILD_DIR}/external/cryptsetup" \
     /usr/sbin/cryptsetup \

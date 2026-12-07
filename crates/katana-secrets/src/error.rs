@@ -27,6 +27,12 @@ pub enum SecretsError {
     #[error("access denied: workload '{workload}' may not access secret '{secret}'")]
     AccessDenied { workload: String, secret: String },
 
+    #[error("TPM-backed secret sealing requires /dev/tpmrm0 and TPM2 tools; set KATANA_TPM_INSECURE_SOFTWARE_SEAL=1 only for debug/dev images")]
+    SealingUnavailable,
+
+    #[error("secret tenant and name must each be a single path component")]
+    InvalidSecretName,
+
     #[error("seal failed for secret '{secret}': {reason}")]
     SealFailed { secret: String, reason: String },
 

@@ -25,7 +25,7 @@ pub enum ComposeCmd {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Stack {
     #[serde(default = "default_api_version")]
     pub api_version: String,
@@ -87,6 +87,7 @@ pub struct VolumeSpec {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct GatewayRuleSpec {
     #[serde(default)]
     pub name: Option<String>,
@@ -100,15 +101,16 @@ pub struct GatewayRuleSpec {
     pub src_cidr: String,
     #[serde(default)]
     pub dst_cidr: String,
-    #[serde(default)]
+    #[serde(default, alias = "protocol")]
     pub proto: String,
-    #[serde(default)]
+    #[serde(default, alias = "ports", deserialize_with = "deserialize_port_range")]
     pub port_range: String,
     #[serde(default = "default_priority")]
     pub priority: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct WorkloadSpec {
     pub name: String,
     #[serde(default)]
@@ -118,6 +120,10 @@ pub struct WorkloadSpec {
     pub command: Vec<String>,
     #[serde(default)]
     pub env: HashMap<String, String>,
+    #[serde(default)]
+    pub user: String,
+    #[serde(default)]
+    pub capabilities: Option<CapabilitiesSpec>,
     #[serde(default = "default_tier")]
     pub tier: String,
     #[serde(default)]
@@ -129,6 +135,16 @@ pub struct WorkloadSpec {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct CapabilitiesSpec {
+    #[serde(default)]
+    pub add: Vec<String>,
+    #[serde(default)]
+    pub drop: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct KataResourcesSpec {
     #[serde(default = "default_vcpus")]
     pub vcpus: u32,
@@ -143,6 +159,7 @@ pub struct KataResourcesSpec {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct StorageMountSpec {
     #[serde(alias = "volume_id", alias = "name")]
     pub volume: String,
@@ -359,20 +376,7 @@ async fn add_gateway_rule(
     let resp = client
         .gateway
         .add_rule(katana_proto::gateway::AddRuleRequest {
-            rule: Some(katana_proto::gateway::GatewayRule {
-                rule_id: String::new(),
-                tenant: spec
-                    .tenant
-                    .clone()
-                    .unwrap_or_else(|| default_tenant.to_string()),
-                direction: direction(&spec.direction),
-                action: action(&spec.action),
-                src_cidr: spec.src_cidr.clone(),
-                dst_cidr: spec.dst_cidr.clone(),
-                proto: spec.proto.clone(),
-                port_range: spec.port_range.clone(),
-                priority: spec.priority,
-            }),
+            rule: Some(spec.to_proto(default_tenant)?),
         })
         .await
         .map_err(KatanaError::from)?
@@ -516,47 +520,12 @@ async fn create_workload(
     spec: &WorkloadSpec,
     volume_ids: &HashMap<String, String>,
 ) -> Result<String> {
-    let storage_mounts = spec
-        .storage_mounts
-        .iter()
-        .map(|mount| {
-            let volume_id = volume_ids
-                .get(&mount.volume)
-                .cloned()
-                .unwrap_or_else(|| mount.volume.clone());
-            katana_proto::workload::StorageMount {
-                volume_id,
-                mount_path: mount.mount_path.clone(),
-                read_only: mount.read_only,
-            }
-        })
-        .collect();
-
     let resp = client
         .workload
-        .create_workload(katana_proto::workload::CreateWorkloadRequest {
-            name: spec.name.clone(),
-            tenant: spec
-                .tenant
-                .clone()
-                .unwrap_or_else(|| stack.tenant.name.clone()),
-            image: spec.image.clone(),
-            command: spec.command.clone(),
-            env: spec.env.clone(),
-            tier: tier(&spec.tier),
-            resources: spec
-                .resources
-                .as_ref()
-                .map(|r| katana_proto::workload::KataResources {
-                    vcpus: r.vcpus,
-                    memory_mb_min: r.memory_mb_min,
-                    memory_mb_max: r.memory_mb_max,
-                    hugepages: r.hugepages,
-                    balloon: r.balloon,
-                }),
-            storage_mounts,
-            ports: spec.ports.clone(),
-        })
+        .create_workload(spec.to_request(
+            spec.tenant.as_deref().unwrap_or(&stack.tenant.name),
+            volume_ids,
+        )?)
         .await
         .map_err(KatanaError::from)?
         .into_inner();
@@ -756,6 +725,118 @@ fn action(value: &str) -> i32 {
     }
 }
 
+impl GatewayRuleSpec {
+    pub(super) fn to_proto(
+        &self,
+        default_tenant: &str,
+    ) -> Result<katana_proto::gateway::GatewayRule> {
+        for (field, value, supported) in [
+            ("direction", &self.direction, &["ingress", "egress"][..]),
+            ("action", &self.action, &["allow", "drop", "dnat"][..]),
+        ] {
+            if !supported
+                .iter()
+                .any(|choice| value.eq_ignore_ascii_case(choice))
+            {
+                return Err(KatanaError::Other(format!(
+                    "invalid gateway {field} {value:?}"
+                )));
+            }
+        }
+        Ok(katana_proto::gateway::GatewayRule {
+            rule_id: String::new(),
+            tenant: self.tenant.as_deref().unwrap_or(default_tenant).to_string(),
+            direction: direction(&self.direction),
+            action: action(&self.action),
+            src_cidr: self.src_cidr.clone(),
+            dst_cidr: self.dst_cidr.clone(),
+            proto: self.proto.clone(),
+            port_range: self.port_range.clone(),
+            priority: self.priority,
+        })
+    }
+}
+
+fn deserialize_port_range<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<String, D::Error> {
+    use serde::de::Error;
+
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Ports {
+        Range(String),
+        Number(u16),
+        List(Vec<u16>),
+    }
+
+    match Ports::deserialize(deserializer)? {
+        Ports::Range(range) => Ok(range),
+        Ports::Number(port) => Ok(format!("{port}-{port}")),
+        Ports::List(mut ports) => {
+            ports.sort_unstable();
+            ports.dedup();
+            let Some((&start, &end)) = ports.first().zip(ports.last()) else {
+                return Err(D::Error::custom("expected at least one port"));
+            };
+            if start == 0 || ports.len() != usize::from(end - start) + 1 {
+                return Err(D::Error::custom(
+                    "a gateway rule requires one contiguous nonzero port range",
+                ));
+            }
+            Ok(format!("{start}-{end}"))
+        }
+    }
+}
+
+impl WorkloadSpec {
+    pub(super) fn to_request(
+        &self,
+        tenant: &str,
+        volume_ids: &HashMap<String, String>,
+    ) -> Result<katana_proto::workload::CreateWorkloadRequest> {
+        use katana_proto::workload::{
+            CreateWorkloadRequest, KataResources, StorageMount, WorkloadCapabilities,
+        };
+
+        katana_common::workload_ports::parse_published_ports(&self.ports)
+            .map_err(KatanaError::Other)?;
+        Ok(CreateWorkloadRequest {
+            name: self.name.clone(),
+            tenant: tenant.to_string(),
+            image: self.image.clone(),
+            command: self.command.clone(),
+            env: self.env.clone(),
+            user: self.user.clone(),
+            capabilities: self.capabilities.as_ref().map(|caps| WorkloadCapabilities {
+                add: caps.add.clone(),
+                drop: caps.drop.clone(),
+            }),
+            tier: tier(&self.tier),
+            resources: self.resources.as_ref().map(|r| KataResources {
+                vcpus: r.vcpus,
+                memory_mb_min: r.memory_mb_min,
+                memory_mb_max: r.memory_mb_max,
+                hugepages: r.hugepages,
+                balloon: r.balloon,
+            }),
+            storage_mounts: self
+                .storage_mounts
+                .iter()
+                .map(|mount| StorageMount {
+                    volume_id: volume_ids
+                        .get(&mount.volume)
+                        .unwrap_or(&mount.volume)
+                        .clone(),
+                    mount_path: mount.mount_path.clone(),
+                    read_only: mount.read_only,
+                })
+                .collect(),
+            ports: self.ports.clone(),
+        })
+    }
+}
+
 fn tier(value: &str) -> i32 {
     match value.to_ascii_lowercase().as_str() {
         "burstable" => 1,
@@ -802,4 +883,47 @@ fn default_vcpus() -> u32 {
 
 fn default_memory() -> u64 {
     256
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stack_workloads_parse_user_and_capabilities_and_reject_unknown_fields() {
+        let yaml = "tenant: { name: demo }\nworkloads:\n- name: vpn\n  image: alpine\n  user: 1000:1000\n  capabilities: { add: [NET_ADMIN], drop: [KILL] }\n";
+        let stack: Stack = serde_yaml::from_str(yaml).unwrap();
+        let spec = &stack.workloads[0];
+        let request = spec.to_request("demo", &HashMap::new()).unwrap();
+        assert_eq!(request.user, "1000:1000");
+        let caps = request.capabilities.unwrap();
+        assert_eq!(caps.add, ["NET_ADMIN"]);
+        assert_eq!(caps.drop, ["KILL"]);
+        assert!(serde_yaml::from_str::<Stack>(&format!("typo: true\n{yaml}")).is_err());
+        assert!(serde_yaml::from_str::<Stack>(&format!("{yaml}  typo: true\n")).is_err());
+        assert!(
+            serde_yaml::from_str::<WorkloadSpec>("name: test\nimage: alpine\ncapabilites: {}")
+                .is_err()
+        );
+        for user in ["1000", "postgres"] {
+            let spec: WorkloadSpec =
+                serde_yaml::from_str(&format!("name: test\nimage: alpine\nuser: {user}")).unwrap();
+            assert_eq!(spec.user, user);
+        }
+    }
+
+    #[test]
+    fn gateway_protocol_and_ports_aliases_generate_a_transport_filter() {
+        let aliased: GatewayRuleSpec = serde_yaml::from_str("protocol: tcp\nports: [80]").unwrap();
+        let canonical: GatewayRuleSpec =
+            serde_yaml::from_str("proto: tcp\nport_range: 80-80").unwrap();
+        let single: GatewayRuleSpec = serde_yaml::from_str("proto: tcp\nport_range: 80").unwrap();
+        assert_eq!(aliased, canonical);
+        assert_eq!(aliased, single);
+        let rule = aliased.to_proto("demo").unwrap();
+        assert_eq!(rule.proto, "tcp");
+        assert_eq!(rule.port_range, "80-80");
+        assert!(serde_yaml::from_str::<GatewayRuleSpec>("protcol: tcp\nports: [80]").is_err());
+        assert!(serde_yaml::from_str::<GatewayRuleSpec>("ports: [80, 443]").is_err());
+    }
 }

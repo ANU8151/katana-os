@@ -122,102 +122,24 @@ impl Printable for WorkloadList {
 pub async fn handle(cmd: WorkloadCmd, client: &mut KatanaClient, fmt: OutputFormat) -> Result<()> {
     match cmd {
         WorkloadCmd::Create { file, tenant } => {
-            let yaml = std::fs::read_to_string(&file).map_err(|e| KatanaError::InvalidFile {
-                path: file.into(),
-                reason: e.to_string(),
-            })?;
-
-            let doc: serde_yaml::Value =
-                serde_yaml::from_str(&yaml).map_err(|e| KatanaError::InvalidFile {
-                    path: "(stdin)".into(),
-                    reason: format!("YAML parse: {e}"),
+            let yaml =
+                std::fs::read_to_string(&file).map_err(|error| KatanaError::InvalidFile {
+                    path: file.clone().into(),
+                    reason: error.to_string(),
                 })?;
-
-            let name = doc["name"].as_str().unwrap_or("").to_string();
-            let tenant_name = tenant
-                .or_else(|| doc["tenant"].as_str().map(String::from))
+            let spec: super::compose::WorkloadSpec =
+                serde_yaml::from_str(&yaml).map_err(|error| KatanaError::InvalidFile {
+                    path: file.into(),
+                    reason: format!("YAML parse: {error}"),
+                })?;
+            let tenant = tenant
+                .as_deref()
+                .or(spec.tenant.as_deref())
                 .unwrap_or_default();
-            let image = doc["image"].as_str().unwrap_or("").to_string();
-            let command: Vec<String> = doc["command"]
-                .as_sequence()
-                .map(|s| {
-                    s.iter()
-                        .filter_map(|v| v.as_str().map(String::from))
-                        .collect()
-                })
-                .unwrap_or_default();
-
-            let env: HashMap<String, String> = doc["env"]
-                .as_mapping()
-                .map(|m| {
-                    m.iter()
-                        .filter_map(|(k, v)| {
-                            Some((k.as_str()?.to_string(), v.as_str()?.to_string()))
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
-
-            let tier = match doc["tier"]
-                .as_str()
-                .unwrap_or("guaranteed")
-                .to_lowercase()
-                .as_str()
-            {
-                "burstable" => 1,
-                "besteffort" | "best_effort" => 2,
-                _ => 0,
-            };
-
-            let resources = doc
-                .get("resources")
-                .map(|r| katana_proto::workload::KataResources {
-                    vcpus: r["vcpus"].as_u64().unwrap_or(1) as u32,
-                    memory_mb_min: r["memory_mb_min"].as_u64().unwrap_or(256),
-                    memory_mb_max: r["memory_mb_max"].as_u64().unwrap_or(256),
-                    hugepages: r["hugepages"].as_bool().unwrap_or(false),
-                    balloon: r["balloon"].as_bool().unwrap_or(false),
-                });
-
-            let storage_mounts = doc["storage_mounts"]
-                .as_sequence()
-                .map(|mounts| {
-                    mounts
-                        .iter()
-                        .filter_map(|mount| {
-                            let volume_id = mount["volume_id"].as_str()?.to_string();
-                            Some(katana_proto::workload::StorageMount {
-                                volume_id,
-                                mount_path: mount["mount_path"].as_str().unwrap_or("").to_string(),
-                                read_only: mount["read_only"].as_bool().unwrap_or(false),
-                            })
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
-
-            let ports: Vec<String> = if doc["ports"].is_null() {
-                Vec::new()
-            } else {
-                serde_yaml::from_value(doc["ports"].clone())
-                    .map_err(|error| KatanaError::Other(format!("ports: {error}")))?
-            };
-            katana_common::workload_ports::parse_published_ports(&ports)
-                .map_err(KatanaError::Other)?;
 
             let resp = client
                 .workload
-                .create_workload(katana_proto::workload::CreateWorkloadRequest {
-                    name: name.clone(),
-                    tenant: tenant_name,
-                    image,
-                    command,
-                    env,
-                    tier,
-                    resources,
-                    storage_mounts,
-                    ports,
-                })
+                .create_workload(spec.to_request(tenant, &HashMap::new())?)
                 .await
                 .map_err(KatanaError::from)?
                 .into_inner();
