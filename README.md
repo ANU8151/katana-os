@@ -93,6 +93,7 @@ katanactl --config katana-demo/kataconfig compose down --file katana-compose.yam
 | [Architecture](docs/ARCHITECTURE.md) | Boot sequence, runtime components, MachineConfig and resource graph |
 | [Image factory](docs/FACTORY.md) | Artifact formats, signing, registry setup and release publishing |
 | [CLI reference](docs/CLI.md) | Command syntax, options and examples |
+| [Community testing](CONTRIBUTING.md) | Release candidate setup, hardware reports and pull requests |
 
 ## License
 
