@@ -468,8 +468,7 @@ impl MachineService for MachineServiceImpl {
         let bus = self.event_bus.clone();
 
         tokio::spawn(async move {
-            let slot = crate::upgrade::Slot::B;
-            if let Err(e) = crate::upgrade::perform_upgrade(&image, slot, tx.clone()).await {
+            if let Err(e) = crate::upgrade::perform_upgrade(&image, tx.clone()).await {
                 let _ = tx.send((0, format!("Error: {e}"))).await;
             }
             bus.publish_task(
@@ -1810,23 +1809,17 @@ fn check_cert_expiry(cert_path: &std::path::Path, now_unix: i64) -> DiagnosticCh
 }
 
 fn check_gateway_loaded(now_unix: i64) -> DiagnosticCheck {
-    let name = "ebpf-gateway".to_string();
-    // Gateway writes /run/katana/gateway-loaded when eBPF programs are attached.
-    if std::path::Path::new("/run/katana/gateway-loaded").exists() {
-        diag(
-            name,
-            DiagnosticStatus::DiagOk,
-            "eBPF gateway loaded",
-            now_unix,
-        )
-    } else {
-        diag(
-            name,
-            DiagnosticStatus::DiagWarn,
-            "eBPF gateway not loaded",
-            now_unix,
-        )
-    }
+    use crate::diagnostics::CheckStatus;
+
+    let (name, status, message) = crate::diagnostics::check_gateway_loaded(std::path::Path::new(
+        katana_gateway::control::RUNTIME_DIR,
+    ));
+    let status = match status {
+        CheckStatus::Ok => DiagnosticStatus::DiagOk,
+        CheckStatus::Warn => DiagnosticStatus::DiagWarn,
+        CheckStatus::Fail => DiagnosticStatus::DiagFail,
+    };
+    diag(name, status, &message, now_unix)
 }
 
 fn check_service_health(now_unix: i64, maintenance: bool) -> Vec<DiagnosticCheck> {

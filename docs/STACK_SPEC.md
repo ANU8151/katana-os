@@ -1,10 +1,12 @@
 # Stack specification
 
-Katana `v1.0.0-rc.1` uses the `katana.io/v1` `Stack` document for `katanactl compose`. A Stack describes tenant workloads and their supporting resources. Node installation and OS configuration use `MachineConfig`.
+`katanactl compose` applies a `katana.io/v1` Stack of tenant workloads, volumes,
+gateway rules and attestation policies. For node installation and configuration,
+use [MachineConfig](ARCHITECTURE.md#machineconfig-v1-contract).
 
 ```bash
 katanactl template stack --output katana-compose.yaml
-katanactl --config ./kataconfig compose up --file katana-compose.yaml
+katanactl --config katana-demo/kataconfig compose up --file katana-compose.yaml
 ```
 
 The YAML types and request conversions live in [`katanactl`'s compose implementation](../crates/katanactl/src/commands/compose.rs). The API and runtime validate the resulting requests.
@@ -13,8 +15,8 @@ The YAML types and request conversions live in [`katanactl`'s compose implementa
 
 | Field | Type | Default and behavior |
 | --- | --- | --- |
-| `apiVersion` | string | `katana.io/v1`. Use this version explicitly. The RC parser deserializes this field without checking its value. |
-| `kind` | string | `Stack`. The RC parser deserializes this field without checking its value. |
+| `apiVersion` | string | `katana.io/v1`. |
+| `kind` | string | `Stack`. |
 | `tenant` | object | Required. The primary tenant for the Stack. |
 | `volumes` | list of objects | `[]`. Volumes created in the primary tenant. |
 | `gatewayRules` | list of objects | `[]`. Also accepts `gateway_rules`. |
@@ -102,7 +104,14 @@ Use quoted `"host:guest"`, `"host:guest/tcp"` or `"host:guest/udp"` port mapping
 | `hugepages` | boolean | `false`. |
 | `balloon` | boolean | `false`. |
 
-Use `memory_mb_min: 256` as a recommended starting minimum for a Kata micro-VM, and size the maximum for the guest and application together. The API accepts lower values and checks that the resolved minimum does not exceed the maximum and that both fit in 32 bits. An explicit zero for vCPUs or either memory bound uses the node runtime default. Set `memory_mb_max` explicitly when raising the minimum above 256 MiB.
+Kata micro-VMs require at least 256 MiB RAM (`memory_mb_min >= 256` after
+defaults). `compose up` rejects explicit minimums of 1–255 MiB, and direct
+workload creation returns gRPC `InvalidArgument` for the same range. Zero for
+vCPUs or either memory bound selects the node runtime default. When `resources`
+is omitted entirely, both memory bounds use the node default, which has a
+256 MiB floor. The API checks that the resolved minimum fits within the maximum
+and both fit in 32 bits. In a Stack, set `memory_mb_max` explicitly when raising
+the minimum above 256 MiB.
 
 #### Storage mounts
 

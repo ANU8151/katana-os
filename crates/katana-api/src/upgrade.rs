@@ -42,26 +42,11 @@ pub fn clear_staged_upgrade() {
     let _ = std::fs::remove_file(STAGED_UPGRADE_PATH);
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum Slot {
-    A,
-    B,
-}
-
-impl std::fmt::Display for Slot {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Slot::A => write!(f, "a"),
-            Slot::B => write!(f, "b"),
-        }
-    }
-}
-
 pub async fn perform_upgrade(
     image: &str,
-    target_slot: Slot,
     progress_tx: tokio::sync::mpsc::Sender<(u32, String)>,
 ) -> anyhow::Result<()> {
+    let target_slot = katana_bootloader::inactive_upgrade_slot();
     info!(%target_slot, image, "starting upgrade");
 
     let _ = progress_tx
@@ -95,16 +80,9 @@ pub async fn perform_upgrade(
         &config,
         Some(image),
     )?;
-    let (root, verity) = match target_slot {
-        Slot::A => (
-            "/dev/disk/by-partlabel/KATANA-ROOT-A",
-            "/dev/disk/by-partlabel/KATANA-VERITY-A",
-        ),
-        Slot::B => (
-            "/dev/disk/by-partlabel/KATANA-ROOT-B",
-            "/dev/disk/by-partlabel/KATANA-VERITY-B",
-        ),
-    };
+    let bootloader = katana_bootloader::detect()
+        .map_err(|e| anyhow::anyhow!("bootloader detection failed: {e}"))?;
+    let (root, verity) = target_slot.payload_devices();
     let _ = progress_tx
         .send((40, "Writing verified rootfs and verity slot".into()))
         .await;
@@ -138,15 +116,8 @@ pub async fn perform_upgrade(
 
     let _ = progress_tx.send((90, "Updating bootloader".into())).await;
 
-    // Use the Bootloader trait — works for both GRUB and sd-boot.
-    let bootloader = katana_bootloader::detect()
-        .map_err(|e| anyhow::anyhow!("bootloader detection failed: {e}"))?;
-    let bl_slot = match target_slot {
-        Slot::A => katana_bootloader::Slot::A,
-        Slot::B => katana_bootloader::Slot::B,
-    };
     bootloader
-        .set_next_slot(bl_slot)
+        .set_next_slot(target_slot)
         .await
         .map_err(|e| anyhow::anyhow!("bootloader set_next_slot failed: {e}"))?;
 

@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Troubleshooting guide
+    url: https://github.com/ANU8151/katana-os/blob/dev/docs/TROUBLESHOOTING.md
+    about: Find the right diagnostics for boot, installation, networking, or workload failures.
+  - name: GitHub Discussions
+    url: https://github.com/ANU8151/katana-os/discussions
+    about: Ask setup questions or compare hardware with other testers.

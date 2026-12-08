@@ -311,6 +311,8 @@ async fn reconcile_finalizes_persisted_deletion_after_shim_failure() {
 
 #[tokio::test]
 async fn queued_workload_survives_api_restart_and_deletes_without_containerd() {
+    use katana_proto::workload::KataResources;
+
     let temp = tempfile::tempdir().unwrap();
     let state_dir = temp.path().join("workloads");
     let storage = Arc::new(
@@ -325,7 +327,10 @@ async fn queued_workload_survives_api_restart_and_deletes_without_containerd() {
     );
     let open_runtime = || {
         RuntimeManager::load(
-            DragonballConfig::default(),
+            DragonballConfig {
+                default_memory_mb: 128,
+                ..Default::default()
+            },
             state_dir.clone(),
             Arc::clone(&storage),
             Arc::new(RwLock::new(VirtMode::HardwareAccelerated)),
@@ -353,12 +358,42 @@ async fn queued_workload_survives_api_restart_and_deletes_without_containerd() {
         image: "docker.io/library/busybox:latest".into(),
         ..Default::default()
     };
+    let with_memory = |min, max| CreateWorkloadRequest {
+        resources: Some(KataResources {
+            memory_mb_min: min,
+            memory_mb_max: max,
+            ..Default::default()
+        }),
+        ..request.clone()
+    };
+    let error = runtime
+        .create_workload(with_memory(255, 512), &tenant, vec![])
+        .await
+        .unwrap_err();
+    assert!(matches!(error, KatanaRuntimeError::InvalidWorkload(reason)
+        if reason.contains("Kata micro-VMs require at least 256 MiB RAM")));
+    assert!(fs::read_dir(&state_dir).unwrap().next().is_none());
+    assert_eq!(
+        runtime
+            .validate_workload_and_resolve_memory(&with_memory(256, 512))
+            .unwrap(),
+        (256, 512)
+    );
+    assert_eq!(
+        runtime
+            .validate_workload_and_resolve_memory(&with_memory(0, 512))
+            .unwrap(),
+        (256, 512)
+    );
+    assert!(runtime.validate_workload(&with_memory(0, 255)).is_err());
+
     let id = runtime
         .create_workload(request.clone(), &tenant, vec![])
         .await
         .unwrap();
     let record = state_dir.join(format!("{id}.json"));
-    assert!(record.is_file());
+    let vm: MicroVm = serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
+    assert_eq!((vm.memory_mb_min, vm.memory_mb_max), (256, 256));
     drop(runtime);
 
     let runtime = open_runtime();

@@ -1,0 +1,79 @@
+name: Hardware compatibility report
+description: Share a successful or problematic boot, install, or workload run.
+title: "[Hardware]: "
+body:
+  - type: markdown
+    attributes:
+      value: >-
+        Successful tests are welcome. Record the outcome of each stage you tried.
+        Redact credentials and sensitive network details before attaching logs.
+  - type: input
+    id: release
+    attributes:
+      label: Release version
+      value: v1.0.0-rc.1
+    validations:
+      required: true
+  - type: dropdown
+    id: environment
+    attributes:
+      label: Environment / Hypervisor
+      options:
+        - Bare-metal
+        - Hyper-V Gen2
+        - Proxmox VE
+        - QEMU / KVM
+        - VMware ESXi
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: hardware
+    attributes:
+      label: Hardware and VM settings
+      description: Include the ISO name, system model or hypervisor version, CPU, vCPUs, RAM, disk controller and device, and NIC model or driver. Report UEFI, Secure Boot, nested virtualization, and TPM or vTPM settings.
+    validations:
+      required: true
+  - type: dropdown
+    id: iso-boot
+    attributes:
+      label: ISO boot
+      options:
+        - Reached maintenance mode
+        - Failed before maintenance mode
+    validations:
+      required: true
+  - type: dropdown
+    id: installed-boot
+    attributes:
+      label: Install and boot from disk
+      options:
+        - Reached Running after booting from disk
+        - Installation failed
+        - Installed but failed to reach Running
+        - Not attempted
+    validations:
+      required: true
+  - type: dropdown
+    id: workload
+    attributes:
+      label: Kata workload run
+      options:
+        - Ran successfully
+        - Failed or stayed pending
+        - Not attempted
+    validations:
+      required: true
+  - type: textarea
+    id: observations
+    attributes:
+      label: Workload and observations
+      description: Report the workload image and tag, whether networking or storage worked, and the last successful step or exact error. Link a separate bug report if you filed one.
+    validations:
+      required: true
+  - type: textarea
+    id: evidence
+    attributes:
+      label: Diagnostics or console output
+      description: Paste relevant katanactl machine diagnostics output or the serial / VGA console output. Screenshots and redacted log files can also be attached.
+      render: text

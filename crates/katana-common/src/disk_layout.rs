@@ -8,6 +8,20 @@ pub const MIN_EPHEMERAL_MIB: u64 = 512;
 pub const PAYLOAD_PADDING_MIB: u64 = 16;
 pub const GPT_ALIGNMENT_MIB: u64 = 32;
 
+#[cfg(target_os = "linux")]
+pub fn esp_device() -> Option<&'static str> {
+    use std::os::unix::fs::FileTypeExt;
+
+    [
+        "/dev/disk/by-partlabel/KATANA-EFI",
+        "/dev/disk/by-partlabel/EFI",
+    ]
+    .into_iter()
+    .find(|path| {
+        std::fs::metadata(path).is_ok_and(|metadata| metadata.file_type().is_block_device())
+    })
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DiskLayout {
     pub efi_mib: u64,

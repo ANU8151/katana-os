@@ -1,0 +1,70 @@
+name: Bug report
+description: Report a reproducible problem with Katana OS or katanactl.
+title: "[Bug]: "
+body:
+  - type: markdown
+    attributes:
+      value: >-
+        Before posting, remove credentials, private keys, bootstrap tokens, and
+        sensitive network details from logs and attachments.
+  - type: input
+    id: release
+    attributes:
+      label: Release version
+      description: Update the version if you tested another release. Include the ISO filename and CLI version if they differ.
+      value: v1.0.0-rc.1
+    validations:
+      required: true
+  - type: dropdown
+    id: environment
+    attributes:
+      label: Environment / Hypervisor
+      options:
+        - Bare-metal
+        - Hyper-V Gen2
+        - Proxmox VE
+        - QEMU / KVM
+        - VMware ESXi
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: storage-network
+    attributes:
+      label: Storage and NIC details
+      description: Include the boot mode, host or hypervisor version, disk device and controller, and NIC model or driver.
+      placeholder: UEFI, Secure Boot off. SATA /dev/sda or NVMe /dev/nvme0n1. VirtIO, Mellanox, or Intel NIC.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to reproduce
+      description: List the commands or actions, starting with the boot or installation step if relevant. Include a minimal, redacted manifest for workload bugs.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behavior
+      description: Include the exact error and whether the problem happens every time.
+    validations:
+      required: true
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: katanactl machine diagnostics
+      description: Paste the output if the API is reachable. If this command fails, give its error and provide console logs below.
+      render: text
+  - type: textarea
+    id: console-logs
+    attributes:
+      label: Serial / VGA console logs or host journalctl output
+      description: Paste relevant lines around the failure. Attach a screenshot if VGA output is all you have. Use journalctl on a Linux hypervisor host when relevant.
+      render: text

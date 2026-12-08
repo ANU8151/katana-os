@@ -2,6 +2,7 @@ use std::collections::HashMap;
 
 use clap::Subcommand;
 use katana_common::workload_ports::parse_published_ports;
+use katana_common::workload_resources::{validate_kata_memory_min, MIN_KATA_MEMORY_MIB};
 use serde::{Deserialize, Serialize};
 
 use crate::client::KatanaClient;
@@ -172,7 +173,7 @@ pub struct StorageMountSpec {
 pub async fn handle(cmd: ComposeCmd, client: &mut KatanaClient) -> Result<()> {
     match cmd {
         ComposeCmd::Up { file } => {
-            let stack = read_stack(&file)?;
+            let stack = read_stack_for_apply(&file)?;
             reconcile_up(client, &stack).await
         }
         ComposeCmd::Down { file } => {
@@ -180,6 +181,21 @@ pub async fn handle(cmd: ComposeCmd, client: &mut KatanaClient) -> Result<()> {
             reconcile_down(client, &stack).await
         }
     }
+}
+
+fn read_stack_for_apply(file: &str) -> Result<Stack> {
+    let stack = read_stack(file)?;
+    for workload in &stack.workloads {
+        if let Some(resources) = &workload.resources {
+            validate_kata_memory_min(resources.memory_mb_min).map_err(|reason| {
+                KatanaError::InvalidFile {
+                    path: file.into(),
+                    reason: format!("workload {}: {reason}", workload.name),
+                }
+            })?;
+        }
+    }
+    Ok(stack)
 }
 
 pub(super) fn read_stack(file: &str) -> Result<Stack> {
@@ -882,12 +898,44 @@ fn default_vcpus() -> u32 {
 }
 
 fn default_memory() -> u64 {
-    256
+    u64::from(MIN_KATA_MEMORY_MIB)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compose_up_validates_memory_floor_without_blocking_teardown() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("stack.yaml");
+        let file = path.to_str().unwrap();
+        let stack = "tenant: { name: demo }\nworkloads:\n- name: web\n  image: nginx\n";
+
+        std::fs::write(
+            &path,
+            format!("{stack}  resources: {{ memory_mb_min: 255 }}\n"),
+        )
+        .unwrap();
+        let error = read_stack_for_apply(file).unwrap_err();
+        assert!(matches!(error, KatanaError::InvalidFile { reason, .. }
+            if reason.contains("workload web") && reason.contains("Kata micro-VMs require at least 256 MiB RAM")));
+        assert!(read_stack(file).is_ok());
+
+        for (resources, expected) in [
+            ("{}", 256),
+            ("{ memory_mb_min: 256 }", 256),
+            ("{ memory_mb_min: 0 }", 0),
+        ] {
+            std::fs::write(&path, format!("{stack}  resources: {resources}\n")).unwrap();
+            let parsed = read_stack_for_apply(file).unwrap();
+            let memory = parsed.workloads[0].resources.as_ref().unwrap();
+            assert_eq!(memory.memory_mb_min, expected);
+        }
+        std::fs::write(&path, stack).unwrap();
+        let parsed = read_stack_for_apply(file).unwrap();
+        assert!(parsed.workloads[0].resources.is_none());
+    }
 
     #[test]
     fn stack_workloads_parse_user_and_capabilities_and_reject_unknown_fields() {

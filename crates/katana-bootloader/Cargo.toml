@@ -10,3 +10,6 @@ thiserror = { workspace = true }
 tracing = { workspace = true }
 tokio = { workspace = true }
 async-trait = "0.1"
+katana-common = { workspace = true }
+nix = { workspace = true }
+tempfile = "3"

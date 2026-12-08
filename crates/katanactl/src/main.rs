@@ -352,6 +352,40 @@ mod tests {
     use super::*;
 
     #[test]
+    fn factory_artifact_format_is_independent_of_output_format() {
+        use commands::factory::FactoryCmd;
+
+        for action in ["artifact", "submit-job", "download"] {
+            let cli = Cli::try_parse_from([
+                "katanactl",
+                "factory",
+                action,
+                "schematic",
+                "v1.0.0",
+                "iso",
+                "--format",
+                "json",
+            ])
+            .unwrap();
+            assert_eq!(cli.format, OutputFormat::Json);
+            match cli.command {
+                Command::Factory(
+                    FactoryCmd::Artifact {
+                        artifact_format, ..
+                    }
+                    | FactoryCmd::SubmitJob {
+                        artifact_format, ..
+                    }
+                    | FactoryCmd::Download {
+                        artifact_format, ..
+                    },
+                ) => assert_eq!(artifact_format, "iso"),
+                _ => panic!("expected a factory artifact command"),
+            }
+        }
+    }
+
+    #[test]
     fn ctx_add_keeps_context_nodes_separate_from_node_override() {
         let cli = Cli::try_parse_from([
             "katanactl",

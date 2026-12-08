@@ -10,6 +10,7 @@ pub mod machine_config;
 pub mod service_logs;
 pub mod types;
 pub mod workload_ports;
+pub mod workload_resources;
 
 pub use error::{KatanaError, Result};
 pub use types::WorkloadTier;
