@@ -1,6 +1,8 @@
 # Katana OS
 
-[Releases](https://github.com/ANU8151/katana-os/releases) · [Quick Start](#quick-start) · [Documentation](#documentation-index)
+[![Katana OS pre-release v1.0.0-rc.1](https://img.shields.io/badge/pre--release-v1.0.0--rc.1-blue)](https://github.com/ANU8151/katana-os/releases)
+
+[Quick Start](#quick-start) · [Documentation](#documentation-index)
 
 Katana OS runs OCI containers in isolated micro-VMs on an immutable Linux
 6.12.47 host. Manage nodes and workloads through `katanactl` over mTLS.
