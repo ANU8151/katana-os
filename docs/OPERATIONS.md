@@ -141,6 +141,7 @@ signing, publication and installer registries.
 
 - Stable Rust with `x86_64-unknown-linux-musl` for image builds, and nightly
   Rust with `rust-src` and `bpf-linker` for eBPF builds
+- Python 3.9 or newer to package dependency licenses and notices
 - `protoc` at `/usr/bin/protoc`
 - `xorriso`, `mtools`, `squashfs-tools`, `veritysetup`, `zstd` for verified image builds
 - `systemd-boot-efi` for EFI boot assets and OVMF/QEMU for UEFI validation

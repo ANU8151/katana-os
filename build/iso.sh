@@ -444,6 +444,7 @@ disabled_plugins = [
   ConfigPath = "/etc/kata-containers/runtime-rs/configuration.toml"
 CTDEOF
 
+python3 "${SCRIPT_DIR}/install-license-notices.py" "${WORKSPACE_ROOT}" "${ROOTFS_DIR}" "${RUST_TARGET}"
 KATANA_IMAGE_VARIANT="${KATANA_IMAGE_VARIANT}" sh "${WORKSPACE_ROOT}/build/audit-rootfs.sh" "${ROOTFS_DIR}"
 
 # TLS CA certificates.

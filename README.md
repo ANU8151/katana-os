@@ -94,4 +94,4 @@ katanactl --config katana-demo/kataconfig compose down --file katana-compose.yam
 
 ## License
 
-[Apache License 2.0](LICENSE) · [Attribution](NOTICE)
+[Apache License 2.0](LICENSE) · [Attribution](NOTICE) · [Third-party licenses](THIRD_PARTY_LICENSES.md)

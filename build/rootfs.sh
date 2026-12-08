@@ -36,6 +36,7 @@ done
 
 rm -rf "${ROOTFS}"
 mkdir -p "${ROOTFS}"
+python3 "${WORKSPACE_ROOT}/build/install-license-notices.py" "${WORKSPACE_ROOT}" "${ROOTFS}" "${RUST_TARGET}"
 
 # Configuration
 mkdir -p "${ROOTFS}/etc/katana"
