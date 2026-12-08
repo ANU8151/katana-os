@@ -71,7 +71,7 @@ impl GatewayService for GatewayServiceImpl {
             .get_status(&proto_rule.tenant)
             .await
             .map_err(|error| Status::not_found(error.to_string()))?;
-        let mut internal_rule = from_proto_rule(proto_rule)?;
+        let mut internal_rule = from_proto_rule(proto_rule).map_err(Status::invalid_argument)?;
         internal_rule.tenant = tenant.name;
         if !control::ebpf_loaded() {
             return Err(Status::unavailable("gateway eBPF programs are unavailable"));
@@ -188,11 +188,11 @@ fn to_proto_rule(rule: InternalRule) -> GatewayRule {
     }
 }
 
-fn from_proto_rule(rule: GatewayRule) -> Result<InternalRule, Status> {
+fn from_proto_rule(rule: GatewayRule) -> Result<InternalRule, &'static str> {
     let direction = match rule.direction {
         0 => Direction::Ingress,
         1 => Direction::Egress,
-        _ => return Err(Status::invalid_argument("unsupported gateway direction")),
+        _ => return Err("unsupported gateway direction"),
     };
     let action = match rule.action {
         0 => Action::Allow,
@@ -201,37 +201,25 @@ fn from_proto_rule(rule: GatewayRule) -> Result<InternalRule, Status> {
             let (ip, port) = rule
                 .dst_cidr
                 .split_once(':')
-                .ok_or_else(|| Status::invalid_argument("DNAT target must be IPv4:port"))?;
+                .ok_or("DNAT target must be IPv4:port")?;
             Action::Dnat {
-                new_ip: ip
-                    .parse()
-                    .map_err(|_| Status::invalid_argument("invalid DNAT IP"))?,
-                new_port: port
-                    .parse()
-                    .map_err(|_| Status::invalid_argument("invalid DNAT port"))?,
+                new_ip: ip.parse().map_err(|_| "invalid DNAT IP")?,
+                new_port: port.parse().map_err(|_| "invalid DNAT port")?,
             }
         }
-        _ => return Err(Status::invalid_argument("unsupported gateway action")),
+        _ => return Err("unsupported gateway action"),
     };
     let proto = match rule.proto.to_ascii_lowercase().as_str() {
         "" | "any" => None,
         "tcp" => Some(6),
         "udp" => Some(17),
         "icmp" => Some(1),
-        value => Some(
-            value
-                .parse::<u8>()
-                .map_err(|_| Status::invalid_argument("invalid IP protocol"))?,
-        ),
+        value => Some(value.parse::<u8>().map_err(|_| "invalid IP protocol")?),
     };
     let port_range = if rule.port_range.is_empty() {
         None
     } else {
-        let parse = |value: &str| {
-            value
-                .parse::<u16>()
-                .map_err(|_| Status::invalid_argument("invalid port range"))
-        };
+        let parse = |value: &str| value.parse::<u16>().map_err(|_| "invalid port range");
         let (start, end) = rule
             .port_range
             .split_once('-')

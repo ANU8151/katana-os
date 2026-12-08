@@ -1252,16 +1252,24 @@ fn payload_file(payload_dir: &Path, filename: &str) -> String {
     payload_dir.join(filename).display().to_string()
 }
 
+struct EfiInstallDevices<'a> {
+    esp_dev: &'a str,
+    slot_a: (&'a str, &'a str),
+    slot_b: (&'a str, &'a str),
+    state_dev: &'a str,
+    ephemeral_dev: &'a str,
+}
+
 /// Install systemd-boot and a target-specific Type #2 UKI to the ESP.
 fn install_efi(
     payload_dir: &Path,
-    esp_dev: &str,
-    boot_a_dev: &str,
-    verity_a_dev: &str,
-    boot_b_dev: &str,
-    verity_b_dev: &str,
-    state_dev: &str,
-    ephemeral_dev: &str,
+    EfiInstallDevices {
+        esp_dev,
+        slot_a: (boot_a_dev, verity_a_dev),
+        slot_b: (boot_b_dev, verity_b_dev),
+        state_dev,
+        ephemeral_dev,
+    }: EfiInstallDevices<'_>,
     verity: &installer_artifact::VerityDescriptor,
     extra_kernel_args: &[String],
     installed_initrd: Option<&str>,

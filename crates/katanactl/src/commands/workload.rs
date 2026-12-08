@@ -2,7 +2,9 @@ use std::collections::HashMap;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use clap::Subcommand;
-use katana_proto::workload::{ListWorkloadsRequest, WorkloadInfo, WorkloadStatsEvent};
+use katana_proto::workload::{
+    ListWorkloadsRequest, WorkloadInfo, WorkloadLogsRequest, WorkloadStatsEvent,
+};
 use serde::Serialize;
 use uuid::Uuid;
 
@@ -56,6 +58,28 @@ pub enum WorkloadCmd {
         /// Update interval in seconds
         #[arg(long, default_value = "2")]
         interval: u32,
+    },
+
+    /// Show captured stdout and stderr from a workload
+    Logs {
+        /// Workload name or ID
+        name: String,
+
+        /// Tenant that owns the workload
+        #[arg(long)]
+        tenant: String,
+
+        /// Number of recent lines to show (defaults to 100; zero skips history)
+        #[arg(long)]
+        tail: Option<u32>,
+
+        /// Wait for new output
+        #[arg(short, long)]
+        follow: bool,
+
+        /// Include RFC3339 timestamps
+        #[arg(long)]
+        timestamps: bool,
     },
 
     /// Execute a command inside a workload
@@ -168,6 +192,7 @@ pub async fn handle(cmd: WorkloadCmd, client: &mut KatanaClient, fmt: OutputForm
                         .map(|r| (r.vcpus, format!("{} MiB", r.memory_mb_max)))
                         .unwrap_or((0, "n/a".to_string()));
 
+                    let age = format_workload_age(&w, now_since_epoch);
                     WorkloadListEntry {
                         name: w.name,
                         tenant: w.tenant,
@@ -175,8 +200,8 @@ pub async fn handle(cmd: WorkloadCmd, client: &mut KatanaClient, fmt: OutputForm
                         vcpus,
                         ram,
                         tier: tier_str.to_string(),
-                        vsock_cid: "n/a".to_string(),
-                        age: format_age_ns(w.created_at_ns, now_since_epoch),
+                        vsock_cid: format_workload_cid(w.vsock_cid),
+                        age,
                         id: w.workload_id,
                     }
                 })
@@ -245,6 +270,55 @@ pub async fn handle(cmd: WorkloadCmd, client: &mut KatanaClient, fmt: OutputForm
                         out.flush()?;
                     }
                     _ = &mut ctrl_c => break,
+                }
+            }
+        }
+
+        WorkloadCmd::Logs {
+            name,
+            tenant,
+            tail,
+            follow,
+            timestamps,
+        } => {
+            use std::io::{ErrorKind, Write};
+
+            let ctrl_c = tokio::signal::ctrl_c();
+            tokio::pin!(ctrl_c);
+            let request = client.workload.get_workload_logs(WorkloadLogsRequest {
+                tenant,
+                workload_name: name,
+                tail,
+                follow,
+                timestamps,
+            });
+            let mut stream = tokio::select! {
+                response = request => response.map_err(KatanaError::from)?.into_inner(),
+                signal = &mut ctrl_c => { signal?; return Ok(()); }
+            };
+
+            loop {
+                let event = tokio::select! {
+                    message = stream.message() => message.map_err(KatanaError::from)?,
+                    signal = &mut ctrl_c => { signal?; break; }
+                };
+                let Some(event) = event else { break };
+                let mut out = std::io::stdout().lock();
+                let result = (|| {
+                    if !event.timestamp.is_empty() {
+                        write!(out, "{} ", event.timestamp)?;
+                    }
+                    if !event.stream.is_empty() {
+                        write!(out, "{} ", event.stream)?;
+                    }
+                    writeln!(out, "{}", event.message)?;
+                    out.flush()
+                })();
+                if let Err(error) = result {
+                    if error.kind() == ErrorKind::BrokenPipe {
+                        break;
+                    }
+                    return Err(error.into());
                 }
             }
         }
@@ -456,6 +530,17 @@ pub(crate) fn workload_state_label(state: i32) -> &'static str {
     }
 }
 
+pub(crate) fn format_workload_cid(cid: Option<u32>) -> String {
+    cid.map_or_else(|| "n/a".to_owned(), |cid| cid.to_string())
+}
+
+pub(crate) fn format_workload_age(workload: &WorkloadInfo, now_since_epoch: Duration) -> String {
+    workload.age_seconds.map_or_else(
+        || format_age_ns(workload.created_at_ns, now_since_epoch),
+        format_age_seconds,
+    )
+}
+
 fn format_age_ns(started_at_ns: u64, now_since_epoch: Duration) -> String {
     if started_at_ns == 0 {
         return "n/a".to_string();
@@ -463,6 +548,10 @@ fn format_age_ns(started_at_ns: u64, now_since_epoch: Duration) -> String {
     let secs = now_since_epoch
         .saturating_sub(Duration::from_nanos(started_at_ns))
         .as_secs();
+    format_age_seconds(secs)
+}
+
+fn format_age_seconds(secs: u64) -> String {
     if secs < 60 {
         format!("{secs}s")
     } else if secs < 3600 {

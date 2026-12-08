@@ -153,6 +153,7 @@ async fn main() -> anyhow::Result<()> {
         katana_runtime::runtime::RuntimeManager::new(
             runtime_config,
             workload_state_dir,
+            std::path::PathBuf::from("/var/log/katana/workloads"),
             Arc::clone(&storage_manager),
         )
         .await
@@ -535,7 +536,7 @@ async fn main() -> anyhow::Result<()> {
                 .await
                 .map_err(|e| anyhow::anyhow!("internal server: {e}"))
         },
-        async { external_fut.await },
+        external_fut,
         async {
             maintenance_handle
                 .await

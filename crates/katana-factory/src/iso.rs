@@ -407,7 +407,6 @@ fn pe_image_base(stub_path: &Path) -> Result<u64, BuildError> {
         .get(0x3c..0x40)
         .and_then(|field| field.try_into().ok())
         .map(u32::from_le_bytes)
-        .map(u32::from)
         .ok_or_else(|| BuildError::new("UKI PE stub has no DOS PE header pointer"))?
         as usize;
     let optional = pe_offset

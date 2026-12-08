@@ -1377,7 +1377,7 @@ async fn build_image_response(
     format: &str,
 ) -> Result<Response, FactoryError> {
     validate_schematic_id(id)?;
-    let _schematic = lookup_schematic(&state, &id).await?;
+    let _schematic = lookup_schematic(state, id).await?;
     let version = resolve_version_reference(requested_version).await?.version;
     validate_format(format)?;
 

@@ -23,6 +23,8 @@ use katana_tenant::TenantManager;
 type WorkloadStatsStream = Pin<Box<dyn Stream<Item = Result<WorkloadStatsEvent, Status>> + Send>>;
 type ExecStream = Pin<Box<dyn Stream<Item = Result<ExecEvent, Status>> + Send>>;
 
+mod logs;
+
 pub struct WorkloadServiceImpl {
     runtime: Arc<RuntimeManager>,
     tenants: Arc<TenantManager>,
@@ -79,7 +81,11 @@ fn storage_err(e: katana_storage::StorageError) -> Status {
 
 // ── Conversions ───────────────────────────────────────────────────────────────
 
-fn summary_to_info(s: WorkloadSummary) -> WorkloadInfo {
+pub(super) fn workload_age(started_at_unix: Option<i64>, now_unix: i64) -> Option<u64> {
+    started_at_unix.map(|started| now_unix.saturating_sub(started).max(0) as u64)
+}
+
+fn summary_to_info(s: WorkloadSummary, now_unix: i64) -> WorkloadInfo {
     let state = match s.state.as_str() {
         "Pending" => WorkloadState::Pending,
         "Pulling" => WorkloadState::Pulling,
@@ -91,20 +97,12 @@ fn summary_to_info(s: WorkloadSummary) -> WorkloadInfo {
         _ => WorkloadState::Unspecified,
     } as i32;
 
+    // Preserve the existing Unix-nanosecond field for older CLI clients.
     let created_at_ns = s
-        .started_at
-        .and_then(|t| {
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .ok()
-                .map(|now| {
-                    // started_at is an Instant — approximate to wall clock
-                    let elapsed = t.elapsed();
-                    let started_wall = now.saturating_sub(elapsed);
-                    started_wall.as_nanos() as u64
-                })
-        })
-        .unwrap_or(0);
+        .started_at_unix
+        .and_then(|timestamp| u64::try_from(timestamp).ok())
+        .map_or(0, |timestamp| timestamp.saturating_mul(1_000_000_000));
+    let age_seconds = workload_age(s.started_at_unix, now_unix);
 
     WorkloadInfo {
         workload_id: s.vm_id,
@@ -122,6 +120,9 @@ fn summary_to_info(s: WorkloadSummary) -> WorkloadInfo {
         created_at_ns,
         ip: s.ip,
         ports: s.ports,
+        vsock_cid: s.vsock_cid,
+        started_at_unix: s.started_at_unix,
+        age_seconds,
     }
 }
 
@@ -168,7 +169,8 @@ impl WorkloadService for WorkloadServiceImpl {
                 )));
             }
 
-            let guest_path = storage_mount_path(&mount.mount_path, index)?;
+            let guest_path =
+                storage_mount_path(&mount.mount_path, index).map_err(Status::invalid_argument)?;
             if !mount_destinations.insert(guest_path.clone()) {
                 return Err(Status::invalid_argument(format!(
                     "duplicate storage mount destination {}",
@@ -208,9 +210,28 @@ impl WorkloadService for WorkloadServiceImpl {
         };
 
         let summaries = self.runtime.list_workloads(tenant_filter).await;
-        let workloads = summaries.into_iter().map(summary_to_info).collect();
+        let now = chrono::Utc::now().timestamp();
+        let workloads = summaries
+            .into_iter()
+            .map(|s| summary_to_info(s, now))
+            .collect();
 
         Ok(Response::new(ListWorkloadsResponse { workloads }))
+    }
+
+    async fn get_workload(
+        &self,
+        req: Request<GetWorkloadRequest>,
+    ) -> Result<Response<WorkloadInfo>, Status> {
+        let workload = self
+            .runtime
+            .get_workload(&req.into_inner().workload_id)
+            .await
+            .map_err(runtime_err)?;
+        Ok(Response::new(summary_to_info(
+            workload,
+            chrono::Utc::now().timestamp(),
+        )))
     }
 
     async fn delete_workload(
@@ -227,6 +248,35 @@ impl WorkloadService for WorkloadServiceImpl {
             .map_err(runtime_err)?;
 
         Ok(Response::new(DeleteWorkloadResponse {}))
+    }
+
+    type GetWorkloadLogsStream = logs::LogStream;
+
+    async fn get_workload_logs(
+        &self,
+        req: Request<WorkloadLogsRequest>,
+    ) -> Result<Response<Self::GetWorkloadLogsStream>, Status> {
+        let r = req.into_inner();
+        if r.tenant.is_empty() || r.workload_name.is_empty() {
+            return Err(Status::invalid_argument(
+                "tenant and workload name or ID are required",
+            ));
+        }
+        let tenant = self
+            .tenants
+            .get_status(&r.tenant)
+            .await
+            .map_err(super::tenant::tenant_error)?;
+        let workloads = self.runtime.list_workloads(None).await;
+        let id = logs::resolve_target(
+            &workloads,
+            &tenant.name,
+            &tenant.id.to_string(),
+            &r.workload_name,
+        )
+        .map_err(|error| *error)?;
+        let (path, deleted) = self.runtime.workload_log(id).await.map_err(runtime_err)?;
+        Ok(Response::new(logs::stream(path, deleted, r)))
     }
 
     type GetWorkloadStatsStream = WorkloadStatsStream;
@@ -306,7 +356,7 @@ impl WorkloadService for WorkloadServiceImpl {
                     read = stdout.read(&mut stdout_buf), if stdout_open => exec_read(read, true),
                     read = stderr.read(&mut stderr_buf), if stderr_open => exec_read(read, false),
                 };
-                let Some((count, is_stdout)) = read? else { continue };
+                let Some((count, is_stdout)) = read.map_err(|error| *error)? else { continue };
                 if is_stdout {
                     stdout_open = count != 0;
                     if stdout_open {
@@ -321,7 +371,7 @@ impl WorkloadService for WorkloadServiceImpl {
             }
             let exit_code = match exit_code {
                 Some(code) => code,
-                None => exec_exit_code(exit.await)?,
+                None => exec_exit_code(exit.await).map_err(|error| *error)?,
             };
             yield ExecEvent {
                 exit_code,
@@ -337,20 +387,20 @@ impl WorkloadService for WorkloadServiceImpl {
 fn exec_read(
     read: std::io::Result<usize>,
     is_stdout: bool,
-) -> Result<Option<(usize, bool)>, Status> {
+) -> Result<Option<(usize, bool)>, Box<Status>> {
     read.map(|count| Some((count, is_stdout)))
-        .map_err(|error| Status::internal(format!("read exec output: {error}")))
+        .map_err(|error| Status::internal(format!("read exec output: {error}")).into())
 }
 
 fn exec_exit_code(
     status: Result<Result<i32, KatanaRuntimeError>, tokio::sync::oneshot::error::RecvError>,
-) -> Result<i32, Status> {
+) -> Result<i32, Box<Status>> {
     status
         .map_err(|error| Status::internal(format!("wait for exec: {error}")))?
-        .map_err(runtime_err)
+        .map_err(|error| runtime_err(error).into())
 }
 
-fn storage_mount_path(requested: &str, index: usize) -> Result<PathBuf, Status> {
+fn storage_mount_path(requested: &str, index: usize) -> Result<PathBuf, String> {
     if requested.is_empty() {
         let suffix = (b'b' + index.min(24) as u8) as char;
         return Ok(PathBuf::from(format!("/dev/vd{suffix}")));
@@ -365,9 +415,7 @@ fn storage_mount_path(requested: &str, index: usize) -> Result<PathBuf, Status> 
             .any(|component| component == Component::ParentDir)
         || matches!(normalized.to_str(), Some("/" | "/dev" | "/proc" | "/sys"))
     {
-        return Err(Status::invalid_argument(format!(
-            "invalid storage mount destination {requested:?}"
-        )));
+        return Err(format!("invalid storage mount destination {requested:?}"));
     }
     Ok(normalized)
 }

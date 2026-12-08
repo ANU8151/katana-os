@@ -135,7 +135,14 @@ pub struct MicroVm {
     pub hugepages: bool,
     pub balloon: bool,
     pub tier: WorkloadTier,
-    pub vsock_cid: u32,
+    // Older workload records used vsock_cid for a locally allocated number
+    // that was never configured in Kata. Keep it distinct from the guest CID.
+    #[serde(default, rename = "kata_vsock_cid")]
+    pub vsock_cid: Option<u32>,
+    #[serde(default)]
+    pub started_at_unix: Option<i64>,
+    #[serde(default)]
+    pub(crate) uses_kata: Option<bool>,
     pub image: String,
     pub command: Vec<String>,
     pub env: Vec<(String, String)>,
@@ -179,12 +186,24 @@ impl MicroVm {
         &self.id
     }
 
-    pub fn vsock_cid(&self) -> u32 {
+    pub fn vsock_cid(&self) -> Option<u32> {
         self.vsock_cid
+    }
+
+    pub(crate) fn clear_runtime_metadata(&mut self) {
+        self.vsock_cid = None;
+        self.started_at_unix = None;
+        self.uses_kata = None;
     }
 
     /// Wait for kata-agent inside the VM to respond to a ping.
     pub async fn wait_for_agent(&self, timeout_ms: u64) -> Result<()> {
+        let cid = self.vsock_cid.ok_or_else(|| {
+            KatanaRuntimeError::ContainerdApi(format!(
+                "guest VSOCK CID unavailable for {}",
+                self.id
+            ))
+        })?;
         let deadline = Instant::now() + std::time::Duration::from_millis(timeout_ms);
 
         loop {
@@ -195,7 +214,7 @@ impl MicroVm {
                 });
             }
 
-            if let Ok(client) = crate::agent::AgentClient::connect(self.vsock_cid).await {
+            if let Ok(client) = crate::agent::AgentClient::connect(cid).await {
                 if client.ping().await.is_ok() {
                     info!(vm_id = %self.id, "kata-agent responsive");
                     return Ok(());

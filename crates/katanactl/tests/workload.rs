@@ -5,8 +5,8 @@ use std::time::Duration;
 use katana_proto::workload::{
     workload_service_server::{WorkloadService, WorkloadServiceServer},
     CreateWorkloadRequest, CreateWorkloadResponse, DeleteWorkloadRequest, DeleteWorkloadResponse,
-    ExecEvent, ExecRequest, ListWorkloadsRequest, ListWorkloadsResponse, WorkloadInfo,
-    WorkloadStatsEvent, WorkloadStatsRequest,
+    ExecEvent, ExecRequest, GetWorkloadRequest, ListWorkloadsRequest, ListWorkloadsResponse,
+    WorkloadInfo, WorkloadLogEntry, WorkloadLogsRequest, WorkloadStatsEvent, WorkloadStatsRequest,
 };
 use tokio::net::TcpListener;
 use tokio::process::Command;
@@ -16,12 +16,13 @@ use tonic::{transport::Server, Request, Response, Status};
 const APP_ID: &str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
 const OTHER_ID: &str = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq)]
 enum Call {
     List(String),
     Exec(String),
     Stats(String),
     Delete(String),
+    Logs(WorkloadLogsRequest),
 }
 
 #[derive(Default)]
@@ -55,11 +56,20 @@ impl WorkloadService for WorkloadApi {
             workload_id: id.into(),
             name: name.into(),
             tenant: tenant.into(),
+            vsock_cid: (id == APP_ID).then_some(42),
+            age_seconds: (id == APP_ID).then_some(17),
             ..Default::default()
         })
         .collect();
         self.calls.lock().unwrap().push(Call::List(tenant));
         Ok(Response::new(ListWorkloadsResponse { workloads }))
+    }
+
+    async fn get_workload(
+        &self,
+        _: Request<GetWorkloadRequest>,
+    ) -> Result<Response<WorkloadInfo>, Status> {
+        Err(Status::unimplemented("get workload"))
     }
 
     async fn delete_workload(
@@ -99,6 +109,26 @@ impl WorkloadService for WorkloadApi {
         Ok(Response::new(tokio_stream::once(Ok(ExecEvent {
             exited: true,
             ..Default::default()
+        }))))
+    }
+
+    type GetWorkloadLogsStream = tokio_stream::Once<Result<WorkloadLogEntry, Status>>;
+
+    async fn get_workload_logs(
+        &self,
+        request: Request<WorkloadLogsRequest>,
+    ) -> Result<Response<Self::GetWorkloadLogsStream>, Status> {
+        let request = request.into_inner();
+        let timestamp = if request.timestamps {
+            "2026-12-08T16:38:58.231Z"
+        } else {
+            ""
+        };
+        self.calls.lock().unwrap().push(Call::Logs(request));
+        Ok(Response::new(tokio_stream::once(Ok(WorkloadLogEntry {
+            timestamp: timestamp.into(),
+            stream: "stderr".into(),
+            message: "container exited".into(),
         }))))
     }
 }
@@ -187,6 +217,7 @@ async fn workload_commands_resolve_targets_and_list_ids() {
         if format == "table" {
             assert!(result.contains(" ID "), "{result}");
             assert!(result.contains(APP_ID), "{result}");
+            assert!(result.contains("42") && result.contains("17s"), "{result}");
             continue;
         }
         let entries: serde_json::Value = if format == "json" {
@@ -196,7 +227,34 @@ async fn workload_commands_resolve_targets_and_list_ids() {
         };
         assert_eq!(entries[0]["name"], "app");
         assert_eq!(entries[0]["id"], APP_ID);
+        assert_eq!(entries[0]["vsock_cid"], "42");
+        assert_eq!(entries[0]["age"], "17s");
     }
+
+    assert_eq!(
+        stdout(run_cli(&endpoint, &["workload", "logs", "--tenant", "demo", "app"]).await),
+        "stderr container exited\n"
+    );
+    assert_eq!(
+        stdout(
+            run_cli(
+                &endpoint,
+                &[
+                    "workload",
+                    "logs",
+                    "--tenant",
+                    "demo",
+                    APP_ID,
+                    "--tail",
+                    "0",
+                    "-f",
+                    "--timestamps"
+                ]
+            )
+            .await
+        ),
+        "2026-12-08T16:38:58.231Z stderr container exited\n"
+    );
 
     assert_eq!(
         *calls.lock().unwrap(),
@@ -215,6 +273,18 @@ async fn workload_commands_resolve_targets_and_list_ids() {
             Call::List("demo".into()),
             Call::List("demo".into()),
             Call::List("demo".into()),
+            Call::Logs(WorkloadLogsRequest {
+                tenant: "demo".into(),
+                workload_name: "app".into(),
+                ..Default::default()
+            }),
+            Call::Logs(WorkloadLogsRequest {
+                tenant: "demo".into(),
+                workload_name: APP_ID.into(),
+                tail: Some(0),
+                follow: true,
+                timestamps: true,
+            }),
         ]
     );
     shutdown.send(()).unwrap();

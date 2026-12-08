@@ -8,6 +8,7 @@ pub mod config;
 pub mod containerd;
 pub mod error;
 mod identity;
+mod kata_sandbox;
 mod network;
 pub mod runtime;
 pub mod stats;

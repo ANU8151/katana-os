@@ -74,9 +74,12 @@ See [Security](SECURITY.md#runtime-access-and-pki) for CA rotation and
 | `workload list [--tenant <t>]` | List workloads and their IDs |
 | `workload delete [--tenant <t>] <name-or-id>` | Delete a workload |
 | `workload stats [--tenant <t>] <name-or-id> [--format table\|json\|yaml]` | Stream workload CPU, memory, disk, and network counters |
+| `workload logs --tenant <t> <name-or-id> [--tail N] [--follow] [--timestamps]` | Show captured stdout and stderr, including after a workload fails. Defaults to the last 100 lines. `-f` is short for `--follow`. |
 | `workload exec [--tenant <t>] <name-or-id> -- <cmd…>` | Execute a command in a workload |
 
 `workload list` shows the VM ID in the `ID` column and as `id` in JSON and YAML.
+For running workloads, `AGE` is elapsed time since the current task started.
+`VSOCK CID` shows the Kata guest CID when it is available.
 Use that ID with `exec`, `stats`, or `delete` to target a specific workload.
 UUIDs go directly to the API. For other inputs, the CLI checks for an exact ID
 match before looking up the workload name. `--tenant` scopes the lookup. If a

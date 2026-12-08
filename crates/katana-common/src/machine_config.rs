@@ -424,20 +424,12 @@ pub struct ArtifactDigestSpec {
 
 // ── Upgrade policy ──────────────────────────────────────────────────────────
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UpgradePolicySpec {
     /// Health policy for confirming a pending A/B boot.
     #[serde(alias = "healthPolicy")]
     pub health_policy: UpgradeHealthPolicySpec,
-}
-
-impl Default for UpgradePolicySpec {
-    fn default() -> Self {
-        Self {
-            health_policy: UpgradeHealthPolicySpec::default(),
-        }
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

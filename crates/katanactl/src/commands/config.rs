@@ -7,6 +7,15 @@ use katana_common::machine_config::{
 use crate::config::{base64_encode, KatanaConfig, NodeContext};
 use crate::error::{KatanaError, Result};
 
+pub(crate) struct FactoryArgs<'a> {
+    pub installer_image: Option<&'a str>,
+    pub installer_public_key: Option<&'a str>,
+    pub schematic_id: Option<&'a str>,
+    pub factory_version: &'a str,
+    pub factory_url: Option<&'a str>,
+    pub factory_variant: &'a str,
+}
+
 #[derive(Subcommand, Debug)]
 pub enum ConfigCmd {
     /// Generate machineconfig.yaml and katanaconfig with a full PKI (Ed25519 CA + admin cert).
@@ -117,12 +126,14 @@ pub fn handle(cmd: ConfigCmd) -> Result<()> {
             &cluster_name,
             &endpoint,
             install_disk.as_deref(),
-            installer_image.as_deref(),
-            installer_public_key.as_deref(),
-            schematic_id.as_deref(),
-            &factory_version,
-            factory_url.as_deref(),
-            &factory_variant,
+            FactoryArgs {
+                installer_image: installer_image.as_deref(),
+                installer_public_key: installer_public_key.as_deref(),
+                schematic_id: schematic_id.as_deref(),
+                factory_version: &factory_version,
+                factory_url: factory_url.as_deref(),
+                factory_variant: &factory_variant,
+            },
             extensions,
             &output_dir,
         ),
@@ -219,12 +230,14 @@ fn handle_generate(
     cluster_name: &str,
     endpoint: &str,
     install_disk: Option<&str>,
-    installer_image: Option<&str>,
-    installer_public_key: Option<&str>,
-    schematic_id: Option<&str>,
-    factory_version: &str,
-    factory_url: Option<&str>,
-    factory_variant: &str,
+    FactoryArgs {
+        installer_image,
+        installer_public_key,
+        schematic_id,
+        factory_version,
+        factory_url,
+        factory_variant,
+    }: FactoryArgs<'_>,
     extensions: Vec<String>,
     output_dir: &str,
 ) -> Result<()> {

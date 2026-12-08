@@ -41,16 +41,11 @@ fn default_platform() -> String {
     "metal".into()
 }
 
-#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
 pub enum BootModel {
+    #[default]
     UkiV1,
-}
-
-impl Default for BootModel {
-    fn default() -> Self {
-        Self::UkiV1
-    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]

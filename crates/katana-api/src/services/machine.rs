@@ -1130,7 +1130,8 @@ impl MachineService for MachineServiceImpl {
         let request = req.into_inner();
         let resp = tokio::task::spawn_blocking(move || issue_tpm_quote_blocking(request))
             .await
-            .map_err(|e| Status::internal(format!("TPM quote task: {e}")))??;
+            .map_err(|e| Status::internal(format!("TPM quote task: {e}")))?
+            .map_err(|error| *error)?;
         Ok(Response::new(resp))
     }
 
@@ -1514,19 +1515,20 @@ fn read_tpm_sha256_pcrs() -> std::collections::HashMap<u32, String> {
     parse_tpm2_pcrread_sha256(&String::from_utf8_lossy(&output.stdout))
 }
 
-fn issue_tpm_quote_blocking(request: TpmQuoteRequest) -> Result<TpmQuoteResponse, Status> {
-    let pcrs = normalize_quote_pcrs(&request.pcrs)?;
+fn issue_tpm_quote_blocking(request: TpmQuoteRequest) -> Result<TpmQuoteResponse, Box<Status>> {
+    let pcrs = normalize_quote_pcrs(&request.pcrs).map_err(Status::invalid_argument)?;
     let nonce = decode_hex_bytes(&request.nonce_hex)
         .map_err(|error| Status::invalid_argument(format!("invalid nonce_hex: {error}")))?;
     if nonce.is_empty() {
-        return Err(Status::invalid_argument("nonce_hex must not be empty"));
+        return Err(Status::invalid_argument("nonce_hex must not be empty").into());
     }
 
     let ak_context = configured_path("KATANA_TPM_AK_CONTEXT", "/var/lib/katana/tpm/ak.ctx");
     if !std::path::Path::new(&ak_context).exists() {
         return Err(Status::failed_precondition(format!(
             "TPM AK context not found at {ak_context}; provision one or set KATANA_TPM_AK_CONTEXT"
-        )));
+        ))
+        .into());
     }
     let ak_public_path = configured_path("KATANA_TPM_AK_PUBLIC", "/var/lib/katana/tpm/ak.pub");
     let ak_cert_path = configured_path("KATANA_TPM_AK_CERT", "/var/lib/katana/tpm/ak.crt");
@@ -1572,10 +1574,9 @@ fn issue_tpm_quote_blocking(request: TpmQuoteRequest) -> Result<TpmQuoteResponse
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         let _ = std::fs::remove_dir_all(&workdir);
-        return Err(Status::failed_precondition(format!(
-            "tpm2_quote failed: {}",
-            stderr.trim()
-        )));
+        return Err(
+            Status::failed_precondition(format!("tpm2_quote failed: {}", stderr.trim())).into(),
+        );
     }
 
     let quote_blob = read_binary_file(&quote_path, "quote blob")?;
@@ -1604,7 +1605,7 @@ fn issue_tpm_quote_blocking(request: TpmQuoteRequest) -> Result<TpmQuoteResponse
     })
 }
 
-fn normalize_quote_pcrs(pcrs: &[u32]) -> Result<Vec<u32>, Status> {
+fn normalize_quote_pcrs(pcrs: &[u32]) -> Result<Vec<u32>, String> {
     let mut pcrs = if pcrs.is_empty() {
         vec![0, 2, 4, 7, 9, 10]
     } else {
@@ -1613,9 +1614,7 @@ fn normalize_quote_pcrs(pcrs: &[u32]) -> Result<Vec<u32>, Status> {
     pcrs.sort_unstable();
     pcrs.dedup();
     if let Some(index) = pcrs.iter().find(|index| **index > 23) {
-        return Err(Status::invalid_argument(format!(
-            "PCR index {index} is outside TPM2 PCR range 0..23"
-        )));
+        return Err(format!("PCR index {index} is outside TPM2 PCR range 0..23"));
     }
     Ok(pcrs)
 }
@@ -1627,8 +1626,8 @@ fn configured_path(name: &str, fallback: &str) -> String {
         .unwrap_or_else(|| fallback.to_string())
 }
 
-fn read_binary_file(path: &std::path::Path, label: &str) -> Result<Vec<u8>, Status> {
-    std::fs::read(path).map_err(|error| Status::internal(format!("read {label}: {error}")))
+fn read_binary_file(path: &std::path::Path, label: &str) -> Result<Vec<u8>, Box<Status>> {
+    std::fs::read(path).map_err(|error| Status::internal(format!("read {label}: {error}")).into())
 }
 
 fn decode_hex_bytes(input: &str) -> Result<Vec<u8>, String> {
@@ -1636,7 +1635,7 @@ fn decode_hex_bytes(input: &str) -> Result<Vec<u8>, String> {
     if let Some(stripped) = value.strip_prefix("0x") {
         value = stripped;
     }
-    if value.len() % 2 != 0 {
+    if !value.len().is_multiple_of(2) {
         return Err("hex string must have an even length".into());
     }
     let mut bytes = Vec::with_capacity(value.len() / 2);

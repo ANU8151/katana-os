@@ -98,7 +98,7 @@ impl Bootloader for SdBootBootloader {
             Ok(conf
                 .lines()
                 .filter_map(default_entry)
-                .last()
+                .next_back()
                 .and_then(slot_for_entry)
                 .unwrap_or(Slot::A))
         })

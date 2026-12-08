@@ -230,25 +230,27 @@ fn install_verified(
     info!("installer: dm-verity readback verified on {root} and {hash}");
     install_efi(
         payload_dir,
-        &esp,
-        &root,
-        &hash,
-        &dev(4),
-        &dev(5),
-        &state,
-        &ephemeral,
+        EfiInstallDevices {
+            esp_dev: &esp,
+            slot_a: (&root, &hash),
+            slot_b: (&dev(4), &dev(5)),
+            state_dev: &state,
+            ephemeral_dev: &ephemeral,
+        },
         &manifest.verity_params,
         extra_kernel_args,
         installed_initrd,
         fresh_layout,
     )?;
-    let mut record = BootMetaRecord::default();
-    record.schematic_id = Some(manifest.schematic_id.clone());
-    record.installed_version = Some(manifest.version.clone());
-    record.architecture = Some(manifest.architecture.clone());
-    record.platform = Some(manifest.platform.clone());
-    record.rootfs_sha256 = Some(manifest.rootfs.sha256.clone());
-    record.verity_root_hash = Some(manifest.verity_params.root_hash.clone());
+    let record = BootMetaRecord {
+        schematic_id: Some(manifest.schematic_id.clone()),
+        installed_version: Some(manifest.version.clone()),
+        architecture: Some(manifest.architecture.clone()),
+        platform: Some(manifest.platform.clone()),
+        rootfs_sha256: Some(manifest.rootfs.sha256.clone()),
+        verity_root_hash: Some(manifest.verity_params.root_hash.clone()),
+        ..Default::default()
+    };
     write_boot_meta(&meta, &record)
         .with_context(|| format!("persist install metadata on {meta}"))?;
     save_config_to_state(

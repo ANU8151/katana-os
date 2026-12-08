@@ -251,24 +251,31 @@ impl ResourceService for ResourceServiceImpl {
         // Fallback: legacy manager queries for well-known types.
         let resources = match r.r#type.as_str() {
             "Workload" => {
-                let filter = if r.id.is_empty() {
-                    None
-                } else {
-                    Some(r.id.as_str())
-                };
+                let now = chrono::Utc::now().timestamp();
                 self.runtime
-                    .list_workloads(filter)
+                    .list_workloads(None)
                     .await
                     .into_iter()
+                    .filter(|w| {
+                        r.id.is_empty()
+                            || r.id == w.vm_id
+                            || r.id == w.workload_name
+                            || r.id == w.tenant
+                    })
                     .map(|w| Resource {
                         r#type: "Workload".into(),
                         id: w.vm_id,
                         name: w.workload_name,
                         phase: w.state,
-                        spec_json: format!(
-                            r#"{{"tenant":"{}","vcpus":{},"memory_mb":{}}}"#,
-                            w.tenant, w.vcpus, w.memory_mb
-                        ),
+                        spec_json: serde_json::json!({
+                            "tenant": w.tenant,
+                            "vcpus": w.vcpus,
+                            "memory_mb": w.memory_mb,
+                            "vsock_cid": w.vsock_cid,
+                            "started_at_unix": w.started_at_unix,
+                            "age_seconds": super::workload::workload_age(w.started_at_unix, now),
+                        })
+                        .to_string(),
                         namespace: String::new(),
                         generation: 0,
                         labels: std::collections::HashMap::new(),
@@ -1301,87 +1308,61 @@ mod tests {
     }
 
     #[test]
-    fn machine_resource_cursor_replays_rotated_tail_before_new_active() {
-        let dir = match tempfile::tempdir() {
-            Ok(dir) => dir,
-            Err(error) => {
-                assert!(false, "tempdir: {error}");
-                return;
-            }
-        };
+    fn machine_resource_cursor_replays_rotated_tail_before_new_active() -> anyhow::Result<()> {
+        use anyhow::Context as _;
+
+        let dir = tempfile::tempdir()?;
         let active = dir.path().join("machine-resource-events.jsonl");
         let rotated = dir.path().join("machine-resource-events.jsonl.1");
-        if let Err(error) = std::fs::write(
+        std::fs::write(
             &active,
             format!(
                 "{}\n",
                 test_journal_event_with_padding(1, "MachineConfig", "current")
             ),
-        ) {
-            assert!(false, "write initial active: {error}");
-            return;
-        }
+        )
+        .context("write initial active journal")?;
 
         let mut cursor = MachineResourceJournalCursor::open_at(active.clone(), rotated.clone(), 1);
 
-        if let Err(error) = std::fs::write(
+        std::fs::write(
             &active,
             format!(
                 "{}\n{}\n",
                 test_journal_event_with_padding(1, "MachineConfig", "current"),
                 test_journal_event(2, "NetworkAddress", "primary")
             ),
-        ) {
-            assert!(false, "write expanded active: {error}");
-            return;
-        }
-        if let Err(error) = std::fs::rename(&active, &rotated) {
-            assert!(false, "rotate journal: {error}");
-            return;
-        }
-        if let Err(error) = std::fs::write(
+        )
+        .context("write expanded active journal")?;
+        std::fs::rename(&active, &rotated).context("rotate journal")?;
+        std::fs::write(
             &active,
             format!("{}\n", test_journal_event(3, "Service", "katana-api")),
-        ) {
-            assert!(false, "write new active: {error}");
-            return;
-        }
+        )
+        .context("write new active journal")?;
 
-        let first = match cursor.read_next_matching("", "") {
-            Ok(Some(event)) => event,
-            Ok(None) => {
-                assert!(false, "rotated event missing");
-                return;
-            }
-            Err(error) => {
-                assert!(false, "read rotated tail: {error}");
-                return;
-            }
-        };
+        let first = cursor
+            .read_next_matching("", "")
+            .context("read rotated tail")?
+            .context("rotated event missing")?;
         assert_eq!(first.sequence, 2);
-        let Some(first_resource) = first.resource.as_ref() else {
-            assert!(false, "first event has no resource");
-            return;
-        };
+        let first_resource = first
+            .resource
+            .as_ref()
+            .context("first event has no resource")?;
         assert_eq!(first_resource.r#type, "NetworkAddress");
 
-        let second = match cursor.read_next_matching("", "") {
-            Ok(Some(event)) => event,
-            Ok(None) => {
-                assert!(false, "active event missing");
-                return;
-            }
-            Err(error) => {
-                assert!(false, "read new active: {error}");
-                return;
-            }
-        };
+        let second = cursor
+            .read_next_matching("", "")
+            .context("read new active journal")?
+            .context("active event missing")?;
         assert_eq!(second.sequence, 3);
-        let Some(second_resource) = second.resource.as_ref() else {
-            assert!(false, "second event has no resource");
-            return;
-        };
+        let second_resource = second
+            .resource
+            .as_ref()
+            .context("second event has no resource")?;
         assert_eq!(second_resource.r#type, "Service");
+        Ok(())
     }
 
     fn test_journal_event(sequence: u64, kind: &str, name: &str) -> String {

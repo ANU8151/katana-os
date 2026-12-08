@@ -738,17 +738,19 @@ pub async fn handle_multi_node_version(mut mnc: MultiNodeClient, fmt: OutputForm
 /// The node installs the provided CA on first boot instead of generating its own.
 /// The operator already has client credentials when the node comes up — no
 /// separate `bootstrap` / `issue-cert` steps required.
-pub fn handle_gen_config(
+pub(crate) fn handle_gen_config(
     cluster_name: &str,
     endpoint: &str,
     output_dir: Option<&str>,
     install_disk: Option<&str>,
-    installer_image: Option<&str>,
-    installer_public_key: Option<&str>,
-    schematic_id: Option<&str>,
-    factory_version: &str,
-    factory_url: Option<&str>,
-    factory_variant: &str,
+    super::config::FactoryArgs {
+        installer_image,
+        installer_public_key,
+        schematic_id,
+        factory_version,
+        factory_url,
+        factory_variant,
+    }: super::config::FactoryArgs<'_>,
     extensions: Vec<String>,
     hostname: Option<&str>,
 ) -> Result<()> {
@@ -3462,7 +3464,7 @@ fn decode_hex_bytes(input: &str) -> Result<Vec<u8>> {
     if let Some(stripped) = value.strip_prefix("0x") {
         value = stripped;
     }
-    if value.len() % 2 != 0 {
+    if !value.len().is_multiple_of(2) {
         return Err(KatanaError::Other(
             "hex string must have an even length".into(),
         ));
@@ -3870,12 +3872,14 @@ mod tests {
             "https://192.0.2.10:50051",
             output.path().to_str(),
             Some("/dev/sda"),
-            None,
-            None,
-            None,
-            "v0.1.0",
-            None,
-            "production",
+            crate::commands::config::FactoryArgs {
+                installer_image: None,
+                installer_public_key: None,
+                schematic_id: None,
+                factory_version: "v0.1.0",
+                factory_url: None,
+                factory_variant: "production",
+            },
             Vec::new(),
             None,
         )

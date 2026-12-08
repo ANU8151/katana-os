@@ -582,13 +582,13 @@ fn write_resource_event_journal_state() {
         "/run/katana/.machine-resource-events.state.json.{}.tmp",
         std::process::id()
     );
-    if std::fs::write(&tmp, json).is_ok() {
-        if std::fs::rename(&tmp, MACHINE_RESOURCE_EVENTS_STATE_PATH).is_ok() {
-            mirror_file_to_persistent_store(
-                Path::new(MACHINE_RESOURCE_EVENTS_STATE_PATH),
-                "machine-resource-events.state.json",
-            );
-        }
+    if std::fs::write(&tmp, json).is_ok()
+        && std::fs::rename(&tmp, MACHINE_RESOURCE_EVENTS_STATE_PATH).is_ok()
+    {
+        mirror_file_to_persistent_store(
+            Path::new(MACHINE_RESOURCE_EVENTS_STATE_PATH),
+            "machine-resource-events.state.json",
+        );
     }
 }
 
@@ -657,13 +657,13 @@ fn write_resource_event_history_index() {
         "/run/katana/.machine-resource-events.index.json.{}.tmp",
         std::process::id()
     );
-    if std::fs::write(&tmp, json).is_ok() {
-        if std::fs::rename(&tmp, MACHINE_RESOURCE_EVENTS_INDEX_PATH).is_ok() {
-            mirror_file_to_persistent_store(
-                Path::new(MACHINE_RESOURCE_EVENTS_INDEX_PATH),
-                "machine-resource-events.index.json",
-            );
-        }
+    if std::fs::write(&tmp, json).is_ok()
+        && std::fs::rename(&tmp, MACHINE_RESOURCE_EVENTS_INDEX_PATH).is_ok()
+    {
+        mirror_file_to_persistent_store(
+            Path::new(MACHINE_RESOURCE_EVENTS_INDEX_PATH),
+            "machine-resource-events.index.json",
+        );
     }
 }
 

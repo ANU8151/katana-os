@@ -303,9 +303,11 @@ mod tests {
         let allow = rule(Action::Allow, 80, 80, 10);
         let drop_host = rule(Action::Drop, 8079, 8081, 50);
         let drop_guest = rule(Action::Drop, 80, 80, 50);
-        assert!(compile_rules(&[drop_host.clone()], [42, INGRESS])
-            .unwrap()
-            .drops(&packet));
+        assert!(
+            compile_rules(std::slice::from_ref(&drop_host), [42, INGRESS])
+                .unwrap()
+                .drops(&packet)
+        );
         assert!(compile_rules(&[drop_guest], [42, INGRESS])
             .unwrap()
             .drops(&packet));

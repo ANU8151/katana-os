@@ -35,6 +35,27 @@ fn image_fixture(process_config: serde_json::Value) -> ImageConfig {
 }
 
 #[test]
+fn old_records_ignore_the_locally_allocated_cid_and_new_metadata_round_trips() {
+    let mut vm = vm_fixture();
+    assert_eq!(vm.vsock_cid, None);
+    assert_eq!(vm.started_at_unix, None);
+    vm.vsock_cid = Some(53);
+    vm.started_at_unix = Some(1_765_000_123);
+    vm.uses_kata = Some(true);
+
+    let mut reloaded: MicroVm = serde_json::from_value(serde_json::to_value(vm).unwrap()).unwrap();
+    assert_eq!(RuntimeManager::summary(&reloaded).vsock_cid, None);
+    assert_eq!(reloaded.vsock_cid, Some(53));
+    reloaded.state = VmState::Running {
+        pid: 100,
+        started_at: Instant::now(),
+    };
+    let summary = RuntimeManager::summary(&reloaded);
+    assert_eq!(summary.vsock_cid, Some(53));
+    assert_eq!(summary.started_at_unix, Some(1_765_000_123));
+}
+
+#[test]
 fn oci_process_uses_entrypoint_then_cmd_and_honors_workload_command() {
     let mut vm = vm_fixture();
     let image = image_fixture(serde_json::json!({
@@ -281,6 +302,7 @@ async fn reconcile_finalizes_persisted_deletion_after_shim_failure() {
         let runtime = RuntimeManager::load(
             DragonballConfig::default(),
             state_dir,
+            temp.path().join("logs"),
             storage,
             Arc::new(RwLock::new(VirtMode::HardwareAccelerated)),
             Some(Arc::new(client)),
@@ -332,6 +354,7 @@ async fn queued_workload_survives_api_restart_and_deletes_without_containerd() {
                 ..Default::default()
             },
             state_dir.clone(),
+            temp.path().join("logs"),
             Arc::clone(&storage),
             Arc::new(RwLock::new(VirtMode::HardwareAccelerated)),
             None,
@@ -394,6 +417,10 @@ async fn queued_workload_survives_api_restart_and_deletes_without_containerd() {
     let record = state_dir.join(format!("{id}.json"));
     let vm: MicroVm = serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
     assert_eq!((vm.memory_mb_min, vm.memory_mb_max), (256, 256));
+    let (log, _) = runtime.workload_log(&id).await.unwrap();
+    let output = "2026-12-08T16:38:58.231Z stderr before restart\n";
+    fs::create_dir_all(log.parent().unwrap()).unwrap();
+    fs::write(&log, output).unwrap();
     drop(runtime);
 
     let runtime = open_runtime();
@@ -408,7 +435,12 @@ async fn queued_workload_survives_api_restart_and_deletes_without_containerd() {
     // A failed image pull also leaves a record but no containerd task.
     runtime.workload(&id).await.unwrap().vm.lock().await.state =
         VmState::Failed("image pull failed".into());
+    let (reopened_log, deleted) = runtime.workload_log(&id).await.unwrap();
+    assert_eq!(reopened_log, log);
+    assert_eq!(fs::read_to_string(&log).unwrap(), output);
     runtime.delete_workload(&id).await.unwrap();
+    assert!(*deleted.borrow());
+    assert!(!log.exists());
     assert!(!record.exists());
     assert!(runtime.list_workloads(None).await.is_empty());
 }

@@ -5,9 +5,11 @@ package katana.workload.v1;
 service WorkloadService {
     rpc CreateWorkload (CreateWorkloadRequest) returns (CreateWorkloadResponse);
     rpc ListWorkloads (ListWorkloadsRequest) returns (ListWorkloadsResponse);
+    rpc GetWorkload (GetWorkloadRequest) returns (WorkloadInfo);
     rpc DeleteWorkload (DeleteWorkloadRequest) returns (DeleteWorkloadResponse);
     rpc GetWorkloadStats (WorkloadStatsRequest) returns (stream WorkloadStatsEvent);
     rpc ExecInWorkload (ExecRequest) returns (stream ExecEvent);
+    rpc GetWorkloadLogs (WorkloadLogsRequest) returns (stream WorkloadLogEntry);
 }
 
 // ── Workload lifecycle ───────────────────────────────────────────────────────
@@ -61,6 +63,10 @@ message ListWorkloadsRequest {
     string tenant = 1;
 }
 
+message GetWorkloadRequest {
+    string workload_id = 1;
+}
+
 enum WorkloadState {
     WORKLOAD_STATE_UNSPECIFIED = 0;
     WORKLOAD_STATE_CREATING = 1;
@@ -82,6 +88,9 @@ message WorkloadInfo {
     uint64 created_at_ns = 7;
     string ip = 8;
     repeated string ports = 9;
+    optional uint32 vsock_cid = 10;
+    optional int64 started_at_unix = 11;
+    optional uint64 age_seconds = 12;
 }
 
 message ListWorkloadsResponse {
@@ -127,4 +136,22 @@ message ExecEvent {
     bytes stderr = 2;
     int32 exit_code = 3;
     bool exited = 4;
+}
+
+message WorkloadLogsRequest {
+    string tenant = 1;
+    // Workload name or ID within the specified tenant.
+    string workload_name = 2;
+    // Defaults to 100 when omitted. Zero omits history.
+    optional uint32 tail = 3;
+    bool follow = 4;
+    bool timestamps = 5;
+}
+
+message WorkloadLogEntry {
+    // RFC3339, omitted when timestamps were not requested or are unavailable.
+    string timestamp = 1;
+    // stdout or stderr. Empty for untagged output from older versions.
+    string stream = 2;
+    string message = 3;
 }

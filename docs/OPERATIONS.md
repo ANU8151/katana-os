@@ -43,15 +43,26 @@ katanactl --config "$KATANACONFIG" machine logs --service containerd --tail 100 
 
 ## Workload output and logs
 
-Katana Runtime starts draining stdout and stderr from the workload task's FIFOs before containerd starts the task. Both streams append to the same host-side file, `/var/log/katana/workloads/<id>.log`, where `<id>` is the workload UUID. Use the `ID` column in `workload list` to identify the file.
+Read captured container output by workload name or ID. The command works for
+failed workloads and defaults to the last 100 lines. Use `--tail 0 --follow`
+to start with new output and Ctrl+C to stop following.
 
 ```bash
 katanactl --config "$KATANACONFIG" workload list --tenant demo
+katanactl --config "$KATANACONFIG" workload logs --tenant demo app --tail 50
+katanactl --config "$KATANACONFIG" workload logs --tenant demo app --follow --timestamps
 ```
 
-The cap is **10 MiB per workload log**. When the next chunk would exceed it, the runtime truncates the file and then writes that chunk. There are no rotated copies. If the runtime cannot open or write the file, it warns in the service log and continues draining to a sink so a full pipe does not stall the workload.
+Katana drains both FIFOs before the containerd task starts. Output is stored in
+`/var/log/katana/workloads/<id>.log` on the node's operational storage as
+RFC3339 timestamped `stdout` and `stderr` records. The latest segment is capped
+at **10 MiB**. Logs survive workload retries and are removed on explicit workload
+or tenant deletion. If storage is slow or unavailable, Katana keeps draining
+and warns when it drops output.
 
-On installed nodes with the operational data partition mounted, `/var/log/katana` is backed by that partition. `machine logs` reads supervised service files. The workload output files have no remote `katanactl` log command in this release. For application output that operators need remotely or need to retain past the cap, configure the application to send logs to an external collector. `workload exec` streams output from the command it launches inside a running workload.
+For failures before the container process writes to its streams, inspect
+`katana-api` and `containerd` with `machine logs`. `workload exec` streams
+output from the new command it launches in a running workload.
 
 ## Troubleshooting
 
@@ -64,7 +75,7 @@ On installed nodes with the operational data partition mounted, `/var/log/katana
 | A workload stays pending or fails | `compose up` queues workloads. Check the workload list, `katana-api` logs and `containerd` logs for image pull, KVM, guest launch or storage errors. Verify node DNS, registry access and virtualization. Kata requires [at least 256 MiB RAM per workload](STACK_SPEC.md#resources). |
 | A workload cannot open its data directory | Check the volume list for the workload's tenant. Verify the Stack uses an absolute guest mount path, the mount is writable where required and image startup has the expected permissions. A path under `/dev/` exposes a raw block device. Back up application data before changing volume parameters or running `compose down`. |
 | A published port is unreachable | Confirm the workload is `Running`, the application listens on the guest port and its host binding is unique. Inspect gateway status and tenant rules. Rules with lower priority numbers run first, and published ingress rules can match the host or guest port. |
-| The workload log is empty or stopped growing | Check the workload ID, application output settings, node mounts and disk pressure. Search `katana-api` logs for `discarding workload output`. Check the application's own retention or forwarding settings if the workload file reached the 10 MiB cap. |
+| The workload log is empty or stopped growing | Check the workload state, application output settings and node disk pressure. Search `katana-api` logs for `discarding workload output` and for failures before the process ran. |
 
 The following example uses the tenant `nginx-prod` from the [Stack specification](STACK_SPEC.md#nginx). Substitute the affected workload name or ID and tenant for your deployment.
 

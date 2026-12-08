@@ -162,10 +162,10 @@ pub fn apply_ipv4_route(
 ) -> std::io::Result<()> {
     let route = Ipv4Cidr::parse(network)?;
     let fd = inet_ioctl_socket()?;
-    let result = (|| {
+    let result = {
         let _ = delete_ipv4_route(fd, iface, &route, Some(gateway), metric);
         add_ipv4_route(fd, iface, &route, Some(gateway), metric)
-    })();
+    };
     close_fd(fd);
     result
 }
@@ -310,7 +310,7 @@ fn push_attr(out: &mut Vec<u8>, attr_type: u16, payload: &[u8]) {
     out.extend_from_slice(&(len as u16).to_ne_bytes());
     out.extend_from_slice(&attr_type.to_ne_bytes());
     out.extend_from_slice(payload);
-    while out.len() % 4 != 0 {
+    while !out.len().is_multiple_of(4) {
         out.push(0);
     }
 }

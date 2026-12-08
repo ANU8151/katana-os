@@ -118,6 +118,18 @@ fn parse(line: &str) -> Option<LogEntry> {
     })
 }
 
+/// Heuristically split `"service: rest"` out of a log message.
+fn extract_service(msg: &str) -> (String, String) {
+    if let Some((svc, rest)) = msg.split_once(": ") {
+        let svc = svc.trim();
+        // A service token has no spaces and is reasonably short.
+        if !svc.is_empty() && !svc.contains(' ') && svc.len() <= 24 {
+            return (svc.to_string(), rest.to_string());
+        }
+    }
+    ("kernel".to_string(), msg.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -129,16 +141,4 @@ mod tests {
         assert_eq!(entry.service, "kvm_amd");
         assert_eq!(entry.level, LogLevel::Info);
     }
-}
-
-/// Heuristically split `"service: rest"` out of a log message.
-fn extract_service(msg: &str) -> (String, String) {
-    if let Some((svc, rest)) = msg.split_once(": ") {
-        let svc = svc.trim();
-        // A service token has no spaces and is reasonably short.
-        if !svc.is_empty() && !svc.contains(' ') && svc.len() <= 24 {
-            return (svc.to_string(), rest.to_string());
-        }
-    }
-    ("kernel".to_string(), msg.to_string())
 }

@@ -60,7 +60,7 @@ async fn kata_task_stdin_fifo_reads_eof_after_writers_close() {
     use std::os::unix::fs::OpenOptionsExt;
 
     let stdin = StdinFifo::for_runtime(KATA_RUNTIME).unwrap().unwrap();
-    let output = output::TaskOutput::for_workload(Uuid::new_v4());
+    let output = output::TaskOutput::for_workload(Uuid::new_v4(), Path::new("/unused"));
     let request = create_task_request("workload", vec![], Some(&stdin), &output);
     assert_eq!(Path::new(&request.stdout), output.stdout());
     assert_eq!(Path::new(&request.stderr), output.stderr());

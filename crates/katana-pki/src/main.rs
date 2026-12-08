@@ -285,48 +285,6 @@ fn collect_node_ips() -> Vec<IpAddr> {
     ips
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn certificate_sans_always_include_loopback_addresses() {
-        let ips = collect_node_ips();
-
-        assert!(ips.contains(&IpAddr::V4(Ipv4Addr::LOCALHOST)));
-        assert!(ips.contains(&IpAddr::V6(Ipv6Addr::LOCALHOST)));
-    }
-
-    #[test]
-    fn localhost_only_identity_can_be_generated() -> anyhow::Result<()> {
-        let ips = [
-            IpAddr::V4(Ipv4Addr::LOCALHOST),
-            IpAddr::V6(Ipv6Addr::LOCALHOST),
-        ];
-        let pki = katana_crypto::pki::generate_node_pki("katana-node", &ips)?;
-
-        assert!(pki.ca_cert_pem.contains("BEGIN CERTIFICATE"));
-        assert!(pki.server_cert_pem.contains("BEGIN CERTIFICATE"));
-        assert!(pki.gateway_cert_pem.contains("BEGIN CERTIFICATE"));
-        Ok(())
-    }
-
-    #[test]
-    fn key_write_creates_parent_with_private_mode() -> Result<(), Box<dyn std::error::Error>> {
-        let root = std::env::temp_dir().join(format!("katana-pki-test-{}", std::process::id()));
-        let key = root.join("nested").join("server.key");
-        let _ = fs::remove_dir_all(&root);
-
-        write_key(key.clone(), "test-private-key")?;
-
-        assert_eq!(fs::read_to_string(&key)?, "test-private-key");
-        assert_eq!(fs::metadata(&key)?.permissions().mode() & 0o777, 0o600);
-
-        fs::remove_dir_all(&root)?;
-        Ok(())
-    }
-}
-
 fn read_hostname() -> String {
     fs::read_to_string("/proc/sys/kernel/hostname")
         .ok()
@@ -578,4 +536,46 @@ fn write_file(path: &Path, contents: &[u8], mode: u32) -> Result<(), PkiError> {
         source: e,
     })?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn certificate_sans_always_include_loopback_addresses() {
+        let ips = collect_node_ips();
+
+        assert!(ips.contains(&IpAddr::V4(Ipv4Addr::LOCALHOST)));
+        assert!(ips.contains(&IpAddr::V6(Ipv6Addr::LOCALHOST)));
+    }
+
+    #[test]
+    fn localhost_only_identity_can_be_generated() -> anyhow::Result<()> {
+        let ips = [
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            IpAddr::V6(Ipv6Addr::LOCALHOST),
+        ];
+        let pki = katana_crypto::pki::generate_node_pki("katana-node", &ips)?;
+
+        assert!(pki.ca_cert_pem.contains("BEGIN CERTIFICATE"));
+        assert!(pki.server_cert_pem.contains("BEGIN CERTIFICATE"));
+        assert!(pki.gateway_cert_pem.contains("BEGIN CERTIFICATE"));
+        Ok(())
+    }
+
+    #[test]
+    fn key_write_creates_parent_with_private_mode() -> Result<(), Box<dyn std::error::Error>> {
+        let root = std::env::temp_dir().join(format!("katana-pki-test-{}", std::process::id()));
+        let key = root.join("nested").join("server.key");
+        let _ = fs::remove_dir_all(&root);
+
+        write_key(key.clone(), "test-private-key")?;
+
+        assert_eq!(fs::read_to_string(&key)?, "test-private-key");
+        assert_eq!(fs::metadata(&key)?.permissions().mode() & 0o777, 0o600);
+
+        fs::remove_dir_all(&root)?;
+        Ok(())
+    }
 }

@@ -192,7 +192,7 @@ fn store_health_to_proto(h: katana_tenant::store::TenantHealth) -> i32 {
     }
 }
 
-fn tenant_error(error: katana_tenant::TenantError) -> Status {
+pub(super) fn tenant_error(error: katana_tenant::TenantError) -> Status {
     match error {
         katana_tenant::TenantError::NotFound { .. } => Status::not_found(error.to_string()),
         _ => Status::internal(error.to_string()),

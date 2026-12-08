@@ -1,5 +1,5 @@
 use std::io;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crossterm::{
     event::{self, Event, KeyCode, KeyEventKind},
@@ -19,7 +19,7 @@ use tokio::sync::{watch, Notify};
 use tonic::{Response, Status};
 
 use crate::client::KatanaClient;
-use crate::commands::workload::workload_state_label;
+use crate::commands::workload::{format_workload_age, format_workload_cid, workload_state_label};
 use crate::error::Result;
 
 const TABS: [&str; 5] = [
@@ -511,7 +511,7 @@ fn overview(frame: &mut Frame<'_>, area: Rect, data: &Snapshot, selected: &mut T
 }
 
 fn workloads(frame: &mut Frame<'_>, area: Rect, data: &Snapshot, selected: &mut TableState) {
-    let areas = Layout::vertical([Constraint::Min(4), Constraint::Length(4)]).split(area);
+    let areas = Layout::vertical([Constraint::Min(4), Constraint::Length(5)]).split(area);
     let rows = data.workloads.iter().map(|w| {
         let (vcpus, ram) = w.resources.as_ref().map_or(("-".into(), "-".into()), |r| {
             (r.vcpus.to_string(), format!("{} MiB", r.memory_mb_max))
@@ -544,12 +544,19 @@ fn workloads(frame: &mut Frame<'_>, area: Rect, data: &Snapshot, selected: &mut 
     {
         frame.render_widget(
             Paragraph::new(format!(
-                "{}  {}\nID {}   IP {}   Ports {}",
+                "{}  {}\nID {}   IP {}   Ports {}\nVSOCK CID {}   Age {}",
                 w.name,
                 w.image,
                 w.workload_id,
                 available(&w.ip),
-                available(&w.ports.join(", "))
+                available(&w.ports.join(", ")),
+                format_workload_cid(w.vsock_cid),
+                format_workload_age(
+                    w,
+                    SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .unwrap_or_default()
+                ),
             ))
             .wrap(Wrap { trim: true })
             .block(panel("Selected Workload")),
@@ -846,6 +853,8 @@ mod tests {
             state: workload::WorkloadState::Running as i32,
             ip: "10.42.0.2".into(),
             ports: vec!["8080:80".into()],
+            vsock_cid: Some(42),
+            age_seconds: Some(15),
             ..Default::default()
         });
         app.data.logs.push(machine::LogEvent {
@@ -871,7 +880,17 @@ mod tests {
                 0,
                 vec!["38.0%", "2.0/8.0 GiB", "8.0/32.0 GiB", "VMS", "demo", "app"],
             ),
-            (1, vec!["workload-1", "10.42.0.2", "8080:80", "Running"]),
+            (
+                1,
+                vec![
+                    "workload-1",
+                    "10.42.0.2",
+                    "8080:80",
+                    "Running",
+                    "VSOCK CID 42",
+                    "Age 15s",
+                ],
+            ),
             (2, vec!["containerd", "ready to serve"]),
             (3, vec!["7 rules", "1 published ports", "ktb42"]),
             (4, vec!["Volumes", "data"]),

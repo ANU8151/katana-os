@@ -154,11 +154,13 @@ async fn build_server_config_once(cfg: &TlsIncomingConfig) -> anyhow::Result<Ser
     Ok(server_config)
 }
 
+type PendingHandshake =
+    Pin<Box<dyn std::future::Future<Output = Option<TlsStream<TcpStream>>> + Send>>;
+
 pub struct TlsIncoming {
     listener: TcpListener,
     config: Arc<ReloadingServerConfig>,
-    pending:
-        Option<Pin<Box<dyn std::future::Future<Output = Option<TlsStream<TcpStream>>> + Send>>>,
+    pending: Option<PendingHandshake>,
 }
 
 impl TlsIncoming {

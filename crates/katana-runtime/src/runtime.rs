@@ -3,10 +3,9 @@ use std::fs::{self, OpenOptions};
 use std::io;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use nix::libc;
 use tokio::sync::{broadcast, Mutex, Notify, RwLock};
@@ -17,6 +16,7 @@ use crate::config::DragonballConfig;
 use crate::containerd::output::{OutputDrains, TaskOutput};
 use crate::containerd::{ContainerdClient, TaskStatus};
 use crate::error::{KatanaRuntimeError, Result};
+use crate::kata_sandbox::{read_kata_sandbox_meta, unix_seconds};
 use crate::network::{self, WorkloadNetwork};
 use crate::stats::WorkloadStats;
 use crate::vm::{BlockDevice, MicroVm, VmState, VolumeMount, WorkloadTier};
@@ -38,6 +38,7 @@ const KVM_GET_API_VERSION: IoctlRequest = 0xAE00 as IoctlRequest;
 const KVM_CREATE_VM: IoctlRequest = 0xAE01 as IoctlRequest;
 const KVM_RECOVERY_WINDOW: Duration = Duration::from_secs(10);
 const KVM_RECOVERY_INTERVAL: Duration = Duration::from_millis(500);
+const SANDBOX_METADATA_RETRY: Duration = Duration::from_secs(2);
 
 /// Virtualization mode detected at runtime startup.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -310,8 +311,8 @@ pub struct WorkloadSummary {
     pub state: String,
     pub vcpus: u32,
     pub memory_mb: u32,
-    pub vsock_cid: u32,
-    pub started_at: Option<Instant>,
+    pub vsock_cid: Option<u32>,
+    pub started_at_unix: Option<i64>,
     pub volume_ids: Vec<String>,
     pub ip: String,
     pub ports: Vec<String>,
@@ -361,10 +362,7 @@ async fn remove_containerd_resources(
     if let Some(drains) = workload.output.lock().await.take() {
         drains.finish().await;
     }
-    if let Err(error) = TaskOutput::for_workload(workload_uuid(vm_id)?)
-        .remove()
-        .await
-    {
+    if let Err(error) = workload.task_output.remove_fifos().await {
         warn!(vm_id, %error, "could not remove workload FIFOs");
     }
 
@@ -382,29 +380,42 @@ async fn remove_containerd_resources(
 struct Workload {
     vm: Mutex<MicroVm>,
     operation: Mutex<()>,
+    task_output: TaskOutput,
     output: Mutex<Option<OutputDrains>>,
     cancel_pull: Notify,
+    deleted: tokio::sync::watch::Sender<bool>,
+    sandbox_probe: Mutex<Option<(Instant, Instant)>>,
 }
 
 impl Workload {
-    fn new(vm: MicroVm) -> Self {
-        Self {
+    fn new(vm: MicroVm, log_dir: &Path) -> Result<Self> {
+        let task_output = TaskOutput::for_workload(workload_uuid(&vm.id)?, log_dir);
+        Ok(Self {
             vm: Mutex::new(vm),
             operation: Mutex::new(()),
+            task_output,
             output: Mutex::new(None),
             cancel_pull: Notify::new(),
-        }
+            deleted: tokio::sync::watch::Sender::new(false),
+            sandbox_probe: Mutex::new(None),
+        })
     }
+}
+
+struct StartedTask {
+    pid: u32,
+    uses_kata: bool,
+    started_at_unix: Option<i64>,
 }
 
 /// Manages the lifecycle of all Dragonball microVMs.
 pub struct RuntimeManager {
     vms: RwLock<HashMap<String, Arc<Workload>>>,
     state_dir: PathBuf,
+    log_dir: PathBuf,
     storage: Arc<StorageManager>,
     config: DragonballConfig,
     event_tx: broadcast::Sender<VmEvent>,
-    cid_counter: AtomicU32,
     containerd: RwLock<Option<Arc<crate::containerd::ContainerdClient>>>,
     /// Virtualization mode promoted dynamically when KVM appears after startup.
     pub virt_mode: Arc<RwLock<VirtMode>>,
@@ -419,6 +430,7 @@ impl RuntimeManager {
     pub async fn new(
         cfg: DragonballConfig,
         state_dir: PathBuf,
+        log_dir: PathBuf,
         storage: Arc<StorageManager>,
     ) -> Result<Self> {
         let initial_virt_mode = probe_kvm_mode();
@@ -451,12 +463,13 @@ impl RuntimeManager {
             }
         };
 
-        Self::load(cfg, state_dir, storage, virt_mode, containerd)
+        Self::load(cfg, state_dir, log_dir, storage, virt_mode, containerd)
     }
 
     fn load(
         cfg: DragonballConfig,
         state_dir: PathBuf,
+        log_dir: PathBuf,
         storage: Arc<StorageManager>,
         virt_mode: Arc<RwLock<VirtMode>>,
         containerd: Option<Arc<ContainerdClient>>,
@@ -465,7 +478,6 @@ impl RuntimeManager {
         // handles (network namespaces, block devices and tasks) are boot-local.
         fs::create_dir_all(&state_dir)?;
         let mut vms = HashMap::new();
-        let mut next_cid = cfg.vsock_cid_base;
         for entry in fs::read_dir(&state_dir)? {
             let path = entry?.path();
             if path.extension().and_then(|value| value.to_str()) != Some("json") {
@@ -476,19 +488,19 @@ impl RuntimeManager {
             })?;
             if vm.deleting {
                 vm.state = VmState::Stopping;
+                vm.clear_runtime_metadata();
             }
-            next_cid = next_cid.max(vm.vsock_cid.saturating_add(1));
-            vms.insert(vm.id.clone(), Arc::new(Workload::new(vm)));
+            vms.insert(vm.id.clone(), Arc::new(Workload::new(vm, &log_dir)?));
         }
 
         let (event_tx, _) = broadcast::channel(256);
         Ok(Self {
             vms: RwLock::new(vms),
             state_dir,
+            log_dir,
             storage,
             config: cfg,
             event_tx,
-            cid_counter: AtomicU32::new(next_cid),
             containerd: RwLock::new(containerd),
             virt_mode,
         })
@@ -518,9 +530,9 @@ impl RuntimeManager {
         Ok(client)
     }
 
-    fn persist(&self, vm: &MicroVm) -> Result<()> {
-        let path = self.state_dir.join(format!("{}.json", vm.id));
-        let temp = self.state_dir.join(format!(".{}.tmp", Uuid::new_v4()));
+    fn persist(state_dir: &Path, vm: &MicroVm) -> Result<()> {
+        let path = state_dir.join(format!("{}.json", vm.id));
+        let temp = state_dir.join(format!(".{}.tmp", Uuid::new_v4()));
         let result = (|| -> Result<()> {
             let file = OpenOptions::new()
                 .write(true)
@@ -619,7 +631,7 @@ impl RuntimeManager {
                 let network = WorkloadNetwork::allocate(tenant.vni, tenant.subnet, &used)?;
                 vm.network = Some(network);
                 vm.netns_path = network::netns_path(id);
-                self.persist(&vm)?;
+                Self::persist(&self.state_dir, &vm)?;
                 used.insert(network.ip);
                 Result::Ok(())
             }
@@ -693,7 +705,9 @@ impl RuntimeManager {
             hugepages: resources.hugepages,
             balloon: resources.balloon,
             tier,
-            vsock_cid: self.cid_counter.fetch_add(1, Ordering::SeqCst),
+            vsock_cid: None,
+            started_at_unix: None,
+            uses_kata: None,
             image: req.image,
             command: req.command,
             env: req.env.into_iter().collect(),
@@ -717,8 +731,8 @@ impl RuntimeManager {
             cgroup_guard: None,
         };
 
-        self.persist(&vm)?;
-        vms.insert(id.clone(), Arc::new(Workload::new(vm)));
+        Self::persist(&self.state_dir, &vm)?;
+        vms.insert(id.clone(), Arc::new(Workload::new(vm, &self.log_dir)?));
         Ok(id)
     }
 
@@ -806,7 +820,7 @@ impl RuntimeManager {
                 Ok(TaskStatus::Running { pid }) if network_attempted && network::exists(uuid) => {
                     let mut output = workload.output.lock().await;
                     if output.is_none() {
-                        match TaskOutput::for_workload(uuid).attach().await {
+                        match workload.task_output.attach().await {
                             Ok(drains) => *output = Some(drains),
                             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                             Err(error) => {
@@ -819,7 +833,7 @@ impl RuntimeManager {
                         warn!(vm_id = id, %error, "could not close recovered workload stdin");
                     }
                     network.restore_rules(uuid, &ports)?;
-                    self.record_running(workload, &ctd, pid).await;
+                    self.record_running(workload, &ctd, pid, None).await;
                     return Ok(());
                 }
                 Err(error) => warn!(vm_id = id, %error, "could not recover previous task"),
@@ -867,11 +881,17 @@ impl RuntimeManager {
             }
             vm.state = VmState::Starting;
             vm.block_devices = devices;
-            if !vm.launch_attempted || !vm.network_attempted {
+            if !vm.launch_attempted
+                || !vm.network_attempted
+                || vm.started_at_unix.is_some()
+                || vm.vsock_cid.is_some()
+                || vm.uses_kata.is_some()
+            {
                 let before = (vm.launch_attempted, vm.network_attempted);
                 vm.launch_attempted = true;
                 vm.network_attempted = true;
-                if let Err(error) = self.persist(&vm) {
+                vm.clear_runtime_metadata();
+                if let Err(error) = Self::persist(&self.state_dir, &vm) {
                     (vm.launch_attempted, vm.network_attempted) = before;
                     return Err(error);
                 }
@@ -888,7 +908,10 @@ impl RuntimeManager {
         }
         .await;
         match result {
-            Ok(Some(pid)) => self.record_running(workload, &ctd, pid).await,
+            Ok(Some(task)) => {
+                self.record_running(workload, &ctd, task.pid, Some(task))
+                    .await
+            }
             Ok(None) => {}
             Err(error) => {
                 if let Err(cleanup) = remove_containerd_resources(&ctd, workload, id).await {
@@ -941,7 +964,7 @@ impl RuntimeManager {
         image: &str,
         snapshot_parent: String,
         image_config: &crate::containerd::ImageConfig,
-    ) -> Result<Option<u32>> {
+    ) -> Result<Option<StartedTask>> {
         let virt_mode = self.current_virt_mode().await;
         let runtime = if virt_mode == VirtMode::RuncFallback {
             crate::containerd::RUNC_RUNTIME
@@ -988,19 +1011,24 @@ impl RuntimeManager {
             }
             log_virt_mode_for_workload(id, virt_mode);
             let stdin = crate::containerd::StdinFifo::for_runtime(runtime)?;
-            let output = TaskOutput::for_workload(workload_uuid(id)?);
+            let output = &workload.task_output;
             let (keepers, drains) = output.prepare().await?;
             *workload.output.lock().await = Some(drains);
-            let pid = ctd.create_task(id, mounts, stdin.as_ref(), &output).await?;
+            let pid = ctd.create_task(id, mounts, stdin.as_ref(), output).await?;
             if workload.vm.lock().await.deleting {
                 return Ok(None);
             }
             ctd.start_process(id, "", stdin).await.map_err(|status| {
                 KatanaRuntimeError::ContainerdApi(format!("start task {id}: {status}"))
             })?;
+            let started_at_unix = unix_seconds(SystemTime::now());
             drop(keepers);
             info!(container_id = id, "containerd task started");
-            Ok(Some(pid))
+            Ok(Some(StartedTask {
+                pid,
+                uses_kata: runtime == crate::containerd::KATA_RUNTIME,
+                started_at_unix,
+            }))
         })
         .await
         .map_err(|_| KatanaRuntimeError::VmStart {
@@ -1017,6 +1045,7 @@ impl RuntimeManager {
         workload: &Arc<Workload>,
         ctd: &Arc<ContainerdClient>,
         pid: u32,
+        fresh_start: Option<StartedTask>,
     ) {
         let mut vm = workload.vm.lock().await;
         if vm.deleting {
@@ -1024,6 +1053,14 @@ impl RuntimeManager {
         }
         if let Some(guard) = vm.cgroup_guard.as_mut() {
             guard.disarm();
+        }
+        if let Some(task) = fresh_start {
+            vm.vsock_cid = None;
+            vm.started_at_unix = task.started_at_unix;
+            vm.uses_kata = Some(task.uses_kata);
+            if let Err(error) = Self::persist(&self.state_dir, &vm) {
+                warn!(vm_id = %vm.id, %error, "could not persist workload start metadata");
+            }
         }
         let started_at = Instant::now();
         vm.state = VmState::Running { pid, started_at };
@@ -1040,8 +1077,11 @@ impl RuntimeManager {
             self.event_tx.clone(),
             vm.id.clone(),
             started_at,
+            self.state_dir.clone(),
         ));
         info!(vm_id = %vm.id, tenant = %vm.tenant, workload = %vm.workload_name, "workload running");
+        drop(vm);
+        self.refresh_sandbox_meta(workload).await;
     }
 
     /// Stop and remove a workload. Mark deletion before waiting on a launch,
@@ -1052,11 +1092,12 @@ impl RuntimeManager {
             let mut vm = workload.vm.lock().await;
             if !vm.deleting {
                 vm.deleting = true;
-                if let Err(error) = self.persist(&vm) {
+                if let Err(error) = Self::persist(&self.state_dir, &vm) {
                     vm.deleting = false;
                     return Err(error);
                 }
                 vm.state = VmState::Stopping;
+                vm.clear_runtime_metadata();
             }
         }
         workload.cancel_pull.notify_one();
@@ -1095,6 +1136,7 @@ impl RuntimeManager {
             }
         }
 
+        workload.task_output.remove_log().await?;
         let tenant = {
             let mut vm = workload.vm.lock().await;
             match fs::remove_file(self.state_dir.join(format!("{id}.json"))) {
@@ -1106,6 +1148,7 @@ impl RuntimeManager {
             vm.tenant.clone()
         };
         self.vms.write().await.remove(id);
+        workload.deleted.send_replace(true);
 
         let _ = self.event_tx.send(VmEvent::Stopped {
             vm_id: id.to_string(),
@@ -1121,21 +1164,81 @@ impl RuntimeManager {
         let workloads: Vec<_> = self.vms.read().await.values().cloned().collect();
         let mut summaries = Vec::with_capacity(workloads.len());
         for workload in workloads {
-            let vm = workload.vm.lock().await;
-            if tenant.is_none_or(|tenant| vm.tenant == tenant) {
-                summaries.push(Self::summary(&vm));
+            if let Some(tenant) = tenant {
+                if workload.vm.lock().await.tenant != tenant {
+                    continue;
+                }
             }
+            self.refresh_sandbox_meta(&workload).await;
+            let vm = workload.vm.lock().await;
+            summaries.push(Self::summary(&vm));
         }
         summaries
     }
 
     pub async fn get_workload(&self, id: &str) -> Result<WorkloadSummary> {
         let workload = self.workload(id).await?;
+        self.refresh_sandbox_meta(&workload).await;
         let vm = workload.vm.lock().await;
         Ok(Self::summary(&vm))
     }
 
+    pub async fn workload_log(
+        &self,
+        id: &str,
+    ) -> Result<(PathBuf, tokio::sync::watch::Receiver<bool>)> {
+        let workload = self.workload(id).await?;
+        Ok((
+            workload.task_output.log_path().to_owned(),
+            workload.deleted.subscribe(),
+        ))
+    }
+
+    async fn refresh_sandbox_meta(&self, workload: &Workload) {
+        let (id, pid, generation) = {
+            let vm = workload.vm.lock().await;
+            let VmState::Running { pid, started_at } = vm.state else {
+                return;
+            };
+            if vm.uses_kata == Some(false)
+                || (vm.vsock_cid.is_some() && vm.started_at_unix.is_some())
+            {
+                return;
+            }
+            (vm.id.clone(), pid, started_at)
+        };
+
+        let mut last_probe = workload.sandbox_probe.lock().await;
+        if last_probe.is_some_and(|(sampled_generation, sampled_at)| {
+            sampled_generation == generation && sampled_at.elapsed() < SANDBOX_METADATA_RETRY
+        }) {
+            return;
+        }
+        *last_probe = Some((generation, Instant::now()));
+
+        let meta =
+            tokio::task::spawn_blocking(move || read_kata_sandbox_meta(&id, Some(pid))).await;
+        let Ok(meta) = meta else {
+            return;
+        };
+
+        let mut vm = workload.vm.lock().await;
+        if !matches!(vm.state, VmState::Running { started_at, .. } if started_at == generation) {
+            return;
+        }
+        let cid = vm.vsock_cid.or(meta.vsock_cid);
+        let started_at_unix = vm.started_at_unix.or(meta.started_at_unix);
+        if (cid, started_at_unix) != (vm.vsock_cid, vm.started_at_unix) {
+            vm.vsock_cid = cid;
+            vm.started_at_unix = started_at_unix;
+            if let Err(error) = Self::persist(&self.state_dir, &vm) {
+                warn!(vm_id = %vm.id, %error, "could not persist Kata sandbox metadata");
+            }
+        }
+    }
+
     fn summary(vm: &MicroVm) -> WorkloadSummary {
+        let running = matches!(vm.state, VmState::Running { .. });
         WorkloadSummary {
             vm_id: vm.id.clone(),
             tenant: vm.tenant.clone(),
@@ -1146,15 +1249,12 @@ impl RuntimeManager {
             memory_mb: vm.memory_mb_max,
             ip: vm
                 .network
-                .filter(|_| matches!(vm.state, VmState::Running { .. }))
+                .filter(|_| running)
                 .map(|network| network.ip.to_string())
                 .unwrap_or_default(),
             ports: vm.ports.iter().map(ToString::to_string).collect(),
-            vsock_cid: vm.vsock_cid,
-            started_at: match vm.state {
-                VmState::Running { started_at, .. } => Some(started_at),
-                _ => None,
-            },
+            vsock_cid: vm.vsock_cid.filter(|_| running),
+            started_at_unix: vm.started_at_unix.filter(|_| running),
             volume_ids: vm
                 .volume_mounts
                 .iter()
@@ -1211,6 +1311,7 @@ impl RuntimeManager {
         events: broadcast::Sender<VmEvent>,
         id: String,
         generation: Instant,
+        state_dir: PathBuf,
     ) {
         loop {
             tokio::time::sleep(Duration::from_secs(5)).await;
@@ -1224,6 +1325,10 @@ impl RuntimeManager {
                 Ok(TaskStatus::Stopped) => {
                     let reason = "containerd task stopped unexpectedly".to_string();
                     vm.state = VmState::Failed(reason.clone());
+                    vm.clear_runtime_metadata();
+                    if let Err(error) = Self::persist(&state_dir, &vm) {
+                        warn!(vm_id = id, %error, "could not clear stopped workload metadata on disk");
+                    }
                     let _ = events.send(VmEvent::Failed {
                         vm_id: id,
                         tenant: vm.tenant.clone(),
