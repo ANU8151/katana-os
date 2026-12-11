@@ -57,6 +57,7 @@ pub struct ServiceEntry {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ServiceState {
     Pending,
+    Disabled,
     Running {
         pid: u32,
     },
@@ -76,6 +77,7 @@ impl std::fmt::Display for ServiceState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Pending => write!(f, "Pending"),
+            Self::Disabled => write!(f, "Disabled"),
             Self::Running { pid } => write!(f, "Running(pid={pid})"),
             Self::Restarting { attempt, .. } => write!(f, "Restarting(attempt={attempt})"),
             Self::Stopped { exit_code } => write!(f, "Stopped(code={exit_code:?})"),
@@ -114,13 +116,11 @@ pub const SERVICE_TABLE: &[ServiceEntry] = &[
         health_check: None,
         health_timeout: Duration::from_secs(5),
     },
-    // ntpd: optional time sync hook. Production images no longer ship a
-    // shell-based katana-ntpd wrapper; if a native time daemon is absent, the
-    // reconciler skips this service at spawn time.
+    // Native chronyd, with a client-only config rendered from MachineConfig.
     ServiceEntry {
         name: "ntpd",
         bin_path: "/usr/local/bin/katana-ntpd",
-        args: &[],
+        args: &["-n", "-u", "root", "-f", "/run/katana/ntpd.conf"],
         restart_policy: RestartPolicy::OnFailure,
         depends_on: &[],
         network_deps: &[NetworkDep::AddressAssigned],

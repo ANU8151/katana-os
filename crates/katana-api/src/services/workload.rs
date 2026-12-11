@@ -79,6 +79,47 @@ fn storage_err(e: katana_storage::StorageError) -> Status {
     Status::internal(e.to_string())
 }
 
+impl WorkloadServiceImpl {
+    async fn resolve_volume_mounts(
+        &self,
+        desired: &CreateWorkloadRequest,
+    ) -> Result<Vec<VolumeMount>, Status> {
+        // Resolve volume IDs and verify tenant ownership before recording the spec.
+        let mut volume_mounts = Vec::new();
+        let mut mount_destinations = HashSet::new();
+        for (index, mount) in desired.storage_mounts.iter().enumerate() {
+            let vol = self
+                .storage
+                .get_volume_stats(&mount.volume_id)
+                .await
+                .map_err(storage_err)?;
+
+            if vol.tenant_id != desired.tenant {
+                return Err(Status::permission_denied(format!(
+                    "volume '{}' does not belong to tenant '{}'",
+                    mount.volume_id, desired.tenant
+                )));
+            }
+
+            let guest_path =
+                storage_mount_path(&mount.mount_path, index).map_err(Status::invalid_argument)?;
+            if !mount_destinations.insert(guest_path.clone()) {
+                return Err(Status::invalid_argument(format!(
+                    "duplicate storage mount destination {}",
+                    guest_path.display()
+                )));
+            }
+
+            volume_mounts.push(VolumeMount {
+                volume_id: vol.id,
+                guest_path,
+                read_only: mount.read_only,
+            });
+        }
+        Ok(volume_mounts)
+    }
+}
+
 // ── Conversions ───────────────────────────────────────────────────────────────
 
 pub(super) fn workload_age(started_at_unix: Option<i64>, now_unix: i64) -> Option<u64> {
@@ -152,38 +193,7 @@ impl WorkloadService for WorkloadServiceImpl {
             .await
             .map_err(tenant_err)?;
 
-        // Resolve volume IDs and verify tenant ownership before recording the spec.
-        let mut volume_mounts = Vec::new();
-        let mut mount_destinations = HashSet::new();
-        for (index, mount) in r.storage_mounts.iter().enumerate() {
-            let vol = self
-                .storage
-                .get_volume_stats(&mount.volume_id)
-                .await
-                .map_err(storage_err)?;
-
-            if vol.tenant_id != r.tenant {
-                return Err(Status::permission_denied(format!(
-                    "volume '{}' does not belong to tenant '{}'",
-                    mount.volume_id, r.tenant
-                )));
-            }
-
-            let guest_path =
-                storage_mount_path(&mount.mount_path, index).map_err(Status::invalid_argument)?;
-            if !mount_destinations.insert(guest_path.clone()) {
-                return Err(Status::invalid_argument(format!(
-                    "duplicate storage mount destination {}",
-                    guest_path.display()
-                )));
-            }
-
-            volume_mounts.push(VolumeMount {
-                volume_id: vol.id,
-                guest_path,
-                read_only: mount.read_only,
-            });
-        }
+        let volume_mounts = self.resolve_volume_mounts(&r).await?;
 
         let vm_id = self
             .runtime
@@ -232,6 +242,39 @@ impl WorkloadService for WorkloadServiceImpl {
             workload,
             chrono::Utc::now().timestamp(),
         )))
+    }
+
+    async fn compare_workload(
+        &self,
+        req: Request<CompareWorkloadRequest>,
+    ) -> Result<Response<CompareWorkloadResponse>, Status> {
+        let request = req.into_inner();
+        let desired = request
+            .desired
+            .ok_or_else(|| Status::invalid_argument("desired workload spec required"))?;
+        self.runtime
+            .validate_workload(&desired)
+            .map_err(runtime_err)?;
+        let mounts = self.resolve_volume_mounts(&desired).await?;
+        let matches = self
+            .runtime
+            .compare_workload(&request.workload_id, &desired, &mounts)
+            .await
+            .map_err(runtime_err)?;
+        if !matches
+            && !self.dev_mode
+            && self
+                .policy_store
+                .list_policies(&desired.tenant)
+                .await
+                .is_empty()
+        {
+            return Err(Status::failed_precondition(format!(
+                "tenant '{}' has no attestation policy",
+                desired.tenant
+            )));
+        }
+        Ok(Response::new(CompareWorkloadResponse { matches }))
     }
 
     async fn delete_workload(

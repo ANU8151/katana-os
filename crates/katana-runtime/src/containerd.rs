@@ -134,15 +134,16 @@ impl ImageConfig {
     }
 
     fn process_args(&self, vm: &MicroVm) -> Result<Vec<String>> {
-        if !vm.command.is_empty() {
-            return Ok(vm.command.clone());
+        let mut args = vm.command.clone();
+        if args.is_empty() {
+            if let Some(config) = &self.config {
+                args.extend(config.entrypoint.iter().flatten().cloned());
+                if vm.args.is_empty() {
+                    args.extend(config.cmd.iter().flatten().cloned());
+                }
+            }
         }
-
-        let mut args = Vec::new();
-        if let Some(config) = &self.config {
-            args.extend(config.entrypoint.iter().flatten().cloned());
-            args.extend(config.cmd.iter().flatten().cloned());
-        }
+        args.extend_from_slice(&vm.args);
         if args.first().is_none_or(String::is_empty) {
             return Err(KatanaRuntimeError::InvalidWorkload(format!(
                 "image {} has no executable in Entrypoint or Cmd; specify a workload command",
@@ -152,6 +153,9 @@ impl ImageConfig {
         Ok(args)
     }
 }
+
+// Give the shim time to respond while a guest is still completing startup.
+const TASK_STATE_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Status of a containerd task.
 #[derive(Debug, Clone, PartialEq)]
@@ -518,21 +522,32 @@ impl ContainerdClient {
     /// Query current task status.
     pub async fn task_status(&self, container_id: &str) -> Result<TaskStatus> {
         Ok(self
-            .get_task_status(container_id)
+            .get_task_status(container_id, TASK_STATE_TIMEOUT)
             .await?
             .unwrap_or(TaskStatus::Stopped))
     }
 
-    async fn get_task_status(&self, container_id: &str) -> Result<Option<TaskStatus>> {
+    async fn get_task_status(
+        &self,
+        container_id: &str,
+        timeout: Duration,
+    ) -> Result<Option<TaskStatus>> {
         let mut client = TasksClient::new(self.channel.clone());
         let mut request = self.with_ns(containerd_client::services::v1::GetRequest {
             container_id: container_id.to_string(),
             exec_id: String::new(),
         })?;
-        request.set_timeout(Duration::from_secs(5));
+        request.set_timeout(timeout);
 
         match client.get(request).await {
             Err(s) if s.code() == Code::NotFound => Ok(None),
+            Err(s)
+                if matches!(s.code(), Code::DeadlineExceeded | Code::Unavailable)
+                    && timeout == TASK_STATE_TIMEOUT =>
+            {
+                tracing::debug!(container_id, error = %s, "containerd task state temporarily unavailable");
+                Ok(Some(TaskStatus::Unknown))
+            }
             Err(s) => Err(KatanaRuntimeError::ContainerdApi(s.to_string())),
             Ok(r) => {
                 // containerd status: UNKNOWN=0, CREATED=1, RUNNING=2, STOPPED=3, PAUSED=4
@@ -551,7 +566,9 @@ impl ContainerdClient {
 
     /// Stop a running task and delete its record. A vanished task may still have a live shim.
     pub(crate) async fn stop_task(&self, container_id: &str) -> Result<bool> {
-        let mut status = self.get_task_status(container_id).await?;
+        let mut status = self
+            .get_task_status(container_id, Duration::from_secs(3))
+            .await?;
         for (signal, grace) in [(15, Duration::from_secs(3)), (9, Duration::from_secs(1))] {
             match status {
                 None => return Ok(false),
@@ -562,7 +579,12 @@ impl ContainerdClient {
             }
             let deadline = Instant::now() + grace;
             while Instant::now() < deadline {
-                status = self.get_task_status(container_id).await?;
+                status = self
+                    .get_task_status(
+                        container_id,
+                        deadline.saturating_duration_since(Instant::now()),
+                    )
+                    .await?;
                 match status {
                     None => return Ok(false),
                     Some(TaskStatus::Stopped) => return self.delete_task(container_id).await,
@@ -905,11 +927,16 @@ pub(crate) fn build_oci_spec_with_block_probe(
         // It bind-mounts the raw node under /dev and mounts ext4 elsewhere.
         // An OCI LinuxDevice at the same destination makes the agent mknod
         // over the mount it just created.
+        let mut mount_options = vec!["bind", "nosuid", "noexec"];
+        if crate::vm::is_filesystem_mount(&bd.guest_path) {
+            mount_options.push("relatime");
+        }
+        mount_options.push(if bd.read_only { "ro" } else { "rw" });
         mounts.push(serde_json::json!({
             "destination": dest,
             "type": "bind",
             "source": bd.path.to_string_lossy(),
-            "options": ["bind", "nosuid", "noexec", if bd.read_only { "ro" } else { "rw" }]
+            "options": mount_options,
         }));
     }
 

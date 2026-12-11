@@ -180,9 +180,20 @@ fn oci_storage_mounts_hotplug_raw_and_formatted_volumes_without_linux_devices() 
             }),
             serde_json::json!({
                 "destination": "/data", "type": "bind", "source": "/dev/mapper/data",
-                "options": ["bind", "nosuid", "noexec", "rw"]
+                "options": ["bind", "nosuid", "noexec", "relatime", "rw"]
             }),
         ]
+    );
+
+    vm.block_devices[1].read_only = true;
+    let spec =
+        crate::containerd::build_oci_spec_with_block_probe(&vm, &image, &User::default(), |_| {
+            Ok(true)
+        })
+        .unwrap();
+    assert_eq!(
+        spec["mounts"][5]["options"],
+        serde_json::json!(["bind", "nosuid", "noexec", "relatime", "ro"])
     );
 
     vm.block_devices[1].guest_path = "/dev//vdb".into();
@@ -577,4 +588,111 @@ fn oci_process_uses_image_working_directory_or_root() {
     }
     let image = image_fixture(serde_json::json!({"Cmd": ["redis-server"], "WorkingDir": "data"}));
     assert!(build_oci_spec(&vm_fixture(), &image, &User::default()).is_err());
+}
+
+#[test]
+fn device_paths_use_raw_mode_and_directories_use_ext4() {
+    for path in ["", "/dev/vdb", "/dev/disk/by-id/storage"] {
+        assert!(!crate::vm::is_filesystem_mount(Path::new(path)));
+    }
+    for path in ["/data", "/var/lib/postgresql/data"] {
+        assert!(crate::vm::is_filesystem_mount(Path::new(path)));
+    }
+}
+
+#[test]
+fn oci_args_replace_image_cmd_or_append_to_explicit_command() {
+    let mut vm = vm_fixture();
+    let image = image_fixture(serde_json::json!({"Entrypoint": ["/init"], "Cmd": ["default"]}));
+    vm.args = vec!["custom".into()];
+    let spec = build_oci_spec(&vm, &image, &User::default()).unwrap();
+    assert_eq!(
+        spec["process"]["args"],
+        serde_json::json!(["/init", "custom"])
+    );
+
+    vm.command = vec!["/usr/bin/app".into()];
+    let spec = build_oci_spec(&vm, &image, &User::default()).unwrap();
+    assert_eq!(
+        spec["process"]["args"],
+        serde_json::json!(["/usr/bin/app", "custom"])
+    );
+}
+
+#[test]
+fn workload_comparison_detects_changed_launch_fields() {
+    use katana_proto::workload::{KataResources, WorkloadCapabilities};
+    let mut vm = vm_fixture();
+    vm.memory_mb_min = 256;
+    vm.memory_mb_max = 512;
+    vm.ports = parse_published_ports(&["8000:80".into(), "5353:53/udp".into()]).unwrap();
+    vm.volume_mounts = vec![VolumeMount {
+        volume_id: "volume-id".into(),
+        guest_path: "/data".into(),
+        read_only: false,
+    }];
+    let r = CreateWorkloadRequest {
+        image: vm.image.clone(),
+        ports: vec!["5353:53/udp".into(), "8000:80/tcp".into()],
+        resources: Some(KataResources {
+            vcpus: 1,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let matches = |request: &CreateWorkloadRequest, mounts: &[VolumeMount], memory| {
+        let ports = parse_published_ports(&request.ports).unwrap();
+        workload_spec_matches(&vm, request, mounts, &ports, memory, 1)
+    };
+    assert!(matches(&r, &vm.volume_mounts, (256, 512)));
+    for desired in [
+        CreateWorkloadRequest {
+            image: "postgres:16".into(),
+            ..r.clone()
+        },
+        CreateWorkloadRequest {
+            command: vec!["/bin/test".into()],
+            ..r.clone()
+        },
+        CreateWorkloadRequest {
+            args: vec!["--flag".into()],
+            ..r.clone()
+        },
+        CreateWorkloadRequest {
+            env: [("A".into(), "B".into())].into(),
+            ..r.clone()
+        },
+        CreateWorkloadRequest {
+            tier: 1,
+            ..r.clone()
+        },
+        CreateWorkloadRequest {
+            ports: vec!["8001:80".into()],
+            ..r.clone()
+        },
+        CreateWorkloadRequest {
+            user: "1000".into(),
+            ..r.clone()
+        },
+        CreateWorkloadRequest {
+            capabilities: Some(WorkloadCapabilities {
+                add: vec!["NET_ADMIN".into()],
+                ..Default::default()
+            }),
+            ..r.clone()
+        },
+        CreateWorkloadRequest {
+            resources: Some(KataResources {
+                vcpus: 2,
+                ..Default::default()
+            }),
+            ..r.clone()
+        },
+    ] {
+        assert!(!matches(&desired, &vm.volume_mounts, (256, 512)));
+    }
+    let mut mounts = vm.volume_mounts.clone();
+    mounts[0].read_only = true;
+    assert!(!matches(&r, &mounts, (256, 512)));
+    assert!(!matches(&r, &vm.volume_mounts, (256, 1024)));
 }

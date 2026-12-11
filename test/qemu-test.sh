@@ -129,7 +129,7 @@ echo "  Serial log: $SERIAL_LOG"
 echo "  QEMU log:   $QEMU_LOG"
 
 # shellcheck disable=SC2086
-qemu-system-x86_64 \
+TPM_DIR="${TPM_DIR:-${STATE_IMG}.vtpm}" "$ROOT/scripts/qemu-with-tpm.sh" qemu-system-x86_64 \
     -m 2G -smp 2 $KVM_FLAGS \
     -kernel "$TMP_KERNEL" \
     -initrd "$TMP_INITRD" \

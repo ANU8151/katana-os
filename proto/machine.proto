@@ -79,6 +79,8 @@ message VersionResponse {
     string build_hash = 2;
     string kernel_version = 3;
     string arch = 4;
+    string git_sha = 5;
+    string build_date = 6;
 }
 
 // ── Config ───────────────────────────────────────────────────────────────────

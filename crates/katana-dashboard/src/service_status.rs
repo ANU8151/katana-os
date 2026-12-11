@@ -25,6 +25,7 @@ pub fn read_all() -> Vec<ServiceStatus> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StateKind {
     Running,
+    Disabled,
     Pending,
     Restarting,
     Stopped,
@@ -36,11 +37,13 @@ impl ServiceStatus {
         let s = self.state.as_str();
         if s == "running" {
             StateKind::Running
+        } else if s == "disabled" {
+            StateKind::Disabled
         } else if s == "pending" {
             StateKind::Pending
         } else if s.starts_with("restarting") {
             StateKind::Restarting
-        } else if s == "stopped" {
+        } else if s == "stopped" || s.starts_with("stopped(") {
             StateKind::Stopped
         } else {
             StateKind::Failed

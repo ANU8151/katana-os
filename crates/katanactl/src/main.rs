@@ -21,7 +21,7 @@ const NODE_OVERRIDE_HELP: &str = "Override node endpoint for this invocation";
 #[derive(Parser)]
 #[command(
     name = "katanactl",
-    version,
+    version = concat!(env!("CARGO_PKG_VERSION"), " (", env!("KATANA_GIT_SHA"), " ", env!("KATANA_BUILD_DATE"), ")"),
     about = "Katana CLI",
     mut_subcommands(Cli::with_node_override)
 )]

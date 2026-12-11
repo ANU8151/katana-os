@@ -50,6 +50,7 @@ fn render_processes(frame: &mut Frame, area: Rect, services: &[ServiceStatus], s
         .take(visible)
         .map(|svc| {
             let (state_str, state_color) = match svc.kind() {
+                StateKind::Disabled => ("disabled".to_string(), Color::DarkGray),
                 StateKind::Running => (svc.state.clone(), Color::Green),
                 StateKind::Pending => ("pending".to_string(), Color::Yellow),
                 StateKind::Restarting => (svc.state.clone(), Color::Yellow),

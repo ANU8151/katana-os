@@ -83,7 +83,8 @@ Outside dev mode, the workload creation API checks that the tenant has at least 
 | `name` | string | Required. The workload name and tenant must each be a single path component. |
 | `tenant` | string or null | Defaults to `tenant.name`. An override must refer to an existing tenant. Compose manages volume creation, policy registration and teardown under the primary tenant, so use that tenant for self-contained Stacks. |
 | `image` | string | Required. OCI image reference. Use a fully qualified registry reference and pin the tested digest for production deployments. |
-| `command` | list of strings | `[]` uses the image's `Entrypoint` and `Cmd`. A nonempty list replaces the full process argument vector, including the executable. |
+| `command` | list of strings | `[]` uses the image's `Entrypoint` and `Cmd`. A nonempty list supplies the executable and initial arguments. |
+| `args` | list of strings | `[]`. Nonempty arguments are appended to an explicit `command`, or replace the image Cmd when using the image Entrypoint. |
 | `env` | map of string keys to string values | `{}`. Entries override image environment variables and are stored with the workload. Quote values that resemble numbers or booleans. |
 | `user` | string | `""` uses the OCI image user or root when the image has no user. Accepts `user` or `user:group` using names or numeric IDs. Names resolve against the image filesystem. |
 | `capabilities` | object or null | Optional. `add` and `drop` are lists of Linux capability names, each defaulting to `[]`. Names may include the `CAP_` prefix. |
@@ -121,13 +122,24 @@ the minimum above 256 MiB.
 | `mount_path` | string | `""` assigns `/dev/vdb` for the first entry, `/dev/vdc` for the next, and so on through `/dev/vdz`. Specify an absolute guest destination with no `..` components. Destinations must be unique within the workload. `/`, `/dev`, `/proc` and `/sys` are reserved. |
 | `read_only` | boolean | `false`. Set to `true` for a read-only mount. |
 
-Use a path under `/dev/` for raw block access. Use an application data directory such as `/data` for a mounted filesystem.
+Use a path under `/dev/` for raw block access. For a directory such as `/data`,
+Katana creates ext4 on an unformatted volume on first use and preserves existing
+ext4 filesystems. Kata mounts the volume before starting the entrypoint, so the
+container needs no extra mount capability. `read_only: true` makes the guest
+mount read-only.
 
 ## Update and teardown behavior
 
 `compose up` creates resources in order: tenant, volumes, gateway rules, attestation policies and workloads. Workload launch happens in the background. Use `workload list` to check for `Running`. Reapplying the same Stack reuses matching resources, but the operation can leave resources created before a later step fails.
 
-Existing workloads are matched by tenant and name. An image, command, environment, resource or mount edit requires workload recreation. A changed published-port list produces an error for an existing workload. Gateway rules are matched by their fields, so editing a rule can leave the old one in place. Changing a volume's size, type or NAS attachment can cause compose to force-delete and recreate it. Back up stateful workloads before changing their volume definitions.
+Existing workloads are matched by tenant and name. Changing the workload
+spec, including its image, command, arguments, environment, resources, mounts
+or published ports, replaces it and reports `[~] Workload <name> updated`.
+The replacement reuses its configured volumes and briefly interrupts the
+workload. Gateway rules are matched by their fields, so editing a rule can
+leave the old one in place. Changing a volume's size, type or NAS attachment
+can cause compose to force-delete and recreate it. Back up stateful workloads
+before changing their volume definitions.
 
 `compose down --file katana-compose.yaml` force-deletes the declared workloads, matching gateway rules and declared volumes in the primary tenant, then force-deletes the tenant. Tenant deletion also removes its remaining workloads and gateway rules. It deletes the declared volume data and does not explicitly remove the attestation policy records. Use a dedicated tenant for each Stack you plan to tear down.
 

@@ -316,7 +316,7 @@ async fn reconcile_interface(
 
     let dns_servers = config.machine.network.nameservers.clone();
     let gateway = default_gateway.map(|gateway| gateway.to_string());
-    let _ = registry.address.send(AddressStatus::Assigned {
+    registry.address.send_replace(AddressStatus::Assigned {
         iface: real_iface,
         ip: primary.clone(),
         gateway,

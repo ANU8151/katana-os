@@ -49,7 +49,7 @@ pub async fn run(registry: Arc<Registry>) {
                     let was_known = !matches!(*registry.connectivity.borrow(), ConnectivityStatus::Unknown);
                     if was_known {
                         info!("ConnectivityController: address lost — clearing connectivity status");
-                        let _ = registry.connectivity.send(ConnectivityStatus::Unknown);
+                        registry.connectivity.send_replace(ConnectivityStatus::Unknown);
                         registry.notify();
                     }
                     consecutive_failures = 0;
@@ -61,7 +61,8 @@ pub async fn run(registry: Arc<Registry>) {
         }
 
         // Only probe when an address is assigned.
-        let (gateway, dns_servers) = match &*addr_rx.borrow() {
+        let address = addr_rx.borrow_and_update().clone();
+        let (gateway, dns_servers) = match &address {
             AddressStatus::Assigned {
                 gateway,
                 dns_servers,
@@ -71,6 +72,10 @@ pub async fn run(registry: Arc<Registry>) {
         };
 
         let (is_reachable, probe_target) = probe_connectivity(&dns_servers, &gateway).await;
+        if *addr_rx.borrow() != address {
+            // The pending address change will trigger another probe.
+            continue;
+        }
         let current = registry.connectivity.borrow().clone();
 
         match (is_reachable, &current) {
@@ -80,7 +85,9 @@ pub async fn run(registry: Arc<Registry>) {
             (true, _) => {
                 consecutive_failures = 0;
                 info!("ConnectivityController: connectivity confirmed via {probe_target}");
-                let _ = registry.connectivity.send(ConnectivityStatus::Connected);
+                registry
+                    .connectivity
+                    .send_replace(ConnectivityStatus::Connected);
                 registry.notify();
             }
             (false, ConnectivityStatus::Degraded { .. }) => {
@@ -97,9 +104,9 @@ pub async fn run(registry: Arc<Registry>) {
                     let reason =
                         format!("probe failed {consecutive_failures}x (targets: {probe_target})");
                     warn!("ConnectivityController: {reason}");
-                    let _ = registry
+                    registry
                         .connectivity
-                        .send(ConnectivityStatus::Degraded { reason });
+                        .send_replace(ConnectivityStatus::Degraded { reason });
                     registry.notify();
                 }
             }
@@ -174,9 +181,11 @@ async fn udp_probe(target: SocketAddr) -> bool {
         socket.send(DNS_ROOT_NS_QUERY).await?;
 
         let mut buf = [0u8; 512];
-        socket.recv(&mut buf).await?;
-        Ok::<(), std::io::Error>(())
+        let received = socket.recv(&mut buf).await?;
+        Ok::<bool, std::io::Error>(
+            received >= 12 && buf[..2] == DNS_ROOT_NS_QUERY[..2] && buf[2] & 0x80 != 0,
+        )
     })
     .await
-    .is_ok_and(|r| r.is_ok())
+    .is_ok_and(|r| r.unwrap_or(false))
 }

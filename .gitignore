@@ -57,3 +57,7 @@ test-cluster/
 
 # Local assistant/tool state
 .claude/
+
+# QEMU vTPM NVRAM
+/build/vtpm-state/
+/build/dist/*.vtpm/

@@ -235,6 +235,14 @@ async fn read_dns_servers() -> String {
 }
 
 async fn read_ntp_server() -> String {
+    if let Ok(config) = tokio::fs::read_to_string("/run/katana/ntpd.conf").await {
+        if let Some(server) = config
+            .lines()
+            .find_map(|line| line.strip_prefix("server ")?.split_whitespace().next())
+        {
+            return server.to_string();
+        }
+    }
     // DhcpController writes DHCP option 42 (NTP) to /run/katana/ntp.conf as
     // "server <hostname>" lines (ntpd-compatible format).
     if let Ok(content) = tokio::fs::read_to_string("/run/katana/ntp.conf").await {
@@ -420,46 +428,9 @@ async fn read_gateway() -> String {
 }
 
 async fn check_connectivity() -> bool {
-    // Probe local DNS servers from /etc/resolv.conf (written by DhcpController).
-    // Exclude loopback — 127.x points to the local dns_cache, not the network.
-    let resolv = read_file("/etc/resolv.conf").await;
-    let dns_targets: Vec<String> = resolv
-        .lines()
-        .filter_map(|l| l.strip_prefix("nameserver "))
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && !s.starts_with("127.") && *s != "::1")
-        .map(|s| format!("{s}:53"))
-        .collect();
-
-    for target in &dns_targets {
-        if tokio::time::timeout(
-            std::time::Duration::from_millis(500),
-            tokio::net::TcpStream::connect(target.as_str()),
-        )
+    tokio::fs::try_exists("/run/katana/network/connectivity-connected")
         .await
-        .is_ok_and(|r| r.is_ok())
-        {
-            return true;
-        }
-    }
-
-    // Fallback: probe the default gateway on ports 80 or 443.
-    let gw = read_gateway().await;
-    if gw != "n/a" {
-        for port in [80u16, 443] {
-            if tokio::time::timeout(
-                std::time::Duration::from_millis(500),
-                tokio::net::TcpStream::connect(format!("{gw}:{port}").as_str()),
-            )
-            .await
-            .is_ok_and(|r| r.is_ok())
-            {
-                return true;
-            }
-        }
-    }
-
-    false
+        .unwrap_or(false)
 }
 
 async fn check_secure_boot() -> bool {

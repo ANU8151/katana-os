@@ -156,6 +156,7 @@ signing, publication and installer registries.
 - `protoc` at `/usr/bin/protoc`
 - `xorriso`, `mtools`, `squashfs-tools`, `veritysetup`, `zstd` for verified image builds
 - `systemd-boot-efi` for EFI boot assets and OVMF/QEMU for UEFI validation
+- `chrony` for the image time daemon and `swtpm` on QEMU test hosts
 - Optional: `cosign` when OCI signature verification is configured
 
 ### Build Commands
@@ -242,6 +243,11 @@ katanactl --node http://127.0.0.1:15054 machine version
 ```
 
 ### Production Testing (QEMU UEFI, Talos-style mTLS)
+
+QEMU launch targets attach a TPM 2.0 emulator when `swtpm` is installed.
+`make -C build qemu-uefi` and `qemu-bios` keep TPM state in
+`build/vtpm-state`. Use `TPM_DIR` to choose a separate state directory per VM
+and `ENABLE_TPM=0` to boot without a virtual TPM.
 
 The factory ISO boots into maintenance mode under OVMF. A generated
 MachineConfig with `--install-disk /dev/vda` uses the signed installer embedded

@@ -34,6 +34,7 @@ repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 dist=$repo/build/dist
 cli=$dist/katanactl
 run_dir=
+qemu_launcher_pid=
 pid_file=
 serial_log=
 qemu_log=
@@ -100,6 +101,10 @@ cleanup() {
                 kill -KILL "$pid" 2>/dev/null || true
             fi
         fi
+    fi
+    if ((!keep_vm)) && [[ -n $qemu_launcher_pid ]]; then
+        kill "$qemu_launcher_pid" 2>/dev/null || true
+        wait "$qemu_launcher_pid" 2>/dev/null || true
     fi
     if [[ -n $run_dir ]] && ((!keep_vm)); then
         rm -rf -- "$run_dir"
@@ -184,7 +189,7 @@ PY
 }
 
 boot_vm() {
-    local medium=$1 attempt ports forwards
+    local medium=$1 attempt check ports forwards
     local -a drives
     if [[ $medium == usb ]]; then
         drives=(
@@ -201,19 +206,27 @@ boot_vm() {
         ports=$(allocate_ports)
         read -r discovery_port tls_port api_port <<< "$ports"
         forwards="hostfwd=tcp:127.0.0.1:$discovery_port-:50000,hostfwd=tcp:127.0.0.1:$tls_port-:50001,hostfwd=tcp:127.0.0.1:$api_port-:50051"
-        if qemu-system-x86_64 \
+        TPM_DIR="${TPM_DIR:-$run_dir/vtpm-state}" "$repo/scripts/qemu-with-tpm.sh" qemu-system-x86_64 \
             -enable-kvm -machine q35,accel=kvm -cpu host -smp 4 -m 4096 \
             -display none -monitor none -serial "file:$serial_log" -no-reboot \
-            -daemonize -pidfile "$pid_file" \
+            -pidfile "$pid_file" \
             -drive "if=pflash,format=raw,readonly=on,file=$ovmf_code" \
             -drive "if=pflash,format=raw,file=$run_dir/OVMF_VARS.fd" \
             -drive "if=none,id=target,format=qcow2,file=$target_disk" \
             "${drives[@]}" \
             -netdev "user,id=net0,$forwards" \
-            -device virtio-net-pci,netdev=net0 >"$qemu_log" 2>&1; then
-            vm_pid >/dev/null || fail "QEMU exited during startup"
-            return
-        fi
+            -device virtio-net-pci,netdev=net0 >"$qemu_log" 2>&1 &
+        qemu_launcher_pid=$!
+        for ((check = 0; check < 100; check++)); do
+            if vm_pid >/dev/null; then
+                return
+            fi
+            kill -0 "$qemu_launcher_pid" 2>/dev/null || break
+            sleep 0.1
+        done
+        kill "$qemu_launcher_pid" 2>/dev/null || true
+        wait "$qemu_launcher_pid" 2>/dev/null || true
+        qemu_launcher_pid=
         if ((attempt == 3)) || vm_pid >/dev/null || ! grep -Fq 'host forwarding rule' "$qemu_log"; then
             fail "QEMU did not start"
         fi
@@ -327,6 +340,8 @@ while vm_pid >/dev/null; do
     ((SECONDS < deadline)) || fail "Guest did not reboot within $install_timeout seconds"
     sleep 1
 done
+wait "$qemu_launcher_pid" || fail "QEMU did not exit cleanly after installation"
+qemu_launcher_pid=
 grep -Fq 'installer: dm-verity readback verified on /dev/vda2 and /dev/vda3' "$serial_log" ||
     fail "Installation exited before verifying the installed root and hash partitions"
 grep -Fq 'declarative installation complete, rebooting from disk' "$serial_log" ||

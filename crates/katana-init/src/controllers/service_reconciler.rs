@@ -453,6 +453,7 @@ impl ResourcePublisherController {
 fn service_status_entry(service: &ServiceInstance) -> serde_json::Value {
     let (state, pid) = match &service.state {
         ServiceState::Pending => ("pending".to_string(), 0),
+        ServiceState::Disabled => ("disabled".to_string(), 0),
         ServiceState::Running { pid } => ("running".to_string(), *pid),
         ServiceState::Restarting { attempt, .. } => (format!("restarting(attempt={attempt})"), 0),
         ServiceState::Stopped { exit_code } => (format!("stopped(code={exit_code:?})"), 0),
@@ -1199,8 +1200,8 @@ pub(super) fn network_address_resource() -> crate::resources::MachineResource {
         phase,
         serde_json::json!({
             "assigned": assigned,
-            "ip": state.as_ref().and_then(|state| state.address.ip.clone()),
-            "gateway": state.as_ref().and_then(|state| state.address.gateway.clone()),
+            "ip": state.as_ref().and_then(|state| state.address.ip.as_deref()),
+            "gateway": state.as_ref().and_then(|state| state.address.gateway.as_deref()),
             "state_file": "/run/katana/network-state.json",
             "declarative_state_file": "/run/katana/declarative-network-state.json",
             "declarative": declarative.as_ref().map(|state| serde_json::json!({
@@ -1262,10 +1263,18 @@ pub(super) fn network_lease_resource() -> crate::resources::MachineResource {
             .any(|iface| iface.mode == "dhcp" || iface.status == "dhcp_delegated")
     });
     let assigned = state.as_ref().is_some_and(|state| state.address.assigned);
+    network_lease(assigned, dhcp_delegated, state.as_ref())
+}
+
+fn network_lease(
+    assigned: bool,
+    dhcp_delegated: bool,
+    state: Option<&NetworkRuntimeState>,
+) -> crate::resources::MachineResource {
     crate::resources::MachineResource::new(
         crate::resources::ResourceKind::NetworkLease,
         "primary",
-        if assigned && dhcp_delegated {
+        if assigned {
             crate::resources::ResourcePhase::Running
         } else if dhcp_delegated {
             crate::resources::ResourcePhase::Reconciling
@@ -1274,8 +1283,8 @@ pub(super) fn network_lease_resource() -> crate::resources::MachineResource {
         },
         serde_json::json!({
             "assigned": assigned,
-            "ip": state.as_ref().and_then(|state| state.address.ip.clone()),
-            "gateway": state.as_ref().and_then(|state| state.address.gateway.clone()),
+            "ip": state.and_then(|state| state.address.ip.as_deref()),
+            "gateway": state.and_then(|state| state.address.gateway.as_deref()),
             "state_file": "/run/katana/network-state.json",
             "dhcp_delegated": dhcp_delegated,
         }),
@@ -1292,7 +1301,10 @@ pub(super) fn network_lease_resource() -> crate::resources::MachineResource {
 }
 
 pub(super) fn connectivity_resource() -> crate::resources::MachineResource {
-    let connected = std::path::Path::new("/run/katana/network/connectivity-connected").exists();
+    connectivity(std::path::Path::new("/run/katana/network/connectivity-connected").exists())
+}
+
+fn connectivity(connected: bool) -> crate::resources::MachineResource {
     crate::resources::MachineResource::new(
         crate::resources::ResourceKind::RuntimeStatus,
         "connectivity",

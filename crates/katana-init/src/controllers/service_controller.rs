@@ -135,6 +135,7 @@ pub(super) struct SpawnedService {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum ServiceStartOutcome {
     Started { pid: u32 },
+    Disabled,
     SkippedMissingBinary { bin_path: &'static str },
 }
 
@@ -147,7 +148,7 @@ pub(super) enum ServiceStartError {
 impl std::fmt::Display for ServiceStartError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::PrepareConfig(error) => write!(f, "containerd config failed: {error}"),
+            Self::PrepareConfig(error) => write!(f, "service config failed: {error}"),
             Self::Spawn(error) => write!(f, "spawn failed: {error}"),
         }
     }
@@ -355,6 +356,12 @@ impl ServiceControllerRunner {
         let name = entry.name;
 
         match Self::start_entry(&mut service.runtime, entry).await {
+            Ok(ServiceStartOutcome::Disabled) => {
+                let old = service.state.clone();
+                service.state = ServiceState::Disabled;
+                info!(service = name, "service disabled by MachineConfig");
+                Some(Self::transition(name, old, service.state.clone()))
+            }
             Ok(ServiceStartOutcome::SkippedMissingBinary { bin_path }) => {
                 let old = service.state.clone();
                 service.state = ServiceState::Stopped { exit_code: None };
@@ -691,6 +698,19 @@ impl ServiceControllerRunner {
         runtime: &mut ServiceRuntime,
         entry: ServiceEntry,
     ) -> Result<ServiceStartOutcome, ServiceStartError> {
+        if entry.name == "ntpd" {
+            let config = katana_common::machine_config::load_canonical_machine_config_or_default()
+                .map_err(|error| ServiceStartError::PrepareConfig(std::io::Error::other(error)))?;
+            let config = render_ntpd_config(&config.config.machine.time)
+                .map_err(ServiceStartError::PrepareConfig)?;
+            let Some(config) = config else {
+                return Ok(ServiceStartOutcome::Disabled);
+            };
+            tokio::fs::write("/run/katana/ntpd.conf", config)
+                .await
+                .map_err(ServiceStartError::PrepareConfig)?;
+        }
+
         let plan = ServiceController::spawn_plan(entry);
         let exists = tokio::fs::try_exists(plan.bin_path)
             .await
@@ -903,7 +923,7 @@ impl ServiceController {
     pub(super) fn start_request(state: &ServiceState, now: DateTime<Utc>) -> ControlDecision {
         if matches!(
             state,
-            ServiceState::Stopped { .. } | ServiceState::Failed { .. }
+            ServiceState::Stopped { .. } | ServiceState::Failed { .. } | ServiceState::Disabled
         ) {
             return ControlDecision::Transition {
                 next_state: ServiceState::Restarting {
@@ -983,6 +1003,7 @@ impl ServiceController {
     ) -> MachineResource {
         let (state_str, phase, pid) = match state {
             ServiceState::Pending => ("pending".into(), ResourcePhase::Pending, 0u32),
+            ServiceState::Disabled => ("disabled".into(), ResourcePhase::Stopped, 0),
             ServiceState::Running { pid } => ("running".into(), ResourcePhase::Running, *pid),
             ServiceState::Restarting { attempt, .. } => (
                 format!("restarting(attempt={attempt})"),
@@ -1149,6 +1170,32 @@ fn health_check_spec(health_check: Option<HealthCheckKind>) -> serde_json::Value
     }
 }
 
+fn render_ntpd_config(
+    time: &katana_common::machine_config::TimeSpec,
+) -> std::io::Result<Option<String>> {
+    if time.disabled || time.servers.is_empty() {
+        return Ok(None);
+    }
+    let mut config = String::from(
+        "port 0\ncmdport 0\nbindcmdaddress /\npidfile /run/katana/ntpd.pid\nmakestep 1 3\n",
+    );
+    for server in &time.servers {
+        // Keep each configured hostname/IP confined to one directive.
+        if server.is_empty()
+            || !server.bytes().all(|byte| {
+                byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b':' | b'%' | b'_')
+            })
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "invalid NTP server hostname or address",
+            ));
+        }
+        config.push_str(&format!("server {server} iburst\n"));
+    }
+    Ok(Some(config))
+}
+
 async fn ensure_containerd_config() -> std::io::Result<()> {
     const CONFIG_PATH: &str = "/etc/containerd/config.toml";
 
@@ -1174,6 +1221,9 @@ disabled_plugins = [
 [grpc]
   address = "/run/containerd/containerd.sock"
 
+[timeouts]
+  "io.containerd.timeout.shim.load" = "60s"
+
 [plugins."io.containerd.grpc.v1.cri".containerd]
   snapshotter = "overlayfs"
   default_runtime_name = "kata"
@@ -1184,3 +1234,6 @@ disabled_plugins = [
 [plugins."io.containerd.grpc.v1.cri".containerd.runtimes.kata.options]
   ConfigPath = "/etc/kata-containers/runtime-rs/configuration.toml"
 "#;
+
+#[cfg(test)]
+mod tests;

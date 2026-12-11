@@ -3,11 +3,11 @@ use std::path::Path;
 use std::sync::Arc;
 use tokio::sync::watch;
 
-const NETWORK_DIR: &str = "/run/katana/network";
-const LINK_MARKER: &str = "/run/katana/network/link-up";
-const ADDRESS_MARKER: &str = "/run/katana/network/address-assigned";
-const CONNECTIVITY_MARKER: &str = "/run/katana/network/connectivity-connected";
-const NETWORK_STATE: &str = "/run/katana/network-state.json";
+const RUN_DIR: &str = "/run/katana";
+const LINK_MARKER: &str = "network/link-up";
+const ADDRESS_MARKER: &str = "network/address-assigned";
+const CONNECTIVITY_MARKER: &str = "network/connectivity-connected";
+const NETWORK_STATE: &str = "network-state.json";
 
 // ── Resource types ────────────────────────────────────────────────────────────
 
@@ -100,6 +100,7 @@ pub struct Registry {
     /// Universal wake-up counter.  Incremented on every meaningful state change
     /// (health, link, address, connectivity).  Subscribe once; never sleep.
     pub health_gen: watch::Sender<u64>,
+    publish_lock: std::sync::Mutex<()>,
 }
 
 impl Registry {
@@ -113,29 +114,41 @@ impl Registry {
             address: address_tx,
             connectivity: connectivity_tx,
             health_gen: health_gen_tx,
+            publish_lock: std::sync::Mutex::new(()),
         })
     }
 
     /// Bump the universal wake-up counter, waking all `wait_for_deps()` callers.
     pub fn notify(&self) {
-        self.sync_network_markers();
+        self.sync_network_markers(Path::new(RUN_DIR));
         self.health_gen.send_modify(|v| *v = v.wrapping_add(1));
     }
 
     pub fn clear_network_markers(&self) {
-        let _ = std::fs::remove_file(LINK_MARKER);
-        let _ = std::fs::remove_file(ADDRESS_MARKER);
-        let _ = std::fs::remove_file(CONNECTIVITY_MARKER);
-        let _ = std::fs::remove_file(NETWORK_STATE);
+        for marker in [
+            LINK_MARKER,
+            ADDRESS_MARKER,
+            CONNECTIVITY_MARKER,
+            NETWORK_STATE,
+        ] {
+            let _ = std::fs::remove_file(Path::new(RUN_DIR).join(marker));
+        }
     }
 
-    fn sync_network_markers(&self) {
-        let _ = std::fs::create_dir_all(NETWORK_DIR);
+    fn sync_network_markers(&self, run_dir: &Path) {
+        let _guard = self
+            .publish_lock
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        if let Err(error) = std::fs::create_dir_all(run_dir.join("network")) {
+            tracing::warn!(%error, "could not create network marker directory");
+            return;
+        }
 
         match &*self.link.borrow() {
-            LinkStatus::Up { iface } => write_marker(LINK_MARKER, iface),
+            LinkStatus::Up { iface } => write_marker(&run_dir.join(LINK_MARKER), iface),
             LinkStatus::Down { .. } | LinkStatus::Unknown => {
-                let _ = std::fs::remove_file(LINK_MARKER);
+                let _ = std::fs::remove_file(run_dir.join(LINK_MARKER));
             }
         }
 
@@ -151,24 +164,26 @@ impl Registry {
                     gateway.clone().unwrap_or_default(),
                     dns_servers.join(",")
                 );
-                write_marker(ADDRESS_MARKER, &content);
+                write_marker(&run_dir.join(ADDRESS_MARKER), &content);
             }
             AddressStatus::None => {
-                let _ = std::fs::remove_file(ADDRESS_MARKER);
+                let _ = std::fs::remove_file(run_dir.join(ADDRESS_MARKER));
             }
         }
 
         match &*self.connectivity.borrow() {
-            ConnectivityStatus::Connected => write_marker(CONNECTIVITY_MARKER, "connected"),
+            ConnectivityStatus::Connected => {
+                write_marker(&run_dir.join(CONNECTIVITY_MARKER), "connected")
+            }
             ConnectivityStatus::Unknown | ConnectivityStatus::Degraded { .. } => {
-                let _ = std::fs::remove_file(CONNECTIVITY_MARKER);
+                let _ = std::fs::remove_file(run_dir.join(CONNECTIVITY_MARKER));
             }
         }
 
-        self.write_network_state();
+        self.write_network_state(run_dir);
     }
 
-    fn write_network_state(&self) {
+    fn write_network_state(&self, run_dir: &Path) {
         let empty_dns = Vec::new();
         let link_guard = self.link.borrow();
         let (link_status, link_iface) = match &*link_guard {
@@ -217,15 +232,20 @@ impl Registry {
             },
         };
         if let Ok(bytes) = serde_json::to_vec_pretty(&state) {
-            write_marker(NETWORK_STATE, std::str::from_utf8(&bytes).unwrap_or("{}"));
+            write_marker(
+                &run_dir.join(NETWORK_STATE),
+                std::str::from_utf8(&bytes).unwrap_or("{}"),
+            );
         }
     }
 }
 
-fn write_marker(path: &str, value: &str) {
-    let path = Path::new(path);
+fn write_marker(path: &Path, value: &str) {
     let tmp = path.with_extension("tmp");
-    if std::fs::write(&tmp, value.as_bytes()).is_ok() {
-        let _ = std::fs::rename(tmp, path);
+    if let Err(error) = std::fs::write(&tmp, value).and_then(|()| std::fs::rename(tmp, path)) {
+        tracing::warn!(path = %path.display(), %error, "could not publish network state");
     }
 }
+
+#[cfg(test)]
+mod tests;

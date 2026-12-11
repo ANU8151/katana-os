@@ -22,6 +22,14 @@ use ratatui::Frame;
 use crate::service_status::{ServiceStatus, StateKind};
 use crate::system_info::{MachineStage, SystemInfoData, VirtState};
 
+fn node_ready(connected: bool, services: &[ServiceStatus]) -> bool {
+    connected
+        && services.iter().any(|s| s.kind() == StateKind::Running)
+        && services
+            .iter()
+            .all(|s| matches!(s.kind(), StateKind::Running | StateKind::Disabled))
+}
+
 // ── Key spans — fixed-width per column ───────────────────────────────────────
 //
 // Format: " {label:<N} " — 1-space left margin + N-char padded label + 1-space gap.
@@ -104,6 +112,7 @@ fn bool_check(val: bool) -> Span<'static> {
 fn svc_health(services: &[ServiceStatus], name: &str) -> Span<'static> {
     match services.iter().find(|s| s.name.eq_ignore_ascii_case(name)) {
         Some(svc) => match svc.kind() {
+            StateKind::Disabled => val_dim("Disabled"),
             StateKind::Running => val_green("\u{221a} Healthy"),
             StateKind::Pending | StateKind::Restarting => val_yellow("x Unhealthy"),
             StateKind::Stopped | StateKind::Failed => val_red("x Unhealthy"),
@@ -130,8 +139,7 @@ pub fn render_left(
         info.uuid.clone()
     };
 
-    // READY = all managed services running AND at least one exists (not early boot).
-    let all_ready = !services.is_empty() && services.iter().all(|s| s.kind() == StateKind::Running);
+    let all_ready = node_ready(info.connectivity, services);
 
     let stage_span = match info.stage {
         MachineStage::Running => val_green("Running"),
@@ -227,4 +235,26 @@ pub fn render_right(frame: &mut Frame, area: Rect, info: &SystemInfoData) {
     ];
 
     frame.render_widget(Paragraph::new(lines), area);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ready_requires_connectivity_and_accepts_disabled_services() {
+        let status = |name: &str, state: &str| ServiceStatus {
+            name: name.into(),
+            state: state.into(),
+            pid: u32::from(state == "running"),
+            restart_count: 0,
+        };
+        let api = status("katana-api", "running");
+        let disabled = status("ntpd", "disabled");
+        assert!(!node_ready(true, &[]));
+        assert!(!node_ready(true, std::slice::from_ref(&disabled)));
+        assert!(!node_ready(false, std::slice::from_ref(&api)));
+        assert!(!node_ready(true, &[api.clone(), status("ntpd", "pending")]));
+        assert!(node_ready(true, &[api, disabled]));
+    }
 }

@@ -6,6 +6,7 @@ service WorkloadService {
     rpc CreateWorkload (CreateWorkloadRequest) returns (CreateWorkloadResponse);
     rpc ListWorkloads (ListWorkloadsRequest) returns (ListWorkloadsResponse);
     rpc GetWorkload (GetWorkloadRequest) returns (WorkloadInfo);
+    rpc CompareWorkload (CompareWorkloadRequest) returns (CompareWorkloadResponse);
     rpc DeleteWorkload (DeleteWorkloadRequest) returns (DeleteWorkloadResponse);
     rpc GetWorkloadStats (WorkloadStatsRequest) returns (stream WorkloadStatsEvent);
     rpc ExecInWorkload (ExecRequest) returns (stream ExecEvent);
@@ -53,10 +54,21 @@ message CreateWorkloadRequest {
     // OCI user or user:group, using names or numeric IDs.
     string user = 10;
     WorkloadCapabilities capabilities = 11;
+    // Appended to a workload command or used in place of the image Cmd.
+    repeated string args = 12;
 }
 
 message CreateWorkloadResponse {
     string workload_id = 1;
+}
+
+message CompareWorkloadRequest {
+    string workload_id = 1;
+    CreateWorkloadRequest desired = 2;
+}
+
+message CompareWorkloadResponse {
+    bool matches = 1;
 }
 
 message ListWorkloadsRequest {

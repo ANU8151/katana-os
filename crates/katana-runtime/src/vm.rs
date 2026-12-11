@@ -74,13 +74,16 @@ impl BlockDevice {
     pub(crate) fn needs_filesystem_owner(&self, user: &User) -> bool {
         (user.uid() != 0 || user.gid() != 0)
             && !self.read_only
-            && !self.guest_path.as_os_str().is_empty()
-            && !self.guest_path.starts_with("/dev")
+            && is_filesystem_mount(&self.guest_path)
     }
 }
 
+pub(crate) fn is_filesystem_mount(path: &std::path::Path) -> bool {
+    !path.as_os_str().is_empty() && !path.starts_with("/dev")
+}
+
 /// A requested mount persisted with the workload before the device is opened.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VolumeMount {
     pub volume_id: String,
     pub guest_path: PathBuf,
@@ -145,6 +148,8 @@ pub struct MicroVm {
     pub(crate) uses_kata: Option<bool>,
     pub image: String,
     pub command: Vec<String>,
+    #[serde(default)]
+    pub args: Vec<String>,
     pub env: Vec<(String, String)>,
     #[serde(default)]
     pub(crate) user: String,

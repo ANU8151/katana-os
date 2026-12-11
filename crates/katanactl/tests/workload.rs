@@ -4,9 +4,10 @@ use std::time::Duration;
 
 use katana_proto::workload::{
     workload_service_server::{WorkloadService, WorkloadServiceServer},
-    CreateWorkloadRequest, CreateWorkloadResponse, DeleteWorkloadRequest, DeleteWorkloadResponse,
-    ExecEvent, ExecRequest, GetWorkloadRequest, ListWorkloadsRequest, ListWorkloadsResponse,
-    WorkloadInfo, WorkloadLogEntry, WorkloadLogsRequest, WorkloadStatsEvent, WorkloadStatsRequest,
+    CompareWorkloadRequest, CompareWorkloadResponse, CreateWorkloadRequest, CreateWorkloadResponse,
+    DeleteWorkloadRequest, DeleteWorkloadResponse, ExecEvent, ExecRequest, GetWorkloadRequest,
+    ListWorkloadsRequest, ListWorkloadsResponse, WorkloadInfo, WorkloadLogEntry,
+    WorkloadLogsRequest, WorkloadStatsEvent, WorkloadStatsRequest,
 };
 use tokio::net::TcpListener;
 use tokio::process::Command;
@@ -70,6 +71,15 @@ impl WorkloadService for WorkloadApi {
         _: Request<GetWorkloadRequest>,
     ) -> Result<Response<WorkloadInfo>, Status> {
         Err(Status::unimplemented("get workload"))
+    }
+
+    async fn compare_workload(
+        &self,
+        _request: Request<CompareWorkloadRequest>,
+    ) -> Result<Response<CompareWorkloadResponse>, Status> {
+        Err(Status::unimplemented(
+            "not needed for workload lookup tests",
+        ))
     }
 
     async fn delete_workload(

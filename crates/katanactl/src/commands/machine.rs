@@ -673,6 +673,7 @@ pub struct MultiNodeVersionEntry {
     pub node: String,
     pub version: String,
     pub git_sha: String,
+    pub build_date: String,
     pub kernel: String,
     pub arch: String,
 }
@@ -682,17 +683,27 @@ pub struct MultiNodeVersionList(pub Vec<MultiNodeVersionEntry>);
 
 impl Printable for MultiNodeVersionList {
     fn print_table(&self) {
-        let mut table = output::styled_table(&["NODE", "VERSION", "GIT SHA", "KERNEL", "ARCH"]);
+        let mut table =
+            output::styled_table(&["NODE", "VERSION", "GIT SHA", "BUILD DATE", "KERNEL", "ARCH"]);
         for e in &self.0 {
             table.add_row(vec![
                 comfy_table::Cell::new(&e.node),
                 comfy_table::Cell::new(&e.version),
                 comfy_table::Cell::new(&e.git_sha),
+                comfy_table::Cell::new(&e.build_date),
                 comfy_table::Cell::new(&e.kernel),
                 comfy_table::Cell::new(&e.arch),
             ]);
         }
         println!("{table}");
+    }
+}
+
+fn version_sha(git_sha: String, build_hash: String) -> String {
+    if git_sha.is_empty() {
+        build_hash
+    } else {
+        git_sha
     }
 }
 
@@ -709,7 +720,8 @@ pub async fn handle_multi_node_version(mut mnc: MultiNodeClient, fmt: OutputForm
                 entries.push(MultiNodeVersionEntry {
                     node: node.clone(),
                     version: r.version,
-                    git_sha: r.build_hash,
+                    git_sha: version_sha(r.git_sha, r.build_hash),
+                    build_date: r.build_date,
                     kernel: r.kernel_version,
                     arch: r.arch,
                 });
@@ -719,6 +731,7 @@ pub async fn handle_multi_node_version(mut mnc: MultiNodeClient, fmt: OutputForm
                     node: node.clone(),
                     version: "ERROR".into(),
                     git_sha: e.to_string(),
+                    build_date: String::new(),
                     kernel: String::new(),
                     arch: String::new(),
                 });
@@ -1306,8 +1319,8 @@ pub async fn handle(cmd: MachineCmd, client: &mut KatanaClient, fmt: OutputForma
             output::print(
                 &VersionInfo {
                     version: resp.version,
-                    git_sha: resp.build_hash,
-                    build_date: String::new(),
+                    git_sha: version_sha(resp.git_sha, resp.build_hash),
+                    build_date: resp.build_date,
                     kernel: resp.kernel_version,
                     arch: resp.arch,
                 },
@@ -2439,6 +2452,8 @@ async fn collect_support_bundle(client: &mut KatanaClient) -> Result<serde_json:
             json!({
                 "version": resp.version,
                 "build_hash": resp.build_hash,
+                "git_sha": resp.git_sha,
+                "build_date": resp.build_date,
                 "kernel_version": resp.kernel_version,
                 "arch": resp.arch,
             })

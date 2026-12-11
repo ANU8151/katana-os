@@ -114,7 +114,7 @@ boot_vm() {
             -device usb-storage,bus=xhci.0,drive=installer,bootindex=1
         )
     fi
-    qemu-system-x86_64 -machine q35,accel=kvm -cpu "$cpu" -smp 4 -m 4096 \
+    TPM_DIR="${TPM_DIR:-$run/vtpm-state}" "$repo/scripts/qemu-with-tpm.sh" qemu-system-x86_64 -machine q35,accel=kvm -cpu "$cpu" -smp 4 -m 4096 \
         -display none -monitor none -serial "file:$run/$phase.serial.log" -no-reboot \
         -drive "if=pflash,format=raw,readonly=on,file=$ovmf_code" \
         -drive "if=pflash,format=raw,file=$run/OVMF_VARS.fd" \

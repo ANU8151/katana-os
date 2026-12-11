@@ -565,7 +565,7 @@ QEMU_MACHINE="q35,accel=kvm,kernel-irqchip=on"
 echo -e "  ${DIM}QEMU machine: ${QEMU_MACHINE}; CPU: ${QEMU_CPU}${RST}"
 
 start_qemu_install_phase() {
-    qemu-system-x86_64 \
+    TPM_DIR="${TPM_DIR:-${STATE_DISK}.vtpm}" "${WORKSPACE}/scripts/qemu-with-tpm.sh" qemu-system-x86_64 \
         -name "${VM_NAME}-install" \
         -machine "${QEMU_MACHINE}" \
         -m "${GUEST_MEM}" \
@@ -590,7 +590,7 @@ start_qemu_install_phase() {
 }
 
 start_qemu_boot_phase() {
-    qemu-system-x86_64 \
+    TPM_DIR="${TPM_DIR:-${STATE_DISK}.vtpm}" "${WORKSPACE}/scripts/qemu-with-tpm.sh" qemu-system-x86_64 \
         -name "${VM_NAME}" \
         -machine "${QEMU_MACHINE}" \
         -m "${GUEST_MEM}" \

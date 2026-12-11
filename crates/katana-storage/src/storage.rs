@@ -174,11 +174,9 @@ impl StorageManager {
         let loop_dev = crypt::setup_loop_device(&backing_path)?;
         let guard = self.derive_volume_key(tenant_id, &volume_id, lock_to_state)?;
         if let Err(e) =
-            crypt::luks_format(std::path::Path::new(&loop_dev), &guard.key, &self.config)
-                .and_then(|_| {
-                    crypt::luks_open(std::path::Path::new(&loop_dev), &dm_name, &guard.key)
-                })
-                .and_then(|_| crypt::mkfs(&dm_name))
+            crypt::luks_format(std::path::Path::new(&loop_dev), &guard.key, &self.config).and_then(
+                |_| crypt::luks_open(std::path::Path::new(&loop_dev), &dm_name, &guard.key),
+            )
         {
             let _ = crypt::luks_close(&dm_name);
             let _ = crypt::teardown_loop_device(&loop_dev);
@@ -353,6 +351,30 @@ impl StorageManager {
             loop_device,
             device_path,
         })
+    }
+
+    /// Prepare the unlocked block device for Kata's guest-side ext4 mount.
+    pub async fn prepare_block_filesystem(
+        &self,
+        volume_id: &str,
+        workload_id: &str,
+        device: PathBuf,
+    ) -> Result<()> {
+        let store = Arc::clone(&self.store);
+        let volume_id = volume_id.to_owned();
+        let workload_id = workload_id.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let store = store.blocking_write();
+            let volume = store.get_volume(&volume_id)?;
+            if volume.attached_to.as_slice() != [workload_id] {
+                return Err(StorageError::InvalidVolumeRequest(format!(
+                    "volume {volume_id} must be reserved by one workload to prepare its filesystem"
+                )));
+            }
+            crypt::ensure_ext4(&device)
+        })
+        .await
+        .map_err(std::io::Error::other)?
     }
 
     /// Set ownership of a detached ext4 filesystem's root before passing its

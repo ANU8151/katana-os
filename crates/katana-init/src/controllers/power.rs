@@ -24,8 +24,8 @@ pub fn spawn(host_control_tx: tokio::sync::mpsc::Sender<crate::control::HostCont
 fn run_blocking(host_control_tx: tokio::sync::mpsc::Sender<crate::control::HostControlCommand>) {
     // Outer retry loop: devtmpfs may not have populated /dev/input/event* yet
     // when katana-init starts. Scan every 1 s until a KEY_POWER device appears.
+    info!("PowerController: scanning /dev/input for KEY_POWER (116) device...");
     loop {
-        info!("PowerController: scanning /dev/input for KEY_POWER (116) device...");
         match find_power_button() {
             Some((path, mut dev)) => {
                 info!(device = %path, "PowerController: successfully bound to power button device");

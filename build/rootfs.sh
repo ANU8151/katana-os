@@ -1,4 +1,4 @@
-#!/bin/sh
+#!/usr/bin/env bash
 # Katana OS — Rootfs construction script
 # Usage: ./rootfs.sh <workspace_root> <rust_target> <build_dir> <output_squashfs>
 set -euo pipefail
@@ -64,7 +64,7 @@ default_vcpus: 1
 default_memory_mb: 256
 vsock_cid_base: 100
 boot_timeout_ms: 600000
-agent_sock_timeout_ms: 5000
+agent_sock_timeout_ms: 60000
 RTEOF
 
 mkdir -p "${ROOTFS}/etc/containerd"
@@ -82,6 +82,9 @@ disabled_plugins = [
 
 [grpc]
   address = "/run/containerd/containerd.sock"
+
+[timeouts]
+  "io.containerd.timeout.shim.load" = "60s"
 
 [plugins."io.containerd.grpc.v1.cri".containerd]
   snapshotter = "overlayfs"
@@ -254,8 +257,8 @@ bundle_host_tool() {
             echo "       Install cryptsetup (for example: apt install cryptsetup-bin, apk add cryptsetup)." >&2
             exit 1
         fi
-        if [ "${KATANA_IMAGE_VARIANT}" = "production" ] && { [ "${name}" = "ip" ] || [ "${name}" = "nft" ]; }; then
-            echo "ERROR: ${name} is required to build a production rootfs with workload networking." >&2
+        if [ "${KATANA_IMAGE_VARIANT}" = "production" ] && { [ "${name}" = "ip" ] || [ "${name}" = "nft" ] || [ "${name}" = "blkid" ] || [ "${name}" = "mkfs.ext4" ]; }; then
+            echo "ERROR: ${name} is required to build a production rootfs with workload networking and storage." >&2
             exit 1
         fi
         echo "WARN: ${name} not found — feature may be unavailable" >&2
@@ -355,11 +358,29 @@ bundle_host_tool dmsetup \
     /usr/sbin/dmsetup \
     /sbin/dmsetup \
     /usr/bin/dmsetup
+CHRONYD="$(command -v chronyd || true)"
+if [ ! -x "${CHRONYD}" ]; then
+    echo "ERROR: chronyd is required to build the rootfs. Install the chrony host package." >&2
+    exit 1
+fi
+install -m 0755 "${CHRONYD}" "${ROOTFS}/usr/local/bin/katana-ntpd"
+copy_runtime_lib_deps "${ROOTFS}/usr/local/bin/katana-ntpd"
+if [ -f /usr/share/doc/chrony/copyright ]; then
+    install -Dm644 /usr/share/doc/chrony/copyright "${ROOTFS}/usr/share/doc/chrony/copyright"
+fi
+printf '%s\n' 'root:x:0:0:root:/root:/sbin/nologin' > "${ROOTFS}/etc/passwd"
+printf '%s\n' 'root:x:0:root' > "${ROOTFS}/etc/group"
+
 bundle_host_tool mkfs.ext4 \
     "${BUILD_DIR}/external/mkfs.ext4" \
     /usr/sbin/mkfs.ext4 \
     /sbin/mkfs.ext4 \
     /usr/bin/mkfs.ext4
+bundle_host_tool blkid \
+    "${BUILD_DIR}/external/blkid" \
+    /usr/sbin/blkid \
+    /sbin/blkid \
+    /usr/bin/blkid
 bundle_host_tool mke2fs \
     "${BUILD_DIR}/external/mke2fs" \
     /usr/sbin/mke2fs \
@@ -446,9 +467,8 @@ chmod 1777 "${ROOTFS}/tmp"
 
 # ── Step C: Generate build-info.json ─────────────────────────────────────────
 
-GIT_SHA="$(cd "${WORKSPACE_ROOT}" && git rev-parse HEAD 2>/dev/null || echo "unknown")"
-BUILD_DATE="$(date -u -d "@${SOURCE_DATE_EPOCH:-$(date +%s)}" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null \
-              || date -u +%Y-%m-%dT%H:%M:%SZ)"
+GIT_SHA="${KATANA_GIT_SHA:-$(cd "${WORKSPACE_ROOT}" && git rev-parse --short=12 HEAD 2>/dev/null || echo dev)}"
+BUILD_DATE="${KATANA_BUILD_DATE:-$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || echo unknown)}"
 RUST_VERSION="$(rustc --version 2>/dev/null || echo "unknown")"
 CARGO_VERSION="$(grep '^version' "${WORKSPACE_ROOT}/Cargo.toml" | head -1 | sed 's/.*"\(.*\)".*/\1/' 2>/dev/null || echo "0.1.0")"
 

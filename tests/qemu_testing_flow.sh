@@ -452,7 +452,7 @@ echo -e "  ${GRN}${STATE_DISK}${RST} (blank — Katana installer will partition 
 # ── QEMU helpers ──────────────────────────────────────────────────────────────
 
 start_qemu_install_phase() {
-    qemu-system-x86_64 \
+    TPM_DIR="${TPM_DIR:-${STATE_DISK}.vtpm}" "${WORKSPACE}/scripts/qemu-with-tpm.sh" qemu-system-x86_64 \
         -name "${VM_NAME}-install" \
         -m "${GUEST_MEM}" \
         -smp 2 \
@@ -474,7 +474,7 @@ start_qemu_install_phase() {
 }
 
 start_qemu_boot_phase() {
-    qemu-system-x86_64 \
+    TPM_DIR="${TPM_DIR:-${STATE_DISK}.vtpm}" "${WORKSPACE}/scripts/qemu-with-tpm.sh" qemu-system-x86_64 \
         -name "${VM_NAME}" \
         -m "${GUEST_MEM}" \
         -smp 2 \

@@ -79,8 +79,8 @@ pub async fn run(registry: Arc<Registry>) {
                             generation,
                             "DhcpController: carrier UP — scheduling fresh DHCP acquisition after hysteresis"
                         );
-                        let _ = registry.address.send(AddressStatus::None);
-                        let _ = registry.connectivity.send(ConnectivityStatus::Unknown);
+                        registry.address.send_replace(AddressStatus::None);
+                        registry.connectivity.send_replace(ConnectivityStatus::Unknown);
                         registry.notify();
 
                         let registry2 = Arc::clone(&registry);
@@ -113,8 +113,8 @@ pub async fn run(registry: Arc<Registry>) {
                         if let Some(lease) = active_lease.take() {
                             clear_lease(&lease, true).await;
                         }
-                        let _ = registry.address.send(AddressStatus::None);
-                        let _ = registry.connectivity.send(ConnectivityStatus::Degraded {
+                        registry.address.send_replace(AddressStatus::None);
+                        registry.connectivity.send_replace(ConnectivityStatus::Degraded {
                             reason: format!("link down on {iface}"),
                         });
                         registry.notify();
@@ -126,8 +126,8 @@ pub async fn run(registry: Arc<Registry>) {
                         if let Some(lease) = active_lease.take() {
                             clear_lease(&lease, false).await;
                         }
-                        let _ = registry.address.send(AddressStatus::None);
-                        let _ = registry.connectivity.send(ConnectivityStatus::Unknown);
+                        registry.address.send_replace(AddressStatus::None);
+                        registry.connectivity.send_replace(ConnectivityStatus::Unknown);
                         registry.notify();
                     }
                 }
@@ -156,7 +156,7 @@ pub async fn run(registry: Arc<Registry>) {
                     Err(error) if error.is_cancelled() => {}
                     Err(error) => {
                         warn!(%error, "DhcpController: DHCP acquisition task ended unexpectedly");
-                        let _ = registry.address.send(AddressStatus::None);
+                        registry.address.send_replace(AddressStatus::None);
                         registry.notify();
                     }
                 }
@@ -258,7 +258,7 @@ async fn acquire_loop(
                         error = %error,
                         "DhcpController: DHCP lease received but address apply failed — retrying"
                     );
-                    let _ = registry.address.send(AddressStatus::None);
+                    registry.address.send_replace(AddressStatus::None);
                     registry.notify();
                     tokio::time::sleep(std::time::Duration::from_secs(5)).await;
                     continue;
@@ -278,7 +278,7 @@ async fn acquire_loop(
                     "DhcpController: DHCP lease acquired"
                 );
 
-                let _ = registry.address.send(AddressStatus::Assigned {
+                registry.address.send_replace(AddressStatus::Assigned {
                     iface: iface.clone(),
                     ip,
                     gateway,
@@ -289,7 +289,7 @@ async fn acquire_loop(
             }
             Err(e) => {
                 warn!(iface = %iface, error = %e, "DhcpController: DHCP acquisition failed");
-                let _ = registry.address.send(AddressStatus::None);
+                registry.address.send_replace(AddressStatus::None);
                 registry.notify();
                 tokio::time::sleep(std::time::Duration::from_secs(5)).await;
                 if !link_is_still_up(&registry, &iface) {
@@ -413,7 +413,7 @@ async fn renew_loop(registry: Arc<Registry>, mut lease: katana_platform::dhcp::D
                 // Re-apply in case gateway or DNS changed.
                 if let Err(error) = apply_lease(&new_lease).await {
                     warn!(%error, "DhcpController: renewed lease apply failed — clearing address");
-                    let _ = registry.address.send(AddressStatus::None);
+                    registry.address.send_replace(AddressStatus::None);
                     registry.notify();
                     return;
                 }
@@ -426,7 +426,7 @@ async fn renew_loop(registry: Arc<Registry>, mut lease: katana_platform::dhcp::D
                         .iter()
                         .map(|a| a.to_string())
                         .collect();
-                    let _ = registry.address.send(AddressStatus::Assigned {
+                    registry.address.send_replace(AddressStatus::Assigned {
                         iface: new_lease.interface.clone(),
                         ip,
                         gateway,
@@ -439,7 +439,7 @@ async fn renew_loop(registry: Arc<Registry>, mut lease: katana_platform::dhcp::D
             }
             Err(e) => {
                 warn!(error = %e, "DhcpController: lease renewal failed — clearing address");
-                let _ = registry.address.send(AddressStatus::None);
+                registry.address.send_replace(AddressStatus::None);
                 registry.notify();
                 return;
             }

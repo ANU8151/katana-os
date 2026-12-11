@@ -296,7 +296,7 @@ pub struct RoutingRuleSpec {
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct TimeSpec {
-    /// NTP server hostnames or IPs. Defaults to system NTP if empty.
+    /// NTP server hostnames or IPs. An empty list disables the time service.
     pub servers: Vec<String>,
     /// Set to true to disable NTP entirely.
     pub disabled: bool,

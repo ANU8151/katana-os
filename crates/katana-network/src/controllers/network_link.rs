@@ -40,7 +40,7 @@ pub async fn run(registry: Arc<Registry>) {
     // ── 1. Fast-path: link already UP (common on second/subsequent boots) ─────
     if let Some(iface) = sysfs_any_link_up() {
         info!(iface = %iface, "NetworkLinkController: physical NIC already UP");
-        let _ = registry.link.send(LinkStatus::Up { iface });
+        registry.link.send_replace(LinkStatus::Up { iface });
         registry.notify();
     }
 
@@ -452,7 +452,7 @@ fn process_netlink_messages(registry: &Registry, buf: &[u8]) -> Vec<(String, u32
                             sysfs_carrier = ?sysfs_carrier,
                             "NetworkLinkController: physical NIC carrier DOWN"
                         );
-                        let _ = registry.link.send(LinkStatus::Down {
+                        registry.link.send_replace(LinkStatus::Down {
                             iface: iface_name.clone(),
                         });
                         registry.notify();
@@ -472,7 +472,9 @@ fn process_netlink_messages(registry: &Registry, buf: &[u8]) -> Vec<(String, u32
                         sysfs_carrier = ?sysfs_carrier,
                         "NetworkLinkController: physical NIC carrier UP"
                     );
-                    let _ = registry.link.send(LinkStatus::Up { iface: iface_name });
+                    registry
+                        .link
+                        .send_replace(LinkStatus::Up { iface: iface_name });
                     registry.notify();
                 }
             }
@@ -513,7 +515,7 @@ fn sync_sysfs_link_state(registry: &Registry) {
             );
             if !already_up {
                 info!(iface = %iface, "NetworkLinkController: link UP (sysfs poll)");
-                let _ = registry.link.send(LinkStatus::Up { iface });
+                registry.link.send_replace(LinkStatus::Up { iface });
                 registry.notify();
             }
         }
@@ -524,7 +526,7 @@ fn sync_sysfs_link_state(registry: &Registry) {
                 LinkStatus::Unknown => "unknown".to_string(),
             };
             warn!(iface = %current_iface, "NetworkLinkController: link DOWN (sysfs poll)");
-            let _ = registry.link.send(LinkStatus::Down {
+            registry.link.send_replace(LinkStatus::Down {
                 iface: current_iface,
             });
             registry.notify();

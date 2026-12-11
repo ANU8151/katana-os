@@ -8,8 +8,8 @@ OUTPUT_CONFIG="${2:?}"
 KERNEL_PATH="${3:?}"
 IMAGE_PATH="${4:?}"
 VERITY_PARAMS_FILE="${5:?}"
-DEBUG_ENABLED="true"
-LOG_LEVEL="debug"
+DEBUG_ENABLED="${6:-false}"
+LOG_LEVEL="${7:-info}"
 
 case "${DEBUG_ENABLED}" in
     true|false) ;;
@@ -54,6 +54,16 @@ awk \
     -v debug_enabled="${DEBUG_ENABLED}" \
     -v log_level="${LOG_LEVEL}" '
     /^\[/ { section = $0 }
+    section == "[agent.kata]" && $0 == section {
+        print
+        print "dial_timeout_ms = 250"
+        print "reconnect_timeout_ms = 60000"
+        print "request_timeout_ms = 60000"
+        print "health_check_request_timeout_ms = 30000"
+        print "create_container_timeout = 60"
+        next
+    }
+    section == "[agent.kata]" && /^[[:space:]]*#?[[:space:]]*(dial_timeout_ms|reconnect_timeout_ms|request_timeout_ms|health_check_request_timeout_ms|create_container_timeout)[[:space:]]*=/ { next }
     /^[[:space:]]*#?[[:space:]]*disable_block_device_use[[:space:]]*=/ { next }
 
     section == "[hypervisor.dragonball]" && /^kernel[[:space:]]*=/ {

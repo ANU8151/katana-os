@@ -221,24 +221,61 @@ pub fn luks_close(dm_name: &str) -> Result<()> {
 }
 
 /// Create a filesystem on a dm device (ext4).
-pub fn mkfs(dm_name: &str) -> Result<()> {
-    let dm_path = format!("/dev/mapper/{dm_name}");
+pub fn ensure_ext4(device: &Path) -> Result<()> {
+    with_ext4(device, || {
+        let output = Command::new("mkfs.ext4")
+            .args(["-q", "-F"])
+            .arg(device)
+            .output()?;
+        if !output.status.success() {
+            return Err(StorageError::CryptsetupFailed(format!(
+                "mkfs.ext4 {}: {}",
+                device.display(),
+                String::from_utf8_lossy(&output.stderr)
+            )));
+        }
+        info!(device = %device.display(), "ext4 filesystem created");
+        Ok(())
+    })
+}
 
-    let output = Command::new("mkfs.ext4")
-        .arg("-q")
-        .arg(&dm_path)
-        .output()
-        .map_err(|e| StorageError::CryptsetupFailed(format!("mkfs spawn: {e}")))?;
+fn with_ext4(device: &Path, format: impl FnOnce() -> Result<()>) -> Result<()> {
+    use std::os::unix::fs::FileTypeExt;
 
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(StorageError::CryptsetupFailed(format!(
-            "mkfs.ext4 {dm_path}: {stderr}"
+    let kind = std::fs::metadata(device)?.file_type();
+    if !kind.is_file() && !kind.is_block_device() {
+        return Err(StorageError::InvalidVolumeRequest(format!(
+            "{} is not a block device or image",
+            device.display()
         )));
     }
-
-    info!(dm_name, "ext4 filesystem created");
-    Ok(())
+    // Low-level probing detects partition tables as well as filesystems and
+    // returns a distinct error for ambiguous signatures. Never format either.
+    let probe = Command::new("blkid")
+        .args(["-p", "-o", "export"])
+        .arg(device)
+        .output()?;
+    match probe.status.code() {
+        Some(0)
+            if probe
+                .stdout
+                .split(|b| *b == b'\n')
+                .any(|line| line == b"TYPE=ext4")
+                && !probe
+                    .stdout
+                    .split(|b| *b == b'\n')
+                    .any(|line| line.starts_with(b"PTTYPE=")) =>
+        {
+            Ok(())
+        }
+        Some(2) if probe.stderr.is_empty() => format(),
+        _ => Err(StorageError::InvalidVolumeRequest(format!(
+            "{} does not contain an unformatted volume or an ext4 filesystem (blkid: {} {})",
+            device.display(),
+            String::from_utf8_lossy(&probe.stdout).trim(),
+            String::from_utf8_lossy(&probe.stderr).trim()
+        ))),
+    }
 }
 
 /// Change the filesystem root only, leaving any existing files untouched.
@@ -357,5 +394,34 @@ impl Drop for KeyGuard {
         if let Some(ref dir) = self.temp_dir {
             let _ = std::fs::remove_dir_all(dir);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_existing_ext4_image_is_never_reformatted() {
+        if ["blkid", "mkfs.ext4"]
+            .iter()
+            .any(|tool| Command::new(tool).arg("-V").output().is_err())
+        {
+            eprintln!("skipping filesystem probe test: blkid and mkfs.ext4 are required");
+            return;
+        }
+        let file = tempfile::NamedTempFile::new().unwrap();
+        file.as_file().set_len(16 * 1024 * 1024).unwrap();
+        let called = std::cell::Cell::new(false);
+        with_ext4(file.path(), || {
+            called.set(true);
+            ensure_ext4(file.path())
+        })
+        .unwrap();
+        assert!(called.get());
+        with_ext4(file.path(), || {
+            panic!("an existing filesystem must not be reformatted")
+        })
+        .unwrap();
     }
 }

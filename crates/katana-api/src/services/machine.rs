@@ -156,17 +156,30 @@ impl MachineService for MachineServiceImpl {
             return Ok(Response::new(VersionResponse {
                 version: version_lines.join("\n"),
                 build_hash: results
-                    .into_iter()
-                    .map(|(_, r)| r.build_hash)
+                    .iter()
+                    .map(|(_, r)| r.build_hash.as_str())
                     .collect::<Vec<_>>()
                     .join(","),
                 kernel_version: String::new(),
                 arch: String::new(),
+                git_sha: results
+                    .iter()
+                    .map(|(_, r)| r.git_sha.as_str())
+                    .collect::<Vec<_>>()
+                    .join(","),
+                build_date: results
+                    .iter()
+                    .map(|(_, r)| r.build_date.as_str())
+                    .collect::<Vec<_>>()
+                    .join(","),
             }));
         }
+        let git_sha = option_env!("KATANA_GIT_SHA").unwrap_or("dev");
         Ok(Response::new(VersionResponse {
             version: env!("CARGO_PKG_VERSION").into(),
-            build_hash: option_env!("GIT_HASH").unwrap_or("dev").into(),
+            build_hash: git_sha.into(),
+            git_sha: git_sha.into(),
+            build_date: option_env!("KATANA_BUILD_DATE").unwrap_or("").into(),
             kernel_version: read_kernel_version(),
             arch: std::env::consts::ARCH.into(),
         }))

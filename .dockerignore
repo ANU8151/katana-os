@@ -18,6 +18,7 @@ build/katana-serial.log
 build/rootfs.squashfs
 build/systemd-bootx64.efi
 build/vmlinuz
+build/vtpm-state/
 
 test/
 tests/**/*.img

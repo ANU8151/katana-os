@@ -1,7 +1,11 @@
 # Versioned Katana image assembler. Build and publish one tag per Katana release:
 #   docker build -f build/Dockerfile.imager -t ghcr.io/anu8151/katana-imager:v1.0.0 .
 
-FROM rust:1.85-bookworm AS builder
+FROM rust:1-bookworm AS builder
+
+ARG KATANA_GIT_SHA
+ARG KATANA_BUILD_DATE
+ENV KATANA_GIT_SHA=${KATANA_GIT_SHA} KATANA_BUILD_DATE=${KATANA_BUILD_DATE}
 
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./

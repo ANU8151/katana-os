@@ -120,6 +120,8 @@ pub struct WorkloadSpec {
     #[serde(default)]
     pub command: Vec<String>,
     #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
     pub env: HashMap<String, String>,
     #[serde(default)]
     pub user: String,
@@ -208,7 +210,15 @@ pub(super) fn read_stack(file: &str) -> Result<Stack> {
         reason: format!("YAML parse: {e}"),
     })?;
     let mut bindings = std::collections::HashSet::new();
+    let mut workload_names = std::collections::HashSet::new();
     for workload in &stack.workloads {
+        let tenant = workload.tenant.as_deref().unwrap_or(&stack.tenant.name);
+        if !workload_names.insert((tenant, workload.name.as_str())) {
+            return Err(KatanaError::InvalidFile {
+                path: file.into(),
+                reason: format!("duplicate workload {tenant}/{}", workload.name),
+            });
+        }
         let ports =
             parse_published_ports(&workload.ports).map_err(|reason| KatanaError::InvalidFile {
                 path: file.into(),
@@ -497,55 +507,83 @@ async fn ensure_workloads(
         .into_inner()
         .workloads;
 
+    let mut changes = Vec::new();
+    let mut replacements = std::collections::HashSet::new();
     for spec in &stack.workloads {
         let tenant = spec.tenant.as_deref().unwrap_or(&stack.tenant.name);
-        if let Some(workload) = existing
+        let desired = spec.to_request(tenant, volume_ids)?;
+        let old_id = existing
             .iter()
             .find(|w| w.name == spec.name && w.tenant == tenant)
-        {
-            let bindings = |ports: &[String]| {
-                let mut ports = parse_published_ports(ports)
-                    .unwrap_or_default()
-                    .iter()
-                    .map(ToString::to_string)
-                    .collect::<Vec<_>>();
-                ports.sort_unstable();
-                ports
-            };
-            if bindings(&workload.ports) != bindings(&spec.ports) {
-                return Err(KatanaError::Other(format!(
-                    "workload {tenant}/{} already exists with different ports; delete it before applying port changes", spec.name
-                )));
+            .map(|w| w.workload_id.as_str());
+        if let Some(workload_id) = old_id {
+            let comparison = client
+                .workload
+                .compare_workload(katana_proto::workload::CompareWorkloadRequest {
+                    workload_id: workload_id.into(),
+                    desired: Some(desired.clone()),
+                })
+                .await
+                .map_err(KatanaError::from)?
+                .into_inner();
+            if comparison.matches {
+                println!("[=] Workload {} unchanged", spec.name);
+                continue;
             }
+            replacements.insert(workload_id);
+        }
+        changes.push((desired, old_id));
+    }
 
-            println!("[=] Workload {} unchanged", spec.name);
-            if workload.state == katana_proto::workload::WorkloadState::Failed as i32 {
-                println!("    workload is present but failed; delete it before reconciling");
-            }
-        } else {
-            create_workload(client, stack, spec, volume_ids).await?;
-            println!("[+] Workload {} created", spec.name);
+    let mut occupied = HashMap::new();
+    for workload in &existing {
+        if replacements.contains(workload.workload_id.as_str()) {
+            continue;
+        }
+        for port in parse_published_ports(&workload.ports).map_err(KatanaError::Other)? {
+            occupied.insert(port.binding(), workload);
         }
     }
-    Ok(())
-}
+    for (desired, _) in &changes {
+        for port in parse_published_ports(&desired.ports).map_err(KatanaError::Other)? {
+            if let Some(owner) = occupied.get(&port.binding()) {
+                return Err(KatanaError::Other(format!(
+                    "host binding {}/{} is already used by workload {}/{}",
+                    port.host, port.protocol, owner.tenant, owner.name
+                )));
+            }
+        }
+    }
 
-async fn create_workload(
-    client: &mut KatanaClient,
-    stack: &Stack,
-    spec: &WorkloadSpec,
-    volume_ids: &HashMap<String, String>,
-) -> Result<String> {
-    let resp = client
-        .workload
-        .create_workload(spec.to_request(
-            spec.tenant.as_deref().unwrap_or(&stack.tenant.name),
-            volume_ids,
-        )?)
-        .await
-        .map_err(KatanaError::from)?
-        .into_inner();
-    Ok(resp.workload_id)
+    // Release the old bindings before creating any replacements. This also
+    // allows workloads in the same stack to exchange published ports.
+    for (_, old_id) in &changes {
+        if let Some(workload_id) = old_id {
+            client
+                .workload
+                .delete_workload(katana_proto::workload::DeleteWorkloadRequest {
+                    workload_id: (*workload_id).into(),
+                    force: true,
+                })
+                .await
+                .map_err(KatanaError::from)?;
+        }
+    }
+    for (desired, old_id) in changes {
+        let name = desired.name.clone();
+        let (symbol, action) = if old_id.is_some() {
+            ("~", "updated")
+        } else {
+            ("+", "created")
+        };
+        client
+            .workload
+            .create_workload(desired)
+            .await
+            .map_err(KatanaError::from)?;
+        println!("[{symbol}] Workload {name} {action}");
+    }
+    Ok(())
 }
 
 async fn delete_workloads(client: &mut KatanaClient, stack: &Stack) -> Result<()> {
@@ -822,6 +860,7 @@ impl WorkloadSpec {
             tenant: tenant.to_string(),
             image: self.image.clone(),
             command: self.command.clone(),
+            args: self.args.clone(),
             env: self.env.clone(),
             user: self.user.clone(),
             capabilities: self.capabilities.as_ref().map(|caps| WorkloadCapabilities {
@@ -958,6 +997,33 @@ mod tests {
                 serde_yaml::from_str(&format!("name: test\nimage: alpine\nuser: {user}")).unwrap();
             assert_eq!(spec.user, user);
         }
+    }
+
+    #[test]
+    fn desired_workload_comparison_includes_args_environment_and_resolved_mounts() {
+        let spec: WorkloadSpec = serde_yaml::from_str(
+            r#"name: app
+image: alpine
+command: [/bin/app]
+args: [--check]
+env: { MODE: demo }
+storage_mounts:
+  - { volume: data, mount_path: /data, read_only: true }
+ports: ["8080:80"]
+"#,
+        )
+        .unwrap();
+        let volume_ids = HashMap::from([("data".into(), "volume-id".into())]);
+        let original = spec.to_request("test", &volume_ids).unwrap();
+        assert_eq!(original.command, ["/bin/app"]);
+        assert_eq!(original.args, ["--check"]);
+        assert_eq!(original.env["MODE"], "demo");
+        assert_eq!(original.storage_mounts[0].volume_id, "volume-id");
+        assert!(original.storage_mounts[0].read_only);
+        assert_eq!(original.ports, ["8080:80"]);
+        let mut edited = spec;
+        edited.args[0] = "--serve".into();
+        assert_ne!(edited.to_request("test", &volume_ids).unwrap(), original);
     }
 
     #[test]

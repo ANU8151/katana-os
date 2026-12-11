@@ -37,3 +37,25 @@ fn proc_mount_parser_marks_tmpfs_state_as_ephemeral() {
     assert_eq!(entry.fs_type, "tmpfs");
     assert!(!entry.is_persistent_state());
 }
+
+#[test]
+fn connectivity_and_lease_become_running_when_confirmed() {
+    use crate::resources::ResourcePhase;
+
+    assert_eq!(connectivity(false).phase, ResourcePhase::Pending);
+    assert_eq!(connectivity(true).phase, ResourcePhase::Running);
+    assert_eq!(
+        network_lease(false, false, None).phase,
+        ResourcePhase::Pending
+    );
+    assert_eq!(
+        network_lease(false, true, None).phase,
+        ResourcePhase::Reconciling
+    );
+    for dhcp_delegated in [true, false] {
+        assert_eq!(
+            network_lease(true, dhcp_delegated, None).phase,
+            ResourcePhase::Running
+        );
+    }
+}

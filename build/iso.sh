@@ -1,4 +1,4 @@
-#!/bin/sh
+#!/usr/bin/env bash
 # Katana OS — Talos-style hybrid ISO image (BIOS + EFI)
 #
 # Architecture:
@@ -55,7 +55,7 @@ INITRD="${BUILD_DIR}/katana.initrd"
 ISO_OUT="${OUTPUT_DIR}/katana.iso"
 UKI_OUT="${OUTPUT_DIR}/katana.efi"
 
-GIT_SHA="$(cd "${WORKSPACE_ROOT}" && git rev-parse --short HEAD 2>/dev/null || echo "dev")"
+GIT_SHA="${KATANA_GIT_SHA:-$(cd "${WORKSPACE_ROOT}" && git rev-parse --short=12 HEAD 2>/dev/null || echo dev)}"
 VERSION="$(grep '^version' "${WORKSPACE_ROOT}/Cargo.toml" | head -1 | sed 's/.*"\(.*\)".*/\1/' 2>/dev/null || echo "0.1.0")"
 
 # Kata runtime log level: debug for dev-iso, warn for production.
@@ -433,6 +433,9 @@ disabled_plugins = [
 [grpc]
   address = "/run/containerd/containerd.sock"
 
+[timeouts]
+  "io.containerd.timeout.shim.load" = "60s"
+
 [plugins."io.containerd.grpc.v1.cri".containerd]
   snapshotter = "overlayfs"
   default_runtime_name = "kata"
@@ -704,11 +707,32 @@ fi
 copy_elf /usr/sbin/dmsetup
 
 # e2fsprogs — filesystem creation for encrypted volumes.
-for e2bin in mkfs.ext4 mke2fs e2fsck tune2fs; do
+for e2bin in mke2fs e2fsck tune2fs; do
     copy_elf "/usr/sbin/${e2bin}" 2>/dev/null \
         || copy_elf "/sbin/${e2bin}" 2>/dev/null \
         || true
 done
+
+# Production workload filesystems must be probed before they can be created.
+for volume_tool in blkid mkfs.ext4; do
+    tool_path="$(command -v "${volume_tool}" || true)"
+    if [ ! -x "${tool_path}" ]; then
+        echo "ERROR: ${volume_tool} is required to build the rootfs." >&2
+        exit 1
+    fi
+    copy_elf "${tool_path}"
+done
+
+CHRONYD="$(command -v chronyd || true)"
+if [ ! -x "${CHRONYD}" ]; then
+    echo "ERROR: chronyd is required to build the rootfs. Install the chrony host package." >&2
+    exit 1
+fi
+copy_elf "${CHRONYD}"
+mv "${ROOTFS_DIR}/usr/sbin/$(basename "${CHRONYD}")" "${ROOTFS_DIR}/usr/local/bin/katana-ntpd"
+if [ -f /usr/share/doc/chrony/copyright ]; then
+    install -Dm644 /usr/share/doc/chrony/copyright "${ROOTFS_DIR}/usr/share/doc/chrony/copyright"
+fi
 
 # util-linux tools — loop devices (losetup), block device ioctl (blockdev).
 for ubin in losetup blockdev wipefs; do
@@ -841,6 +865,8 @@ _SBOM_PKGS="${_SBOM_PKGS}$(spdx_pkg katana-api "${VERSION}" Apache-2.0 "${ROOTFS
 _SBOM_PKGS="${_SBOM_PKGS}$(spdx_pkg katana-gateway "${VERSION}" Apache-2.0 "${ROOTFS_DIR}/usr/local/bin/katana-gateway"),"
 _SBOM_PKGS="${_SBOM_PKGS}$(spdx_pkg katana-trustd "${VERSION}" Apache-2.0 "${ROOTFS_DIR}/usr/local/bin/katana-trustd"),"
 _SBOM_PKGS="${_SBOM_PKGS}$(spdx_pkg katana-dashboard "${VERSION}" Apache-2.0 "${ROOTFS_DIR}/usr/local/bin/katana-dashboard"),"
+CHRONY_VERSION="$("${CHRONYD}" -v | awk 'NR == 1 { print $4 }')"
+_SBOM_PKGS="${_SBOM_PKGS}$(spdx_pkg chrony "${CHRONY_VERSION}" GPL-2.0-only "${ROOTFS_DIR}/usr/local/bin/katana-ntpd"),"
 _SBOM_PKGS="${_SBOM_PKGS}$(spdx_pkg containerd "${CONTAINERD_VERSION}" Apache-2.0 "${ROOTFS_DIR}/usr/local/bin/containerd"),"
 _SBOM_PKGS="${_SBOM_PKGS}$(spdx_pkg virtiofsd "${VIRTIOFSD_VERSION}" "Apache-2.0 OR BSD-3-Clause" "${ROOTFS_DIR}/usr/local/bin/virtiofsd"),"
 _SBOM_PKGS="${_SBOM_PKGS}$(spdx_pkg kata-runtime-rs "${KATA_VERSION}" Apache-2.0 "${ROOTFS_DIR}/usr/bin/containerd-shim-kata-v2"),"

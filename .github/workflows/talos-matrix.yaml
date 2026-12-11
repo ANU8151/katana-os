@@ -135,7 +135,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            build-essential musl-tools mtools dosfstools xorriso squashfs-tools cryptsetup-bin tpm2-tools
+            build-essential musl-tools mtools dosfstools xorriso squashfs-tools cryptsetup-bin tpm2-tools chrony
 
       - name: Build factory distribution
         run: sudo make -C build factory-dist
@@ -200,7 +200,7 @@ jobs:
       - name: Install QEMU dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends qemu-system-x86 ovmf
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 ovmf swtpm
 
       - name: Run UEFI smoke target
         run: make -C build qemu-uefi
@@ -218,7 +218,7 @@ jobs:
       - name: Install QEMU BIOS dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends qemu-system-x86 xorriso grub-pc-bin
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 swtpm xorriso grub-pc-bin
 
       - name: Run BIOS smoke target
         run: make -C build qemu-bios

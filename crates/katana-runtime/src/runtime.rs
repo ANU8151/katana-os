@@ -710,6 +710,7 @@ impl RuntimeManager {
             uses_kata: None,
             image: req.image,
             command: req.command,
+            args: req.args,
             env: req.env.into_iter().collect(),
             user: req.user,
             capabilities: req
@@ -734,6 +735,34 @@ impl RuntimeManager {
         Self::persist(&self.state_dir, &vm)?;
         vms.insert(id.clone(), Arc::new(Workload::new(vm, &self.log_dir)?));
         Ok(id)
+    }
+
+    /// Compare desired input with the persisted workload, including records
+    /// created before spec reconciliation was added.
+    pub async fn compare_workload(
+        &self,
+        id: &str,
+        desired: &CreateWorkloadRequest,
+        mounts: &[VolumeMount],
+    ) -> Result<bool> {
+        let memory = self.validate_workload_and_resolve_memory(desired)?;
+        let network_ports =
+            parse_published_ports(&desired.ports).map_err(KatanaRuntimeError::InvalidWorkload)?;
+        let workload = self.workload(id).await?;
+        let vm = workload.vm.lock().await;
+        if vm.tenant != desired.tenant || vm.workload_name != desired.name {
+            return Err(KatanaRuntimeError::InvalidWorkload(
+                "desired tenant and name must match the workload being compared".into(),
+            ));
+        }
+        Ok(workload_spec_matches(
+            &vm,
+            desired,
+            mounts,
+            &network_ports,
+            memory,
+            self.config.default_vcpus,
+        ))
     }
 
     async fn workload(&self, id: &str) -> Result<Arc<Workload>> {
@@ -836,7 +865,12 @@ impl RuntimeManager {
                     self.record_running(workload, &ctd, pid, None).await;
                     return Ok(());
                 }
-                Err(error) => warn!(vm_id = id, %error, "could not recover previous task"),
+                Ok(TaskStatus::Unknown) => {
+                    return Err(KatanaRuntimeError::ContainerdApi(format!(
+                        "task state temporarily unavailable for {id}; retrying recovery"
+                    )));
+                }
+                Err(error) => return Err(error),
                 _ => {}
             }
         }
@@ -946,6 +980,11 @@ impl RuntimeManager {
                     mount.read_only,
                 )
                 .await?;
+            if crate::vm::is_filesystem_mount(&mount.guest_path) {
+                self.storage
+                    .prepare_block_filesystem(&mount.volume_id, id, device.device_path.clone())
+                    .await?;
+            }
             devices.push(BlockDevice {
                 path: device.device_path,
                 guest_path: mount.guest_path.clone(),
@@ -1341,6 +1380,48 @@ impl RuntimeManager {
             }
         }
     }
+}
+
+fn workload_spec_matches(
+    vm: &MicroVm,
+    desired: &CreateWorkloadRequest,
+    mounts: &[VolumeMount],
+    ports: &[katana_common::workload_ports::PublishedPort],
+    (min_memory, max_memory): (u32, u32),
+    default_vcpus: u32,
+) -> bool {
+    let resources = desired.resources.as_ref();
+    let vcpus = resources.map_or(0, |r| r.vcpus);
+    let vcpus = if vcpus == 0 { default_vcpus } else { vcpus };
+    let tier = match desired.tier {
+        1 => WorkloadTier::Burstable,
+        2 => WorkloadTier::BestEffort,
+        _ => WorkloadTier::Guaranteed,
+    };
+    let capabilities_match = desired.capabilities.as_ref().map_or_else(
+        || vm.capabilities.add.is_empty() && vm.capabilities.drop.is_empty(),
+        |caps| vm.capabilities.add == caps.add && vm.capabilities.drop == caps.drop,
+    );
+
+    vm.image == desired.image
+        && vm.command == desired.command
+        && vm.args == desired.args
+        && vm.env.len() == desired.env.len()
+        && vm
+            .env
+            .iter()
+            .all(|(key, value)| desired.env.get(key) == Some(value))
+        && vm.user == desired.user
+        && capabilities_match
+        && vm.tier == tier
+        && vm.vcpus == vcpus
+        && vm.memory_mb_min == min_memory
+        && vm.memory_mb_max == max_memory
+        && vm.hugepages == resources.is_some_and(|r| r.hugepages)
+        && vm.balloon == resources.is_some_and(|r| r.balloon)
+        && vm.volume_mounts == mounts
+        && vm.ports.len() == ports.len()
+        && ports.iter().all(|port| vm.ports.contains(port))
 }
 
 fn workload_uuid(id: &str) -> Result<Uuid> {

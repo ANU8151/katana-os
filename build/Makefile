@@ -22,6 +22,9 @@ SOURCE_DATE_EPOCH ?= $(shell git log -1 --format=%ct 2>/dev/null || date +%s)
 export SOURCE_DATE_EPOCH
 
 WORKSPACE_ROOT := $(shell cd .. && pwd)
+override export KATANA_GIT_SHA := $(or $(strip $(KATANA_GIT_SHA)),$(shell git rev-parse --short=12 HEAD 2>/dev/null || echo dev))
+override export KATANA_BUILD_DATE := $(or $(strip $(KATANA_BUILD_DATE)),$(shell date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || echo unknown))
+KATANA_BUILD_ARGS = --build-arg KATANA_GIT_SHA --build-arg KATANA_BUILD_DATE
 # When invoked via sudo, HOME points to /root — use the invoking user's home.
 REAL_HOME      := $(shell getent passwd $${SUDO_USER:-$$USER} | cut -d: -f6)
 CARGO          ?= $(REAL_HOME)/.cargo/bin/cargo
@@ -55,7 +58,7 @@ KATA_STATIC_SHA256 ?= ccbc0cbc591089d0c57012b78da64b23ef43e0bac0f869dc7bfebe8588
 
 # ── Phony targets ────────────────────────────────────────────────────────────
 
-.PHONY: all kernel kernel-image kernel-clean rootfs image os-assets audit-rootfs talos-gates iso uki disk verity-info katanactl katanactl-dist katanactl-windows clean sign check qemu-uefi qemu-bios fetch-external factory-assets factory-dist factory-dist-raw factory-dist-all factory-registry-login factory-base-image factory-publish-base factory-imager factory-publish-imager factory-publish-release
+.PHONY: all builder-image kernel kernel-image kernel-clean rootfs image os-assets audit-rootfs talos-gates iso uki disk verity-info katanactl katanactl-dist katanactl-windows clean sign check qemu-uefi qemu-bios fetch-external factory-assets factory-dist factory-dist-raw factory-dist-all factory-registry-login factory-base-image factory-publish-base factory-imager factory-publish-imager factory-publish-release
 
 all: kernel rootfs iso disk katanactl-dist
 	@echo "==> Katana build complete. Image: $(IMAGE)"
@@ -452,7 +455,7 @@ qemu-uefi: iso
 	fi; \
 	echo "==> Booting $(ISO) as a USB disk with systemd-boot (UEFI via OVMF)..."; \
 	echo "    UEFI entry: Katana OS UKI"; \
-	qemu-system-x86_64 -m 2G -smp 2 -enable-kvm -cpu host \
+	TPM_DIR="$${TPM_DIR:-$(CURDIR)/vtpm-state}" ../scripts/qemu-with-tpm.sh qemu-system-x86_64 -m 2G -smp 2 -enable-kvm -cpu host \
 	  $$OVMF_ARGS \
 	  -device qemu-xhci \
 	  -drive if=none,id=installer,format=raw,file=$(ISO),readonly=on \
@@ -471,7 +474,7 @@ qemu-bios: iso
 		exit 1; \
 	fi
 	@echo "==> Booting $(ISO) through legacy BIOS / GRUB El Torito..."
-	qemu-system-x86_64 -m 2G -smp 2 -enable-kvm -cpu host \
+	TPM_DIR="$${TPM_DIR:-$(CURDIR)/vtpm-state}" ../scripts/qemu-with-tpm.sh qemu-system-x86_64 -m 2G -smp 2 -enable-kvm -cpu host \
 	  -drive if=none,id=installer,media=cdrom,format=raw,file=$(ISO),readonly=on \
 	  -device ide-cd,drive=installer,bootindex=1 \
 	  -netdev "user,id=net0,hostfwd=tcp::15055-:50051" \
@@ -579,8 +582,14 @@ factory-publish-base:
 	$(MAKE) factory-base-image
 	docker push $(FACTORY_BASE_IMAGE)
 
+builder-image:
+	cd $(WORKSPACE_ROOT) && docker build \
+		$(KATANA_BUILD_ARGS) --build-arg SOURCE_DATE_EPOCH \
+		-f build/Dockerfile.builder --output type=local,dest="$(abspath $(BUILD_DIR))/builder" .
+
 factory-imager:
 	cd $(WORKSPACE_ROOT) && docker build \
+		$(KATANA_BUILD_ARGS) \
 		-f build/Dockerfile.imager \
 		-t $(FACTORY_IMAGER_IMAGE) \
 		.
