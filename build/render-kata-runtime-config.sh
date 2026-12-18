@@ -58,11 +58,11 @@ awk \
         print
         print "dial_timeout_ms = 250"
         print "reconnect_timeout_ms = 60000"
-        print "request_timeout_ms = 60000"
         print "health_check_request_timeout_ms = 30000"
         print "create_container_timeout = 60"
         next
     }
+    # Replace supported timeout defaults and drop the unsupported request_timeout_ms.
     section == "[agent.kata]" && /^[[:space:]]*#?[[:space:]]*(dial_timeout_ms|reconnect_timeout_ms|request_timeout_ms|health_check_request_timeout_ms|create_container_timeout)[[:space:]]*=/ { next }
     /^[[:space:]]*#?[[:space:]]*disable_block_device_use[[:space:]]*=/ { next }
 
@@ -157,7 +157,7 @@ if ! grep -Eq '^rootfs_type[[:space:]]*=[[:space:]]*"(erofs|ext4|xfs)"$' "${TEMP
     exit 1
 fi
 
-if grep -Eq '^(initrd|virtio_fs_daemon|valid_virtio_fs_daemon_paths|virtio_fs_extra_args|enable_discard)[[:space:]]*=' "${TEMP_CONFIG}"; then
+if grep -Eq '^(initrd|virtio_fs_daemon|valid_virtio_fs_daemon_paths|virtio_fs_extra_args|enable_discard|request_timeout_ms)[[:space:]]*=' "${TEMP_CONFIG}"; then
     echo "ERROR: rendered Kata configuration contains an incompatible external-daemon or unsupported setting" >&2
     exit 1
 fi
