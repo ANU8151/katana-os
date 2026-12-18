@@ -4,6 +4,7 @@ use std::io;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -336,14 +337,24 @@ async fn remove_containerd_resources(
     ctd: &ContainerdClient,
     workload: &Workload,
     vm_id: &str,
+    host_grace: Option<Duration>,
 ) -> Result<()> {
-    let stopped = tokio::time::timeout(GRACEFUL_STOP_TIMEOUT, ctd.stop_task(vm_id)).await;
+    let started = Instant::now();
+    let timeout = host_grace.map_or(GRACEFUL_STOP_TIMEOUT, |grace| {
+        grace + Duration::from_secs(25)
+    });
+    let stopped = tokio::time::timeout(timeout, ctd.stop_task(vm_id, host_grace)).await;
     if !matches!(stopped, Ok(Ok(true))) {
         let reason = match stopped {
             Ok(Ok(_)) => "task not found".to_owned(),
             Ok(Err(error)) => error.to_string(),
             Err(_) => "graceful task stop timed out".to_owned(),
         };
+        if let Some(grace) = host_grace {
+            // A failed or vanished task RPC does not prove that its shim has
+            // exited. Respect the host grace period before forced teardown.
+            tokio::time::sleep(grace.saturating_sub(started.elapsed())).await;
+        }
         warn!(vm_id, %reason, "forcing workload teardown");
         ctd.kill_kata_shim(workload_uuid(vm_id)?)?;
         // Dragonball is in-process, and any remaining children are scoped to the workload.
@@ -417,11 +428,33 @@ pub struct RuntimeManager {
     config: DragonballConfig,
     event_tx: broadcast::Sender<VmEvent>,
     containerd: RwLock<Option<Arc<crate::containerd::ContainerdClient>>>,
+    draining: AtomicBool,
+    drain_lock: Mutex<()>,
+    storage_mutations: RwLock<()>,
     /// Virtualization mode promoted dynamically when KVM appears after startup.
     pub virt_mode: Arc<RwLock<VirtMode>>,
 }
 
 impl RuntimeManager {
+    pub fn is_draining(&self) -> bool {
+        self.draining.load(Ordering::Acquire)
+    }
+
+    fn require_accepting_workloads(&self) -> Result<()> {
+        if self.is_draining() {
+            return Err(KatanaRuntimeError::ShuttingDown);
+        }
+        Ok(())
+    }
+
+    /// Serialize externally requested storage changes against the host drain.
+    pub async fn lock_storage_mutation(&self) -> Result<tokio::sync::RwLockReadGuard<'_, ()>> {
+        self.require_accepting_workloads()?;
+        let guard = self.storage_mutations.read().await;
+        self.require_accepting_workloads()?;
+        Ok(guard)
+    }
+
     /// Create a new RuntimeManager with the given configuration.
     ///
     /// Probes KVM availability at startup and keeps a bounded recovery watcher
@@ -474,7 +507,7 @@ impl RuntimeManager {
         virt_mode: Arc<RwLock<VirtMode>>,
         containerd: Option<Arc<ContainerdClient>>,
     ) -> Result<Self> {
-        // Workload records survive API restarts during the boot. Their runtime
+        // Desired workload records survive host and API restarts. Their runtime
         // handles (network namespaces, block devices and tasks) are boot-local.
         fs::create_dir_all(&state_dir)?;
         let mut vms = HashMap::new();
@@ -502,6 +535,9 @@ impl RuntimeManager {
             config: cfg,
             event_tx,
             containerd: RwLock::new(containerd),
+            draining: AtomicBool::new(false),
+            drain_lock: Mutex::new(()),
+            storage_mutations: RwLock::new(()),
             virt_mode,
         })
     }
@@ -539,9 +575,11 @@ impl RuntimeManager {
                 .create_new(true)
                 .mode(0o600)
                 .open(&temp)?;
-            serde_json::to_writer(file, vm)
+            serde_json::to_writer(&file, vm)
                 .map_err(|error| KatanaRuntimeError::Serialization(error.to_string()))?;
+            file.sync_all()?;
             fs::rename(&temp, path)?;
+            fs::File::open(state_dir)?.sync_all()?;
             Ok(())
         })();
         if result.is_err() {
@@ -665,6 +703,7 @@ impl RuntimeManager {
             .join(&req.tenant)
             .join(&req.name);
         let mut vms = self.vms.write().await;
+        self.require_accepting_workloads()?;
         let mut used = HashSet::new();
         for existing in vms.values() {
             let existing = existing.vm.lock().await;
@@ -777,6 +816,9 @@ impl RuntimeManager {
     /// Reconcile a queued or failed workload. An independent operation lock
     /// keeps concurrent reconcile events from creating duplicate tasks.
     pub async fn reconcile_workload(&self, id: &str) -> Result<()> {
+        if self.is_draining() {
+            return Ok(());
+        }
         let workload = match self.workload(id).await {
             Ok(workload) => workload,
             Err(KatanaRuntimeError::WorkloadNotFound(_)) => return Ok(()),
@@ -785,9 +827,12 @@ impl RuntimeManager {
         let Ok(_operation) = workload.operation.try_lock() else {
             return Ok(());
         };
+        if self.is_draining() {
+            return Ok(());
+        }
         let deleting = workload.vm.lock().await.deleting;
         if deleting {
-            return self.finish_delete(&workload, id).await;
+            return self.finish_delete(&workload, id, None).await;
         }
         let (image, attempted) = {
             let mut vm = workload.vm.lock().await;
@@ -801,7 +846,7 @@ impl RuntimeManager {
         let result = self.launch_workload(&workload, id, &image, attempted).await;
         if let Err(error) = &result {
             let mut vm = workload.vm.lock().await;
-            if !vm.deleting {
+            if !vm.deleting && !self.is_draining() {
                 vm.state = VmState::Failed(error.to_string());
                 let _ = self.event_tx.send(VmEvent::Failed {
                     vm_id: id.to_string(),
@@ -862,6 +907,16 @@ impl RuntimeManager {
                         warn!(vm_id = id, %error, "could not close recovered workload stdin");
                     }
                     network.restore_rules(uuid, &ports)?;
+                    let mounts = workload.vm.lock().await.volume_mounts.clone();
+                    for mount in mounts {
+                        self.storage
+                            .restore_volume_attachment(
+                                &mount.volume_id,
+                                id,
+                                &mount.guest_path.to_string_lossy(),
+                            )
+                            .await?;
+                    }
                     self.record_running(workload, &ctd, pid, None).await;
                     return Ok(());
                 }
@@ -881,8 +936,12 @@ impl RuntimeManager {
             result = ctd.ensure_image(image) => result?,
         }
 
+        if self.is_draining() {
+            return Ok(());
+        }
+
         if attempted {
-            remove_containerd_resources(&ctd, workload, id).await?;
+            remove_containerd_resources(&ctd, workload, id, None).await?;
             workload.vm.lock().await.cleanup_cgroup()?;
         }
         if network_attempted {
@@ -902,7 +961,7 @@ impl RuntimeManager {
         let snapshot_parent = image_config.snapshot_parent()?;
         let mounts = {
             let vm = workload.vm.lock().await;
-            if vm.deleting {
+            if vm.deleting || self.is_draining() {
                 return Ok(());
             }
             vm.volume_mounts.clone()
@@ -910,7 +969,7 @@ impl RuntimeManager {
         let devices = self.prepare_volume_mounts(id, &mounts).await?;
         {
             let mut vm = workload.vm.lock().await;
-            if vm.deleting {
+            if vm.deleting || self.is_draining() {
                 return Ok(());
             }
             vm.state = VmState::Starting;
@@ -948,7 +1007,10 @@ impl RuntimeManager {
             }
             Ok(None) => {}
             Err(error) => {
-                if let Err(cleanup) = remove_containerd_resources(&ctd, workload, id).await {
+                if self.is_draining() {
+                    return Err(error);
+                }
+                if let Err(cleanup) = remove_containerd_resources(&ctd, workload, id, None).await {
                     warn!(vm_id = id, error = %cleanup, "failed to clean up containerd after launch");
                 } else {
                     if let Err(cleanup) = workload.vm.lock().await.cleanup_cgroup() {
@@ -1024,7 +1086,7 @@ impl RuntimeManager {
             .map_err(io::Error::other)??;
             let (oci_bytes, owned_volumes) = {
                 let vm = workload.vm.lock().await;
-                if vm.deleting {
+                if vm.deleting || self.is_draining() {
                     return Ok(None);
                 }
                 let oci = crate::containerd::build_oci_spec(&vm, image_config, &user)?;
@@ -1045,7 +1107,7 @@ impl RuntimeManager {
             }
             ctd.create_container(id, image, id, oci_bytes, runtime)
                 .await?;
-            if workload.vm.lock().await.deleting {
+            if workload.vm.lock().await.deleting || self.is_draining() {
                 return Ok(None);
             }
             log_virt_mode_for_workload(id, virt_mode);
@@ -1054,7 +1116,7 @@ impl RuntimeManager {
             let (keepers, drains) = output.prepare().await?;
             *workload.output.lock().await = Some(drains);
             let pid = ctd.create_task(id, mounts, stdin.as_ref(), output).await?;
-            if workload.vm.lock().await.deleting {
+            if workload.vm.lock().await.deleting || self.is_draining() {
                 return Ok(None);
             }
             ctd.start_process(id, "", stdin).await.map_err(|status| {
@@ -1087,7 +1149,7 @@ impl RuntimeManager {
         fresh_start: Option<StartedTask>,
     ) {
         let mut vm = workload.vm.lock().await;
-        if vm.deleting {
+        if vm.deleting || self.is_draining() {
             return;
         }
         if let Some(guard) = vm.cgroup_guard.as_mut() {
@@ -1129,6 +1191,7 @@ impl RuntimeManager {
         let workload = self.workload(id).await?;
         {
             let mut vm = workload.vm.lock().await;
+            self.require_accepting_workloads()?;
             if !vm.deleting {
                 vm.deleting = true;
                 if let Err(error) = Self::persist(&self.state_dir, &vm) {
@@ -1142,15 +1205,53 @@ impl RuntimeManager {
         workload.cancel_pull.notify_one();
 
         let _operation = workload.operation.lock().await;
-        self.finish_delete(&workload, id).await
+        self.finish_delete(&workload, id, None).await
     }
 
-    async fn finish_delete(&self, workload: &Workload, id: &str) -> Result<()> {
+    async fn finish_delete(
+        &self,
+        workload: &Workload,
+        id: &str,
+        host_grace: Option<Duration>,
+    ) -> Result<()> {
+        if matches!(workload.vm.lock().await.state, VmState::Stopped) {
+            return Ok(());
+        }
+        self.stop_workload_resources(workload, id, host_grace)
+            .await?;
+
+        workload.task_output.remove_log().await?;
+        let tenant = {
+            let mut vm = workload.vm.lock().await;
+            match fs::remove_file(self.state_dir.join(format!("{id}.json"))) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+            fs::File::open(&self.state_dir)?.sync_all()?;
+            vm.state = VmState::Stopped;
+            vm.tenant.clone()
+        };
+        self.vms.write().await.remove(id);
+        workload.deleted.send_replace(true);
+
+        let _ = self.event_tx.send(VmEvent::Stopped {
+            vm_id: id.to_string(),
+            tenant,
+            exit_code: Some(0),
+        });
+        info!(vm_id = id, "workload deleted");
+        Ok(())
+    }
+
+    async fn stop_workload_resources(
+        &self,
+        workload: &Workload,
+        id: &str,
+        host_grace: Option<Duration>,
+    ) -> Result<()> {
         let (attempted, network_attempted, mounts) = {
             let vm = workload.vm.lock().await;
-            if matches!(vm.state, VmState::Stopped) {
-                return Ok(());
-            }
             (
                 vm.launch_attempted,
                 vm.network_attempted,
@@ -1159,7 +1260,7 @@ impl RuntimeManager {
         };
         if attempted {
             let ctd = self.containerd_client().await?;
-            remove_containerd_resources(&ctd, workload, id).await?;
+            remove_containerd_resources(&ctd, workload, id, host_grace).await?;
         }
 
         if attempted {
@@ -1175,26 +1276,68 @@ impl RuntimeManager {
             }
         }
 
-        workload.task_output.remove_log().await?;
-        let tenant = {
-            let mut vm = workload.vm.lock().await;
-            match fs::remove_file(self.state_dir.join(format!("{id}.json"))) {
-                Ok(()) => {}
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error.into()),
-            }
-            vm.state = VmState::Stopped;
-            vm.tenant.clone()
-        };
-        self.vms.write().await.remove(id);
-        workload.deleted.send_replace(true);
+        Ok(())
+    }
 
-        let _ = self.event_tx.send(VmEvent::Stopped {
-            vm_id: id.to_string(),
-            tenant,
-            exit_code: Some(0),
-        });
-        info!(vm_id = id, "workload deleted");
+    /// Drain all tasks before PID 1 stops containerd. Workload definitions and
+    /// logs are retained, so the next boot reconciles the same IDs and mounts.
+    pub async fn drain(self: &Arc<Self>, grace: Duration) -> Result<()> {
+        let _drain = self.drain_lock.lock().await;
+        self.draining.store(true, Ordering::Release);
+        let _storage = self.storage_mutations.write().await;
+        let workloads: Vec<_> = self
+            .vms
+            .read()
+            .await
+            .iter()
+            .map(|(id, workload)| (id.clone(), Arc::clone(workload)))
+            .collect();
+        let mut tasks = tokio::task::JoinSet::new();
+        for (id, workload) in workloads {
+            workload.cancel_pull.notify_one();
+            let runtime = Arc::clone(self);
+            tasks.spawn(async move {
+                let _operation = workload.operation.lock().await;
+                let deleting = {
+                    let mut vm = workload.vm.lock().await;
+                    if matches!(vm.state, VmState::Stopped) {
+                        return Ok(());
+                    }
+                    vm.state = VmState::Stopping;
+                    vm.deleting
+                };
+                if deleting {
+                    return runtime.finish_delete(&workload, &id, Some(grace)).await;
+                }
+                runtime
+                    .stop_workload_resources(&workload, &id, Some(grace))
+                    .await?;
+                let mut vm = workload.vm.lock().await;
+                vm.clear_runtime_metadata();
+                vm.block_devices.clear();
+                vm.launch_attempted = false;
+                vm.network_attempted = false;
+                Self::persist(&runtime.state_dir, &vm)?;
+                vm.state = VmState::Stopped;
+                info!(vm_id = id, "workload stopped for host shutdown");
+                Result::Ok(())
+            });
+        }
+        let mut failure = None;
+        while let Some(result) = tasks.join_next().await {
+            let result = result
+                .map_err(io::Error::other)
+                .and_then(|result| result.map_err(io::Error::other));
+            if let Err(error) = result {
+                warn!(%error, "workload drain failed");
+                failure.get_or_insert(error);
+            }
+        }
+        if let Some(error) = failure {
+            return Err(error.into());
+        }
+        self.storage.close_unattached_volumes().await?;
+        info!("all workloads drained and volumes closed");
         Ok(())
     }
 
@@ -1339,6 +1482,7 @@ impl RuntimeManager {
                 "exec requires a command".into(),
             ));
         }
+        self.require_accepting_workloads()?;
         let workload = self.workload(id).await?;
         workload.vm.lock().await.require_running_for_exec()?;
         self.containerd_client().await?.exec_task(id, command).await

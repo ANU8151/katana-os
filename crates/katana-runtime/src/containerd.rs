@@ -565,26 +565,59 @@ impl ContainerdClient {
     }
 
     /// Stop a running task and delete its record. A vanished task may still have a live shim.
-    pub(crate) async fn stop_task(&self, container_id: &str) -> Result<bool> {
-        let mut status = self
+    pub(crate) async fn stop_task(
+        &self,
+        container_id: &str,
+        host_grace: Option<Duration>,
+    ) -> Result<bool> {
+        let mut status = match self
             .get_task_status(container_id, Duration::from_secs(3))
-            .await?;
-        for (signal, grace) in [(15, Duration::from_secs(3)), (9, Duration::from_secs(1))] {
+            .await
+        {
+            Ok(status) => status,
+            Err(error) if host_grace.is_some() => {
+                warn!(container_id, %error, "task status unavailable at shutdown; attempting SIGTERM");
+                Some(TaskStatus::Unknown)
+            }
+            Err(error) => return Err(error),
+        };
+        for (signal, grace) in [
+            (15, host_grace.unwrap_or(Duration::from_secs(3))),
+            (9, Duration::from_secs(1)),
+        ] {
             match status {
                 None => return Ok(false),
                 Some(TaskStatus::Created | TaskStatus::Stopped) => {
                     return self.delete_task(container_id).await;
                 }
-                _ => self.kill_task(container_id, signal).await?,
+                _ => {
+                    info!(container_id, signal, "signaling workload task");
+                    if let Err(error) = self.kill_task(container_id, signal).await {
+                        if host_grace.is_none() {
+                            return Err(error);
+                        }
+                        warn!(container_id, signal, %error, "task signal not acknowledged");
+                    }
+                }
             }
             let deadline = Instant::now() + grace;
             while Instant::now() < deadline {
-                status = self
+                status = match self
                     .get_task_status(
                         container_id,
-                        deadline.saturating_duration_since(Instant::now()),
+                        deadline
+                            .saturating_duration_since(Instant::now())
+                            .min(Duration::from_secs(3)),
                     )
-                    .await?;
+                    .await
+                {
+                    Ok(status) => status,
+                    Err(error) if host_grace.is_some() => {
+                        tracing::debug!(container_id, %error, "waiting for task to stop");
+                        Some(TaskStatus::Unknown)
+                    }
+                    Err(error) => return Err(error),
+                };
                 match status {
                     None => return Ok(false),
                     Some(TaskStatus::Stopped) => return self.delete_task(container_id).await,
@@ -600,13 +633,17 @@ impl ContainerdClient {
 
     async fn kill_task(&self, container_id: &str, signal: u32) -> Result<()> {
         let mut client = TasksClient::new(self.channel.clone());
+        let mut request = self.with_ns(KillRequest {
+            container_id: container_id.to_string(),
+            exec_id: String::new(),
+            signal,
+            // Allow the container's init process to coordinate the clean exit.
+            // A forced stop must terminate the entire container.
+            all: signal == 9,
+        })?;
+        request.set_timeout(Duration::from_secs(5));
         client
-            .kill(self.with_ns(KillRequest {
-                container_id: container_id.to_string(),
-                exec_id: String::new(),
-                signal,
-                all: true,
-            })?)
+            .kill(request)
             .await
             .map(|_| ())
             .map_err(|status| KatanaRuntimeError::ContainerdApi(status.to_string()))

@@ -19,3 +19,6 @@ pub use types::WorkloadTier;
 /// connection still targets the node IP; this name avoids a DHCP-before-PKI
 /// ordering dependency during first-boot trust establishment.
 pub const MAINTENANCE_TLS_SERVER_NAME: &str = "localhost";
+
+/// Private host-shutdown request endpoint owned by katana-api.
+pub const WORKLOAD_DRAIN_SOCKET: &str = "/run/katana/workload-drain.sock";

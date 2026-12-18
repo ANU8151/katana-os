@@ -1,4 +1,5 @@
 use std::ffi::OsString;
+use std::net::{IpAddr, Ipv4Addr};
 use std::os::unix::fs::PermissionsExt;
 use std::sync::Arc;
 
@@ -145,8 +146,7 @@ impl SystemInfo {
             prev_idle = idle;
             prev_total = total;
             let (total_ram_gib, used_ram_gib) = read_memory().await;
-            let ip_address = read_ip_address().await;
-            let gateway = read_gateway().await;
+            let (ip_address, gateway) = read_network_addresses().await;
             let dns_servers = read_dns_servers().await;
             let ntp_server = read_ntp_server().await;
             let connectivity = check_connectivity().await;
@@ -369,62 +369,93 @@ fn parse_meminfo_kb(s: &str) -> u64 {
     s.trim().trim_end_matches("kB").trim().parse().unwrap_or(0)
 }
 
-async fn read_ip_address() -> String {
-    let content = read_file("/proc/net/fib_trie").await;
-    let mut last_ip = String::new();
-
-    for line in content.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with("|-- ") || trimmed.starts_with("+-- ") {
-            let ip = trimmed
-                .trim_start_matches("|-- ")
-                .trim_start_matches("+-- ")
-                .split('/')
-                .next()
-                .unwrap_or("")
-                .to_string();
-            if !ip.starts_with("127.") && !ip.starts_with("0.") {
-                last_ip = ip;
+async fn read_network_addresses() -> (String, String) {
+    let routes = read_file("/proc/net/route").await;
+    let addresses: Vec<_> = nix::ifaddrs::getifaddrs()
+        .into_iter()
+        .flatten()
+        .filter_map(|interface| {
+            use nix::net::if_::InterfaceFlags;
+            if !interface.flags.contains(InterfaceFlags::IFF_UP)
+                || interface.flags.contains(InterfaceFlags::IFF_LOOPBACK)
+            {
+                return None;
             }
-        } else if trimmed.contains("/32 host") && !last_ip.is_empty() {
-            return last_ip;
-        }
-    }
-
-    if !last_ip.is_empty() {
-        return last_ip;
-    }
-
-    let content6 = read_file("/proc/net/if_inet6").await;
-    for line in content6.lines() {
-        let parts: Vec<&str> = line.split_whitespace().collect();
-        if parts.len() >= 6 && parts[5] != "lo" {
-            let hex = parts[0];
-            if hex.len() == 32 {
-                let formatted: Vec<String> = (0..8)
-                    .map(|i| hex[i * 4..(i + 1) * 4].to_string())
-                    .collect();
-                return formatted.join(":");
-            }
-        }
-    }
-
-    "n/a".into()
+            let addr = interface.address?;
+            let ip = addr
+                .as_sockaddr_in()
+                .map(|addr| IpAddr::V4(addr.ip()))
+                .or_else(|| addr.as_sockaddr_in6().map(|addr| IpAddr::V6(addr.ip())))?;
+            Some((interface.interface_name, ip))
+        })
+        .collect();
+    select_network_addresses(&routes, &addresses)
 }
 
-async fn read_gateway() -> String {
-    let content = read_file("/proc/net/route").await;
-    for line in content.lines().skip(1) {
-        let fields: Vec<&str> = line.split('\t').collect();
-        if fields.len() >= 3 && fields[1] == "00000000" {
-            let hex = fields[2];
-            if let Ok(val) = u32::from_str_radix(hex, 16) {
-                let bytes = val.to_le_bytes();
-                return format!("{}.{}.{}.{}", bytes[0], bytes[1], bytes[2], bytes[3]);
+fn default_route(routes: &str) -> Option<(&str, Ipv4Addr)> {
+    routes
+        .lines()
+        .skip(1)
+        .filter_map(|line| {
+            let fields: Vec<_> = line.split_whitespace().collect();
+            if fields.len() < 8 || fields[1] != "00000000" || fields[7] != "00000000" {
+                return None;
             }
-        }
-    }
-    "n/a".into()
+            let flags = u32::from_str_radix(fields[3], 16).ok()?;
+            if flags & 1 == 0 {
+                return None;
+            }
+            let gateway = Ipv4Addr::from(u32::from_str_radix(fields[2], 16).ok()?.to_le_bytes());
+            let metric = fields[6].parse::<u32>().ok()?;
+            Some((metric, fields[0], gateway))
+        })
+        .min_by_key(|(metric, _, _)| *metric)
+        .map(|(_, interface, gateway)| (interface, gateway))
+}
+
+fn fallback_interface(name: &str) -> bool {
+    name != "lo"
+        && ![
+            "veth", "br-", "cni", "docker", "wg", "virbr", "vxlan", "tun", "tap", "dummy",
+        ]
+        .iter()
+        .any(|prefix| name.starts_with(prefix))
+        && !name
+            .strip_prefix("ktb")
+            .or_else(|| name.strip_prefix("ktw"))
+            .is_some_and(|suffix| {
+                !suffix.is_empty() && suffix.bytes().all(|byte| byte.is_ascii_hexdigit())
+            })
+        && !std::path::Path::new("/sys/class/net")
+            .join(name)
+            .join("bridge")
+            .is_dir()
+}
+
+fn select_network_addresses(routes: &str, addresses: &[(String, IpAddr)]) -> (String, String) {
+    let route = default_route(routes);
+    let interface_ip = route.and_then(|(name, _)| {
+        addresses.iter().find(|(interface, ip)| {
+            interface == name && ip.is_ipv4() && !ip.is_loopback() && !ip.is_unspecified()
+        })
+    });
+    let eligible = |(name, ip): &&(String, IpAddr)| {
+        fallback_interface(name) && !ip.is_loopback() && !ip.is_unspecified()
+    };
+    let ip = interface_ip
+        .or_else(|| {
+            addresses
+                .iter()
+                .filter(eligible)
+                .find(|(_, ip)| ip.is_ipv4())
+        })
+        .or_else(|| addresses.iter().find(eligible))
+        .map(|(_, ip)| ip.to_string())
+        .unwrap_or_else(|| "n/a".into());
+    let gateway = route
+        .map(|(_, gateway)| gateway.to_string())
+        .unwrap_or_else(|| "n/a".into());
+    (ip, gateway)
 }
 
 async fn check_connectivity() -> bool {
@@ -521,4 +552,62 @@ async fn count_processes() -> usize {
     }
 
     count
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn primary_ipv4_and_gateway_come_from_preferred_default_route() {
+        let routes = "Iface Destination Gateway Flags RefCnt Use Metric Mask\neth1 00000000 0100000A 0003 0 0 200 00000000\neth0 00000000 01901CAC 0003 0 0 100 00000000\neth2 00000000 0100000A 0000 0 0 1 00000000\n";
+        let addresses = [
+            ("ktb3e8".into(), "10.100.0.1".parse().unwrap()),
+            ("eth1".into(), "10.0.0.2".parse().unwrap()),
+            ("eth0".into(), "172.28.154.16".parse().unwrap()),
+        ];
+        assert_eq!(
+            select_network_addresses(routes, &addresses),
+            ("172.28.154.16".into(), "172.28.144.1".into())
+        );
+    }
+
+    #[test]
+    fn primary_ipv4_fallback_excludes_internal_interfaces() {
+        let addresses = [
+            "lo",
+            "ktb3e8",
+            "ktw012345abcdef",
+            "veth0",
+            "br-test",
+            "cni0",
+            "docker0",
+            "wg0",
+            "vxlan1000",
+            "eth0",
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(index, name)| {
+            (
+                name.to_owned(),
+                IpAddr::V4(Ipv4Addr::new(10, 0, 0, index as u8 + 1)),
+            )
+        })
+        .collect::<Vec<_>>();
+        assert_eq!(
+            select_network_addresses("", &addresses),
+            ("10.0.0.10".into(), "n/a".into())
+        );
+    }
+
+    #[test]
+    fn explicitly_routed_bridge_can_be_the_primary_interface() {
+        let routes = "Iface Destination Gateway Flags RefCnt Use Metric Mask\nbr-uplink 00000000 0100000A 0003 0 0 100 00000000\n";
+        let addresses = [("br-uplink".into(), "10.0.0.2".parse().unwrap())];
+        assert_eq!(
+            select_network_addresses(routes, &addresses),
+            ("10.0.0.2".into(), "10.0.0.1".into())
+        );
+    }
 }

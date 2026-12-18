@@ -97,6 +97,19 @@ pub struct VolumeRecord {
     pub updated_at: DateTime<Utc>,
 }
 
+impl VolumeRecord {
+    /// Kernel block devices can survive an API restart within the same boot.
+    pub fn has_active_device(&self) -> Result<bool> {
+        if self.encrypted {
+            return Ok(self
+                .dm_name
+                .as_ref()
+                .is_some_and(|name| PathBuf::from(format!("/dev/mapper/{name}")).exists()));
+        }
+        Ok(crate::crypt::find_loop_device(&self.backing_path)?.is_some())
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SnapshotRecord {
     pub id: String,

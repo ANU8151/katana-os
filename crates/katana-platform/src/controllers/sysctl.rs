@@ -39,6 +39,9 @@ fn apply_sysctls(sysctls: &HashMap<String, String>) {
     for (key, value) in sysctls {
         // Convert dot-notation key to /proc/sys path.
         let path = format!("/proc/sys/{}", key.replace('.', "/"));
+        if path == "/proc/sys/kernel/ctrl-alt-del" {
+            continue; // PID 1 owns the host's CAD safety policy.
+        }
         // Save original value.
         if let Ok(orig) = std::fs::read_to_string(&path) {
             originals.insert(key.clone(), orig.trim().to_string());

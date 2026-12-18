@@ -383,7 +383,14 @@ fn ensure_writable_kata_config(root: &Path) -> Result<(), MountError> {
 
 const STATE_MOUNT: &str = "/var/lib/katana";
 const EPHEMERAL_MOUNT: &str = "/var/lib/katana-data";
-const STATE_SUBDIRS: &[&str] = &["pki", "pki/tenants", "secrets", "kernel", "etc-katana"];
+const STATE_SUBDIRS: &[&str] = &[
+    "pki",
+    "pki/tenants",
+    "secrets",
+    "kernel",
+    "etc-katana",
+    "workloads",
+];
 
 /// Identity and configuration remain on the small persistent STATE partition.
 const STATE_BIND_MOUNTS: &[(&str, &str)] = &[("etc-katana", "/etc/katana")];
@@ -1498,6 +1505,7 @@ pub fn setup_ephemeral_dirs() {
         "/var/lib/katana/pki/tenants",
         "/var/lib/katana/tenants",
         "/var/lib/katana/volumes",
+        "/var/lib/katana/workloads",
         "/var/lib/katana/secrets",
         "/var/lib/katana/kernel",
         "/var/lib/katana/kata-rootfs",

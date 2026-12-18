@@ -511,6 +511,9 @@ async fn run() -> anyhow::Result<()> {
         return Err(e.into());
     }
     kmsg("step 3: mounts complete");
+    if let Err(error) = shutdown::setup_ctrl_alt_delete() {
+        warn!(%error, "could not disable Ctrl+Alt+Delete reboot");
+    }
     let cmdline = std::fs::read_to_string("/proc/cmdline").unwrap_or_default();
     let boot_root = cmdline
         .split_whitespace()
@@ -875,15 +878,6 @@ async fn run() -> anyhow::Result<()> {
             }
             false
         }
-        result = watch_ctrl_alt_delete() => {
-            if let Err(e) = result {
-                error!(error = %e, "Ctrl+Alt+Delete signal handler failed");
-                false
-            } else {
-                info!("Ctrl+Alt+Delete received — initiating graceful power-off");
-                false
-            }
-        }
         command = host_control_rx.recv() => match command {
           None => {
             error!("PID1 host control channel closed");
@@ -895,13 +889,6 @@ async fn run() -> anyhow::Result<()> {
           }
           Some(control::HostControlCommand::Reboot) => {
             info!("typed host reboot command received — rebooting to apply new state");
-            reconciler.stop_all();
-            reconciler.sigterm_all();
-            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-            reconciler.poll_children();
-            reconciler.sigkill_all();
-            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-            reconciler.poll_children();
             true
           }
           Some(control::HostControlCommand::Install { disk }) => {
@@ -1023,6 +1010,9 @@ async fn run() -> anyhow::Result<()> {
         }
     };
 
+    // Once a host transition is selected, discard further power requests.
+    host_control_rx.close();
+
     if let Some(controller) = install_controller {
         let _ = install_shutdown.send(true);
         let _ = controller.await;
@@ -1036,6 +1026,9 @@ async fn run() -> anyhow::Result<()> {
     });
     info!("initiating graceful shutdown");
     reconciler.stop_all();
+    if let Err(error) = shutdown::drain_workloads().await {
+        warn!(%error, "workload drain incomplete; continuing host shutdown");
+    }
     reconciler.sigterm_all();
 
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
@@ -1090,17 +1083,6 @@ async fn run() -> anyhow::Result<()> {
         do_reboot();
     }
     do_poweroff();
-}
-
-// ── Signal watchers ───────────────────────────────────────────────────────────
-
-async fn watch_ctrl_alt_delete() -> anyhow::Result<()> {
-    use tokio::signal::unix::{signal, SignalKind};
-
-    let mut sigint =
-        signal(SignalKind::interrupt()).map_err(|e| anyhow::anyhow!("SIGINT handler: {e}"))?;
-    sigint.recv().await;
-    Ok(())
 }
 
 /// Generate or restore `/run/katana/machine-id` so `/etc/machine-id`
@@ -1209,7 +1191,7 @@ fn do_reboot() -> ! {
 /// Flush pending writes and ask ACPI to power the machine off.
 ///
 /// This is the common terminal path for dashboard shutdown, SIGTERM,
-/// Ctrl+Alt+Del, and the physical power button.  Keeping the syscall here
+/// and the physical power button. Keeping the syscall here
 /// ensures services are stopped and filesystems are torn down by PID1 before
 /// power is removed.
 fn do_poweroff() -> ! {

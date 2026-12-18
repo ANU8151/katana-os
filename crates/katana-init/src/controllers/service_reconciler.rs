@@ -1482,6 +1482,7 @@ pub(super) fn runtime_class_resource() -> crate::resources::MachineResource {
             "reserved_memory_mib": runtime.reserved_memory_mib,
             "overcommit": runtime.overcommit,
             "allow_privileged_workloads": runtime.allow_privileged_workloads,
+            "shutdown_grace_seconds": runtime.shutdown_grace_seconds,
         }),
     )
     .with_spec(serde_json::json!({

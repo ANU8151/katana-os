@@ -61,9 +61,9 @@ fn runtime_err(error: KatanaRuntimeError) -> Status {
     match error {
         KatanaRuntimeError::InvalidWorkload(_) => Status::invalid_argument(message),
         KatanaRuntimeError::WorkloadNotFound(_) => Status::not_found(message),
-        KatanaRuntimeError::WorkloadNotRunning(_) | KatanaRuntimeError::ExecNotRunning { .. } => {
-            Status::failed_precondition(message)
-        }
+        KatanaRuntimeError::WorkloadNotRunning(_)
+        | KatanaRuntimeError::ExecNotRunning { .. }
+        | KatanaRuntimeError::ShuttingDown => Status::failed_precondition(message),
         KatanaRuntimeError::WorkloadExists { .. } | KatanaRuntimeError::PortInUse(_) => {
             Status::already_exists(message)
         }

@@ -5,9 +5,12 @@ umask 077
 
 if [[ ${1:-} == --help ]]; then
     cat <<'USAGE'
-Usage: scripts/test-qemu-e2e.sh
+Usage: scripts/test-qemu-e2e.sh [--postgres-persistence]
 Uses build/dist/katana-qemu.iso and build/dist/katanactl.
 Overrides: OVMF_CODE and OVMF_VARS, QEMU_HTTP_PORT (8080), NGINX_IMAGE (nginx:alpine).
+PostgreSQL mode verifies persistent workload IDs, encrypted data, graceful reboot,
+shutdown, CAD and ACPI power-off. Set KATANA_TEST_UPGRADE_IMAGE to also test a
+signed, node-reachable installer OCI matching the installed schematic and key.
 Requires x86_64 QEMU with nested KVM, OVMF, and guest access to the image registry.
 USAGE
     exit 0
@@ -16,6 +19,11 @@ fi
 step="Check prerequisites"
 fail() { printf '[FAIL] %s — %s\n' "$step" "$*" >&2; exit 1; }
 pass() { printf '[PASS] %s\n' "$step"; }
+postgres_persistence=0
+if [[ ${1:-} == --postgres-persistence ]]; then
+    postgres_persistence=1
+    shift
+fi
 (($# == 0)) || fail "Unexpected arguments. See --help."
 
 repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
@@ -106,6 +114,10 @@ pass
 boot_vm() {
     local phase=$1
     local -a drives=(-device virtio-blk-pci,drive=target,bootindex=1)
+    local -a monitor=(-monitor none)
+    if ((postgres_persistence)); then
+        monitor=(-monitor "unix:$run/$phase.monitor,server=on,wait=off")
+    fi
     if [[ $phase == install ]]; then
         drives=(
             -device virtio-blk-pci,drive=target
@@ -115,7 +127,7 @@ boot_vm() {
         )
     fi
     TPM_DIR="${TPM_DIR:-$run/vtpm-state}" "$repo/scripts/qemu-with-tpm.sh" qemu-system-x86_64 -machine q35,accel=kvm -cpu "$cpu" -smp 4 -m 4096 \
-        -display none -monitor none -serial "file:$run/$phase.serial.log" -no-reboot \
+        -display none "${monitor[@]}" -serial "file:$run/$phase.serial.log" -no-reboot \
         -drive "if=pflash,format=raw,readonly=on,file=$ovmf_code" \
         -drive "if=pflash,format=raw,file=$run/OVMF_VARS.fd" \
         -drive "if=none,id=target,format=qcow2,file=$run/target.qcow2" "${drives[@]}" \
@@ -181,6 +193,158 @@ k --format json get MachineConfig current |
     tee "$run/persisted-config.json"
 k --format json machine boot-status | tee "$run/boot-status.json"
 pass
+
+if ((postgres_persistence)); then
+    step="Deploy PostgreSQL 16 with an encrypted persistent volume"
+    password=$(openssl rand -hex 16)
+    cat >"$run/postgres.yaml" <<YAML
+apiVersion: katana.io/v1
+kind: Stack
+tenant:
+  name: default
+  network_cidr: 10.100.0.0/24
+volumes:
+  - name: app-data
+    type: block
+    size_gib: 1
+    encrypted: true
+workloads:
+  - name: app-db
+    image: docker.io/library/postgres:16-alpine
+    env:
+      POSTGRES_DB: app
+      POSTGRES_PASSWORD: "$password"
+      PGDATA: /var/lib/postgresql/data/pgdata
+    resources:
+      vcpus: 2
+      memory_mb_min: 512
+      memory_mb_max: 1024
+    storage_mounts:
+      - volume: app-data
+        mount_path: /var/lib/postgresql/data
+YAML
+    k compose up --file "$run/postgres.yaml" | tee "$run/compose-postgres.log"
+    pg_running() {
+        k --format json workload list --tenant default >"$run/postgres-workloads.json" 2>/dev/null &&
+            jq -e 'any(.[]; .name == "app-db" and .state == "Running")' "$run/postgres-workloads.json" >/dev/null &&
+            k workload exec --tenant default app-db -- psql -U postgres -d app -tAc 'SELECT 1' 2>/dev/null | grep -Fxq 1
+    }
+    retry 300 pg_running
+    workload_id=$(jq -er '.[] | select(.name == "app-db") | .id' "$run/postgres-workloads.json")
+    k workload exec --tenant default app-db -- psql -U postgres -d app -c 'CREATE TABLE persistence_test(value integer); INSERT INTO persistence_test VALUES (42);'
+    pass
+
+    assert_restored() {
+        local previous_shutdowns=${1:-}
+        retry 300 pg_running
+        jq -e --arg id "$workload_id" 'any(.[]; .name == "app-db" and .id == $id and .state == "Running")' "$run/postgres-workloads.json" >/dev/null
+        k --format json get Volume app-data | jq -e '.. | objects | select(.name? == "app-data" and .phase? == "Attached")' >/dev/null
+        k workload exec --tenant default app-db -- psql -U postgres -d app -tAc 'SELECT value FROM persistence_test' | grep -Fxq 42
+        k compose up --file "$run/postgres.yaml" | tee "$run/compose-reapply.log"
+        grep -Fq 'Workload app-db unchanged' "$run/compose-reapply.log"
+        k workload logs --tenant default app-db --tail 300 >"$run/postgres.log"
+        if grep -Eq 'database system was not properly shut down|automatic recovery in progress' "$run/postgres.log"; then
+            fail "PostgreSQL reported an interrupted shutdown"
+        fi
+        if [[ -n $previous_shutdowns ]]; then
+            local clean_shutdowns
+            clean_shutdowns=$(grep -Fc 'database system is shut down' "$run/postgres.log" || true)
+            ((clean_shutdowns > previous_shutdowns)) || fail "Missing PostgreSQL clean shutdown log"
+        fi
+    }
+
+    count_clean_shutdowns() {
+        k workload logs --tenant default app-db --tail 300 >"$run/postgres-before-shutdown.log"
+        grep -Fc 'database system is shut down' "$run/postgres-before-shutdown.log" || true
+    }
+
+    wait_for_power_transition() {
+        local phase=$1 deadline=$((SECONDS + 150))
+        while kill -0 "$vm_pid" 2>/dev/null; do
+            ((SECONDS < deadline)) || fail "QEMU did not complete the power transition"
+            sleep 1
+        done
+        wait "$vm_pid"
+        vm_pid=
+        grep -Fq 'all workloads drained and volumes closed' "$run/$phase.serial.log" || fail "Missing successful drain acknowledgement"
+    }
+
+    monitor_command() {
+        python3 - "$run/$1.monitor" "$2" <<'PY'
+import socket
+import sys
+with socket.socket(socket.AF_UNIX) as monitor:
+    monitor.settimeout(5)
+    monitor.connect(sys.argv[1])
+    monitor.recv(4096)
+    monitor.sendall((sys.argv[2] + '\n').encode())
+    monitor.recv(4096)
+PY
+    }
+
+    step="Restart the API without interrupting the running database"
+    started_before=$(k workload exec --tenant default app-db -- psql -U postgres -d app -tAc 'SELECT pg_postmaster_start_time()')
+    api_starts=$(grep -c 'katana-api starting' "$run/disk.serial.log" || true)
+    k machine service-restart katana-api
+    api_restarted() {
+        [[ $(grep -c 'katana-api starting' "$run/disk.serial.log" || true) -gt $api_starts ]]
+    }
+    retry 90 api_restarted
+    assert_restored
+    started_after=$(k workload exec --tenant default app-db -- psql -U postgres -d app -tAc 'SELECT pg_postmaster_start_time()')
+    [[ $started_before == "$started_after" ]] || fail "API restart replaced the database process"
+    pass
+
+    step="Reboot and automatically restore the same PostgreSQL workload"
+    previous_shutdowns=$(count_clean_shutdowns)
+    k machine reboot --force
+    wait_for_power_transition disk
+    boot_vm rebooted
+    assert_restored "$previous_shutdowns"
+    pass
+
+    if [[ -n ${KATANA_TEST_UPGRADE_IMAGE:-} ]]; then
+        step="Apply preserved OTA upgrade and restore PostgreSQL"
+        old_slot=$(k --format json machine boot-status | jq -er '.slot')
+        timeout 300s "$cli" --config "$kataconfig" machine upgrade --preserve "$KATANA_TEST_UPGRADE_IMAGE" | tee "$run/upgrade.log"
+        grep -Fq 'Upgrade complete — reboot to apply' "$run/upgrade.log"
+        previous_shutdowns=$(count_clean_shutdowns)
+        k machine reboot --force
+        wait_for_power_transition rebooted
+        boot_vm upgraded
+        assert_restored "$previous_shutdowns"
+        k --format json machine boot-status | jq -e --arg old "$old_slot" '.slot != $old' >/dev/null
+        phase=upgraded
+        pass
+    else
+        phase=rebooted
+    fi
+
+    step="Ignore console Ctrl+Alt+Delete while PostgreSQL runs"
+    monitor_command "$phase" 'sendkey ctrl-alt-delete'
+    retry 15 grep -Fq 'Ctrl+Alt+Delete (SIGINT) ignored' "$run/$phase.serial.log"
+    pg_running
+    pass
+
+    step="ACPI power button performs the same graceful drain"
+    previous_shutdowns=$(count_clean_shutdowns)
+    monitor_command "$phase" system_powerdown
+    wait_for_power_transition "$phase"
+    grep -Fq 'KEY_POWER pressed' "$run/$phase.serial.log"
+    boot_vm powered-on
+    assert_restored "$previous_shutdowns"
+    pass
+
+    step="Machine shutdown cleanly stops PostgreSQL and closes its volume"
+    previous_shutdowns=$(count_clean_shutdowns)
+    k machine shutdown --force
+    wait_for_power_transition powered-on
+    boot_vm shutdown-rebooted
+    assert_restored "$previous_shutdowns"
+    pass
+    echo "PostgreSQL persistence E2E passed. Evidence in $run"
+    exit 0
+fi
 
 step="Deploy nginx in a Dragonball microVM"
 # Use the image defaults so the stock entrypoint starts the nginx master and workers.

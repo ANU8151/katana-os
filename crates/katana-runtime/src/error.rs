@@ -20,6 +20,9 @@ pub enum KatanaRuntimeError {
     #[error("workload {0} is not running")]
     WorkloadNotRunning(String),
 
+    #[error("host shutdown is in progress")]
+    ShuttingDown,
+
     #[error(
         "workload '{name}' is in '{state}' state; wait until 'Running' before executing commands"
     )]

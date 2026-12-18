@@ -502,6 +502,8 @@ pub struct RuntimePolicySpec {
     pub overcommit: Option<f64>,
     /// Permit privileged workload specs.
     pub allow_privileged_workloads: bool,
+    /// Time allowed for workload containers to exit after SIGTERM.
+    pub shutdown_grace_seconds: u32,
 }
 
 impl Default for RuntimePolicySpec {
@@ -513,6 +515,7 @@ impl Default for RuntimePolicySpec {
             reserved_memory_mib: None,
             overcommit: Some(1.5),
             allow_privileged_workloads: false,
+            shutdown_grace_seconds: 30,
         }
     }
 }
@@ -1416,6 +1419,18 @@ pub fn validate(config: &MachineConfig) -> Result<Vec<String>, ConfigError> {
             "machine.runtime.default_runtime must be \"kata\" (Dragonball)".into(),
         ));
     }
+    if spec.runtime.shutdown_grace_seconds == 0 {
+        return Err(ConfigError::Validation(
+            "machine.runtime.shutdown_grace_seconds must be > 0".into(),
+        ));
+    }
+    if spec
+        .sysctls
+        .iter()
+        .any(|(key, value)| key.replace('.', "/") == "kernel/ctrl-alt-del" && value.trim() != "0")
+    {
+        warnings.push("kernel.ctrl-alt-del is disabled by PID 1 and cannot be overridden".into());
+    }
     if spec
         .runtime
         .reserved_cpu
@@ -1774,6 +1789,20 @@ machine:
         assert!(error
             .to_string()
             .contains("machine.runtime.default_runtime"));
+    }
+
+    #[test]
+    fn shutdown_grace_defaults_to_thirty_seconds_and_accepts_configuration() {
+        let old: RuntimePolicySpec = serde_yaml::from_str("default_runtime: kata").unwrap();
+        assert_eq!(old.shutdown_grace_seconds, 30);
+        let new: RuntimePolicySpec = serde_yaml::from_str("shutdown_grace_seconds: 90").unwrap();
+        assert_eq!(new.shutdown_grace_seconds, 90);
+        let mut config = MachineConfig::default();
+        config.machine.runtime.shutdown_grace_seconds = 0;
+        assert!(validate(&config)
+            .unwrap_err()
+            .to_string()
+            .contains("shutdown_grace_seconds"));
     }
 
     #[test]

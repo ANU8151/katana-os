@@ -696,3 +696,297 @@ fn workload_comparison_detects_changed_launch_fields() {
     assert!(!matches(&r, &mounts, (256, 512)));
     assert!(!matches(&r, &vm.volume_mounts, (256, 1024)));
 }
+
+#[derive(Clone)]
+struct DrainTasks {
+    calls: Arc<std::sync::Mutex<Vec<&'static str>>>,
+    storage: Arc<StorageManager>,
+    volume_id: String,
+    exits_on_term: bool,
+}
+
+use containerd_client::services::v1::{
+    DeleteResponse, DeleteTaskRequest, GetRequest, GetResponse, KillRequest,
+};
+use containerd_client::tonic::codegen::{http, Body, BoxFuture, Bytes, Service, StdError};
+use containerd_client::tonic::server::{Grpc, NamedService, UnaryService};
+use containerd_client::tonic::{Request, Response, Status};
+
+impl NamedService for DrainTasks {
+    const NAME: &'static str = "containerd.services.tasks.v1.Tasks";
+}
+
+impl<B> Service<http::Request<B>> for DrainTasks
+where
+    B: Body<Data = Bytes> + Send + 'static,
+    B::Error: Into<StdError> + Send,
+{
+    type Response = http::Response<containerd_client::tonic::body::BoxBody>;
+    type Error = std::convert::Infallible;
+    type Future = BoxFuture<Self::Response, Self::Error>;
+
+    fn poll_ready(
+        &mut self,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::result::Result<(), Self::Error>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, request: http::Request<B>) -> Self::Future {
+        let fixture = self.clone();
+        Box::pin(async move {
+            let response = match request.uri().path().rsplit('/').next() {
+                Some("Get") => {
+                    Grpc::new(containerd_client::tonic::codec::ProstCodec::<
+                        GetResponse,
+                        GetRequest,
+                    >::default())
+                    .unary(fixture, request)
+                    .await
+                }
+                Some("Kill") => {
+                    Grpc::new(
+                        containerd_client::tonic::codec::ProstCodec::<(), KillRequest>::default(),
+                    )
+                    .unary(fixture, request)
+                    .await
+                }
+                Some("Delete") => {
+                    Grpc::new(containerd_client::tonic::codec::ProstCodec::<
+                        DeleteResponse,
+                        DeleteTaskRequest,
+                    >::default())
+                    .unary(fixture, request)
+                    .await
+                }
+                _ => Status::unimplemented("unexpected task RPC").to_http(),
+            };
+            Ok(response)
+        })
+    }
+}
+
+impl UnaryService<GetRequest> for DrainTasks {
+    type Response = GetResponse;
+    type Future = std::future::Ready<std::result::Result<Response<GetResponse>, Status>>;
+    fn call(&mut self, _: Request<GetRequest>) -> Self::Future {
+        let mut calls = self.calls.lock().unwrap();
+        let stopped = calls.contains(&"kill")
+            || (self.exits_on_term && calls.ends_with(&["term", "running"]));
+        calls.push(if stopped { "exited" } else { "running" });
+        std::future::ready(Ok(Response::new(GetResponse {
+            process: Some(containerd_client::types::v1::Process {
+                status: if stopped { 3 } else { 2 },
+                pid: 123,
+                ..Default::default()
+            }),
+        })))
+    }
+}
+
+impl UnaryService<KillRequest> for DrainTasks {
+    type Response = ();
+    type Future = std::future::Ready<std::result::Result<Response<()>, Status>>;
+    fn call(&mut self, request: Request<KillRequest>) -> Self::Future {
+        let request = request.into_inner();
+        assert_eq!(request.all, request.signal == 9);
+        self.calls.lock().unwrap().push(match request.signal {
+            15 => "term",
+            9 => "kill",
+            signal => panic!("unexpected signal {signal}"),
+        });
+        std::future::ready(Ok(Response::new(())))
+    }
+}
+
+impl UnaryService<DeleteTaskRequest> for DrainTasks {
+    type Response = DeleteResponse;
+    type Future = BoxFuture<Response<DeleteResponse>, Status>;
+    fn call(&mut self, _: Request<DeleteTaskRequest>) -> Self::Future {
+        let fixture = self.clone();
+        Box::pin(async move {
+            let volume = fixture
+                .storage
+                .get_volume_stats(&fixture.volume_id)
+                .await
+                .unwrap();
+            assert_eq!(volume.state, katana_storage::VolumeState::Attached);
+            let mut calls = fixture.calls.lock().unwrap();
+            assert_eq!(calls.last(), Some(&"exited"));
+            calls.push("delete");
+            Ok(Response::new(DeleteResponse::default()))
+        })
+    }
+}
+
+#[tokio::test]
+async fn host_drain_waits_for_exit_before_volume_close_and_retains_workload_for_reload() {
+    use katana_storage::volume::{VolumeRecord, VolumeState, VolumeStore, VolumeType};
+    for exits_on_term in [true, false] {
+        let temp = tempfile::tempdir().unwrap();
+        let state_dir = temp.path().join("workloads");
+        let log_dir = temp.path().join("logs");
+        let state_file = temp.path().join("storage.json");
+        let backing = temp.path().join("app-data.img");
+        fs::write(&backing, b"postgres data").unwrap();
+        let volume_id = Uuid::new_v4().to_string();
+        let mut store = VolumeStore::load(state_file.clone()).unwrap();
+        store
+            .insert_volume(VolumeRecord {
+                id: volume_id.clone(),
+                tenant_id: "tenant".into(),
+                name: "app-data".into(),
+                volume_type: VolumeType::Block,
+                size_gib: 1,
+                encrypted: false,
+                backend: Default::default(),
+                lock_to_state: false,
+                state: VolumeState::Closed,
+                dm_name: None,
+                backing_path: backing.clone(),
+                mount_path: None,
+                attached_to: vec![],
+                tpm_handle: None,
+                created_at: Default::default(),
+                updated_at: Default::default(),
+            })
+            .unwrap();
+        let storage_config = katana_storage::StorageConfig {
+            tenant_data_dir: temp.path().join("volumes"),
+            virtiofsd_socket_dir: temp.path().join("sockets"),
+            state_file,
+            ..Default::default()
+        };
+        let storage = Arc::new(StorageManager::new(storage_config.clone()).await.unwrap());
+        let mut vm = vm_fixture();
+        vm.workload_name = "app-db".into();
+        vm.image = "docker.io/library/postgres:16".into();
+        vm.memory_mb_min = 256;
+        vm.memory_mb_max = 256;
+        vm.cgroup_path = temp.path().join("gone-cgroup");
+        vm.network = Some(WorkloadNetwork {
+            vni: 42,
+            subnet: "10.42.0.0/24".parse().unwrap(),
+            ip: "10.42.0.2".parse().unwrap(),
+        });
+        vm.launch_attempted = true;
+        let mount = VolumeMount {
+            volume_id: volume_id.clone(),
+            guest_path: "/var/lib/postgresql/data".into(),
+            read_only: false,
+        };
+        vm.volume_mounts = vec![mount.clone()];
+        storage
+            .attach_volume(
+                &volume_id,
+                &vm.id,
+                &mount.guest_path.to_string_lossy(),
+                false,
+            )
+            .await
+            .unwrap();
+        fs::create_dir_all(&state_dir).unwrap();
+        RuntimeManager::persist(&state_dir, &vm).unwrap();
+
+        let socket = temp.path().join("containerd.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let cleanup_calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let server = tokio::spawn(
+            containerd_client::tonic::transport::Server::builder()
+                .add_service(DrainTasks {
+                    calls: calls.clone(),
+                    storage: storage.clone(),
+                    volume_id: volume_id.clone(),
+                    exits_on_term,
+                })
+                .add_service(ContainerdFixture::<1> {
+                    calls: cleanup_calls.clone(),
+                    get_error: containerd_client::tonic::Code::NotFound,
+                })
+                .add_service(ContainerdFixture::<2> {
+                    calls: cleanup_calls.clone(),
+                    get_error: containerd_client::tonic::Code::NotFound,
+                })
+                .serve_with_incoming(tokio_stream::wrappers::UnixListenerStream::new(listener)),
+        );
+        let client = Arc::new(
+            ContainerdClient::connect(socket.to_str().unwrap(), "katana")
+                .await
+                .unwrap(),
+        );
+        let open_runtime = |storage| {
+            Arc::new(
+                RuntimeManager::load(
+                    DragonballConfig::default(),
+                    state_dir.clone(),
+                    log_dir.clone(),
+                    storage,
+                    Arc::new(RwLock::new(VirtMode::HardwareAccelerated)),
+                    Some(client.clone()),
+                )
+                .unwrap(),
+            )
+        };
+        let runtime = open_runtime(storage.clone());
+        runtime
+            .workload(&vm.id)
+            .await
+            .unwrap()
+            .vm
+            .lock()
+            .await
+            .state = VmState::Running {
+            pid: 123,
+            started_at: Instant::now(),
+        };
+        let grace = Duration::from_millis(350);
+        let started = Instant::now();
+        runtime.drain(grace).await.unwrap();
+        assert_eq!(runtime.get_workload(&vm.id).await.unwrap().state, "Stopped");
+        assert!(runtime.is_draining());
+        assert!(runtime.lock_storage_mutation().await.is_err());
+        let volume = storage.get_volume_stats(&volume_id).await.unwrap();
+        assert_eq!(volume.state, VolumeState::Closed);
+        assert!(volume.attached_to.is_empty());
+        assert_eq!(fs::read(&backing).unwrap(), b"postgres data");
+        let events = calls.lock().unwrap().clone();
+        assert_eq!(&events[..2], ["running", "term"]);
+        assert_eq!(&events[events.len() - 2..], ["exited", "delete"]);
+        assert_eq!(events.contains(&"kill"), !exits_on_term);
+        if !exits_on_term {
+            assert!(started.elapsed() >= grace);
+        }
+        // Repeated drain requests never signal a stopped task again.
+        runtime.drain(grace).await.unwrap();
+        assert_eq!(*calls.lock().unwrap(), events);
+        drop(runtime);
+
+        let reloaded_storage = Arc::new(StorageManager::new(storage_config).await.unwrap());
+        assert_eq!(
+            reloaded_storage
+                .get_volume_stats(&volume_id)
+                .await
+                .unwrap()
+                .state,
+            VolumeState::Closed
+        );
+        let runtime = open_runtime(reloaded_storage);
+        let summary = runtime.get_workload(&vm.id).await.unwrap();
+        assert_eq!(summary.state, "Pending");
+        assert_eq!(summary.image, vm.image);
+        let restored: MicroVm =
+            serde_json::from_slice(&fs::read(state_dir.join(format!("{}.json", vm.id))).unwrap())
+                .unwrap();
+        assert_eq!(restored.volume_mounts, vec![mount]);
+        assert!(!restored.launch_attempted);
+        assert!(!restored.network_attempted);
+        assert!(!runtime.is_draining());
+        // The first controller reconciliation processes the restored record.
+        // The mock lacks image RPCs, so a pull failure must leave it retryable.
+        assert!(runtime.reconcile_workload(&vm.id).await.is_err());
+        assert_eq!(runtime.get_workload(&vm.id).await.unwrap().state, "Failed");
+        assert_eq!(runtime.list_workloads(None).await.len(), 1);
+        server.abort();
+    }
+}

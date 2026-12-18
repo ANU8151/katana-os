@@ -13,6 +13,7 @@ mod rbac;
 mod services;
 mod tls_watch;
 mod upgrade;
+mod workload_drain;
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
@@ -35,8 +36,19 @@ use katana_proto::storage::storage_service_server::StorageServiceServer;
 use katana_proto::tenant::tenant_service_server::TenantServiceServer;
 use katana_proto::workload::workload_service_server::WorkloadServiceServer;
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+fn main() -> anyhow::Result<()> {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    let result = runtime.block_on(run());
+    // The server has completed its shutdown. Background diagnostics and
+    // controller I/O must not indefinitely delay a supervised API restart
+    // or the final host shutdown after the workload drain acknowledgement.
+    runtime.shutdown_timeout(std::time::Duration::from_secs(2));
+    result
+}
+
+async fn run() -> anyhow::Result<()> {
     // Install ring as the default TLS crypto provider. Both aws-lc-rs and ring
     // are compiled in (rustls default features), so we must explicitly pick one.
     rustls::crypto::ring::default_provider()
@@ -146,9 +158,7 @@ async fn main() -> anyhow::Result<()> {
             tracing::warn!(error = %e, "runtime config load failed — using defaults");
             katana_runtime::config::DragonballConfig::default()
         });
-    let workload_state_dir = std::env::var_os("KATANA_DATA_DIR")
-        .map(|path| std::path::PathBuf::from(path).join("workloads"))
-        .unwrap_or_else(|| std::path::PathBuf::from("/run/katana/workloads"));
+    let workload_state_dir = data_root.join("workloads");
     let runtime_manager = Arc::new(
         katana_runtime::runtime::RuntimeManager::new(
             runtime_config,
@@ -160,6 +170,7 @@ async fn main() -> anyhow::Result<()> {
         .map_err(|e| anyhow::anyhow!("runtime manager: {e}"))?,
     );
     runtime_manager.restore_networks(&tenant_manager).await;
+    workload_drain::spawn(Arc::clone(&runtime_manager));
 
     // ── Start controller runtime ──────────────────────────────────────────────
     let (dep_graph, resource_store, reconcile_tx) = {
@@ -339,7 +350,10 @@ async fn main() -> anyhow::Result<()> {
     )
     .with_store(Arc::clone(&resource_store))
     .with_dep_graph(dep_graph.clone());
-    let storage_impl = services::storage::StorageServiceImpl::new(Arc::clone(&storage_manager));
+    let storage_impl = services::storage::StorageServiceImpl::new(
+        Arc::clone(&storage_manager),
+        Arc::clone(&runtime_manager),
+    );
     let gateway_impl = services::gateway::GatewayServiceImpl::new(
         Arc::clone(&gateway_rule_engine),
         Arc::clone(&tenant_manager),
@@ -443,7 +457,10 @@ async fn main() -> anyhow::Result<()> {
                 .with_dep_graph(dep_graph.clone()),
             ))
             .add_service(StorageServiceServer::new(
-                services::storage::StorageServiceImpl::new(Arc::clone(&storage_manager)),
+                services::storage::StorageServiceImpl::new(
+                    Arc::clone(&storage_manager),
+                    Arc::clone(&runtime_manager),
+                ),
             ))
             .add_service(GatewayServiceServer::new(
                 services::gateway::GatewayServiceImpl::new(

@@ -2,7 +2,7 @@ use async_trait::async_trait;
 use std::sync::Arc;
 use tracing::{info, warn};
 
-use katana_storage::{crypt, StorageManager, VolumeState};
+use katana_storage::{StorageManager, VolumeState};
 
 use crate::{Controller, ControllerError, ReconcileResult, ReconcileTrigger};
 
@@ -14,21 +14,6 @@ impl VolumeController {
     pub fn new(storage: Arc<StorageManager>) -> Self {
         Self { storage }
     }
-}
-
-fn attached_device_present(vol: &katana_storage::volume::VolumeRecord) -> bool {
-    if vol.encrypted {
-        return vol
-            .dm_name
-            .as_ref()
-            .map(|n| std::path::Path::new(&format!("/dev/mapper/{n}")).exists())
-            .unwrap_or(false);
-    }
-
-    crypt::find_loop_device(&vol.backing_path)
-        .ok()
-        .flatten()
-        .is_some()
 }
 
 #[async_trait]
@@ -60,31 +45,13 @@ impl Controller for VolumeController {
 
                 for vol in &volumes {
                     match vol.state {
-                        VolumeState::Attached => {
-                            if !attached_device_present(vol) {
+                        VolumeState::Attached | VolumeState::Opened => {
+                            if matches!(vol.has_active_device(), Ok(false)) {
                                 warn!(
                                     controller = "volume",
                                     vol_id = %vol.id,
                                     name = %vol.name,
-                                    "attached sparse image block device missing — marking detached"
-                                );
-                                self.storage.mark_volume_detached(&vol.id).await;
-                            }
-                        }
-                        VolumeState::Opened => {
-                            // Verify the dm-crypt device node exists.
-                            let exists = vol
-                                .dm_name
-                                .as_ref()
-                                .map(|n| std::path::Path::new(&format!("/dev/mapper/{n}")).exists())
-                                .unwrap_or(false);
-
-                            if !exists {
-                                warn!(
-                                    controller = "volume",
-                                    vol_id = %vol.id,
-                                    name = %vol.name,
-                                    "dm device missing for opened volume — marking detached"
+                                    "volume block device missing — marking detached"
                                 );
                                 self.storage.mark_volume_detached(&vol.id).await;
                             }

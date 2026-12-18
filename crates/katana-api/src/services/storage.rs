@@ -6,6 +6,7 @@ use uuid::Uuid;
 
 use katana_proto::storage::storage_service_server::StorageService;
 use katana_proto::storage::*;
+use katana_runtime::RuntimeManager;
 use katana_storage::crypt;
 use katana_storage::nas::record::{
     IscsiConfig, NasConfig, NasRecord, NasState, NasType, NfsConfig, SmbConfig,
@@ -17,11 +18,19 @@ use katana_storage::{volume_used_gib, StorageManager};
 
 pub struct StorageServiceImpl {
     manager: Arc<StorageManager>,
+    runtime: Arc<RuntimeManager>,
 }
 
 impl StorageServiceImpl {
-    pub fn new(manager: Arc<StorageManager>) -> Self {
-        Self { manager }
+    pub fn new(manager: Arc<StorageManager>, runtime: Arc<RuntimeManager>) -> Self {
+        Self { manager, runtime }
+    }
+
+    async fn lock_mutation(&self) -> Result<tokio::sync::RwLockReadGuard<'_, ()>, Status> {
+        self.runtime
+            .lock_storage_mutation()
+            .await
+            .map_err(|error| Status::failed_precondition(error.to_string()))
     }
 }
 
@@ -42,6 +51,7 @@ impl StorageService for StorageServiceImpl {
         &self,
         req: Request<CreateVolumeRequest>,
     ) -> Result<Response<CreateVolumeResponse>, Status> {
+        let _mutation = self.lock_mutation().await?;
         let r = req.into_inner();
 
         let vol_type = match r.r#type {
@@ -74,6 +84,7 @@ impl StorageService for StorageServiceImpl {
         &self,
         req: Request<DeleteVolumeRequest>,
     ) -> Result<Response<DeleteVolumeResponse>, Status> {
+        let _mutation = self.lock_mutation().await?;
         let r = req.into_inner();
 
         self.manager
@@ -88,6 +99,7 @@ impl StorageService for StorageServiceImpl {
         &self,
         req: Request<AttachVolumeRequest>,
     ) -> Result<Response<AttachVolumeResponse>, Status> {
+        let _mutation = self.lock_mutation().await?;
         let r = req.into_inner();
 
         self.manager
@@ -102,6 +114,7 @@ impl StorageService for StorageServiceImpl {
         &self,
         req: Request<DetachVolumeRequest>,
     ) -> Result<Response<DetachVolumeResponse>, Status> {
+        let _mutation = self.lock_mutation().await?;
         let r = req.into_inner();
 
         self.manager
@@ -131,6 +144,7 @@ impl StorageService for StorageServiceImpl {
         &self,
         req: Request<CreateSnapshotRequest>,
     ) -> Result<Response<CreateSnapshotResponse>, Status> {
+        let _mutation = self.lock_mutation().await?;
         let r = req.into_inner();
 
         let snapshot_id = self
@@ -164,6 +178,7 @@ impl StorageService for StorageServiceImpl {
         &self,
         req: Request<RestoreSnapshotRequest>,
     ) -> Result<Response<RestoreSnapshotResponse>, Status> {
+        let _mutation = self.lock_mutation().await?;
         let r = req.into_inner();
 
         let volume_id = self
@@ -217,6 +232,7 @@ impl StorageService for StorageServiceImpl {
         &self,
         req: Request<AttachNasRequest>,
     ) -> Result<Response<AttachNasResponse>, Status> {
+        let _mutation = self.lock_mutation().await?;
         let r = req.into_inner();
 
         let nas_type = match r.r#type {
@@ -274,6 +290,7 @@ impl StorageService for StorageServiceImpl {
         &self,
         req: Request<DetachNasRequest>,
     ) -> Result<Response<DetachNasResponse>, Status> {
+        let _mutation = self.lock_mutation().await?;
         let r = req.into_inner();
 
         // If we have a name and tenant, use those directly.
@@ -350,6 +367,7 @@ impl StorageService for StorageServiceImpl {
         &self,
         req: Request<StoreSecretRequest>,
     ) -> Result<Response<StoreSecretResponse>, Status> {
+        let _mutation = self.lock_mutation().await?;
         let r = req.into_inner();
 
         self.manager
@@ -383,6 +401,7 @@ impl StorageService for StorageServiceImpl {
         &self,
         req: Request<DeleteSecretRequest>,
     ) -> Result<Response<DeleteSecretResponse>, Status> {
+        let _mutation = self.lock_mutation().await?;
         let r = req.into_inner();
 
         self.manager

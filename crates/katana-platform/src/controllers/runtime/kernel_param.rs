@@ -19,6 +19,7 @@ const DEFAULT_SYSCTLS: &[(&str, &str)] = &[
     ("net.ipv4.tcp_syncookies", "1"),
     ("kernel.panic", "10"),
     ("kernel.panic_on_oops", "1"),
+    ("kernel.ctrl-alt-del", "0"),
     ("vm.overcommit_memory", "1"),
     ("fs.inotify.max_user_instances", "8192"),
     ("fs.inotify.max_user_watches", "524288"),
@@ -78,6 +79,9 @@ impl Controller for KernelParamController {
 
         if let Some(spec) = &machine_spec {
             for (k, v) in &spec.sysctls {
+                if k.replace('.', "/") == "kernel/ctrl-alt-del" {
+                    continue; // PID 1 owns the host's CAD safety policy.
+                }
                 // Override defaults with user-specified values.
                 if let Some(existing) = params.iter_mut().find(|(ek, _)| ek == k.as_str()) {
                     existing.1.clone_from(v);

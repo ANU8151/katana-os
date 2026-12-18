@@ -135,6 +135,12 @@ katanactl --config "$KATANACONFIG" machine upgrade \
 Wait for `Upgrade complete — reboot to apply`. After reboot, check the active,
 next and last boot slots and health confirmation.
 
+Reboot, shutdown and ACPI power-off drain workload tasks before stopping
+containerd and closing their persistent volumes. Workload definitions are
+retained on STATE and reconciled on the next boot. The default SIGTERM grace
+period is 30 seconds. Set `machine.runtime.shutdown_grace_seconds` in
+MachineConfig to give workloads additional time to exit cleanly.
+
 ```bash
 katanactl --config "$KATANACONFIG" machine reboot
 katanactl --config "$KATANACONFIG" machine boot-status

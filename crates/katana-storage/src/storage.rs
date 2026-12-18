@@ -73,15 +73,19 @@ impl StorageManager {
     async fn reconcile(&self) {
         let mut store = self.store.write().await;
 
-        let stale_ids: Vec<String> = store
-            .volumes
-            .values()
-            .filter(|v| matches!(v.state, VolumeState::Opened | VolumeState::Attached))
-            .map(|v| v.id.clone())
-            .collect();
-
-        for vol_id in stale_ids {
-            if let Some(vol) = store.volumes.get_mut(&vol_id) {
+        for vol in store.volumes.values_mut() {
+            if matches!(
+                vol.state,
+                VolumeState::Opened | VolumeState::Attached | VolumeState::Detached
+            ) {
+                match vol.has_active_device() {
+                    Ok(true) => continue,
+                    Err(error) => {
+                        warn!(volume_id = %vol.id, %error, "could not determine volume device presence");
+                        continue;
+                    }
+                    Ok(false) => {}
+                }
                 warn!(
                     volume_id = %vol.id,
                     prev_state = %vol.state,
@@ -299,6 +303,14 @@ impl StorageManager {
 
         let mapper_path = PathBuf::from(format!("/dev/mapper/{dm_name}"));
         if mapper_path.exists() {
+            let mut store = self.store.write().await;
+            let vol = store.get_volume_mut(&canonical_id)?;
+            if vol.state == VolumeState::Closed {
+                vol.state = VolumeState::Opened;
+                vol.dm_name = Some(dm_name);
+                vol.updated_at = Utc::now();
+                store.save()?;
+            }
             return Ok(mapper_path);
         }
 
@@ -406,38 +418,57 @@ impl StorageManager {
 
     /// Close an encrypted volume mapper and detach its loop device.
     pub async fn close_volume(&self, volume_id: &str) -> Result<()> {
-        let (canonical_id, backing_path, dm_name, encrypted) = {
-            let store = self.store.read().await;
-            let canonical_id = store.resolve_volume_id(volume_id)?;
-            let vol = store.get_volume(&canonical_id)?;
-            (
-                canonical_id,
-                vol.backing_path.clone(),
-                vol.dm_name.clone(),
-                vol.encrypted,
-            )
-        };
+        let mut store = self.store.write().await;
+        let canonical_id = store.resolve_volume_id(volume_id)?;
+        let vol = store.get_volume_mut(&canonical_id)?;
+        Self::close_volume_device(vol)?;
+        store.save()
+    }
 
-        if !encrypted {
-            return Ok(());
-        }
-
-        if let Some(dm_name) = dm_name {
+    fn close_volume_device(vol: &mut VolumeRecord) -> Result<()> {
+        if let Some(dm_name) = vol.dm_name.as_ref().filter(|_| vol.encrypted) {
             let mapper_path = PathBuf::from(format!("/dev/mapper/{dm_name}"));
             if mapper_path.exists() {
-                crypt::luks_close(&dm_name)?;
+                crypt::luks_close(dm_name)?;
             }
         }
-        if let Some(loop_dev) = crypt::find_loop_device(&backing_path)? {
+        if let Some(loop_dev) = crypt::find_loop_device(&vol.backing_path)? {
             crypt::teardown_loop_device(&loop_dev)?;
         }
-
-        let mut store = self.store.write().await;
-        let vol = store.get_volume_mut(&canonical_id)?;
         vol.state = VolumeState::Closed;
         vol.mount_path = None;
         vol.updated_at = Utc::now();
-        store.save()
+        Ok(())
+    }
+
+    /// Called after workload task teardown. Hold the attachment lock during
+    /// mapper closure so concurrent metadata operations cannot race it.
+    pub async fn close_unattached_volumes(&self) -> Result<()> {
+        let mut store = self.store.write().await;
+        let mut failure = None;
+        for vol in store.volumes.values_mut() {
+            if let Some(workload_id) = vol.attached_to.first() {
+                failure.get_or_insert(StorageError::VolumeInUse {
+                    volume_id: vol.id.clone(),
+                    workload_id: workload_id.clone(),
+                });
+                continue;
+            }
+            if matches!(
+                vol.state,
+                VolumeState::Opened | VolumeState::Detached | VolumeState::Attached
+            ) {
+                match Self::close_volume_device(vol) {
+                    Ok(()) => info!(volume_id = %vol.id, "volume closed for shutdown"),
+                    Err(error) => {
+                        warn!(volume_id = %vol.id, %error, "volume close failed during shutdown");
+                        failure.get_or_insert(error);
+                    }
+                }
+            }
+        }
+        store.save()?;
+        failure.map_or(Ok(()), Err)
     }
 
     /// Delete a volume.
@@ -503,7 +534,10 @@ impl StorageManager {
             let vol = store.get_volume(volume_id)?;
 
             match vol.state {
-                VolumeState::Created | VolumeState::Opened | VolumeState::Detached => {}
+                VolumeState::Created
+                | VolumeState::Opened
+                | VolumeState::Detached
+                | VolumeState::Closed => {}
                 VolumeState::Attached => {
                     // Allow multiple attachments (shared volumes).
                     if vol.attached_to.contains(&workload_id.to_string()) {
@@ -559,6 +593,32 @@ impl StorageManager {
         Ok(())
     }
 
+    /// Restore metadata for a task that is still running after an API restart.
+    /// The guest already owns the device, so do not mount or format it again.
+    pub async fn restore_volume_attachment(
+        &self,
+        volume_id: &str,
+        workload_id: &str,
+        mount_path: &str,
+    ) -> Result<()> {
+        let mut store = self.store.write().await;
+        let vol = store.get_volume_mut(volume_id)?;
+        if !vol.has_active_device()? {
+            return Err(StorageError::InvalidState {
+                volume_id: volume_id.to_owned(),
+                current_state: vol.state.to_string(),
+                action: "restore attachment without active device".into(),
+            });
+        }
+        if !vol.attached_to.iter().any(|id| id == workload_id) {
+            vol.attached_to.push(workload_id.to_owned());
+        }
+        vol.mount_path = Some(PathBuf::from(mount_path));
+        vol.state = VolumeState::Attached;
+        vol.updated_at = Utc::now();
+        store.save()
+    }
+
     /// Detach a volume from a workload.
     pub async fn detach_volume(&self, volume_id: &str, workload_id: &str) -> Result<()> {
         let mut store = self.store.write().await;
@@ -609,8 +669,12 @@ impl StorageManager {
     pub async fn mark_volume_detached(&self, volume_id: &str) {
         let mut store = self.store.write().await;
         if let Ok(vol) = store.get_volume_mut(volume_id) {
-            if matches!(vol.state, VolumeState::Opened | VolumeState::Attached) {
+            if matches!(vol.state, VolumeState::Opened | VolumeState::Attached)
+                && matches!(vol.has_active_device(), Ok(false))
+            {
                 vol.state = VolumeState::Detached;
+                vol.attached_to.clear();
+                vol.mount_path = None;
                 vol.updated_at = chrono::Utc::now();
                 let _ = store.save();
             }
