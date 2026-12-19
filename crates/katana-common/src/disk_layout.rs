@@ -1,4 +1,6 @@
 use serde::{Deserialize, Serialize};
+use std::io::{self, Read, Seek, SeekFrom};
+use uuid::Uuid;
 
 pub const MIB: u64 = 1024 * 1024;
 pub const EFI_MIB: u64 = 256;
@@ -7,6 +9,25 @@ pub const STATE_MIB: u64 = 256;
 pub const MIN_EPHEMERAL_MIB: u64 = 512;
 pub const PAYLOAD_PADDING_MIB: u64 = 16;
 pub const GPT_ALIGNMENT_MIB: u64 = 32;
+
+/// Read the ext4 filesystem UUID directly from an already-open block device
+/// or filesystem image. The UUID is stored as 16 bytes in network byte order.
+pub fn read_ext4_uuid(mut device: impl Read + Seek) -> io::Result<Option<Uuid>> {
+    // The superblock starts at byte 1024; s_magic and s_uuid are at offsets
+    // 56 and 104 within it, respectively.
+    device.seek(SeekFrom::Start(1080))?;
+    let mut magic = [0; 2];
+    device.read_exact(&mut magic)?;
+    if u16::from_le_bytes(magic) != 0xEF53 {
+        return Ok(None);
+    }
+
+    device.seek(SeekFrom::Start(1128))?;
+    let mut bytes = [0; 16];
+    device.read_exact(&mut bytes)?;
+    let uuid = Uuid::from_bytes(bytes);
+    Ok((!uuid.is_nil()).then_some(uuid))
+}
 
 #[cfg(target_os = "linux")]
 pub fn esp_device() -> Option<&'static str> {
@@ -95,5 +116,21 @@ mod tests {
         assert_eq!(layout.verity_mib, 18);
         assert!(layout.minimum_disk_bytes() >= layout.root_bytes() * 2);
         assert!(layout.shell_env().contains("SLOT_MIB=34\n"));
+    }
+
+    #[test]
+    fn ext4_uuid_probe_validates_magic_and_preserves_filesystem_byte_order() {
+        let expected = Uuid::parse_str("72f3775e-9891-461a-862e-b496d60517ba").unwrap();
+        let mut image = vec![0; 2048];
+        image[1128..1144].copy_from_slice(expected.as_bytes());
+        assert_eq!(read_ext4_uuid(std::io::Cursor::new(&image)).unwrap(), None);
+        image[1080..1082].copy_from_slice(&0xEF53u16.to_le_bytes());
+        assert_eq!(
+            read_ext4_uuid(std::io::Cursor::new(&image)).unwrap(),
+            Some(expected)
+        );
+        image[1128..1144].fill(0);
+        assert_eq!(read_ext4_uuid(std::io::Cursor::new(&image)).unwrap(), None);
+        assert!(read_ext4_uuid(std::io::Cursor::new(&image[..1130])).is_err());
     }
 }

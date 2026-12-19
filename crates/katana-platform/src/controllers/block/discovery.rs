@@ -101,23 +101,12 @@ fn read_ext4_label(dev: &str) -> String {
 
 /// Read ext4 UUID from superblock (offset 1128, 16 bytes).
 fn read_ext4_uuid(dev: &str) -> String {
-    let Ok(mut f) = std::fs::File::open(dev) else {
-        return String::new();
-    };
-    if f.seek(SeekFrom::Start(1128)).is_err() {
-        return String::new();
-    }
-    let mut uuid_bytes = [0u8; 16];
-    if f.read_exact(&mut uuid_bytes).is_err() {
-        return String::new();
-    }
-    format!(
-        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
-        uuid_bytes[0], uuid_bytes[1], uuid_bytes[2], uuid_bytes[3],
-        uuid_bytes[4], uuid_bytes[5], uuid_bytes[6], uuid_bytes[7],
-        uuid_bytes[8], uuid_bytes[9], uuid_bytes[10], uuid_bytes[11],
-        uuid_bytes[12], uuid_bytes[13], uuid_bytes[14], uuid_bytes[15],
-    )
+    std::fs::File::open(dev)
+        .and_then(katana_common::disk_layout::read_ext4_uuid)
+        .ok()
+        .flatten()
+        .map(|uuid| uuid.to_string())
+        .unwrap_or_default()
 }
 
 /// Read GPT partition name for a given partition device.

@@ -148,6 +148,9 @@ impl StorageManager {
             }
         }
 
+        // Resolve the STATE-bound key before allocating the backing file or
+        // loop device, since UUID discovery can fail in maintenance mode.
+        let guard = self.derive_volume_key(tenant_id, &volume_id, lock_to_state)?;
         let (backend, backing_path) = if let Some(nas_id) = nas_id.filter(|id| !id.is_empty()) {
             let nas = self.nas_manager.get_nas_by_id(nas_id).await?;
             if nas.tenant != tenant_id {
@@ -176,7 +179,6 @@ impl StorageManager {
 
         // 2. Format sparse backing file as LUKS2 and expose a dm-crypt mapper.
         let loop_dev = crypt::setup_loop_device(&backing_path)?;
-        let guard = self.derive_volume_key(tenant_id, &volume_id, lock_to_state)?;
         if let Err(e) =
             crypt::luks_format(std::path::Path::new(&loop_dev), &guard.key, &self.config).and_then(
                 |_| crypt::luks_open(std::path::Path::new(&loop_dev), &dm_name, &guard.key),
@@ -314,8 +316,8 @@ impl StorageManager {
             return Ok(mapper_path);
         }
 
-        let loop_dev = crypt::setup_loop_device(&backing_path)?;
         let guard = self.derive_volume_key(&tenant_id, &canonical_id, lock_to_state)?;
+        let loop_dev = crypt::setup_loop_device(&backing_path)?;
         if let Err(e) = crypt::luks_open(std::path::Path::new(&loop_dev), &dm_name, &guard.key) {
             let _ = crypt::teardown_loop_device(&loop_dev);
             return Err(e);

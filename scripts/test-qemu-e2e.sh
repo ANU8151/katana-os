@@ -9,7 +9,8 @@ Usage: scripts/test-qemu-e2e.sh [--postgres-persistence]
 Uses build/dist/katana-qemu.iso and build/dist/katanactl.
 Overrides: OVMF_CODE and OVMF_VARS, QEMU_HTTP_PORT (8080), NGINX_IMAGE (nginx:alpine).
 PostgreSQL mode verifies persistent workload IDs, encrypted data, graceful reboot,
-shutdown, CAD and ACPI power-off. Set KATANA_TEST_UPGRADE_IMAGE to also test a
+shutdown, CAD and ACPI power-off. Set KATANA_TEST_LOCK_TO_STATE=true to exercise
+STATE UUID-bound volume encryption (default: false). Set KATANA_TEST_UPGRADE_IMAGE to also test a
 signed, node-reachable installer OCI matching the installed schematic and key.
 Requires x86_64 QEMU with nested KVM, OVMF, and guest access to the image registry.
 USAGE
@@ -25,6 +26,8 @@ if [[ ${1:-} == --postgres-persistence ]]; then
     shift
 fi
 (($# == 0)) || fail "Unexpected arguments. See --help."
+lock_to_state=${KATANA_TEST_LOCK_TO_STATE:-false}
+[[ $lock_to_state == true || $lock_to_state == false ]] || fail "KATANA_TEST_LOCK_TO_STATE must be true or false"
 
 repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 iso=$repo/build/dist/katana-qemu.iso
@@ -195,7 +198,7 @@ k --format json machine boot-status | tee "$run/boot-status.json"
 pass
 
 if ((postgres_persistence)); then
-    step="Deploy PostgreSQL 16 with an encrypted persistent volume"
+    step="Deploy PostgreSQL 16 with an encrypted persistent volume (lock_to_state=$lock_to_state)"
     password=$(openssl rand -hex 16)
     cat >"$run/postgres.yaml" <<YAML
 apiVersion: katana.io/v1
@@ -208,6 +211,7 @@ volumes:
     type: block
     size_gib: 1
     encrypted: true
+    lock_to_state: $lock_to_state
 workloads:
   - name: app-db
     image: docker.io/library/postgres:16-alpine
@@ -229,7 +233,14 @@ YAML
             jq -e 'any(.[]; .name == "app-db" and .state == "Running")' "$run/postgres-workloads.json" >/dev/null &&
             k workload exec --tenant default app-db -- psql -U postgres -d app -tAc 'SELECT 1' 2>/dev/null | grep -Fxq 1
     }
+    assert_locked_key_derivation() {
+        if [[ $lock_to_state == true ]]; then
+            grep -Fq 'key derived from STATE UUID (lock_to_state=true)' "$run/$1.serial.log" ||
+                fail "Missing STATE UUID-bound key derivation during $1"
+        fi
+    }
     retry 300 pg_running
+    assert_locked_key_derivation disk
     workload_id=$(jq -er '.[] | select(.name == "app-db") | .id' "$run/postgres-workloads.json")
     k workload exec --tenant default app-db -- psql -U postgres -d app -c 'CREATE TABLE persistence_test(value integer); INSERT INTO persistence_test VALUES (42);'
     pass
@@ -301,6 +312,7 @@ PY
     wait_for_power_transition disk
     boot_vm rebooted
     assert_restored "$previous_shutdowns"
+    assert_locked_key_derivation rebooted
     pass
 
     if [[ -n ${KATANA_TEST_UPGRADE_IMAGE:-} ]]; then
@@ -313,6 +325,7 @@ PY
         wait_for_power_transition rebooted
         boot_vm upgraded
         assert_restored "$previous_shutdowns"
+        assert_locked_key_derivation upgraded
         k --format json machine boot-status | jq -e --arg old "$old_slot" '.slot != $old' >/dev/null
         phase=upgraded
         pass
@@ -333,6 +346,7 @@ PY
     grep -Fq 'KEY_POWER pressed' "$run/$phase.serial.log"
     boot_vm powered-on
     assert_restored "$previous_shutdowns"
+    assert_locked_key_derivation powered-on
     pass
 
     step="Machine shutdown cleanly stops PostgreSQL and closes its volume"
@@ -341,6 +355,7 @@ PY
     wait_for_power_transition powered-on
     boot_vm shutdown-rebooted
     assert_restored "$previous_shutdowns"
+    assert_locked_key_derivation shutdown-rebooted
     pass
     echo "PostgreSQL persistence E2E passed. Evidence in $run"
     exit 0
