@@ -87,6 +87,7 @@ katanactl --config katana-demo/kataconfig compose down --file katana-compose.yam
 | Guide | Covers |
 | --- | --- |
 | [Quick Start](docs/QUICKSTART.md) | Bare-metal, Hyper-V and QEMU setup, installation, contexts and mTLS |
+| [Hyper-V Quickstart](docs/hyper-v-quickstart.md) | Windows VM setup, offline installation, ISO removal and end-to-end workload tests |
 | [Stack specification](docs/STACK_SPEC.md) | Workload YAML, 256 MiB RAM minimum, encrypted volumes and L4 policy |
 | [Operations](docs/OPERATIONS.md) | A/B OTA upgrades, diagnostics, troubleshooting, builds and the E2E matrix |
 | [Security](docs/SECURITY.md) | Threat model, dm-verity, LUKS2, TPM/vTPM sealing and tenant isolation |

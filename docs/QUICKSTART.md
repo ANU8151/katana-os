@@ -13,6 +13,10 @@ finishes. See [factory builds](FACTORY.md#build-the-distribution) for local medi
 | QEMU | Boot `katana-qemu.iso` in UEFI mode with OVMF and Secure Boot disabled. Use KVM with nested virtualization for Kata. Attach a separate writable disk. | `/dev/vda` for VirtIO block or `/dev/sda` for SCSI |
 | Bare metal | Boot `katana-metal.iso` from USB or virtual media in UEFI mode. Disable Secure Boot for the standard ISO and enable hardware virtualization. | `/dev/nvme0n1` for NVMe or `/dev/sda` for SATA/SCSI |
 
+For a complete Windows PowerShell walkthrough, including VM creation, ISO
+removal, networking, persistent storage and graceful shutdown tests, see the
+[Hyper-V quickstart](hyper-v-quickstart.md).
+
 Read the maintenance IP from the node console. From your workstation, reach the
 node on TCP 50000 for CA discovery, 50001 for maintenance TLS and 50051 for the
 installed API. Use direct access or forward the two maintenance ports at the same
