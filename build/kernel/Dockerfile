@@ -74,7 +74,7 @@ RUN for opt in \
       CONFIG_KVM CONFIG_KVM_X86 CONFIG_KVM_COMMON CONFIG_KVM_INTEL CONFIG_KVM_AMD \
       CONFIG_PREEMPT_NOTIFIERS CONFIG_MMU_NOTIFIER \
       CONFIG_VHOST CONFIG_VHOST_NET CONFIG_VHOST_VSOCK \
-      CONFIG_ACPI_BUTTON CONFIG_INPUT_EVDEV; do \
+      CONFIG_ACPI_BUTTON CONFIG_INPUT_EVDEV CONFIG_HYPERV CONFIG_HYPERV_UTILS; do \
       grep -qx "${opt}=y" .config || { \
         echo "ERROR: ${opt} must be built into the Katana kernel (=y)"; \
         exit 1; \

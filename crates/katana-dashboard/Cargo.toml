@@ -11,6 +11,8 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow = { workspace = true }
+katana-common = { workspace = true }
+katana-bootloader = { path = "../katana-bootloader" }
 chrono = { workspace = true }
 crossterm = { workspace = true }
 libc = "0.2"

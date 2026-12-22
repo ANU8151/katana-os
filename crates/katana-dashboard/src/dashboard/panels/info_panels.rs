@@ -162,6 +162,7 @@ pub fn render_left(
         Line::from(vec![key1("UUID"), val_yellow(&uuid_display)]),
         Line::from(vec![key1("CLUSTER"), val_dim("standalone")]),
         Line::from(vec![key1("STAGE"), stage_span]),
+        Line::from(vec![key1("SLOT"), val_cyan(&info.boot.slot_status())]),
         Line::from(vec![key1("READY"), bool_check(all_ready)]),
         Line::from(vec![key1("SECUREBOOT"), bool_check(info.secure_boot)]),
         Line::from(vec![key1("VIRT"), virt_span]),

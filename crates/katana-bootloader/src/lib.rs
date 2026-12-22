@@ -44,11 +44,15 @@ pub fn current_boot_slot() -> Option<Slot> {
     std::fs::read_to_string("/proc/cmdline")
         .ok()
         .and_then(|cmdline| slot_from_cmdline(&cmdline))
-        .or_else(|| {
-            std::fs::read_to_string(ACTIVE_SLOT_PATH)
-                .ok()
-                .and_then(|marker| Slot::from_name(&marker))
-        })
+        .or_else(confirmed_boot_slot)
+}
+
+/// The slot committed by the health policy during this boot.
+/// The marker lives on tmpfs and is written by `confirm_boot`.
+pub fn confirmed_boot_slot() -> Option<Slot> {
+    std::fs::read_to_string(ACTIVE_SLOT_PATH)
+        .ok()
+        .and_then(|marker| Slot::from_name(&marker))
 }
 
 fn slot_from_cmdline(cmdline: &str) -> Option<Slot> {

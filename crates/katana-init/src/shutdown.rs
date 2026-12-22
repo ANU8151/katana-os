@@ -1,21 +1,48 @@
+use nix::sys::signal::{kill, Signal};
+use nix::unistd::Pid;
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::signal::unix::{signal, SignalKind};
+use tokio::sync::mpsc::Sender;
 use tracing::{info, warn};
 
-/// Block until SIGTERM is received.
-///
-/// SIGINT is handled independently and does not initiate shutdown.
-///
-/// Returns Ok(()) once a shutdown signal arrives.
-pub async fn wait_for_signal() -> anyhow::Result<()> {
+use crate::control::HostControlCommand;
+
+/// Register before bootstrapping services so a kernel poweroff request can
+/// be queued even before the machine control socket is available.
+pub fn spawn_signal_handler(host_control_tx: Sender<HostControlCommand>) -> anyhow::Result<()> {
     let mut sigterm =
         signal(SignalKind::terminate()).map_err(|e| anyhow::anyhow!("SIGTERM handler: {e}"))?;
-    sigterm.recv().await;
-    info!("received SIGTERM");
-
+    tokio::spawn(async move {
+        tokio::select! {
+            Some(()) = sigterm.recv() => {
+                info!("received SIGTERM — queued graceful power-off");
+                let _ = host_control_tx.send(HostControlCommand::Poweroff).await;
+            }
+            _ = host_control_tx.closed() => {}
+        }
+    });
     Ok(())
+}
+
+/// The kernel runs /sbin/poweroff for a Hyper-V Shutdown IC request. Signal
+/// our PID1 directly, including during early boot before init.sock exists.
+/// Check the executable identity so invoking the applet on a development
+/// host cannot signal an unrelated init process.
+pub fn signal_machine_poweroff() -> anyhow::Result<bool> {
+    let own = std::fs::metadata("/proc/self/exe")?;
+    let init = std::fs::metadata("/proc/1/exe")?;
+    if own.dev() != init.dev() || own.ino() != init.ino() {
+        return Ok(false);
+    }
+    signal_poweroff(Pid::from_raw(1))?;
+    Ok(true)
+}
+
+fn signal_poweroff(pid: Pid) -> nix::Result<()> {
+    kill(pid, Signal::SIGTERM)
 }
 
 fn disable_cad(path: &Path) -> std::io::Result<()> {

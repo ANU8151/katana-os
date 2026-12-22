@@ -1,5 +1,18 @@
 use super::*;
 
+#[tokio::test]
+async fn kernel_poweroff_signal_dispatches_graceful_host_command() {
+    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+    spawn_signal_handler(tx).unwrap();
+    // Exercise the same SIGTERM used by the poweroff applet against this
+    // test process, without signaling the host's PID1.
+    signal_poweroff(nix::unistd::getpid()).unwrap();
+    let command = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+        .await
+        .unwrap();
+    assert_eq!(command, Some(HostControlCommand::Poweroff));
+}
+
 #[test]
 fn cad_disable_writes_soft_cad_value() {
     let dir = tempfile::tempdir().unwrap();

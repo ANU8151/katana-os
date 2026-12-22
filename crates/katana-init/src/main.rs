@@ -415,7 +415,13 @@ fn main() -> anyhow::Result<()> {
             // Linux convention: `shutdown` stops the machine cleanly, while
             // `poweroff` performs the same service drain and then powers off.
             Applet::Shutdown => send_machine_control_command("shutdown").await,
-            Applet::Poweroff => send_machine_control_command("poweroff").await,
+            Applet::Poweroff => {
+                if shutdown::signal_machine_poweroff()? {
+                    Ok(())
+                } else {
+                    send_machine_control_command("poweroff").await
+                }
+            }
         }
     });
 
@@ -449,6 +455,9 @@ async fn run() -> anyhow::Result<()> {
     if std::path::Path::new("/rootfs.squashfs").exists() {
         initrd::run(); // never returns
     }
+
+    let (host_control_tx, mut host_control_rx) = tokio::sync::mpsc::channel(32);
+    shutdown::spawn_signal_handler(host_control_tx.clone())?;
 
     // ── 1. Verify we are PID 1 ──────────────────────────────────────────────
     let pid = nix::unistd::getpid();
@@ -690,7 +699,6 @@ async fn run() -> anyhow::Result<()> {
     kmsg("step 5c: creating service registry; hardware discovery delegated to reconcilers");
     info!("katana-machine: network stack delegated to katana-network service");
     let registry = Registry::new();
-    let (host_control_tx, mut host_control_rx) = tokio::sync::mpsc::channel(32);
 
     let mut katana_network_child = match spawn_katana_network() {
         Ok(child) => Some(child),
@@ -869,12 +877,6 @@ async fn run() -> anyhow::Result<()> {
         result = reconciler.run() => {
             if let Err(e) = result {
                 error!(error = %e, "service reconciler exited with error");
-            }
-            false
-        }
-        result = shutdown::wait_for_signal() => {
-            if let Err(e) = result {
-                error!(error = %e, "shutdown signal handler failed");
             }
             false
         }

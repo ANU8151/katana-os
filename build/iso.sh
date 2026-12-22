@@ -261,6 +261,10 @@ done
     ln -f katana-machine poweroff
     ln -f katana-machine init
 )
+# Linux orderly_poweroff(), including Hyper-V Shutdown IC, executes this
+# absolute path. Reuse the PID1 multicall applet in the immutable rootfs.
+mkdir -p "${ROOTFS_DIR}/sbin"
+ln -sf ../usr/local/bin/poweroff "${ROOTFS_DIR}/sbin/poweroff"
 # External binaries from build cache.
 copy_shared_lib_deps() {
     bin_path="$1"

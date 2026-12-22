@@ -2047,6 +2047,8 @@ dependencies = [
  "anyhow",
  "chrono",
  "crossterm 0.28.1",
+ "katana-bootloader",
+ "katana-common",
  "libc",
  "nix",
  "ratatui",

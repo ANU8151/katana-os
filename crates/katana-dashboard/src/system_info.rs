@@ -5,6 +5,8 @@ use std::sync::Arc;
 
 use tokio::sync::RwLock;
 
+use crate::boot_info::BootInfo;
+
 /// Virtualization sub-state read from /run/katana/virt-state (written by katana-runtime).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VirtState {
@@ -58,6 +60,7 @@ impl std::fmt::Display for MachineStage {
 /// Snapshot of system information — refreshed in a background task.
 #[derive(Debug, Clone)]
 pub struct SystemInfoData {
+    pub boot: BootInfo,
     pub uuid: String,
     pub hostname: String,
     pub uptime_secs: u64,
@@ -82,6 +85,7 @@ pub struct SystemInfoData {
 impl Default for SystemInfoData {
     fn default() -> Self {
         Self {
+            boot: BootInfo::default(),
             uuid: String::new(),
             hostname: String::new(),
             uptime_secs: 0,
@@ -156,8 +160,12 @@ impl SystemInfo {
             let kata_runtime_healthy = check_executable("/usr/bin/containerd-shim-kata-v2").await;
             let virt_state = read_virt_state().await;
             let stage = read_stage();
+            let boot = tokio::task::spawn_blocking(BootInfo::read)
+                .await
+                .unwrap_or_default();
 
             let data = SystemInfoData {
+                boot,
                 uuid,
                 hostname,
                 uptime_secs,

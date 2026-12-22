@@ -1,5 +1,6 @@
 #![allow(unsafe_code)]
 
+mod boot_info;
 mod connections;
 mod dashboard;
 mod insights;

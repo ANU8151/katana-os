@@ -41,9 +41,9 @@ impl DashboardLayout {
         .split(area);
 
         let info_cols = Layout::horizontal([
-            Constraint::Ratio(1, 3),
-            Constraint::Ratio(1, 3),
-            Constraint::Ratio(1, 3),
+            Constraint::Length(area.width.div_ceil(3)),
+            Constraint::Fill(1),
+            Constraint::Fill(1),
         ])
         .split(main[1]);
 
