@@ -21,11 +21,17 @@ cargo test -p katana-api
 cargo test -p katana-factory
 cargo test -p katana-loader
 cargo test -p katana-init
+cargo test -p katana-runtime
 cargo test -p katanactl
 
 echo "==> shell smoke syntax"
 for script in \
     build/audit-rootfs.sh \
+    build/kata-guest/build.sh \
+    build/kata-guest/build-kernel.sh \
+    build/kata-guest/check-kernel.sh \
+    build/kata-guest/install.sh \
+    build/render-kata-runtime-config.sh \
     hack/check-artifact-hygiene.sh \
     hack/check-production-panics.sh \
     hack/check-release-infra-contracts.sh \

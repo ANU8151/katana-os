@@ -4,8 +4,8 @@
 FROM rust:1-bookworm AS rust-builder
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    ca-certificates chrony cpio cryptsetup-bin curl e2fsprogs file findutils git \
-    iproute2 libssl-dev make musl-tools nftables openssl pkg-config protobuf-compiler \
+    bc bison ca-certificates chrony cpio cryptsetup-bin curl e2fsprogs file findutils flex git \
+    iproute2 libelf-dev libssl-dev make musl-tools nftables openssl pkg-config protobuf-compiler \
     python3 squashfs-tools tpm2-tools unzip util-linux zstd \
     && rm -rf /var/lib/apt/lists/*
 

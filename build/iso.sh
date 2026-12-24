@@ -298,47 +298,6 @@ bundle_external_binary() {
     return 1
 }
 
-bundle_kata_binary() {
-    name="$1"
-    dest="${ROOTFS_DIR}/usr/bin/${name}"
-    if [ -f "${KATA_TAR}" ]; then
-        kata_path="./opt/kata/runtime-rs/bin/${name}"
-        if tar -I zstd -tf "${KATA_TAR}" "${kata_path}" >/dev/null 2>&1; then
-            tar -I zstd -xOf "${KATA_TAR}" "${kata_path}" > "${dest}" 2>/dev/null
-            chmod 0755 "${dest}"
-            echo "  bundled: ${name} (${kata_path})"
-            copy_shared_lib_deps "${dest}"
-            return 0
-        fi
-    fi
-    if [ -f "${BUILD_DIR}/external/${name}" ]; then
-        cp "${BUILD_DIR}/external/${name}" "${dest}"
-        chmod 0755 "${dest}"
-        copy_shared_lib_deps "${dest}"
-        return 0
-    fi
-    return 1
-}
-
-strip_kata_kernel_debug() {
-    local kernel_path="$1"
-    [ -s "${kernel_path}" ] || return 0
-    local before after
-    before="$(du -h "${kernel_path}" | awk '{print $1}')"
-    if command -v x86_64-linux-musl-strip >/dev/null 2>&1; then
-        x86_64-linux-musl-strip -g "${kernel_path}" 2>/dev/null || true
-    elif command -v strip >/dev/null 2>&1; then
-        strip -g "${kernel_path}" 2>/dev/null || true
-    elif command -v objcopy >/dev/null 2>&1; then
-        objcopy --strip-debug "${kernel_path}" 2>/dev/null || true
-    else
-        echo "  WARN: no strip/objcopy found; Kata guest kernel remains unstripped" >&2
-        return 0
-    fi
-    after="$(du -h "${kernel_path}" | awk '{print $1}')"
-    echo "  stripped: kata guest kernel debug symbols (${before} -> ${after})"
-}
-
 for ext_bin in containerd ctr virtiofsd; do
     if [ -s "${BUILD_DIR}/external/${ext_bin}" ]; then
         cp "${BUILD_DIR}/external/${ext_bin}" "${ROOTFS_DIR}/usr/local/bin/${ext_bin}"
@@ -375,50 +334,8 @@ if [ -f "${ROOTFS_DIR}/usr/local/bin/containerd" ]; then
 fi
 # virtiofsd is a static Rust binary — no shared lib deps needed.
 
-# Kata runtime binaries — extract from kata-static.tar.zst when available,
-# otherwise fall back to pre-extracted files in build/external.
-KATA_TAR="${BUILD_DIR}/external/kata-static.tar.zst"
-for kata_bin in containerd-shim-kata-v2; do
-    if ! bundle_kata_binary "${kata_bin}"; then
-        echo "  WARN: ${kata_bin} not found — workload runtime will be unavailable"
-    fi
-done
-rm -f "${ROOTFS_DIR}/usr/local/bin/cloud-hypervisor" \
-    "${ROOTFS_DIR}/usr/local/bin/qemu-system-x86_64" \
-    "${ROOTFS_DIR}/usr/local/bin/firecracker" \
-    "${ROOTFS_DIR}/usr/local/bin/dragonball"
-
-# Kata guest kernel, initrd, and dm-verity base image.
-if [ "${KATANA_IMAGE_VARIANT}" = production ] || [ -s "${BUILD_DIR}/external/kata-vmlinux.bin" ]; then
-    sh "${SCRIPT_DIR}/kata-guest/check-kernel.sh" "${BUILD_DIR}/external/kata-vmlinux.bin"
-    cp "${BUILD_DIR}/external/kata-vmlinux.bin" "${ROOTFS_DIR}/usr/share/kata-containers/vmlinux-dragonball-experimental.container"
-    strip_kata_kernel_debug "${ROOTFS_DIR}/usr/share/kata-containers/vmlinux-dragonball-experimental.container"
-    echo "  bundled: kata guest kernel ($(du -sh "${ROOTFS_DIR}/usr/share/kata-containers/vmlinux-dragonball-experimental.container" | awk '{print $1}'))"
-fi
-if [ -f "${BUILD_DIR}/external/kata-initrd.img" ]; then
-    cp "${BUILD_DIR}/external/kata-initrd.img" "${ROOTFS_DIR}/usr/share/kata-containers/kata-containers-initrd.img"
-    echo "  bundled: kata guest initrd ($(du -sh "${BUILD_DIR}/external/kata-initrd.img" | awk '{print $1}'))"
-fi
-if [ -f "${BUILD_DIR}/external/kata-image.img" ]; then
-    cp "${BUILD_DIR}/external/kata-image.img" "${ROOTFS_DIR}/usr/share/kata-containers/kata-containers.img"
-    cp "${BUILD_DIR}/external/kata-root-hash.txt" "${ROOTFS_DIR}/usr/share/kata-containers/root_hash_base.txt"
-    echo "  bundled: kata dm-verity guest image ($(du -sh "${BUILD_DIR}/external/kata-image.img" | awk '{print $1}'))"
-fi
-
-# Kata runtime-rs configuration.
-KATA_CONFIG_SOURCE="${BUILD_DIR}/external/configuration-dragonball.toml"
-KATA_CONFIG="${ROOTFS_DIR}/etc/kata-containers/configuration-dragonball.toml"
-sh "${WORKSPACE_ROOT}/build/render-kata-runtime-config.sh" \
-    "${KATA_CONFIG_SOURCE}" \
-    "${KATA_CONFIG}" \
-    "/usr/share/kata-containers/vmlinux-dragonball-experimental.container" \
-    "/usr/share/kata-containers/kata-containers.img" \
-    "${BUILD_DIR}/external/kata-root-hash.txt" \
-    "${KATA_ENABLE_DEBUG}" \
-    "${KATA_LOG_LEVEL}"
-ln -sf configuration-dragonball.toml "${ROOTFS_DIR}/etc/kata-containers/configuration.toml"
-mkdir -p "${ROOTFS_DIR}/etc/kata-containers/runtime-rs"
-ln -sf ../configuration-dragonball.toml "${ROOTFS_DIR}/etc/kata-containers/runtime-rs/configuration.toml"
+sh "${SCRIPT_DIR}/kata-guest/install.sh" "${BUILD_DIR}" "${ROOTFS_DIR}" \
+    "${KATA_ENABLE_DEBUG}" "${KATA_LOG_LEVEL}"
 
 # containerd runtime configuration.
 mkdir -p "${ROOTFS_DIR}/etc/containerd"
@@ -833,7 +750,7 @@ done
 # External component versions (match Makefile pins).
 CONTAINERD_VERSION="${CONTAINERD_VERSION:-1.7.22}"
 VIRTIOFSD_VERSION="${VIRTIOFSD_VERSION:-v1.13.3}"
-KATA_VERSION="${KATA_VERSION:-4.2.0}"
+. "${SCRIPT_DIR}/kata-guest/versions.env"
 
 echo "==> Generating SBOM..."
 SBOM_DIR="${ROOTFS_DIR}/usr/lib/katana/sbom"

@@ -8,7 +8,7 @@
 set -eu
 
 SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
-KATA_VERSION="${KATA_VERSION:-4.4.0}"
+. "${SCRIPT_DIR}/versions.env"
 
 BUILD_DIR="${1:?Usage: build.sh <build_dir>}"
 KATA_TAR="${BUILD_DIR}/external/kata-static.tar.zst"
@@ -39,14 +39,26 @@ fi
 KATA_EXTRACT="$(mktemp -d "/tmp/katana-kata-extract.XXXXXX")"
 trap 'rm -rf "${KATA_EXTRACT}"' EXIT INT TERM
 
-tar -I zstd -xf "${KATA_TAR}" -C "${KATA_EXTRACT}"
+# The upstream static bundle contains multiple VMMs and runtimes. Only
+# unpack the Rust shim, Dragonball config/kernel and the base agent payloads.
+printf '%s  %s\n' "${KATA_STATIC_SHA256}" "${KATA_TAR}" | sha256sum -c -
+KATA_GUEST="vmlinux-${KATA_GUEST_KERNEL_VERSION}-${KATA_GUEST_KERNEL_CONFIG}-dragonball-experimental"
+tar -I zstd -xf "${KATA_TAR}" -C "${KATA_EXTRACT}" \
+    ./opt/kata/runtime-rs/bin/containerd-shim-kata-v2 \
+    ./opt/kata/share/defaults/kata-containers/runtime-rs/configuration-dragonball.toml \
+    ./opt/kata/share/kata-containers/vmlinux-dragonball-experimental.container \
+    "./opt/kata/share/kata-containers/${KATA_GUEST}" \
+    ./opt/kata/share/kata-containers/kata-containers.img \
+    ./opt/kata/share/kata-containers/kata-ubuntu-resolute.image \
+    ./opt/kata/share/kata-containers/kata-containers-initrd.img \
+    ./opt/kata/share/kata-containers/kata-ubuntu-resolute.initrd \
+    ./opt/kata/share/kata-containers/root_hash_base.txt
 
 KATA_SHARE="${KATA_EXTRACT}/opt/kata/share/kata-containers"
 KATA_KERNEL="${KATA_SHARE}/vmlinux-dragonball-experimental.container"
 if sh "${SCRIPT_DIR}/check-kernel.sh" "${KATA_KERNEL}" 2>/dev/null; then
     cp -L "${KATA_KERNEL}" "${BUILD_DIR}/external/kata-vmlinux.bin"
-elif [ "${KATA_VERSION}" = 4.4.0 ] && \
-    [ "$(readlink "${KATA_KERNEL}")" = vmlinux-6.18.62-211-dragonball-experimental ]; then
+elif [ "$(readlink "${KATA_KERNEL}")" = "${KATA_GUEST}" ]; then
     sh "${SCRIPT_DIR}/build-kernel.sh" "${BUILD_DIR}"
 else
     sh "${SCRIPT_DIR}/check-kernel.sh" "${KATA_KERNEL}"
@@ -64,7 +76,7 @@ cp -f "${KATA_EXTRACT}/opt/kata/share/kata-containers/root_hash_base.txt" \
     "${BUILD_DIR}/external/kata-root-hash.txt"
 cp -f "${KATA_EXTRACT}/opt/kata/share/defaults/kata-containers/runtime-rs/configuration-dragonball.toml" \
     "${BUILD_DIR}/external/configuration-dragonball.toml"
-chmod 0755 "${BUILD_DIR}/external/containerd-shim-kata-v2" 2>/dev/null || true
+chmod 0755 "${BUILD_DIR}/external/containerd-shim-kata-v2"
 
 for artifact in containerd-shim-kata-v2 kata-vmlinux.bin kata-initrd.img kata-image.img kata-root-hash.txt configuration-dragonball.toml; do
     if [ ! -s "${BUILD_DIR}/external/${artifact}" ]; then
@@ -73,7 +85,12 @@ for artifact in containerd-shim-kata-v2 kata-vmlinux.bin kata-initrd.img kata-im
     fi
 done
 
-echo "==> Kata guest artifacts (runtime-rs):"
+shim="${BUILD_DIR}/external/containerd-shim-kata-v2"
+case "$("${shim}" --version)" in
+    *"io.containerd.kata.v2, version: ${KATA_VERSION}, commit: ${KATA_REVISION}") ;;
+    *) echo "ERROR: unexpected Kata runtime-rs shim version or commit" >&2; exit 1 ;;
+esac
+echo "==> Kata ${KATA_VERSION} guest artifacts (runtime-rs):"
 echo "    shim:   ${BUILD_DIR}/external/containerd-shim-kata-v2 ($(du -h "${BUILD_DIR}/external/containerd-shim-kata-v2" | awk '{print $1}'), static-pie)"
 echo "    kernel: ${BUILD_DIR}/external/kata-vmlinux.bin ($(du -h "${BUILD_DIR}/external/kata-vmlinux.bin" | awk '{print $1}'))"
 echo "    initrd: ${BUILD_DIR}/external/kata-initrd.img ($(du -h "${BUILD_DIR}/external/kata-initrd.img" | awk '{print $1}'))"

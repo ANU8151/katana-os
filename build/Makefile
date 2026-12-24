@@ -51,10 +51,9 @@ CARGO_RELEASE = $(CARGO_TARGET_DIR)/$(RUST_TARGET)/release
 
 CONTAINERD_VERSION ?= 1.7.22
 VIRTIOFSD_VERSION  ?= v1.13.3
-KATA_VERSION       ?= 4.4.0
+include kata-guest/versions.env
 VIRTIOFSD_URL      ?= https://gitlab.com/-/project/21523468/uploads/2da76a374dc47de1cf0186724845d5e1/virtiofsd-v1.13.3.zip
 KATA_STATIC_URL    ?= https://github.com/kata-containers/kata-containers/releases/download/$(KATA_VERSION)/kata-static-$(KATA_VERSION)-amd64.tar.zst
-KATA_STATIC_SHA256 ?= ccbc0cbc591089d0c57012b78da64b23ef43e0bac0f869dc7bfebe8588c33986
 
 # ── Phony targets ────────────────────────────────────────────────────────────
 
@@ -394,9 +393,8 @@ fetch-external:
 		echo "  kata-static v$(KATA_VERSION): ok"; \
 	else \
 		echo "  kata-static: already present ($$archive)"; \
-		printf '%s  %s\n' "$(KATA_STATIC_SHA256)" "$$archive" | sha256sum -c -; \
 	fi
-	KATA_VERSION="$(KATA_VERSION)" sh ./kata-guest/build.sh "$(BUILD_DIR)"
+	sh ./kata-guest/build.sh "$(BUILD_DIR)"
 	@echo "==> fetch-external done. Contents of $(BUILD_DIR)/external/:"
 	@ls -lh "$(BUILD_DIR)/external/" 2>/dev/null | grep -v '^total'
 

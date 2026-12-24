@@ -1,20 +1,20 @@
 #!/bin/sh
-# Rebuild the Kata 4.4.0 Dragonball guest kernel with boot-time dm-verity.
+# Rebuild the matching Dragonball guest kernel with boot-time dm-verity.
 set -eu
 
 script_dir="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 build_dir="${1:?Usage: build-kernel.sh <build_dir>}"
-kernel_version=6.18.62
-kata_revision=3fa2b14eec026be731b345ca955eed4cdc74db26
+. "${script_dir}/versions.env"
+kernel_version=${KATA_GUEST_KERNEL_VERSION}
+kata_revision=${KATA_REVISION}
 kernel_sha256=490a7aedf1b355c565d3a6c05333ccccb5da82064eca46b590448a7099d7d651
-kata_sha256=feb0f2b829501dcf7b87240e1ffbbe1024f7f791628d52c684490fcf6e58a9f1
 mkdir -p "${build_dir}/kata-guest"
 cache_dir="$(CDPATH= cd -- "${build_dir}/kata-guest" && pwd)"
 work_dir="${cache_dir}/${kernel_version}-${kata_revision}"
 mkdir -p "${work_dir}"
 kernel_dir="${work_dir}/linux"
 output="${work_dir}/vmlinux-verified"
-recipe_digest="$(sha256sum "${script_dir}/build-kernel.sh" | cut -d ' ' -f 1)"
+recipe_digest="$(cat "${script_dir}/build-kernel.sh" "${script_dir}/versions.env" | sha256sum | cut -d ' ' -f 1)"
 
 if [ -s "${output}" ] && [ "$(cat "${output}.recipe" 2>/dev/null || true)" = "${recipe_digest}" ] &&
     sh "${script_dir}/check-kernel.sh" "${output}"; then
@@ -43,11 +43,13 @@ if [ ! -d "${kernel_dir}" ]; then
     fetch_archive "https://cdn.kernel.org/pub/linux/kernel/v6.x/${linux_archive}" \
         "${cache_dir}/${linux_archive}" "${kernel_sha256}"
     fetch_archive "https://codeload.github.com/kata-containers/kata-containers/tar.gz/${kata_revision}" \
-        "${cache_dir}/${kata_archive}" "${kata_sha256}"
+        "${cache_dir}/${kata_archive}" "${KATA_SOURCE_SHA256}"
     staging="$(mktemp -d "${work_dir}/setup.XXXXXX")"
     trap 'rm -rf "${staging}"' EXIT INT TERM
     mkdir "${staging}/kata"
     tar -xf "${cache_dir}/${kata_archive}" -C "${staging}/kata" --strip-components=1
+    test "$(cat "${staging}/kata/VERSION")" = "${KATA_VERSION}"
+    test "$(cat "${staging}/kata/tools/packaging/kernel/kata_config_version")" = "${KATA_GUEST_KERNEL_CONFIG}"
     (
         cd "${staging}"
         ln -s "${cache_dir}/${linux_archive}" "${linux_archive}"
@@ -69,7 +71,7 @@ for option in BLK_DEV_DM DM_VERITY DM_INIT; do
     }
 done
 make -C "${kernel_dir}" -j "${KATA_GUEST_KERNEL_JOBS:-$(nproc)}" ARCH=x86_64 \
-    KBUILD_BUILD_TIMESTAMP="Tue Nov 17 11:57:42 UTC 2026" \
+    KBUILD_BUILD_TIMESTAMP="Fri Dec 18 16:44:04 UTC 2026" \
     KBUILD_BUILD_USER=kata KBUILD_BUILD_HOST=katana KBUILD_BUILD_VERSION=1 vmlinux
 stripped="$(mktemp "${work_dir}/vmlinux.XXXXXX")"
 strip --strip-debug -o "${stripped}" "${kernel_dir}/vmlinux"

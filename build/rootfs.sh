@@ -97,21 +97,6 @@ disabled_plugins = [
   ConfigPath = "/etc/kata-containers/runtime-rs/configuration.toml"
 CTDEOF
 
-mkdir -p "${ROOTFS}/etc/kata-containers"
-KATA_CONFIG_SOURCE="${BUILD_DIR}/external/configuration-dragonball.toml"
-KATA_CONFIG="${ROOTFS}/etc/kata-containers/configuration-dragonball.toml"
-sh "${WORKSPACE_ROOT}/build/render-kata-runtime-config.sh" \
-    "${KATA_CONFIG_SOURCE}" \
-    "${KATA_CONFIG}" \
-    "/usr/share/kata-containers/vmlinux-dragonball-experimental.container" \
-    "/usr/share/kata-containers/kata-containers.img" \
-    "${BUILD_DIR}/external/kata-root-hash.txt" \
-    false \
-    info
-ln -sf configuration-dragonball.toml "${ROOTFS}/etc/kata-containers/configuration.toml"
-mkdir -p "${ROOTFS}/etc/kata-containers/runtime-rs"
-ln -sf ../configuration-dragonball.toml "${ROOTFS}/etc/kata-containers/runtime-rs/configuration.toml"
-
 # Immutable-OS symlinks — both files live on tmpfs; symlinks live in the
 # read-only squashfs so the paths always resolve regardless of root fs state.
 #   /etc/resolv.conf  → /run/resolv.conf        (written by DhcpController)
@@ -217,28 +202,6 @@ bundle_external_binary() {
     return 1
 }
 
-bundle_kata_binary() {
-    name="$1"
-    dest="${ROOTFS}/usr/bin/${name}"
-    if [ -f "${KATA_TAR}" ]; then
-        kata_path="./opt/kata/runtime-rs/bin/${name}"
-        if tar -I zstd -tf "${KATA_TAR}" "${kata_path}" >/dev/null 2>&1; then
-            tar -I zstd -xOf "${KATA_TAR}" "${kata_path}" > "${dest}" 2>/dev/null
-            chmod 0755 "${dest}"
-            echo "  bundled: ${name} (${kata_path})"
-            copy_shared_lib_deps "${dest}"
-            return 0
-        fi
-    fi
-    if [ -f "${BUILD_DIR}/external/${name}" ]; then
-        cp "${BUILD_DIR}/external/${name}" "${dest}"
-        chmod 0755 "${dest}"
-        copy_shared_lib_deps "${dest}"
-        return 0
-    fi
-    return 1
-}
-
 bundle_host_tool() {
     name="$1"
     shift
@@ -297,24 +260,6 @@ host_tool_available() {
         [ -f "${candidate}" ] && return 0
     done
     return 1
-}
-
-strip_kata_kernel_debug() {
-    kernel_path="$1"
-    [ -s "${kernel_path}" ] || return 0
-    before="$(du -h "${kernel_path}" | awk '{print $1}')"
-    if command -v x86_64-linux-musl-strip >/dev/null 2>&1; then
-        x86_64-linux-musl-strip -g "${kernel_path}" 2>/dev/null || true
-    elif command -v strip >/dev/null 2>&1; then
-        strip -g "${kernel_path}" 2>/dev/null || true
-    elif command -v objcopy >/dev/null 2>&1; then
-        objcopy --strip-debug "${kernel_path}" 2>/dev/null || true
-    else
-        echo "WARN: no strip/objcopy found; Kata guest kernel remains unstripped" >&2
-        return 0
-    fi
-    after="$(du -h "${kernel_path}" | awk '{print $1}')"
-    echo "  stripped: kata guest kernel debug symbols (${before} -> ${after})"
 }
 
 missing_runtime_artifact() {
@@ -406,49 +351,7 @@ if [ "${_storage_xtrace_was_on}" -eq 0 ]; then
 fi
 unset _storage_xtrace_was_on
 
-# Kata runtime binaries — extract from kata-static.tar.zst when available,
-# otherwise fall back to pre-extracted files in build/external.
-KATA_TAR="${BUILD_DIR}/external/kata-static.tar.zst"
-for kata_bin in containerd-shim-kata-v2; do
-    if ! bundle_kata_binary "${kata_bin}"; then
-        missing_runtime_artifact "${kata_bin}" "Run make -C build fetch-external so kata-static can be extracted."
-        touch "${ROOTFS}/usr/bin/${kata_bin}"
-        chmod 0755 "${ROOTFS}/usr/bin/${kata_bin}"
-    fi
-done
-rm -f "${ROOTFS}/usr/local/bin/cloud-hypervisor" \
-    "${ROOTFS}/usr/local/bin/qemu-system-x86_64" \
-    "${ROOTFS}/usr/local/bin/firecracker" \
-    "${ROOTFS}/usr/local/bin/dragonball"
-
-# Kata runtime-rs guest kernel + initrd. Keep the standard Kata asset names so
-# the 4.x Dragonball configuration matches the immutable rootfs directly.
-mkdir -p "${ROOTFS}/usr/share/kata-containers"
-if [ -s "${BUILD_DIR}/external/kata-vmlinux.bin" ]; then
-    sh "${WORKSPACE_ROOT}/build/kata-guest/check-kernel.sh" "${BUILD_DIR}/external/kata-vmlinux.bin"
-    cp "${BUILD_DIR}/external/kata-vmlinux.bin" "${ROOTFS}/usr/share/kata-containers/vmlinux-dragonball-experimental.container"
-    strip_kata_kernel_debug "${ROOTFS}/usr/share/kata-containers/vmlinux-dragonball-experimental.container"
-    echo "  bundled: kata guest kernel ($(du -sh "${ROOTFS}/usr/share/kata-containers/vmlinux-dragonball-experimental.container" | awk '{print $1}'))"
-else
-    missing_runtime_artifact "kata guest kernel" "Run make -C build fetch-external so kata-vmlinux.bin is available."
-    touch "${ROOTFS}/usr/share/kata-containers/vmlinux-dragonball-experimental.container"
-fi
-if [ -f "${BUILD_DIR}/external/kata-initrd.img" ]; then
-    cp "${BUILD_DIR}/external/kata-initrd.img" "${ROOTFS}/usr/share/kata-containers/kata-containers-initrd.img"
-    echo "  bundled: kata guest initrd ($(du -sh "${BUILD_DIR}/external/kata-initrd.img" | awk '{print $1}'))"
-else
-    missing_runtime_artifact "kata guest initrd" "Run make -C build fetch-external so kata-initrd.img is available."
-    touch "${ROOTFS}/usr/share/kata-containers/kata-containers-initrd.img"
-fi
-if [ -f "${BUILD_DIR}/external/kata-image.img" ]; then
-    cp "${BUILD_DIR}/external/kata-image.img" "${ROOTFS}/usr/share/kata-containers/kata-containers.img"
-    cp "${BUILD_DIR}/external/kata-root-hash.txt" "${ROOTFS}/usr/share/kata-containers/root_hash_base.txt"
-    echo "  bundled: kata dm-verity guest image ($(du -sh "${BUILD_DIR}/external/kata-image.img" | awk '{print $1}'))"
-else
-    missing_runtime_artifact "kata dm-verity guest image" "Run make -C build fetch-external so kata-image.img is available."
-    touch "${ROOTFS}/usr/share/kata-containers/kata-containers.img"
-    touch "${ROOTFS}/usr/share/kata-containers/root_hash_base.txt"
-fi
+sh "${WORKSPACE_ROOT}/build/kata-guest/install.sh" "${BUILD_DIR}" "${ROOTFS}" false info
 
 # Runtime directories (empty, populated at runtime)
 mkdir -p "${ROOTFS}/var/lib/katana/tenants"

@@ -441,6 +441,41 @@ and nonempty workload IDs. The volume's key uses the installed STATE UUID
 because `lock_to_state` is enabled. The application data must survive the next
 power transitions.
 
+### Kata 4.5.0 and TPM2 secret smoke test
+
+Use a fresh test tenant and volume for this run. Copy the PostgreSQL example
+above into a separate Stack, name the workload `pg-secret-test` and use a
+disposable random password. Set `$Tenant` to the test tenant in a separate
+PowerShell session. Verify nested virtualization and TPM availability.
+
+```powershell
+Get-VMProcessor -VMName $Vm | Select-Object ExposeVirtualizationExtensions
+& $Ctl --config $KatanaConfig machine security
+& $Ctl --config $KatanaConfig secret create --tenant $Tenant --name pg-password --workloads pg-secret-test
+& $Ctl --config $KatanaConfig secret list --tenant $Tenant
+```
+
+Enter the password at the hidden prompt. Check the API logs for
+`secret sealed to TPM2`. The [Stack policy](STACK_SPEC.md#attestationpolicies) records
+`allowed_secrets` as metadata only. Use the same disposable password for
+initial database setup. Deploy the test Stack with `compose up` and wait for
+the guest to start. Use your attested client to retrieve `pg-password` for
+the authorized workload and test TCP password authentication with the
+retrieved value. Require an invalid token to fail. Keep tokens and passwords
+out of transcripts. The local SQL query below checks agent execution only,
+since local PostgreSQL sessions can use trust authentication.
+
+```powershell
+& $Ctl --config $KatanaConfig workload list --tenant $Tenant
+& $Ctl --config $KatanaConfig workload exec --tenant $Tenant pg-secret-test -- uname -r
+& $Ctl --config $KatanaConfig workload exec --tenant $Tenant pg-secret-test -- psql -U postgres -d app -tAc "SELECT 1;"
+```
+
+Expect a running Dragonball guest, kernel `6.18.62` and SQL result `1`.
+Add a disposable environment canary and verify that it is absent from the
+production containerd and API logs. Repeat the authenticated read and SQL
+checks after the Hyper-V shutdown and restart below.
+
 ## 8. Verify reboot, graceful shutdown and persistence
 
 Keep the test Stack deployed and the ISO detached. Start by issuing a node

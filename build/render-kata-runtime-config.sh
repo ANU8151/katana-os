@@ -27,6 +27,12 @@ case "${LOG_LEVEL}" in
         ;;
 esac
 
+# 4.5.0 still includes the full OCI spec at DEBUG level.
+if [ "${DEBUG_ENABLED}" = false ] && { [ "${LOG_LEVEL}" = debug ] || [ "${LOG_LEVEL}" = trace ]; }; then
+    echo "ERROR: verbose Kata logging requires an explicit debug build" >&2
+    exit 1
+fi
+
 if [ ! -s "${SOURCE_CONFIG}" ]; then
     echo "ERROR: Kata 4.x Dragonball source configuration is missing: ${SOURCE_CONFIG}" >&2
     exit 1
@@ -135,6 +141,8 @@ awk \
 
 for required in \
     '[hypervisor.dragonball]' \
+    '[hypervisor.dragonball.factory]' \
+    'enable_template = false' \
     "kernel = \"${KERNEL_PATH}\"" \
     "image = \"${IMAGE_PATH}\"" \
     "kernel_verity_params = \"${VERITY_PARAMS}\"" \
@@ -162,8 +170,15 @@ if grep -Eq '^(initrd|virtio_fs_daemon|valid_virtio_fs_daemon_paths|virtio_fs_ex
     exit 1
 fi
 
-if grep -Eq '^\[hypervisor\.(qemu|cloud-hypervisor|firecracker)\]' "${TEMP_CONFIG}"; then
-    echo "ERROR: rendered Kata configuration contains a non-Dragonball hypervisor" >&2
+# Only the in-process Dragonball backend is packaged. Keep cold boots and
+# the agent's default host-CID filter, including on nested Hyper-V nodes.
+if grep -E '^[[:space:]]*\[hypervisor\.' "${TEMP_CONFIG}" | \
+    grep -Ev '^\[hypervisor\.dragonball(\.factory)?\]$' >/dev/null; then
+    echo "ERROR: rendered Kata configuration contains an unexpected hypervisor section" >&2
+    exit 1
+fi
+if grep -Eq '^[[:space:]]*(template_pool[[:space:]]*=|enable_template[[:space:]]*=[[:space:]]*true|kernel_params[[:space:]]*=.*agent\.server_addr=)' "${TEMP_CONFIG}"; then
+    echo "ERROR: Kata VM templates and agent listener overrides are unsupported" >&2
     exit 1
 fi
 

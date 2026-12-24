@@ -10,7 +10,7 @@ Production images omit a host shell and SSH.
 
 - **Verified boot and rollback.** `dm-verity` protects the SquashFS root. A/B
   slots let the node verify an upgrade and roll back if boot health checks fail.
-- **Kata Containers 4.4.0.** Containerd, runtime-rs, Dragonball and KVM give
+- **Kata Containers 4.5.0.** Containerd, runtime-rs, Dragonball and KVM give
   workloads a separate guest kernel.
 - **Encrypted state and workload storage.** LUKS2 protects data at rest.
   Hardware TPM 2.0 or a hypervisor-provided vTPM 2.0 supports attestation and sealing.
@@ -26,6 +26,12 @@ Production images omit a host shell and SSH.
 | Workload runtime | `katana-runtime` manages Kata micro-VMs. `katana-storage` supplies encrypted block devices and mounted filesystems. |
 | Networking and trust | `katana-network` reconciles links, addressing and DNS. `katana-gateway` enforces traffic policy. `katana-trustd` issues certificates. |
 | Release artifacts | `katana-factory` builds ISO, UKI, PXE, raw disk and signed installer OCI artifacts from a versioned schematic. |
+
+Katana packages the upstream static runtime-rs shim with the Dragonball
+configuration and guest assets only. The shared shim includes other compiled
+drivers. A source build can select Dragonball alone with
+`RUNTIME_RS_BACKENDS=dragonball`. The [release pins](build/kata-guest/versions.env)
+also select the matching guest kernel recipe for early dm-verity.
 
 ## Quick Start
 
