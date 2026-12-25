@@ -9,7 +9,34 @@ katanactl template stack --output katana-compose.yaml
 katanactl --config katana-demo/kataconfig compose up --file katana-compose.yaml
 ```
 
-The YAML types and request conversions live in [`katanactl`'s compose implementation](../crates/katanactl/src/commands/compose.rs). The API and runtime validate the resulting requests.
+The YAML types and request conversions live in [`katanactl`'s compose implementation](https://github.com/ANU8151/katana-os/blob/main/crates/katanactl/src/commands/compose.rs). The API and runtime validate the resulting requests.
+
+## Build and check a Stack
+
+Use one primary tenant per file. Start with the generated template, then open the YAML and change the tenant, CIDR, image and ports. The client reads one document per file. A minimal Stack can omit both metadata strings.
+
+```yaml
+tenant:
+  name: hello-lab
+workloads:
+  - name: web
+    image: docker.io/library/nginx:alpine
+    ports: ["8088:80/tcp"]
+```
+
+Save as `hello.yaml`. After selecting a node, apply it and wait for the asynchronous launch.
+
+```bash
+katanactl compose up --file hello.yaml
+katanactl workload list --tenant hello-lab
+katanactl workload logs web --tenant hello-lab --tail 50
+katanactl workload exec web --tenant hello-lab -- nginx -t
+```
+
+Expect `Running` and a successful nginx configuration test. A second identical apply should reuse the workload. [Compose command reference](cli/workloads.md#katanactl-compose)
+
+!!! note "Validation happens in stages"
+    The Stack reader parses the document, enforces unique workload names per tenant and validates published bindings. Apply additionally checks the memory floor, secret destinations and matching manifest policies. The API validates the converted requests. Some late errors can leave earlier resources in place. Supply the documented metadata values. The reader deserializes these fields as strings.
 
 ## Document fields
 
@@ -23,7 +50,7 @@ The YAML types and request conversions live in [`katanactl`'s compose implementa
 | `attestationPolicies` | list of objects | `[]`. Also accepts `attestation_policies`. |
 | `workloads` | list of objects | `[]`. |
 
-Use the field spelling shown below inside nested objects. Unknown keys are rejected at the document level and in `gatewayRules`, `workloads`, `resources`, `capabilities` and `storage_mounts` entries. The tenant, volume, attestation policy and PCR structs accept extra keys through Serde, so check their spelling against the tables before applying.
+Use the field spelling shown below inside nested objects. Unknown keys are rejected at the document level and in `gatewayRules`, `workloads`, `resources`, `capabilities`, `storage_mounts` and secret objects. The tenant, volume, attestation policy and PCR structs accept extra keys through Serde, so check their spelling against the tables before applying.
 
 ### `tenant`
 
@@ -72,9 +99,21 @@ The first matching `allow` or `drop` rule decides the packet's fate. Unmatched t
 | `pcrs` | list of objects | `[]`. An empty list imposes no PCR comparison when evaluating the policy. |
 | `pcrs[].index` | unsigned 32-bit integer | Required. TPM PCR index. |
 | `pcrs[].value` | string | Required. Use the expected SHA-256 PCR value as 64 lowercase hex digits. The API stores 32 bytes, padding or truncating decoded input. Malformed hex becomes an empty byte sequence in the CLI. |
-| `allowed_secrets` | list of strings | `[]`. Secret names stored as policy metadata. Stack application does not inject these into the workload. |
+| `allowed_secrets` | list of strings | `[]`. Alias `allowedSecrets`. Names that this workload may mount. An explicit empty list denies all secret files. |
 
-Outside dev mode, the workload creation API checks that the tenant has at least one policy. PCR checks run during attestation. `compose up` registers explicit policies in the primary tenant and creates an empty policy for a workload when neither the manifest nor the API has one for its name. It leaves existing policies in place, including when their manifest entries change.
+Outside dev mode, the workload creation API checks that the tenant has at least one policy. PCR checks run during attestation. `compose up` registers explicit policies in the primary tenant and creates a policy allowing the declared secret names for a workload when neither the manifest nor the API has one for its name. It leaves existing policies in place, including when their manifest entries change.
+
+The following top-level fragment is sufficient to authorize the file for an explicitly named consumer. Replace an empty PCR list with approved index/value pairs for a measured policy. Use trusted measurements for that node and image.
+
+```yaml
+attestationPolicies:
+  - workload: pg-secret-test
+    allowed_secrets: [pg-test-pass]
+    pcrs: []
+```
+
+!!! warning "Check both access lists"
+    Every binding must satisfy the workload policy and any nonempty secret-side workload allowlist. An omitted `allowed_secrets` defaults to an empty list on an explicit policy. The CLI accepts `attestationPolicies` and `attestation_policies` for this section. See [binding authorization](secrets.md#how-access-is-decided).
 
 ### `workloads[]`
 
@@ -90,10 +129,20 @@ Outside dev mode, the workload creation API checks that the tenant has at least 
 | `capabilities` | object or null | Optional. `add` and `drop` are lists of Linux capability names, each defaulting to `[]`. Names may include the `CAP_` prefix. |
 | `tier` | string | `guaranteed`. Also accepts `burstable` and `best_effort` (alias `besteffort`). Matching is case-insensitive. Other values map to `guaranteed`. |
 | `resources` | object or null | Optional. Omission uses the node runtime defaults, which ship as 1 vCPU and 256 MiB for both memory bounds. |
+| `secrets` | list | Defaults to `[]`. Each entry is a tenant secret name or a file binding. See [Secret files](#secret-files). |
 | `storage_mounts` | list of objects | `[]`. See [storage mounts](#storage-mounts). |
 | `ports` | list of strings | `[]`. Publish guest service ports on the node's IPv4 addresses. |
 
 Use quoted `"host:guest"`, `"host:guest/tcp"` or `"host:guest/udp"` port mappings. Both port numbers must be in `1`–`65535` and TCP is the default. A host port and protocol pair can appear only once across workloads on the node. Host TCP ports 50051 and 9090 are reserved for management.
+
+In a gateway rule, `ports` is a filter. In a workload, `ports` creates the publication.
+
+#### Capabilities
+
+| Field | Type | Default and behavior |
+| --- | --- | --- |
+| `add` | list of strings | `[]`. Request additional capabilities, for example `["NET_ADMIN"]`. |
+| `drop` | list of strings | `[]`. Remove listed capabilities, for example `["KILL"]`. |
 
 #### Resources
 
@@ -128,7 +177,50 @@ ext4 filesystems. Kata mounts the volume before starting the entrypoint, so the
 container needs no extra mount capability. `read_only: true` makes the guest
 mount read-only.
 
+#### Secret files
+
+Each entry in `workloads[].secrets` is an untagged union. The scalar `pg-test-pass` and the object `{name: pg-test-pass}` select the same defaults. A Stack carries only references. Create the tenant and sealed values first.
+
+| Field | Type | Default and behavior |
+| --- | --- | --- |
+| `name` | string | Required in object form. A single safe component of 1–255 bytes. Slashes, backslashes, control characters, `.` and `..` are invalid. |
+| `mount_path` | string or null | Missing, null or empty selects `/run/secrets/<name>`. Otherwise supply an absolute file path. |
+| `mode` | unsigned 32-bit integer, octal string or null | Missing or null selects `0444`. Use a quoted octal value such as `"0400"`, `"0o440"` or the numeric permission bits (decimal 256 for `0400`). Maximum `0777`. |
+| `uid` | unsigned 32-bit integer | `0`. Numeric owner, maximum 4294967294. |
+| `gid` | unsigned 32-bit integer | `0`. Numeric group, maximum 4294967294. |
+
+Destinations must be absolute with nonempty components. Avoid dot components, control characters, trailing slashes, and paths at or below `/proc`, `/sys` and `/dev`. Secret destinations must be distinct and cannot be parents of each other. The runtime rejects duplicate OCI destinations. Keep volume directories separate from the secret files. The runtime enforces read-only binds even for writable mode bits.
+
+!!! tip "Choose the reader"
+    Prefer `secrets: [pg-test-pass]` for an image that drops privileges. For a known numeric reader, choose an explicit owner and restrictive mode. The image must support the selected file setting. See the [non-root smoke test](secrets.md#verify-exact-bytes-as-an-unprivileged-reader).
+
+```yaml
+secrets:
+  - pg-test-pass
+  - name: client-key
+    mount_path: /etc/app/client.key
+    mode: "0440"
+    uid: 1000
+    gid: 1000
+```
+
+## File formats by command
+
+| Command | Root object read from disk | Tenant and reference rules |
+| --- | --- | --- |
+| [Compose up](cli/workloads.md#katanactl-compose-up) | One Stack | Resolves declared volume names and registers missing policies. The CLI needs a readable file path. |
+| [Workload create](cli/workloads.md#katanactl-workload-create) | One workload | CLI tenant wins, then the object's tenant. Use volume IDs. Create prerequisites separately. |
+| [Tenant create](cli/workloads.md#katanactl-tenant-create) | One tenant | The standalone reader uses its own quota defaults. |
+| [Gateway rules add](cli/network.md#katanactl-gateway-rules-add) | One rule | Supply `tenant` in the rule. The caller provides an empty tenant fallback. |
+
+!!! tip "When a field fails to parse"
+    Use a single document. Keep `apiVersion` and the section names in camel case. Inside the workload, the file binding field is `mount_path`. A missing `name` or unknown binding field can appear as an error about the untagged enum. Start with a scalar name and add one override at a time. Use `workloads[].env` for application configuration such as a file path.
+
 ## Update and teardown behavior
+
+- Keep the tenant quotas in the file. An existing tenant with differing quota fields receives an update, including when omitted fields deserialize to zero. An explicit CIDR change fails and requires a network migration plan.
+- The volume matcher compares type, size, encryption and NAS ID. A matching encrypted volume survives a change to `lock_to_state` alone. Use a separate migration for key changes.
+- Workload comparison includes resolved secret bindings. A path or mode change can replace the workload. A [secret rotation](secrets.md#rotate-and-check-recovery) updates the sealed data independently through the runtime controller.
 
 `compose up` creates resources in order: tenant, volumes, gateway rules, attestation policies and workloads. Workload launch happens in the background. Use `workload list` to check for `Running`. Reapplying the same Stack reuses matching resources, but the operation can leave resources created before a later step fails.
 
@@ -145,9 +237,44 @@ before changing their volume definitions.
 
 ## Production deployment examples
 
-Save each example as its own Stack manifest. Replace credential placeholders through your deployment process before applying it and protect the rendered manifest. Katana persists the workload's environment and command arguments. Replace the example subnets with unused tenant subnets if needed, and pin the tested image digests before rollout.
+Save each example as its own Stack manifest. Create referenced secrets before applying the manifest and protect the operator context. Katana persists the workload's environment and command arguments. Replace the example subnets with unused tenant subnets if needed, and pin the tested image digests before rollout.
+
+### Minimal secret binding
+
+Create `pg-test-pass` using `katanactl secret create --tenant demo --name pg-test-pass`.
+Enter the value at the hidden prompt. A workload in tenant `demo` can reference it directly.
+
+```yaml
+tenant: { name: demo }
+workloads:
+  - name: pg-secret-test
+    image: docker.io/library/postgres:16-alpine
+    env:
+      POSTGRES_USER: katana
+      POSTGRES_DB: testdb
+      POSTGRES_PASSWORD_FILE: /run/secrets/pg-test-pass
+    secrets: [pg-test-pass]
+```
+
+The node unseals each file on launch. The guest gets a read-only file owned by
+`0:0` with mode `0444`. For a different destination or file identity use
+`secrets: [{ name: pg-test-pass, mount_path: /etc/db/pass, mode: "0400", uid: 70, gid: 70 }]`.
+Quote octal modes or use YAML `0o400`. The bind stays read-only for every mode.
+
+An existing workload policy must allow each reference. A nonempty
+`secret create --workloads` list further limits access by workload name.
+`secret list` shows declared bindings within the tenant. Rotation causes the
+controller to restart bound workloads with fresh files on reconciliation.
+Applications that copy credentials into their own state may need a separate
+credential update.
 
 ### PostgreSQL 16
+
+Create the `postgres-prod` tenant first using the [tenant example](secrets.md#create-a-tenant-and-seal-the-value) with the name and network below. Seal the password before applying.
+
+```bash
+katanactl secret create --tenant postgres-prod --name pg-prod-pass --workloads postgres
+```
 
 The encrypted volume mounts at `/var/lib/postgresql/data`. `PGDATA` places the database in a subdirectory so `initdb` sees an empty directory on first startup. The manifest publishes no host port for PostgreSQL. [PostgreSQL official image documentation](https://github.com/docker-library/docs/tree/master/postgres)
 
@@ -164,10 +291,11 @@ volumes:
     encrypted: true
 workloads:
   - name: postgres
+    secrets: [pg-prod-pass]
     image: docker.io/library/postgres:16-alpine
     env:
       POSTGRES_DB: app
-      POSTGRES_PASSWORD: "REPLACE_WITH_POSTGRES_PASSWORD"
+      POSTGRES_PASSWORD_FILE: /run/secrets/pg-prod-pass
       PGDATA: /var/lib/postgresql/data/pgdata
     resources:
       vcpus: 2
@@ -180,7 +308,11 @@ workloads:
 
 ### Redis 7
 
-Redis uses append-only persistence on the encrypted `/data` volume. The command invokes the image entrypoint and sets password authentication. Keep Redis on the tenant network and provide its credentials to authorized clients. [Redis official image entrypoint](https://github.com/redis/docker-library-redis/blob/master/docker-entrypoint.sh)
+Redis uses append-only persistence on the encrypted `/data` disk. Create tenant `redis-prod` with the network below, then create the file with the hidden prompt. Supply one complete Redis ACL rule for the default user, using your approved password hash and access restrictions. Keep this workload on the tenant network. [Redis ACL file syntax](https://redis.io/docs/latest/operate/oss_and_stack/management/security/acl/)
+
+```bash
+katanactl secret create --tenant redis-prod --name redis-acl --workloads redis
+```
 
 ```yaml
 apiVersion: katana.io/v1
@@ -201,8 +333,9 @@ workloads:
       - redis-server
       - --appendonly
       - "yes"
-      - --requirepass
-      - "REPLACE_WITH_REDIS_PASSWORD"
+      - --aclfile
+      - /run/secrets/redis-acl
+    secrets: [redis-acl]
     resources:
       vcpus: 1
       memory_mb_min: 256

@@ -272,7 +272,7 @@ uses a disposable disk. Run `./scripts/test-qemu-e2e.sh --help` for overrides.
 
 `make -C build talos-gates` checks formatting, workspace compilation, focused
 contracts, smoke-script syntax and the production rootfs when one is built.
-Use the [release matrix](../.github/workflows/talos-matrix.yaml) to track
+Use the [release matrix](https://github.com/ANU8151/katana-os/blob/main/.github/workflows/talos-matrix.yaml) to track
 environment-backed QEMU, Secure Boot, installer OCI, A/B rollback, networking,
 manifest tamper and TPM quote checks.
 
@@ -281,9 +281,9 @@ manifest tamper and TPM quote checks.
 | Environment | Recorded scope |
 | --- | --- |
 | Hyper-V Generation 2 | The historical [`v1.0.0-rc.1` release](https://github.com/ANU8151/katana-os/releases/tag/v1.0.0-rc.1) records E2E validation with Kata 4.4.0, vTPM 2.0, PostgreSQL 16, Redis 7 and Nginx. |
-| QEMU with OVMF and nested KVM | The recorded E2E run checked installation and verified disk reboot, guest networking, `nginx:alpine` HTTP, workload stats and logs, and workload deletion. [`scripts/test-qemu-e2e.sh`](../scripts/test-qemu-e2e.sh) reproduces the flow. |
+| QEMU with OVMF and nested KVM | The recorded E2E run checked installation and verified disk reboot, guest networking, `nginx:alpine` HTTP, workload stats and logs, and workload deletion. [`scripts/test-qemu-e2e.sh`](https://github.com/ANU8151/katana-os/blob/main/scripts/test-qemu-e2e.sh) reproduces the flow. |
 | QEMU TCG | The isolated kernel smoke tests checked gateway packet policy and the gateway's XDP/TC loaded-marker lifecycle. |
 | QEMU TCG with OVMF | An isolated sd-boot smoke test exercised A → B and B → A, a reboot after an unconfirmed trial, persistent default changes, and temporary ESP cleanup. It passed with both Type #1 `.conf` entries and Type #2 `.efi` UKIs. |
-| Release CI | The [Talos-style matrix](../.github/workflows/talos-matrix.yaml) describes the automated gates. Keep environment-dependent results tied to the exact image and test run. |
+| Release CI | The [Talos-style matrix](https://github.com/ANU8151/katana-os/blob/main/.github/workflows/talos-matrix.yaml) describes the automated gates. Keep environment-dependent results tied to the exact image and test run. |
 
 See the [PostgreSQL, Redis and Nginx manifests](STACK_SPEC.md#production-deployment-examples) for workload setup.

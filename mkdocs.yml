@@ -1,0 +1,85 @@
+site_name: Katana OS
+site_description: Install and operate Katana OS, deploy isolated microVM workloads, and manage secrets and persistent storage.
+site_url: https://anu8151.github.io/katana-os/
+repo_url: https://github.com/ANU8151/katana-os
+repo_name: ANU8151/katana-os
+edit_uri: edit/main/docs/
+
+theme:
+  name: material
+  language: en
+  icon:
+    repo: fontawesome/brands/github
+  palette:
+    - scheme: default
+      primary: indigo
+      accent: indigo
+      toggle:
+        icon: material/weather-night
+        name: Switch to dark mode
+    - scheme: slate
+      primary: black
+      accent: light blue
+      toggle:
+        icon: material/weather-sunny
+        name: Switch to light mode
+  features:
+    - navigation.tabs
+    - navigation.sections
+    - navigation.instant
+    - navigation.tracking
+    - navigation.top
+    - content.action.edit
+    - content.code.copy
+    - content.code.annotate
+
+plugins:
+  - search
+
+markdown_extensions:
+  - admonition
+  - pymdownx.details
+  - pymdownx.superfences
+  - pymdownx.tabbed:
+      alternate_style: true
+  - pymdownx.highlight:
+      anchor_linenums: true
+  - pymdownx.inlinehilite
+  - attr_list
+  - toc:
+      permalink: true
+
+validation:
+  nav:
+    omitted_files: warn
+  links:
+    anchors: warn
+    unrecognized_links: warn
+
+nav:
+  - Home: index.md
+  - Getting Started:
+      - Installation: QUICKSTART.md
+      - Hyper-V Quickstart: hyper-v-quickstart.md
+      - Troubleshooting: TROUBLESHOOTING.md
+  - Guides:
+      - Compose YAML: STACK_SPEC.md
+      - Secrets and TPM2: secrets.md
+      - Volumes and persistence: volumes.md
+      - Operations and updates: OPERATIONS.md
+      - Image factory: FACTORY.md
+  - Reference:
+      - katanactl CLI: CLI.md
+      - Command groups:
+          - Machine: cli/machine.md
+          - Configuration and contexts: cli/configuration.md
+          - Compose, tenants and workloads: cli/workloads.md
+          - Storage and snapshots: cli/storage.md
+          - Networking and gateway: cli/network.md
+          - Resources and logs: cli/observability.md
+          - Attestation and secrets: cli/trust.md
+          - Image factory: cli/factory.md
+          - Resource graph and events: cli/resources.md
+          - Completion and terminal UI: cli/terminal.md
+      - Architecture: ARCHITECTURE.md
+      - Security and attestation: SECURITY.md

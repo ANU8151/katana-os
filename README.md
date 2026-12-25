@@ -90,6 +90,8 @@ katanactl --config katana-demo/kataconfig compose down --file katana-compose.yam
 
 ## Documentation Index
 
+[Browse the Katana OS documentation](https://anu8151.github.io/katana-os/) for searchable guides and the CLI reference.
+
 | Guide | Covers |
 | --- | --- |
 | [Quick Start](docs/QUICKSTART.md) | Bare-metal, Hyper-V and QEMU setup, installation, contexts and mTLS |

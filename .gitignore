@@ -61,3 +61,6 @@ test-cluster/
 # QEMU vTPM NVRAM
 /build/vtpm-state/
 /build/dist/*.vtpm/
+
+# MkDocs build output
+/site/

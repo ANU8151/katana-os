@@ -98,7 +98,7 @@ contains quote, signature, PCR digest, PCR values, and verifier metadata. Pass
 attestation remains under the `attestation` command group and issues short-lived
 tokens after policy verification.
 
-Bind verification to the expected factory lock and boot measurements as well as the quote signature and enrolled AK. The machine quote workflow can replay supported SHA-256 event logs and check the PCR policy. See the [attestation commands](CLI.md#attestation--tpm2-attestation).
+Bind verification to the expected factory lock and boot measurements as well as the quote signature and enrolled AK. The machine quote workflow can replay supported SHA-256 event logs and check the PCR policy. See the [attestation commands](cli/trust.md#katanactl-attestation).
 
 ```bash
 # In a TPM2 test environment with a shell, provision a machine AK.

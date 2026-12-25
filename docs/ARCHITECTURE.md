@@ -1,6 +1,6 @@
 # Architecture
 
-See the [overview](../README.md#architecture) for the major layers and
+See the [overview](https://github.com/ANU8151/katana-os/blob/main/README.md#architecture) for the major layers and
 [Security](SECURITY.md) for the trust boundaries.
 
 ## Project Structure

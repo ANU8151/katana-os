@@ -21,7 +21,7 @@ Read the maintenance IP from the node console. From your workstation, reach the
 node on TCP 50000 for CA discovery, 50001 for maintenance TLS and 50051 for the
 installed API. Use direct access or forward the two maintenance ports at the same
 port numbers for the commands below. Generate `kataconfig` with the runtime
-address and port you will actually use. The [QEMU E2E harness](../scripts/test-qemu-e2e.sh)
+address and port you will actually use. The [QEMU E2E harness](https://github.com/ANU8151/katana-os/blob/main/scripts/test-qemu-e2e.sh)
 also shows how to use separately assigned forwarding ports with pinned trust.
 
 ## Install and connect
@@ -54,7 +54,7 @@ Check the phase over mTLS using the generated context.
 katanactl --config katana-demo/kataconfig machine phase
 ```
 
-When the phase is `Running`, [deploy the demo Stack](../README.md#3-deploy-the-demo-stack).
+When the phase is `Running`, [deploy the demo Stack](https://github.com/ANU8151/katana-os/blob/main/README.md#3-deploy-the-demo-stack).
 The node needs registry access to pull workload images. See
 [troubleshooting](OPERATIONS.md#troubleshooting) for install and connection failures.
 
@@ -94,4 +94,4 @@ katanactl --config katana-demo/kataconfig --context katana-demo machine version
 katanactl --config katana-demo/kataconfig --node "$NODE" machine version
 ```
 
-See the [context command reference](CLI.md#ctx--context-management-local).
+See the [context command reference](cli/configuration.md#katanactl-ctx).

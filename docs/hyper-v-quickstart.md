@@ -154,7 +154,7 @@ its network adapter MAC address. CA discovery needs TCP 50000, maintenance
 configuration needs TCP 50001, and the installed runtime API uses TCP 50051.
 
 ```powershell
-$Node = "192.168.1.50"
+$VM_IP = "192.168.1.50"
 $InstallDisk = "/dev/sda"
 $Cluster = "katana-hyperv"
 $ConfigDir = Join-Path $Lab $Cluster
@@ -162,10 +162,10 @@ $MachineConfig = Join-Path $ConfigDir "machineconfig.yaml"
 $KatanaConfig = Join-Path $ConfigDir "kataconfig"
 $MaintenanceCA = Join-Path $ConfigDir "node-ca.crt"
 
-Test-NetConnection -ComputerName $Node -Port 50000
-Test-NetConnection -ComputerName $Node -Port 50001
+Test-NetConnection -ComputerName $VM_IP -Port 50000
+Test-NetConnection -ComputerName $VM_IP -Port 50001
 
-& $Ctl gen config $Cluster "https://${Node}:50051" `
+& $Ctl gen config $Cluster "https://${VM_IP}:50051" `
     --hostname "katana-node-01" --install-disk $InstallDisk --output $ConfigDir
 ```
 
@@ -187,7 +187,7 @@ sources, see [factory installation](QUICKSTART.md#install-from-a-factory-registr
 Fetch the node's temporary maintenance CA.
 
 ```powershell
-& $Ctl machine bootstrap --node $Node --out $MaintenanceCA
+& $Ctl machine bootstrap --node $VM_IP --out $MaintenanceCA
 ```
 
 Compare the returned SHA-256 CA fingerprint with the temporary maintenance TLS
@@ -199,11 +199,11 @@ the CA in the generated runtime configuration.
 capacity again. Then apply the generated MachineConfig using the verified CA.
 
 ```powershell
-& $Ctl --ca $MaintenanceCA apply-config --node $Node --file $MachineConfig
+& $Ctl --ca $MaintenanceCA apply-config --node $VM_IP --file $MachineConfig
 ```
 
 On an isolated trusted provisioning network, the alternative first-use flow is
-`& $Ctl apply-config --insecure --node $Node --file $MachineConfig` in place of
+`& $Ctl apply-config --insecure --node $VM_IP --file $MachineConfig` in place of
 the pinned-CA command. It discovers and trusts the temporary CA for this
 request. See [maintenance trust](SECURITY.md#maintenance-trust).
 
@@ -257,7 +257,7 @@ different address, restore the configured reservation or use a reachable
 address present in the node certificate's SANs.
 
 ```powershell
-Test-NetConnection -ComputerName $Node -Port 50051
+Test-NetConnection -ComputerName $VM_IP -Port 50051
 & $Ctl --config $KatanaConfig machine phase
 & $Ctl --config $KatanaConfig machine version
 & $Ctl --config $KatanaConfig machine boot-status
@@ -307,28 +307,61 @@ finished.
 & $Ctl --config $KatanaConfig machine logs --service katana-api --tail 100 --follow
 ```
 
-## 7. Deploy test workloads
+## 7. Deploy PostgreSQL and verify secret injection
 
-The node needs outbound registry access and working DNS. Create a dedicated
-test tenant with an nginx HTTP workload and PostgreSQL on an encrypted block
-volume. nginx publishes guest TCP port 80 on node TCP port 8080. PostgreSQL
-uses an internal encrypted volume and has no published port.
+Use the installed disk, a working vTPM and an unused tenant. The guest needs DNS and outbound access to pull images. The lab uses Kata Containers 4.5.0, Dragonball and containerd runtime `io.containerd.kata.v2`. Keep this PowerShell session open for the persistence checks. The separate nginx workload exercises published TCP 8080. PostgreSQL stays on the tenant network.
 
-Choose an unused tenant name and host port if this node already hosts workloads.
-If changing the published port, also update the HTTP URL and gateway rule below.
-The following commands generate a lab password and write the Stack. Keep the
-resulting file private.
+### Create the tenant and seal the password
+
+The instructions below assume steps 1–6 configured `$Ctl`, `$KatanaConfig`, `$VM_IP`, `$Vm` and `$ConfigDir`. If reconnecting, check the endpoint first.
+
+```powershell
+if (!(Test-Path $Ctl) -or !(Test-Path $KatanaConfig)) { throw "Set paths from steps 1 and 3" }
+if (!(Test-NetConnection -ComputerName $VM_IP -Port 50051 -InformationLevel Quiet)) { throw "Check node address or firewall" }
+& $Ctl --config $KatanaConfig machine version
+```
 
 ```powershell
 $Tenant = "hyperv-smoke"
-$Stack = Join-Path $ConfigDir "hyperv-smoke.yaml"
-$DbPassword = [Guid]::NewGuid().ToString("N")
+$Stack = Join-Path $ConfigDir "pg-secret-test.yaml"
+$TenantFile = Join-Path $ConfigDir "tenant.yaml"
+Get-VMProcessor -VMName $Vm | Select-Object ExposeVirtualizationExtensions
+& $Ctl --config $KatanaConfig machine security
+& $Ctl --config $KatanaConfig tenant list
+```
 
+Check for TPM availability and exposed CPU extensions. If `hyperv-smoke` already exists, choose a new name now. Start with a new database volume.
+
+```powershell
+@"
+name: $Tenant
+max_vcpus: 4
+max_memory_mb: 4096
+max_storage_gib: 16
+"@ | Set-Content -Path $TenantFile -Encoding ascii
+
+& $Ctl --config $KatanaConfig tenant create --file $TenantFile
+if ($LASTEXITCODE -ne 0) { throw "Check tenant creation" }
+& $Ctl --config $KatanaConfig secret create --tenant $Tenant --name pg-test-pass --workloads pg-secret-test
+if ($LASTEXITCODE -ne 0) { throw "Check TPM2 and tenant access" }
+& $Ctl --config $KatanaConfig secret list --tenant $Tenant
+```
+
+Enter a unique lab password once at the hidden prompt. The secret exists before its consumer, so **WORKLOADS** can be blank here. Keep the same vTPM and STATE partition through the restart.
+
+### Write pg-secret-test.yaml and apply it
+
+The volume declaration creates an encrypted two-GiB block volume. The mount points at the data directory. `PGDATA` uses a child directory so the ext4 root can retain `lost+found`. Put the secret name on the PostgreSQL workload. Compose derives a new policy for its references when a matching policy is absent.
+
+```powershell
 @"
 apiVersion: katana.io/v1
 kind: Stack
 tenant:
   name: $Tenant
+  max_vcpus: 4
+  max_memory_mb: 4096
+  max_storage_gib: 16
 volumes:
   - name: pgdata
     type: block
@@ -338,18 +371,19 @@ volumes:
 workloads:
   - name: web
     image: docker.io/library/nginx:alpine
-    ports:
-      - "8080:80/tcp"
+    ports: ["8080:80/tcp"]
     resources:
       vcpus: 1
       memory_mb_min: 256
       memory_mb_max: 256
-  - name: db
+  - name: pg-secret-test
     image: docker.io/library/postgres:16-alpine
     env:
-      POSTGRES_DB: app
-      POSTGRES_PASSWORD: "$DbPassword"
+      POSTGRES_USER: katana
+      POSTGRES_DB: testdb
+      POSTGRES_PASSWORD_FILE: /run/secrets/pg-test-pass
       PGDATA: /var/lib/postgresql/data/pgdata
+    secrets: [pg-test-pass]
     resources:
       vcpus: 2
       memory_mb_min: 512
@@ -360,19 +394,37 @@ workloads:
 "@ | Set-Content -Path $Stack -Encoding ascii
 
 & $Ctl --config $KatanaConfig compose up --file $Stack
+if ($LASTEXITCODE -ne 0) { throw "Check Stack validation and authorization" }
+& $Ctl --config $KatanaConfig storage volume list --tenant $Tenant
+& $Ctl --config $KatanaConfig get Volume pgdata
+& $Ctl --config $KatanaConfig secret list --tenant $Tenant
 & $Ctl --config $KatanaConfig workload list --tenant $Tenant
 ```
 
-Kata workload launch is asynchronous. Repeat the list command until both
-workloads are `Running`. Check the VSOCK CID column for Kata guests when
-available, along with the dashboard's virtualization status. Use the same Stack
-file for subsequent reconciliation to preserve the database credentials and
-volume configuration.
+The API accepts desired state before image pulls and micro-VM startup finish. Repeat the list commands. Use these acceptance criteria.
+
+| Output | Pass condition |
+| --- | --- |
+| `storage volume list` | Use `get Volume pgdata` to record the ID for `pgdata`. Verify block type, size and encryption. |
+| `secret list` | `NAME` is `pg-test-pass` and `WORKLOADS` includes `pg-secret-test`. The binding can appear before the guest is ready. |
+| `workload list` | Both rows reach `Running` in `STATE`. Record `ID`. Check `VSOCK CID` where available and confirm guest virtualization on the node. |
+| PostgreSQL logs | Wait for the final `database system is ready to accept connections` after initialization. |
+
+```powershell
+& $Ctl --config $KatanaConfig workload logs --tenant $Tenant pg-secret-test --tail 200
+& $Ctl --config $KatanaConfig workload exec --tenant $Tenant pg-secret-test -- uname -r
+& $Ctl --config $KatanaConfig workload exec --tenant $Tenant pg-secret-test -- test -s /run/secrets/pg-test-pass
+if ($LASTEXITCODE -ne 0) { throw "Guest secret missing or empty" }
+& $Ctl --config $KatanaConfig workload exec --tenant $Tenant pg-secret-test -- stat -c "%a %u:%g" /run/secrets/pg-test-pass
+& $Ctl --config $KatanaConfig workload exec --tenant $Tenant pg-secret-test -- pg_isready -U katana -d testdb
+```
+
+Expect `444 0:0` and `accepting connections`. Use the separate [non-root read and write-denial test](secrets.md#verify-exact-bytes-as-an-unprivileged-reader) for an exact byte check using a public fixture. Keep the database value out of the console. The log line `database system is ready to accept connections` and the final readiness probe should agree. The [secrets guide](secrets.md) also covers credential rotation and TCP authentication.
 
 ### HTTP, workload execution, logs and metrics
 
 ```powershell
-$HttpUrl = "http://${Node}:8080/"
+$HttpUrl = "http://${VM_IP}:8080/"
 (Invoke-WebRequest -UseBasicParsing -Uri $HttpUrl -TimeoutSec 10).StatusCode
 
 & $Ctl --config $KatanaConfig workload exec --tenant $Tenant web -- nginx -v
@@ -402,7 +454,7 @@ priority: 10
 
 & $Ctl --config $KatanaConfig gateway rules add --file $RuleFile
 & $Ctl --config $KatanaConfig gateway rules list --tenant $Tenant
-Test-NetConnection -ComputerName $Node -Port 8080 -InformationLevel Quiet
+Test-NetConnection -ComputerName $VM_IP -Port 8080 -InformationLevel Quiet
 & $Ctl --config $KatanaConfig gateway status
 ```
 
@@ -418,105 +470,77 @@ $RuleId = Read-Host "Enter the test drop rule ID"
 
 HTTP should return 200 again.
 
-### Encrypted volume and database test
+### Write a database marker
 
-Wait for PostgreSQL to accept queries. The following commands confirm the
-attachment and write a persistent test value.
+Check the active directory and save a marker unique to this run. Its value is public test data. These commands use local SQL sockets. They test guest execution and database state. The PostgreSQL image can allow local connections through trust authentication.
 
 ```powershell
-& $Ctl --config $KatanaConfig storage volume list --tenant $Tenant
-& $Ctl --config $KatanaConfig get Volume pgdata
-& $Ctl --config $KatanaConfig workload exec --tenant $Tenant db -- psql -U postgres -d app -tAc "SELECT 1;"
-& $Ctl --config $KatanaConfig workload exec --tenant $Tenant db -- psql -U postgres -d app -c "CREATE TABLE IF NOT EXISTS persistence_test (value integer PRIMARY KEY); INSERT INTO persistence_test VALUES (42) ON CONFLICT DO NOTHING;"
-& $Ctl --config $KatanaConfig workload exec --tenant $Tenant db -- psql -U postgres -d app -tAc "SELECT value FROM persistence_test;"
+$Marker = Get-Random -Minimum 100000 -Maximum 999999
+& $Ctl --config $KatanaConfig workload exec --tenant $Tenant pg-secret-test -- psql -U katana -d testdb -tAc "SHOW data_directory"
+$Write = "CREATE TABLE IF NOT EXISTS persistence_test (value integer PRIMARY KEY); INSERT INTO persistence_test VALUES ($Marker);"
+& $Ctl --config $KatanaConfig workload exec --tenant $Tenant pg-secret-test -- psql -U katana -d testdb -v ON_ERROR_STOP=1 -c $Write
+if ($LASTEXITCODE -ne 0) { throw "Marker insert failed" }
 
+function Test-KatanaData {
+    $Query = "SELECT value FROM persistence_test WHERE value = $Marker"
+    $Value = & $Ctl --config $KatanaConfig workload exec --tenant $Tenant pg-secret-test -- psql -U katana -d testdb -tAc $Query
+    if ($LASTEXITCODE -ne 0 -or ($Value -join "").Trim() -ne "$Marker") {
+        throw "Expected the original marker $Marker"
+    }
+    "Persistence check passed for $Marker"
+}
+
+Test-KatanaData
 $Before = ((& $Ctl --config $KatanaConfig --format json workload list --tenant $Tenant) -join "`n") | ConvertFrom-Json
-$DbId = ($Before | Where-Object { $_.name -eq "db" }).id
+$DbId = ($Before | Where-Object { $_.name -eq "pg-secret-test" }).id
 $WebId = ($Before | Where-Object { $_.name -eq "web" }).id
 if (-not $DbId -or -not $WebId) { throw "Missing workload IDs" }
 ```
 
-Expect `1` and `42` from the two SELECT queries, an encrypted attached volume,
-and nonempty workload IDs. The volume's key uses the installed STATE UUID
-because `lock_to_state` is enabled. The application data must survive the next
-power transitions.
+Require `/var/lib/postgresql/data/pgdata` and a successful marker read. During recovery **only call `Test-KatanaData`**. Repeating the insert would invalidate the test.
 
-### Kata 4.5.0 and TPM2 secret smoke test
+## 8. Verify shutdown, start and persistence
 
-Use a fresh test tenant and volume for this run. Copy the PostgreSQL example
-above into a separate Stack, name the workload `pg-secret-test` and use a
-disposable random password. Set `$Tenant` to the test tenant in a separate
-PowerShell session. Verify nested virtualization and TPM availability.
+Keep the Stack deployed and the ISO detached. First run the Hyper-V shutdown test, then the optional API shutdown and reboot checks. After **each** start, run the acceptance checks below.
+
+### Check the installed node after each start
+
+Wait for the API to return. If TCP fails, verify the dashboard IP and the switch before retrying. The controller restores desired workloads asynchronously. Allow image and encrypted storage recovery to finish.
 
 ```powershell
-Get-VMProcessor -VMName $Vm | Select-Object ExposeVirtualizationExtensions
-& $Ctl --config $KatanaConfig machine security
-& $Ctl --config $KatanaConfig secret create --tenant $Tenant --name pg-password --workloads pg-secret-test
-& $Ctl --config $KatanaConfig secret list --tenant $Tenant
-```
-
-Enter the password at the hidden prompt. Check the API logs for
-`secret sealed to TPM2`. The [Stack policy](STACK_SPEC.md#attestationpolicies) records
-`allowed_secrets` as metadata only. Use the same disposable password for
-initial database setup. Deploy the test Stack with `compose up` and wait for
-the guest to start. Use your attested client to retrieve `pg-password` for
-the authorized workload and test TCP password authentication with the
-retrieved value. Require an invalid token to fail. Keep tokens and passwords
-out of transcripts. The local SQL query below checks agent execution only,
-since local PostgreSQL sessions can use trust authentication.
-
-```powershell
-& $Ctl --config $KatanaConfig workload list --tenant $Tenant
-& $Ctl --config $KatanaConfig workload exec --tenant $Tenant pg-secret-test -- uname -r
-& $Ctl --config $KatanaConfig workload exec --tenant $Tenant pg-secret-test -- psql -U postgres -d app -tAc "SELECT 1;"
-```
-
-Expect a running Dragonball guest, kernel `6.18.62` and SQL result `1`.
-Add a disposable environment canary and verify that it is absent from the
-production containerd and API logs. Repeat the authenticated read and SQL
-checks after the Hyper-V shutdown and restart below.
-
-## 8. Verify reboot, graceful shutdown and persistence
-
-Keep the test Stack deployed and the ISO detached. Start by issuing a node
-reboot over mTLS.
-
-```powershell
-& $Ctl --config $KatanaConfig machine reboot --force
-```
-
-Wait for the VM to boot from the VHDX and the API to become reachable. Repeat
-the workload list until both workloads return to `Running` automatically.
-Repeat the following checks after **each** reboot or shutdown/start cycle in
-this section.
-
-```powershell
+Test-NetConnection -ComputerName $VM_IP -Port 50051
 & $Ctl --config $KatanaConfig machine phase
 & $Ctl --config $KatanaConfig machine boot-status
 & $Ctl --config $KatanaConfig workload list --tenant $Tenant
-$After = ((& $Ctl --config $KatanaConfig --format json workload list --tenant $Tenant) -join "`n") | ConvertFrom-Json
-if (($After | Where-Object { $_.name -eq "db" }).id -ne $DbId -or
-    ($After | Where-Object { $_.name -eq "web" }).id -ne $WebId) {
-    throw "Workload identity changed after reboot"
-}
-& $Ctl --config $KatanaConfig workload exec --tenant $Tenant db -- psql -U postgres -d app -tAc "SELECT value FROM persistence_test;"
-(Invoke-WebRequest -UseBasicParsing -Uri $HttpUrl -TimeoutSec 10).StatusCode
+& $Ctl --config $KatanaConfig secret list --tenant $Tenant
 & $Ctl --config $KatanaConfig storage volume list --tenant $Tenant
-& $Ctl --config $KatanaConfig workload logs --tenant $Tenant db --tail 200
+& $Ctl --config $KatanaConfig get Volume pgdata
 ```
 
-Verify `Running`, unchanged workload IDs, SQL value `42`, HTTP 200 and the
-reattached volume. Compare the PostgreSQL logs with their pre-transition
-contents. They should include a new clean shutdown message
-(`database system is shut down`) for the reboot and each subsequent shutdown,
-without unexpected crash-recovery messages. Reapply the original Stack if
-desired to verify idempotent reconciliation once the workloads have recovered.
+After both workloads reach `Running`, run these **read-only checks** before reapplying the Stack.
+
+```powershell
+$After = ((& $Ctl --config $KatanaConfig --format json workload list --tenant $Tenant) -join "`n") | ConvertFrom-Json
+if (($After | Where-Object { $_.name -eq "pg-secret-test" }).id -ne $DbId -or
+    ($After | Where-Object { $_.name -eq "web" }).id -ne $WebId) {
+    throw "Workload identity changed after restart"
+}
+& $Ctl --config $KatanaConfig workload logs --tenant $Tenant pg-secret-test --tail 200
+& $Ctl --config $KatanaConfig workload exec --tenant $Tenant pg-secret-test -- test -r /run/secrets/pg-test-pass
+if ($LASTEXITCODE -ne 0) { throw "Secret binding failed after restart" }
+& $Ctl --config $KatanaConfig workload exec --tenant $Tenant pg-secret-test -- test -s /var/lib/postgresql/data/pgdata/PG_VERSION
+if ($LASTEXITCODE -ne 0) { throw "Check volume and PGDATA" }
+Test-KatanaData
+(Invoke-WebRequest -UseBasicParsing -Uri $HttpUrl -TimeoutSec 10).StatusCode
+```
+
+Require the same volume ID, the original marker, HTTP 200, the restored secret binding and a readable file in the new guest. Host tmpfs is recreated on boot. This tests fresh access to the sealed secret. In the latest boot's logs look for `Skipping initialization` and `database system is ready to accept connections`. First deployment can also log a temporary server startup and shutdown. Compare timestamps and look for an orderly `database system is shut down` message when prior logs are available. An unexpected new `initdb` warrants a mount check before further writes.
+
+After completing all cycles, reapply the identical file. Expect unchanged workloads and volume.
 
 ```powershell
 & $Ctl --config $KatanaConfig compose up --file $Stack
 ```
-
-The workloads should be reported unchanged.
 
 ### Hyper-V Shutdown Integration Service
 
@@ -540,6 +564,7 @@ following PowerShell command requests the same guest shutdown.
 ```powershell
 Stop-VM -Name $Vm
 Get-VM -Name $Vm | Format-Table Name, State, Status
+if ((Get-VM -Name $Vm).State -ne 'Off') { throw "Wait for guest shutdown" }
 ```
 
 Wait for `Off`. Use the console log to check for a graceful shutdown request,
@@ -549,7 +574,7 @@ successful workload drain and service shutdown. Start the VM again.
 Start-VM -Name $Vm
 ```
 
-Repeat the persistence checks above. The SQL row, workload IDs and HTTP port
+Run the [post-start checks](#check-the-installed-node-after-each-start). The SQL row, workload IDs and HTTP port
 must survive this Hyper-V-initiated shutdown. Use the guest shutdown action
 throughout this test. **Turn Off**, `Stop-VM -TurnOff` and Hyper-V's forced
 shutdown option can interrupt the guest's filesystem and workload shutdown.
@@ -565,9 +590,19 @@ Get-VM -Name $Vm | Format-Table Name, State, Status
 ```
 
 Wait for `Off` before using `Start-VM -Name $Vm`. Repeat the persistence checks
-one more time. In the VM console, Ctrl+Alt+Delete (VMConnect can send the key
+again. In the VM console, Ctrl+Alt+Delete (VMConnect can send the key
 combination) should be ignored on the updated guest while workloads are
 running. Verify that SQL and HTTP still work after sending it.
+
+### Optional guest reboot
+
+After the shutdown test succeeds, exercise the reboot path too.
+
+```powershell
+& $Ctl --config $KatanaConfig machine reboot --force
+```
+
+Wait for the node to return and repeat the same read-back tests with the original marker.
 
 ## 9. Clean up the test Stack
 
@@ -576,6 +611,8 @@ Only run this after all persistence checks are complete and when you no longer
 need the test data.
 
 ```powershell
+& $Ctl --config $KatanaConfig workload delete pg-secret-test --tenant $Tenant
+& $Ctl --config $KatanaConfig secret delete --tenant $Tenant --name pg-test-pass
 & $Ctl --config $KatanaConfig compose down --file $Stack
 & $Ctl --config $KatanaConfig tenant list
 & $Ctl --config $KatanaConfig workload list
@@ -595,6 +632,10 @@ deployments. See the [Stack specification](STACK_SPEC.md) for more examples and
 | Installation completed but Maintenance returns | Confirm the install reboot completed, shut down the live boot and remove the ISO with the VHDX first in the firmware boot order. |
 | Runtime TLS connection fails | Boot from disk, use the generated `kataconfig`, preserve the configured endpoint and address reservation, and check TCP 50051. |
 | Workloads fail to start | Check dashboard VIRT status, `machine platform`, API and containerd logs. Verify nested virtualization, available RAM and registry access. |
+| `initdb` complains about a nonempty directory or `lost+found` | Use the child `PGDATA` from step 7. Inspect existing data before switching directories. |
+| Password file missing | Check the exact tenant, `WORKLOADS`, the policy and the spelling of `POSTGRES_PASSWORD_FILE`. Inspect the startup error for a TPM unseal failure. |
+| Permission denied on the secret | Check mode and ownership with `stat`. The default `0444` supports non-root readers. The mount is read-only. Use the binding's UID, GID and mode overrides to select a different reader. |
+| Alpine reports `no usable system locales were found` or `no valid system locales were found` | Inspect the following log lines. When readiness and the SQL checks succeed, the locale warning is incidental. Choose an image with the required locale for locale-sensitive applications. |
 | PostgreSQL volume inaccessible after power cycle | Check STATE/operational mounts, volume state and workload logs. Reuse the original MachineConfig and Stack. Avoid recreating the volume with different parameters. |
 | HTTP port unreachable | Ensure web is Running, check gateway status and rules, and test TCP 8080 from the operator host. |
 | Hyper-V reports Failed to stop | Confirm Shutdown integration service is enabled and the installed kernel includes `CONFIG_HYPERV_UTILS=y` (check dmesg). Use the updated kernel/rootfs and verify the guest graceful poweroff path with `machine shutdown`. |
@@ -607,4 +648,4 @@ Collect a support bundle from the running node if needed.
 
 Additional details are in [troubleshooting](TROUBLESHOOTING.md) and the
 [CLI reference](CLI.md). Keep the original generated configuration files and
-Stack password private.
+credential material private.

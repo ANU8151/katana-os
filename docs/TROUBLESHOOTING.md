@@ -16,5 +16,5 @@ If the API is unreachable, use the console and include the connection error.
 `journalctl` output applies to a Linux hypervisor host with journald. Katana OS
 exposes supervised service logs through `katanactl machine logs`.
 
-Use the [tester guide](../CONTRIBUTING.md#report-results) to report the issue.
+Use the [tester guide](https://github.com/ANU8151/katana-os/blob/main/CONTRIBUTING.md#report-results) to report the issue.
 Include only relevant, redacted logs and configuration snippets.
