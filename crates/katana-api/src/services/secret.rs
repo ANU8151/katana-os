@@ -9,15 +9,16 @@ use katana_secrets::{error::SecretsError, secret::SecretManager};
 
 pub struct SecretServiceImpl {
     manager: Arc<SecretManager>,
+    runtime: Arc<katana_runtime::RuntimeManager>,
 }
 
 impl SecretServiceImpl {
-    pub fn new(manager: Arc<SecretManager>) -> Self {
-        Self { manager }
+    pub fn new(manager: Arc<SecretManager>, runtime: Arc<katana_runtime::RuntimeManager>) -> Self {
+        Self { manager, runtime }
     }
 }
 
-fn secret_status(error: SecretsError) -> Status {
+pub(super) fn secret_status(error: SecretsError) -> Status {
     let message = error.to_string();
     match error {
         SecretsError::SealingUnavailable => Status::failed_precondition(message),
@@ -116,26 +117,49 @@ impl SecretService for SecretServiceImpl {
     ) -> std::result::Result<Response<ListSecretsResponse>, Status> {
         let req = request.into_inner();
 
+        let bindings = self.runtime.secret_bindings(&req.tenant).await;
         let summaries = self.manager.list_secrets(&req.tenant).await;
 
-        let protos: Vec<SecretSummaryProto> = summaries
-            .into_iter()
-            .map(|s| SecretSummaryProto {
-                name: s.name,
-                tenant: s.tenant,
-                allowed_workloads: s.allowed_workloads,
-                last_rotated: s.last_rotated.timestamp(),
-                rotation_interval_secs: s.rotation_interval_secs,
-            })
-            .collect();
-
+        let protos = secret_summaries(summaries, bindings);
         Ok(Response::new(ListSecretsResponse { secrets: protos }))
     }
+}
+
+fn secret_summaries(
+    summaries: Vec<katana_secrets::secret::SecretSummary>,
+    mut bindings: std::collections::HashMap<String, Vec<String>>,
+) -> Vec<SecretSummaryProto> {
+    summaries
+        .into_iter()
+        .map(|s| SecretSummaryProto {
+            bound_workloads: bindings.remove(&s.name).unwrap_or_default(),
+            name: s.name,
+            tenant: s.tenant,
+            allowed_workloads: s.allowed_workloads,
+            last_rotated: s.last_rotated.timestamp(),
+            rotation_interval_secs: s.rotation_interval_secs,
+        })
+        .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn list_reports_references_independently_of_secret_acl() {
+        let summary = katana_secrets::secret::SecretSummary {
+            name: "pass".into(),
+            tenant: "team".into(),
+            allowed_workloads: vec!["db".into(), "unused".into()],
+            last_rotated: chrono::Utc::now(),
+            rotation_interval_secs: 0,
+        };
+        let bindings = std::collections::HashMap::from([("pass".into(), vec!["db".into()])]);
+        let list = secret_summaries(vec![summary], bindings);
+        assert_eq!(list[0].bound_workloads, ["db"]);
+        assert_eq!(list[0].allowed_workloads, ["db", "unused"]);
+    }
 
     #[test]
     fn unavailable_secret_sealing_returns_failed_precondition() {

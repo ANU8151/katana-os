@@ -425,6 +425,7 @@ pub struct RuntimeManager {
     state_dir: PathBuf,
     log_dir: PathBuf,
     storage: Arc<StorageManager>,
+    secrets: Option<katana_secrets::secret::WorkloadSecrets>,
     config: DragonballConfig,
     event_tx: broadcast::Sender<VmEvent>,
     containerd: RwLock<Option<Arc<crate::containerd::ContainerdClient>>>,
@@ -436,6 +437,79 @@ pub struct RuntimeManager {
 }
 
 impl RuntimeManager {
+    pub fn with_workload_secrets(
+        mut self,
+        secrets: katana_secrets::secret::WorkloadSecrets,
+    ) -> Self {
+        self.secrets = Some(secrets);
+        self
+    }
+
+    fn secret_store(&self) -> Result<&katana_secrets::secret::WorkloadSecrets> {
+        self.secrets
+            .as_ref()
+            .ok_or_else(|| KatanaRuntimeError::Config("workload secret store unavailable".into()))
+    }
+
+    async fn validate_secret_access(&self, request: &CreateWorkloadRequest) -> Result<()> {
+        for binding in &request.secrets {
+            self.secret_store()?
+                .version(&request.tenant, &request.name, &binding.name)
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Return desired bindings even when a workload is queued or waiting to retry.
+    pub async fn secret_bindings(&self, tenant: &str) -> HashMap<String, Vec<String>> {
+        let workloads: Vec<_> = self.vms.read().await.values().cloned().collect();
+        let mut bindings: HashMap<String, Vec<String>> = HashMap::new();
+        for workload in workloads {
+            let vm = workload.vm.lock().await;
+            if vm.tenant == tenant && !vm.deleting {
+                for secret in &vm.secrets {
+                    bindings
+                        .entry(secret.name.clone())
+                        .or_default()
+                        .push(vm.workload_name.clone());
+                }
+            }
+        }
+        for names in bindings.values_mut() {
+            names.sort();
+            names.dedup();
+        }
+        bindings
+    }
+
+    async fn secrets_current(&self, vm: &MicroVm) -> bool {
+        vm.secrets.is_empty()
+            || match &self.secrets {
+                Some(store) => crate::secrets::current(vm, store).await,
+                None => false,
+            }
+    }
+
+    /// A file bind pins an inode. Relaunch stale tasks to replace their mounts,
+    /// including after a rotation during API downtime.
+    pub async fn reconcile_secrets(&self) -> Result<Vec<String>> {
+        let workloads = self.vms.read().await;
+        crate::secrets::reconcile(
+            Path::new(crate::secrets::ROOT),
+            &workloads.keys().cloned().collect(),
+        )?;
+        let snapshot: Vec<_> = workloads.values().cloned().collect();
+        drop(workloads);
+        let mut stale = Vec::new();
+        for workload in snapshot {
+            let vm = workload.vm.lock().await;
+            if matches!(vm.state, VmState::Running { .. }) && !self.secrets_current(&vm).await {
+                stale.push(vm.id.clone());
+            }
+        }
+        Ok(stale)
+    }
+
     pub fn is_draining(&self) -> bool {
         self.draining.load(Ordering::Acquire)
     }
@@ -532,6 +606,7 @@ impl RuntimeManager {
             state_dir,
             log_dir,
             storage,
+            secrets: None,
             config: cfg,
             event_tx,
             containerd: RwLock::new(containerd),
@@ -598,6 +673,18 @@ impl RuntimeManager {
     ) -> Result<(u32, u32)> {
         parse_published_ports(&req.ports).map_err(KatanaRuntimeError::InvalidWorkload)?;
         crate::identity::validate_user(&req.user)?;
+        katana_proto::workload::validate_secret_mounts(&req.secrets)
+            .map_err(KatanaRuntimeError::InvalidWorkload)?;
+        for secret in &req.secrets {
+            let dest = secret.destination();
+            if req.storage_mounts.iter().any(|volume| {
+                !volume.mount_path.is_empty() && Path::new(&dest).starts_with(&volume.mount_path)
+            }) {
+                return Err(KatanaRuntimeError::InvalidWorkload(format!(
+                    "secret destination overlaps storage: {dest}"
+                )));
+            }
+        }
         if let Some(capabilities) = &req.capabilities {
             for value in capabilities.add.iter().chain(&capabilities.drop) {
                 crate::identity::normalize_capability(value)?;
@@ -689,6 +776,7 @@ impl RuntimeManager {
         volume_mounts: Vec<VolumeMount>,
     ) -> Result<String> {
         let (memory_mb_min, memory_mb_max) = self.validate_workload_and_resolve_memory(&req)?;
+        self.validate_secret_access(&req).await?;
         let uuid = Uuid::new_v4();
         let id = uuid.to_string();
         let ports =
@@ -767,6 +855,8 @@ impl RuntimeManager {
             network_attempted: false,
             cgroup_path,
             volume_mounts,
+            secrets: req.secrets,
+            secret_versions: Vec::new(),
             block_devices: Vec::new(),
             cgroup_guard: None,
         };
@@ -785,6 +875,7 @@ impl RuntimeManager {
         mounts: &[VolumeMount],
     ) -> Result<bool> {
         let memory = self.validate_workload_and_resolve_memory(desired)?;
+        self.validate_secret_access(desired).await?;
         let network_ports =
             parse_published_ports(&desired.ports).map_err(KatanaRuntimeError::InvalidWorkload)?;
         let workload = self.workload(id).await?;
@@ -836,6 +927,12 @@ impl RuntimeManager {
         }
         let (image, attempted) = {
             let mut vm = workload.vm.lock().await;
+            if matches!(vm.state, VmState::Running { .. }) {
+                if self.secrets_current(&vm).await {
+                    return Ok(());
+                }
+                vm.state = VmState::Pending;
+            }
             if vm.deleting || !matches!(vm.state, VmState::Pending | VmState::Failed(_)) {
                 return Ok(());
             }
@@ -890,8 +987,11 @@ impl RuntimeManager {
                 _ = workload.cancel_pull.notified() => return Ok(()),
                 result = ctd.task_status(id) => result,
             };
+            let current = self.secrets_current(&*workload.vm.lock().await).await;
             match status {
-                Ok(TaskStatus::Running { pid }) if network_attempted && network::exists(uuid) => {
+                Ok(TaskStatus::Running { pid })
+                    if current && network_attempted && network::exists(uuid) =>
+                {
                     let mut output = workload.output.lock().await;
                     if output.is_none() {
                         match workload.task_output.attach().await {
@@ -930,6 +1030,16 @@ impl RuntimeManager {
             }
         }
 
+        // Release stale task binds before pulling a replacement image. The
+        // registry may be offline when a secret is revoked or rotated.
+        if attempted {
+            remove_containerd_resources(&ctd, workload, id, None).await?;
+            if !workload.vm.lock().await.secrets.is_empty() {
+                crate::secrets::cleanup(uuid)?;
+            }
+            workload.vm.lock().await.cleanup_cgroup()?;
+        }
+
         tokio::select! {
             biased;
             _ = workload.cancel_pull.notified() => return Ok(()),
@@ -940,10 +1050,6 @@ impl RuntimeManager {
             return Ok(());
         }
 
-        if attempted {
-            remove_containerd_resources(&ctd, workload, id, None).await?;
-            workload.vm.lock().await.cleanup_cgroup()?;
-        }
         if network_attempted {
             network::clean_up(uuid)?;
         }
@@ -1084,11 +1190,16 @@ impl RuntimeManager {
             })
             .await
             .map_err(io::Error::other)??;
-            let (oci_bytes, owned_volumes) = {
-                let vm = workload.vm.lock().await;
+            let (oci_bytes, owned_volumes, staging) = {
+                let mut vm = workload.vm.lock().await;
                 if vm.deleting || self.is_draining() {
                     return Ok(None);
                 }
+                let staging = if vm.secrets.is_empty() {
+                    None
+                } else {
+                    Some(crate::secrets::stage(&mut vm, self.secret_store()?).await?)
+                };
                 let oci = crate::containerd::build_oci_spec(&vm, image_config, &user)?;
                 let bytes = serde_json::to_vec(&oci)
                     .map_err(|error| KatanaRuntimeError::Serialization(error.to_string()))?;
@@ -1098,7 +1209,7 @@ impl RuntimeManager {
                     .filter(|device| device.needs_filesystem_owner(&user))
                     .cloned()
                     .collect::<Vec<_>>();
-                (bytes, volumes)
+                (bytes, volumes, staging)
             };
             for volume in owned_volumes {
                 self.storage
@@ -1123,6 +1234,9 @@ impl RuntimeManager {
                 KatanaRuntimeError::ContainerdApi(format!("start task {id}: {status}"))
             })?;
             let started_at_unix = unix_seconds(SystemTime::now());
+            if let Some(staging) = staging {
+                staging.commit();
+            }
             drop(keepers);
             info!(container_id = id, "containerd task started");
             Ok(Some(StartedTask {
@@ -1250,17 +1364,21 @@ impl RuntimeManager {
         id: &str,
         host_grace: Option<Duration>,
     ) -> Result<()> {
-        let (attempted, network_attempted, mounts) = {
+        let (attempted, network_attempted, mounts, has_secrets) = {
             let vm = workload.vm.lock().await;
             (
                 vm.launch_attempted,
                 vm.network_attempted,
                 vm.volume_mounts.clone(),
+                !vm.secrets.is_empty(),
             )
         };
         if attempted {
             let ctd = self.containerd_client().await?;
             remove_containerd_resources(&ctd, workload, id, host_grace).await?;
+        }
+        if has_secrets {
+            crate::secrets::cleanup(workload_uuid(id)?)?;
         }
 
         if attempted {
@@ -1506,6 +1624,13 @@ impl RuntimeManager {
             }
             match status {
                 Ok(TaskStatus::Stopped) => {
+                    if !vm.secrets.is_empty() {
+                        if let Err(error) =
+                            workload_uuid(&id).and_then(|uuid| Ok(crate::secrets::cleanup(uuid)?))
+                        {
+                            warn!(vm_id = id, %error, "could not clear stopped workload secrets");
+                        }
+                    }
                     let reason = "containerd task stopped unexpectedly".to_string();
                     vm.state = VmState::Failed(reason.clone());
                     vm.clear_runtime_metadata();
@@ -1563,12 +1688,13 @@ fn workload_spec_matches(
         && vm.memory_mb_max == max_memory
         && vm.hugepages == resources.is_some_and(|r| r.hugepages)
         && vm.balloon == resources.is_some_and(|r| r.balloon)
+        && vm.secrets == desired.secrets
         && vm.volume_mounts == mounts
         && vm.ports.len() == ports.len()
         && ports.iter().all(|port| vm.ports.contains(port))
 }
 
-fn workload_uuid(id: &str) -> Result<Uuid> {
+pub(crate) fn workload_uuid(id: &str) -> Result<Uuid> {
     Uuid::parse_str(id).map_err(|error| KatanaRuntimeError::Serialization(error.to_string()))
 }
 

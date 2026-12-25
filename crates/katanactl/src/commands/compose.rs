@@ -49,7 +49,7 @@ pub struct AttestationPolicySpec {
     pub workload: String,
     #[serde(default)]
     pub pcrs: Vec<PcrSpec>,
-    #[serde(default)]
+    #[serde(default, alias = "allowed_secrets", alias = "allowedSecrets")]
     pub allowed_secrets: Vec<String>,
 }
 
@@ -134,7 +134,69 @@ pub struct WorkloadSpec {
     #[serde(default)]
     pub storage_mounts: Vec<StorageMountSpec>,
     #[serde(default)]
+    pub secrets: Vec<SecretSpec>,
+    #[serde(default)]
     pub ports: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SecretFile {
+    pub name: String,
+    #[serde(default)]
+    pub mount_path: Option<String>,
+    #[serde(default)]
+    pub mode: Option<FileMode>,
+    #[serde(default)]
+    pub uid: u32,
+    #[serde(default)]
+    pub gid: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum FileMode {
+    Bits(u32),
+    Octal(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum SecretSpec {
+    Name(String),
+    File(SecretFile),
+}
+
+impl SecretSpec {
+    fn name(&self) -> &str {
+        match self {
+            Self::Name(name) => name,
+            Self::File(file) => &file.name,
+        }
+    }
+
+    fn mount(&self) -> std::result::Result<katana_proto::workload::SecretMount, String> {
+        let mut mount = katana_proto::workload::SecretMount {
+            name: self.name().to_owned(),
+            ..Default::default()
+        };
+        if let Self::File(file) = self {
+            mount.mount_path = file.mount_path.clone().unwrap_or_default();
+            mount.uid = file.uid;
+            mount.gid = file.gid;
+            mount.mode = match &file.mode {
+                None => None,
+                Some(FileMode::Bits(bits)) => Some(*bits),
+                Some(FileMode::Octal(value)) => Some(
+                    u32::from_str_radix(value.strip_prefix("0o").unwrap_or(value), 8)
+                        .map_err(|_| format!("invalid octal mode for {}", file.name))?,
+                ),
+            };
+        }
+        mount.mount_path = mount.destination();
+        mount.mode = Some(mount.permissions());
+        Ok(mount)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -188,6 +250,40 @@ pub async fn handle(cmd: ComposeCmd, client: &mut KatanaClient) -> Result<()> {
 fn read_stack_for_apply(file: &str) -> Result<Stack> {
     let stack = read_stack(file)?;
     for workload in &stack.workloads {
+        workload
+            .secret_mounts()
+            .map_err(|reason| KatanaError::InvalidFile {
+                path: file.into(),
+                reason: format!("workload {}: {reason}", workload.name),
+            })?;
+        if workload
+            .tenant
+            .as_ref()
+            .is_none_or(|tenant| tenant == &stack.tenant.name)
+        {
+            for policy in stack
+                .attestation_policies
+                .iter()
+                .filter(|p| p.workload == workload.name)
+            {
+                for secret in &workload.secrets {
+                    if !policy
+                        .allowed_secrets
+                        .iter()
+                        .any(|name| name == secret.name())
+                    {
+                        return Err(KatanaError::InvalidFile {
+                            path: file.into(),
+                            reason: format!(
+                                "policy for {} denies secret {}",
+                                workload.name,
+                                secret.name()
+                            ),
+                        });
+                    }
+                }
+            }
+        }
         if let Some(resources) = &workload.resources {
             validate_kata_memory_min(resources.memory_mb_min).map_err(|reason| {
                 KatanaError::InvalidFile {
@@ -442,20 +538,31 @@ async fn ensure_attestation_policies(client: &mut KatanaClient, stack: &Stack) -
         }
     }
 
-    // Auto-inject a permissive policy for workloads that have no policy at all
+    // Generate a policy for declared bindings for workloads that have no policy at all
     // (neither declared in the manifest nor already present on the server).
     for workload_spec in &stack.workloads {
+        if workload_spec
+            .tenant
+            .as_ref()
+            .is_some_and(|tenant| tenant != &stack.tenant.name)
+        {
+            continue;
+        }
         if !has_policy.contains(workload_spec.name.as_str())
             && !manifest_workloads.contains(workload_spec.name.as_str())
         {
-            let permissive = AttestationPolicySpec {
+            let generated = AttestationPolicySpec {
                 workload: workload_spec.name.clone(),
                 pcrs: vec![],
-                allowed_secrets: vec![],
+                allowed_secrets: workload_spec
+                    .secrets
+                    .iter()
+                    .map(|s| s.name().to_owned())
+                    .collect(),
             };
-            apply_attestation_policy(client, &stack.tenant.name, &permissive).await?;
+            apply_attestation_policy(client, &stack.tenant.name, &generated).await?;
             println!(
-                "[+] Attestation policy {}/{} auto-injected (permissive)",
+                "[+] Attestation policy {}/{} auto-injected",
                 stack.tenant.name, workload_spec.name
             );
         }
@@ -844,6 +951,18 @@ fn deserialize_port_range<'de, D: serde::Deserializer<'de>>(
 }
 
 impl WorkloadSpec {
+    fn secret_mounts(
+        &self,
+    ) -> std::result::Result<Vec<katana_proto::workload::SecretMount>, String> {
+        let mounts = self
+            .secrets
+            .iter()
+            .map(SecretSpec::mount)
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        katana_proto::workload::validate_secret_mounts(&mounts)?;
+        Ok(mounts)
+    }
+
     pub(super) fn to_request(
         &self,
         tenant: &str,
@@ -887,6 +1006,7 @@ impl WorkloadSpec {
                     read_only: mount.read_only,
                 })
                 .collect(),
+            secrets: self.secret_mounts().map_err(KatanaError::Other)?,
             ports: self.ports.clone(),
         })
     }
@@ -943,6 +1063,63 @@ fn default_memory() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn secret_files_parse_defaults_overrides_and_policy_before_apply() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("stack.yaml");
+        let file = path.to_str().unwrap();
+        let stack = r#"tenant: { name: demo }
+workloads:
+- name: pg-secret-test
+  image: docker.io/library/postgres:16-alpine
+  env:
+    POSTGRES_PASSWORD_FILE: /run/secrets/pg-test-pass
+  secrets:
+    - pg-test-pass
+    - { name: cert, mount_path: /etc/app/cert, mode: "0400", uid: 999, gid: 42 }
+"#;
+        std::fs::write(file, stack).unwrap();
+        let parsed = read_stack_for_apply(file).unwrap();
+        let request = parsed.workloads[0]
+            .to_request("demo", &HashMap::new())
+            .unwrap();
+        let mounts = request.secrets;
+        assert_eq!(mounts[0].mount_path, "/run/secrets/pg-test-pass");
+        assert_eq!(mounts[0].mode, Some(0o444));
+        assert_eq!(mounts[1].mount_path, "/etc/app/cert");
+        assert_eq!(
+            (mounts[1].mode, mounts[1].uid, mounts[1].gid),
+            (Some(0o400), 999, 42)
+        );
+        assert_eq!(request.env.len(), 1);
+        let policy =
+            "attestationPolicies:\n- workload: pg-secret-test\n  allowed_secrets: [cert]\n";
+        std::fs::write(file, format!("{stack}{policy}")).unwrap();
+        assert!(read_stack_for_apply(file).is_err());
+        std::fs::write(
+            file,
+            format!(
+                "{stack}{}",
+                policy.replace("[cert]", "[pg-test-pass, cert]")
+            ),
+        )
+        .unwrap();
+        assert!(read_stack_for_apply(file).is_ok());
+        for invalid in [
+            "../outside",
+            "{ name: bad, mode: 0o7777 }",
+            "{ name: bad, mount_path: /../escape }",
+            "{ name: bad, unknown: 1 }",
+        ] {
+            std::fs::write(
+                file,
+                stack.replace("- pg-test-pass", &format!("- {invalid}")),
+            )
+            .unwrap();
+            assert!(read_stack_for_apply(file).is_err(), "accepted {invalid}");
+        }
+    }
 
     #[test]
     fn compose_up_validates_memory_floor_without_blocking_teardown() {

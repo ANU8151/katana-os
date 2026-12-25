@@ -2,6 +2,9 @@ use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum KatanaRuntimeError {
+    #[error(transparent)]
+    Secret(#[from] katana_secrets::error::SecretsError),
+
     #[error("containerd connection failed: {0}")]
     ContainerdConnect(String),
 

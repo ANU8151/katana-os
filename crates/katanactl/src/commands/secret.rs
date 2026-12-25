@@ -134,7 +134,7 @@ pub async fn handle(cmd: SecretCmd, client: &mut KatanaClient, fmt: OutputFormat
                 .iter()
                 .map(|s| SecretListEntry {
                     name: s.name.clone(),
-                    workloads: s.allowed_workloads.join(", "),
+                    workloads: s.bound_workloads.join(", "),
                     last_rotated: format_timestamp(s.last_rotated),
                     rotation_interval: format_duration(s.rotation_interval_secs),
                 })

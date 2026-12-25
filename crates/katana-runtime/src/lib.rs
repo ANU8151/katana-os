@@ -11,6 +11,7 @@ mod identity;
 mod kata_sandbox;
 mod network;
 pub mod runtime;
+mod secrets;
 pub mod stats;
 pub mod vm;
 

@@ -124,6 +124,271 @@ fn oci_process_grants_default_capabilities_without_published_ports() {
     }
 }
 
+async fn runtime_fixture(temp: &tempfile::TempDir) -> impl Fn() -> RuntimeManager + '_ {
+    let state_dir = temp.path().join("workloads");
+    let storage = Arc::new(
+        StorageManager::new(katana_storage::StorageConfig {
+            tenant_data_dir: temp.path().join("volumes"),
+            virtiofsd_socket_dir: temp.path().join("sockets"),
+            state_file: temp.path().join("storage.json"),
+            ..Default::default()
+        })
+        .await
+        .unwrap(),
+    );
+    move || {
+        RuntimeManager::load(
+            DragonballConfig {
+                default_memory_mb: 128,
+                ..Default::default()
+            },
+            state_dir.clone(),
+            temp.path().join("logs"),
+            Arc::clone(&storage),
+            Arc::new(RwLock::new(VirtMode::HardwareAccelerated)),
+            None,
+        )
+        .unwrap()
+    }
+}
+
+/// Run inside a disposable Linux guest with /run on tmpfs and a TPM2 resource manager or the debug backend.
+#[tokio::test]
+#[ignore = "requires root, mount namespace, TPM2 or explicit debug backend"]
+async fn secret_mount_nonroot_smoke() {
+    use katana_secrets::{
+        config::SecretsConfig,
+        policy::{PolicyStore, WorkloadPolicy},
+        secret::WorkloadSecrets,
+        token::{TokenCache, TokenSigner},
+        SecretManager,
+    };
+    use nix::mount::{mount, umount, MsFlags};
+    use std::io::Write;
+    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, Stdio};
+
+    assert!(rustix::process::geteuid().is_root());
+    // The debug backend may only be used with the disposable tmpfs store below.
+    assert!(
+        katana_secrets::tpm::is_tpm_available()
+            || katana_secrets::tpm::SecretSealingBackend::software_enabled()
+    );
+    nix::sched::unshare(nix::sched::CloneFlags::CLONE_NEWNS).unwrap();
+    mount(
+        None::<&str>,
+        "/",
+        None::<&str>,
+        MsFlags::MS_PRIVATE | MsFlags::MS_REC,
+        None::<&str>,
+    )
+    .unwrap();
+    let temp = tempfile::tempdir_in("/run").unwrap();
+    assert_eq!(
+        nix::sys::statfs::statfs(temp.path())
+            .unwrap()
+            .filesystem_type(),
+        nix::sys::statfs::TMPFS_MAGIC
+    );
+    let cfg = SecretsConfig {
+        secret_store_dir: temp.path().join("sealed"),
+        ..Default::default()
+    };
+    let signer = TokenSigner::load(&temp.path().join("token.key"), &cfg).unwrap();
+    let cache = Arc::new(TokenCache::new(Arc::new(signer)));
+    let store = WorkloadSecrets {
+        manager: Arc::new(SecretManager::new(cfg, cache).await.unwrap()),
+        policies: Arc::new(PolicyStore::new(temp.path().join("policy")).unwrap()),
+    };
+    let open_runtime = runtime_fixture(&temp).await;
+    let runtime = open_runtime().with_workload_secrets(store.clone());
+    let mut vm = vm_fixture();
+    let name = "pg-test-pass";
+    vm.secrets.push(katana_proto::workload::SecretMount {
+        name: name.into(),
+        ..Default::default()
+    });
+    let id = workload_uuid(&vm.id).unwrap();
+    let bytes = [0x70, 0x67, 0x00, 0xff, 0x61];
+    store
+        .manager
+        .create_secret(&vm.tenant, name, &bytes, vec![], 0)
+        .await
+        .unwrap();
+    assert!(store
+        .version("other", &vm.workload_name, name)
+        .await
+        .is_err());
+    let workload = Arc::new(Workload::new(vm, temp.path()).unwrap());
+    runtime
+        .vms
+        .write()
+        .await
+        .insert(id.to_string(), workload.clone());
+    let mut vm = workload.vm.lock().await;
+    let stage = crate::secrets::stage(&mut vm, &store).await.unwrap();
+    stage.commit();
+    let image = image_fixture(serde_json::json!({ "Cmd": ["postgres"] }));
+    let spec = build_oci_spec(&vm, &image, &User::default()).unwrap();
+    let binding = spec["mounts"].as_array().unwrap().last().unwrap();
+    let src = PathBuf::from(binding["source"].as_str().unwrap());
+    let dest = binding["destination"].as_str().unwrap().to_owned();
+    assert_eq!(dest, format!("/run/secrets/{name}"));
+    assert!(binding["options"]
+        .as_array()
+        .unwrap()
+        .contains(&serde_json::json!("ro")));
+    let state = serde_json::to_vec(&*vm).unwrap();
+    assert!(!state.windows(bytes.len()).any(|window| window == bytes));
+    let target = Path::new(&dest);
+    fs::create_dir_all(target.parent().unwrap()).unwrap();
+    let _placeholder = fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(target)
+        .unwrap();
+    mount(
+        Some(&src),
+        target,
+        None::<&str>,
+        MsFlags::MS_BIND,
+        None::<&str>,
+    )
+    .unwrap();
+    mount(
+        None::<&str>,
+        target,
+        None::<&str>,
+        MsFlags::MS_BIND | MsFlags::MS_REMOUNT | MsFlags::MS_RDONLY,
+        None::<&str>,
+    )
+    .unwrap();
+    assert_eq!(target.metadata().unwrap().mode() & 0o777, 0o444);
+    let mut child = Command::new("sh")
+        .args([
+            "-c",
+            r#"cmp -s - "$1" && ! (echo x >> "$1") 2>/dev/null"#,
+            "smoke",
+            &dest,
+        ])
+        .uid(65534)
+        .gid(65534)
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(&bytes).unwrap();
+    assert!(child.wait().unwrap().success());
+    assert!(fs::OpenOptions::new().write(true).open(target).is_err());
+    umount(target).unwrap();
+    fs::remove_file(target).unwrap();
+    vm.state = VmState::Running {
+        pid: 1,
+        started_at: Instant::now(),
+    };
+    drop(vm);
+    assert!(runtime.reconcile_secrets().await.unwrap().is_empty());
+    let vm = workload.vm.lock().await;
+    let replacement = [0, 13, 10, 10];
+    store
+        .manager
+        .rotate_secret(&vm.tenant, name, &replacement)
+        .await
+        .unwrap();
+    drop(vm);
+    assert_eq!(runtime.reconcile_secrets().await.unwrap(), [id.to_string()]);
+    runtime
+        .stop_workload_resources(&workload, &id.to_string(), None)
+        .await
+        .unwrap();
+    assert!(!src.parent().unwrap().exists());
+    let mut vm = workload.vm.lock().await;
+    let binding = &mut vm.secrets[0];
+    binding.uid = 999;
+    binding.gid = 42;
+    binding.mode = Some(0o400);
+    let stage = crate::secrets::stage(&mut vm, &store).await.unwrap();
+    let meta = src.metadata().unwrap();
+    assert_eq!(
+        (meta.uid(), meta.gid(), meta.mode() & 0o777),
+        (999, 42, 0o400)
+    );
+    assert!(fs::read(&src).unwrap() == replacement);
+    drop(stage);
+    assert!(!src.parent().unwrap().exists());
+
+    let stage = crate::secrets::stage(&mut vm, &store).await.unwrap();
+    stage.commit();
+    let tenant = vm.tenant.clone();
+    let workload_name = vm.workload_name.clone();
+    drop(vm);
+    assert!(runtime.secret_bindings("other").await.is_empty());
+    assert_eq!(
+        runtime.secret_bindings(&tenant).await[name],
+        [workload_name]
+    );
+    runtime.delete_workload(&id.to_string()).await.unwrap();
+    assert!(!src.parent().unwrap().exists());
+    assert!(runtime.secret_bindings(&tenant).await.is_empty());
+    let mut vm = workload.vm.lock().await;
+    let policy = WorkloadPolicy {
+        tenant: vm.tenant.clone(),
+        workload: vm.workload_name.clone(),
+        required_pcrs: vec![],
+        allowed_secrets: vec!["another".into()],
+        created_at: chrono::Utc::now(),
+        updated_at: chrono::Utc::now(),
+    };
+    store.policies.set_policy(policy).await.unwrap();
+    assert!(matches!(
+        crate::secrets::stage(&mut vm, &store).await,
+        Err(KatanaRuntimeError::Secret(
+            katana_secrets::error::SecretsError::AccessDenied { .. }
+        ))
+    ));
+    assert!(!src.parent().unwrap().exists());
+}
+
+#[test]
+fn oci_secrets_are_read_only_binds_and_never_process_values() {
+    let mut vm = vm_fixture();
+    vm.secrets = vec![
+        katana_proto::workload::SecretMount {
+            name: "pg-test-pass".into(),
+            ..Default::default()
+        },
+        katana_proto::workload::SecretMount {
+            name: "cert".into(),
+            mount_path: "/opt/server.crt".into(),
+            uid: 42,
+            gid: 99,
+            mode: Some(0o440),
+        },
+    ];
+    let image = image_fixture(serde_json::json!({ "Cmd": ["postgres"] }));
+    let spec = build_oci_spec(&vm, &image, &User::default()).unwrap();
+    let mounts = spec["mounts"].as_array().unwrap();
+    for (i, dest) in ["/run/secrets/pg-test-pass", "/opt/server.crt"]
+        .iter()
+        .enumerate()
+    {
+        let mount = mounts.iter().find(|m| m["destination"] == *dest).unwrap();
+        assert_eq!(
+            mount["source"],
+            format!("/run/katana/secrets/{}/{i}", vm.id)
+        );
+        assert_eq!(mount["type"], "bind");
+        let opts = mount["options"].as_array().unwrap();
+        assert!(opts.contains(&serde_json::json!("ro")));
+        assert!(!opts.contains(&serde_json::json!("rw")));
+    }
+    assert!(!spec["process"]["env"].to_string().contains("pg-test-pass"));
+    let restored: MicroVm = serde_json::from_slice(&serde_json::to_vec(&vm).unwrap()).unwrap();
+    assert_eq!(vm.secrets, restored.secrets);
+    vm.secrets[1].mount_path = "/run/secrets/pg-test-pass".into();
+    assert!(build_oci_spec(&vm, &image, &User::default()).is_err());
+}
+
 #[test]
 fn oci_spec_mounts_posix_shared_memory_by_default() {
     let vm = vm_fixture();
@@ -348,30 +613,7 @@ async fn queued_workload_survives_api_restart_and_deletes_without_containerd() {
 
     let temp = tempfile::tempdir().unwrap();
     let state_dir = temp.path().join("workloads");
-    let storage = Arc::new(
-        StorageManager::new(katana_storage::StorageConfig {
-            tenant_data_dir: temp.path().join("volumes"),
-            virtiofsd_socket_dir: temp.path().join("sockets"),
-            state_file: temp.path().join("storage.json"),
-            ..Default::default()
-        })
-        .await
-        .unwrap(),
-    );
-    let open_runtime = || {
-        RuntimeManager::load(
-            DragonballConfig {
-                default_memory_mb: 128,
-                ..Default::default()
-            },
-            state_dir.clone(),
-            temp.path().join("logs"),
-            Arc::clone(&storage),
-            Arc::new(RwLock::new(VirtMode::HardwareAccelerated)),
-            None,
-        )
-        .unwrap()
-    };
+    let open_runtime = runtime_fixture(&temp).await;
     let runtime = open_runtime();
     let tenant = TenantRecord {
         id: Uuid::new_v4(),

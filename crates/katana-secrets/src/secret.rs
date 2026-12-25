@@ -11,6 +11,7 @@ use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::config::SecretsConfig;
 use crate::error::{Result, SecretsError};
+use crate::policy::PolicyStore;
 use crate::token::TokenCache;
 use crate::tpm;
 
@@ -50,6 +51,12 @@ pub struct SecretRecord {
     pub created_at: DateTime<Utc>,
     pub key_pub_path: PathBuf,
     pub key_priv_path: PathBuf,
+}
+
+impl SecretRecord {
+    fn version(&self) -> String {
+        format!("{}:{}", self.id, self.last_rotated)
+    }
 }
 
 /// On-disk store for secret records (metadata, not values).
@@ -169,11 +176,89 @@ impl SecretStore {
     }
 }
 
+fn validate_binding(
+    allowed_workloads: &[String],
+    policy: Option<&crate::policy::WorkloadPolicy>,
+    workload: &str,
+    name: &str,
+) -> Result<()> {
+    if (!allowed_workloads.is_empty()
+        && !allowed_workloads.iter().any(|allowed| allowed == workload))
+        || policy
+            .is_some_and(|policy| !policy.allowed_secrets.iter().any(|allowed| allowed == name))
+    {
+        return Err(SecretsError::AccessDenied {
+            workload: workload.into(),
+            secret: name.into(),
+        });
+    }
+    Ok(())
+}
+
+/// Trusted node launch path. Never expose this as a value-returning RPC.
+#[derive(Clone)]
+pub struct WorkloadSecrets {
+    pub manager: Arc<SecretManager>,
+    pub policies: Arc<PolicyStore>,
+}
+
+impl WorkloadSecrets {
+    async fn authorize(&self, tenant: &str, workload: &str, name: &str) -> Result<SecretRecord> {
+        let record = self
+            .manager
+            .store
+            .get(tenant, name)
+            .await
+            .filter(|record| record.tenant == tenant && record.name == name)
+            .ok_or_else(|| SecretsError::SecretNotFound {
+                tenant: tenant.into(),
+                name: name.into(),
+            })?;
+        let policy = match self.policies.get_policy(tenant, workload).await {
+            Ok(policy) => Some(policy),
+            Err(SecretsError::PolicyNotFound { .. }) => None,
+            Err(error) => return Err(error),
+        };
+        validate_binding(&record.allowed_workloads, policy.as_ref(), workload, name)?;
+        Ok(record)
+    }
+
+    pub async fn version(&self, tenant: &str, workload: &str, name: &str) -> Result<String> {
+        let record = self.authorize(tenant, workload, name).await?;
+        Ok(record.version())
+    }
+
+    pub async fn unseal(
+        &self,
+        tenant: &str,
+        workload: &str,
+        name: &str,
+    ) -> Result<(String, zeroize::Zeroizing<Vec<u8>>)> {
+        let guard = self.manager.objects.clone().lock_owned().await;
+        let record = self.authorize(tenant, workload, name).await?;
+        let version = record.version();
+        let config = self.manager.config.clone();
+        tokio::task::spawn_blocking(move || {
+            let _guard = guard;
+            tpm::unseal_secret(&record.key_pub_path, &record.key_priv_path, &config)
+                .map(|bytes| (version, zeroize::Zeroizing::new(bytes)))
+                .map_err(|_| SecretsError::UnsealFailed {
+                    secret: record.name,
+                    reason: "sealed object unavailable or TPM policy unsatisfied".into(),
+                })
+        })
+        .await
+        .map_err(|_| std::io::Error::other("TPM worker unavailable"))?
+    }
+}
+
 /// Secret manager: creates, retrieves, rotates, and deletes secrets.
 pub struct SecretManager {
     store: SecretStore,
     pub token_cache: Arc<TokenCache>,
     config: SecretsConfig,
+    // Keep both halves of the sealed object stable across unseal and rotation.
+    objects: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl SecretManager {
@@ -183,6 +268,7 @@ impl SecretManager {
             store,
             token_cache,
             config: cfg,
+            objects: Arc::new(tokio::sync::Mutex::new(())),
         })
     }
 
@@ -195,6 +281,7 @@ impl SecretManager {
         allowed_workloads: Vec<String>,
         rotation_interval_secs: u64,
     ) -> Result<()> {
+        let _guard = self.objects.lock().await;
         // Check for duplicates.
         if self.store.get(tenant, name).await.is_some() {
             return Err(SecretsError::SealFailed {
@@ -230,6 +317,7 @@ impl SecretManager {
         // 1. Verify token.
         let token = self.token_cache.verify_and_get(token_id).await?;
 
+        let _guard = self.objects.lock().await;
         // 2. Load record.
         let record = self
             .store
@@ -263,6 +351,7 @@ impl SecretManager {
 
     /// Delete a secret and its sealed key files.
     pub async fn delete_secret(&self, tenant: &str, name: &str) -> Result<()> {
+        let _guard = self.objects.lock().await;
         let record =
             self.store
                 .get(tenant, name)
@@ -284,6 +373,7 @@ impl SecretManager {
 
     /// Rotate a secret: seal new value, replace old key files.
     pub async fn rotate_secret(&self, tenant: &str, name: &str, new_value: &[u8]) -> Result<()> {
+        let _guard = self.objects.lock().await;
         let record =
             self.store
                 .get(tenant, name)
@@ -294,7 +384,7 @@ impl SecretManager {
                 })?;
 
         // Seal new value with temp name.
-        let temp_name = format!("{name}.rotating");
+        let temp_name = format!(".rotate-{}", uuid::Uuid::new_v4());
         let (new_pub, new_priv) = tpm::seal_secret(new_value, tenant, &temp_name, &self.config)?;
 
         // Atomically replace old key files.
@@ -358,5 +448,31 @@ impl SecretManager {
                 }
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn workload_secret_requires_both_access_lists_when_present() {
+        let now = Utc::now();
+        let mut policy = crate::policy::WorkloadPolicy {
+            tenant: "demo".into(),
+            workload: "database".into(),
+            required_pcrs: Vec::new(),
+            allowed_secrets: vec![],
+            created_at: now,
+            updated_at: now,
+        };
+        assert!(validate_binding(&[], None, "database", "pass").is_ok());
+        assert!(validate_binding(&[], Some(&policy), "database", "pass").is_err());
+        policy.allowed_secrets.push("pass".into());
+        assert!(validate_binding(&[], Some(&policy), "database", "pass").is_ok());
+        assert!(validate_binding(&["other".into()], Some(&policy), "database", "pass").is_err());
+        assert!(
+            validate_binding(&["database".into()], Some(&policy), "database", "another").is_err()
+        );
     }
 }

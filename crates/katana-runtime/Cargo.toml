@@ -6,6 +6,7 @@ license.workspace = true
 authors.workspace = true
 
 [dependencies]
+katana-secrets.workspace = true
 katana-common = { workspace = true }
 katana-proto = { workspace = true }
 katana-storage = { workspace = true }

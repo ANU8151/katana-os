@@ -977,6 +977,29 @@ pub(crate) fn build_oci_spec_with_block_probe(
         }));
     }
 
+    if !vm.secrets.is_empty() {
+        katana_proto::workload::validate_secret_mounts(&vm.secrets)
+            .map_err(KatanaRuntimeError::InvalidWorkload)?;
+        let id = crate::runtime::workload_uuid(&vm.id)?;
+        for (index, secret) in vm.secrets.iter().enumerate() {
+            let dest = secret.destination();
+            if mounts
+                .iter()
+                .any(|mount| mount["destination"].as_str() == Some(&dest))
+            {
+                return Err(KatanaRuntimeError::InvalidWorkload(format!(
+                    "duplicate mount destination: {dest}"
+                )));
+            }
+            mounts.push(serde_json::json!({
+                "destination": dest,
+                "type": "bind",
+                "source": crate::secrets::source(id, index),
+                "options": ["bind", "ro", "nosuid", "nodev", "noexec"],
+            }));
+        }
+    }
+
     // OCI cgroupsPath is relative to the cgroup v2 mount. This resolves to the
     // same hierarchy created by MicroVm::setup_cgroup(), so the in-process
     // Dragonball VMM and its sandbox remain under Katana's workload budget.

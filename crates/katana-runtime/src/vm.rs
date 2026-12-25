@@ -167,6 +167,10 @@ pub struct MicroVm {
     pub(crate) network_attempted: bool,
     pub cgroup_path: PathBuf,
     pub(crate) volume_mounts: Vec<VolumeMount>,
+    #[serde(default)]
+    pub(crate) secrets: Vec<katana_proto::workload::SecretMount>,
+    #[serde(default)]
+    pub(crate) secret_versions: Vec<String>,
     #[serde(skip)]
     pub block_devices: Vec<BlockDevice>,
     #[serde(skip)]

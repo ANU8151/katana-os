@@ -59,6 +59,7 @@ impl WorkloadServiceImpl {
 fn runtime_err(error: KatanaRuntimeError) -> Status {
     let message = error.to_string();
     match error {
+        KatanaRuntimeError::Secret(error) => super::secret::secret_status(error),
         KatanaRuntimeError::InvalidWorkload(_) => Status::invalid_argument(message),
         KatanaRuntimeError::WorkloadNotFound(_) => Status::not_found(message),
         KatanaRuntimeError::WorkloadNotRunning(_)

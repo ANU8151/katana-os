@@ -152,6 +152,44 @@ async fn run() -> anyhow::Result<()> {
             .map_err(|e| anyhow::anyhow!("storage manager: {e}"))?,
     );
 
+    // ── Initialize secrets / attestation ─────────────────────────────────
+    katana_secrets::tpm::SecretSealingBackend::detect().log();
+    let secrets_config = katana_secrets::config::SecretsConfig {
+        token_signing_key_path: data_root.join("secrets/token.key"),
+        secret_store_dir: data_root.join("secrets"),
+        known_good_pcrs_dir: data_root.join("attestation"),
+        ..Default::default()
+    };
+
+    let policy_store = Arc::new(
+        katana_secrets::policy::PolicyStore::new(secrets_config.known_good_pcrs_dir.clone())
+            .map_err(|e| anyhow::anyhow!("policy store: {e}"))?,
+    );
+
+    let token_signer = Arc::new(
+        katana_secrets::token::TokenSigner::load(
+            &secrets_config.token_signing_key_path,
+            &secrets_config,
+        )
+        .map_err(|e| anyhow::anyhow!("token signer: {e}"))?,
+    );
+
+    let token_cache = Arc::new(katana_secrets::token::TokenCache::new(token_signer.clone()));
+    token_cache.spawn_cleanup();
+
+    let attestation_verifier = Arc::new(katana_secrets::AttestationVerifier::new(
+        policy_store.clone(),
+        token_signer,
+        token_cache.clone(),
+        secrets_config.max_attestation_attempts,
+    ));
+
+    let secret_manager = Arc::new(
+        katana_secrets::SecretManager::new(secrets_config.clone(), token_cache)
+            .await
+            .map_err(|e| anyhow::anyhow!("secret manager: {e}"))?,
+    );
+
     // ── Initialize runtime manager ──────────────────────────────────────
     let runtime_config = katana_runtime::config::DragonballConfig::load("/etc/katana/runtime.yaml")
         .unwrap_or_else(|e| {
@@ -167,7 +205,11 @@ async fn run() -> anyhow::Result<()> {
             Arc::clone(&storage_manager),
         )
         .await
-        .map_err(|e| anyhow::anyhow!("runtime manager: {e}"))?,
+        .map_err(|e| anyhow::anyhow!("runtime manager: {e}"))?
+        .with_workload_secrets(katana_secrets::secret::WorkloadSecrets {
+            manager: secret_manager.clone(),
+            policies: policy_store.clone(),
+        }),
     );
     runtime_manager.restore_networks(&tenant_manager).await;
     workload_drain::spawn(Arc::clone(&runtime_manager));
@@ -274,44 +316,6 @@ async fn run() -> anyhow::Result<()> {
         });
     }
 
-    // ── Initialize secrets / attestation ─────────────────────────────────
-    katana_secrets::tpm::SecretSealingBackend::detect().log();
-    let secrets_config = katana_secrets::config::SecretsConfig {
-        token_signing_key_path: data_root.join("secrets/token.key"),
-        secret_store_dir: data_root.join("secrets"),
-        known_good_pcrs_dir: data_root.join("attestation"),
-        ..Default::default()
-    };
-
-    let policy_store = Arc::new(
-        katana_secrets::policy::PolicyStore::new(secrets_config.known_good_pcrs_dir.clone())
-            .map_err(|e| anyhow::anyhow!("policy store: {e}"))?,
-    );
-
-    let token_signer = Arc::new(
-        katana_secrets::token::TokenSigner::load(
-            &secrets_config.token_signing_key_path,
-            &secrets_config,
-        )
-        .map_err(|e| anyhow::anyhow!("token signer: {e}"))?,
-    );
-
-    let token_cache = Arc::new(katana_secrets::token::TokenCache::new(token_signer.clone()));
-    token_cache.spawn_cleanup();
-
-    let attestation_verifier = Arc::new(katana_secrets::AttestationVerifier::new(
-        policy_store.clone(),
-        token_signer,
-        token_cache.clone(),
-        secrets_config.max_attestation_attempts,
-    ));
-
-    let secret_manager = Arc::new(
-        katana_secrets::SecretManager::new(secrets_config.clone(), token_cache)
-            .await
-            .map_err(|e| anyhow::anyhow!("secret manager: {e}"))?,
-    );
-
     // ── Build shared service impls ────────────────────────────────────────
     // ── Diagnostics controller (hysteresis-based health checks) ─────────────
     diagnostics::spawn(data_root.join("pki"));
@@ -364,7 +368,10 @@ async fn run() -> anyhow::Result<()> {
         Arc::clone(&policy_store),
         secrets_config.clone(),
     );
-    let secret_impl = services::secret::SecretServiceImpl::new(Arc::clone(&secret_manager));
+    let secret_impl = services::secret::SecretServiceImpl::new(
+        Arc::clone(&secret_manager),
+        Arc::clone(&runtime_manager),
+    );
 
     // ── Internal Unix socket server (all services, no auth) ──────────────
     let sock_path_buf = std::env::var("KATANA_INTERNAL_SOCK")
@@ -477,7 +484,10 @@ async fn run() -> anyhow::Result<()> {
                 ),
             ))
             .add_service(SecretServiceServer::new(
-                services::secret::SecretServiceImpl::new(Arc::clone(&secret_manager)),
+                services::secret::SecretServiceImpl::new(
+                    Arc::clone(&secret_manager),
+                    Arc::clone(&runtime_manager),
+                ),
             ))
             .serve_with_incoming_shutdown(uds_stream, async move {
                 shutdown_rx1.changed().await.ok();

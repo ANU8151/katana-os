@@ -2221,6 +2221,7 @@ name = "katana-proto"
 version = "0.1.0"
 dependencies = [
  "prost 0.13.5",
+ "serde",
  "tonic 0.12.3",
  "tonic-build 0.12.3",
 ]
@@ -2237,6 +2238,7 @@ dependencies = [
  "katana-common",
  "katana-gateway",
  "katana-proto",
+ "katana-secrets",
  "katana-storage",
  "katana-tenant",
  "nix",

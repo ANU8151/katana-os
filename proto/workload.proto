@@ -35,6 +35,14 @@ message StorageMount {
     bool read_only = 3;
 }
 
+message SecretMount {
+    string name = 1;
+    string mount_path = 2; // empty defaults to /run/secrets/<name>
+    optional uint32 mode = 3; // permission bits, default 0444
+    uint32 uid = 4;
+    uint32 gid = 5;
+}
+
 message WorkloadCapabilities {
     repeated string add = 1;
     repeated string drop = 2;
@@ -56,6 +64,7 @@ message CreateWorkloadRequest {
     WorkloadCapabilities capabilities = 11;
     // Appended to a workload command or used in place of the image Cmd.
     repeated string args = 12;
+    repeated SecretMount secrets = 13;
 }
 
 message CreateWorkloadResponse {

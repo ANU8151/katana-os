@@ -45,6 +45,14 @@ impl Controller for WorkloadController {
     ) -> Result<ReconcileResult, ControllerError> {
         match trigger {
             ReconcileTrigger::Periodic => {
+                match self.runtime.reconcile_secrets().await {
+                    Ok(stale) => {
+                        for id in stale {
+                            self.reconcile_workload(id);
+                        }
+                    }
+                    Err(error) => warn!(%error, "could not reconcile workload secret staging"),
+                }
                 let workloads = self.runtime.list_workloads(None).await;
                 info!(
                     controller = "workload",
