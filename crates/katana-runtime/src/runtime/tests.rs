@@ -1,6 +1,10 @@
 use super::*;
-use crate::containerd::{build_oci_spec, ImageConfig};
+use crate::containerd::ImageConfig;
 use oci_spec::runtime::User;
+
+fn build_oci_spec(vm: &MicroVm, image: &ImageConfig, user: &User) -> Result<serde_json::Value> {
+    crate::containerd::build_oci_spec(vm, image, user, Path::new("/test/hosts"))
+}
 
 fn vm_fixture() -> MicroVm {
     serde_json::from_value(serde_json::json!({
@@ -393,14 +397,24 @@ fn oci_secrets_are_read_only_binds_and_never_process_values() {
 fn oci_spec_mounts_posix_shared_memory_by_default() {
     let vm = vm_fixture();
     let image = image_fixture(serde_json::json!({ "Cmd": ["nginx"] }));
-    let spec =
-        crate::containerd::build_oci_spec_with_block_probe(&vm, &image, &User::default(), |_| {
-            Ok(true)
-        })
-        .unwrap();
+    let spec = crate::containerd::build_oci_spec_with_block_probe(
+        &vm,
+        &image,
+        &User::default(),
+        Path::new("/test/hosts"),
+        |_| Ok(true),
+    )
+    .unwrap();
     let mounts = spec["mounts"].as_array().unwrap();
 
-    assert_eq!(mounts.len(), 4);
+    assert_eq!(mounts.len(), 5);
+    assert_eq!(mounts[4]["destination"], "/etc/hosts");
+    assert_eq!(mounts[4]["source"], "/test/hosts");
+    assert_eq!(mounts[4]["type"], "bind");
+    assert!(mounts[4]["options"]
+        .as_array()
+        .unwrap()
+        .contains(&serde_json::json!("ro")));
     assert_eq!(mounts[2]["destination"], "/dev");
     assert_eq!(
         mounts[3],
@@ -428,16 +442,19 @@ fn oci_storage_mounts_hotplug_raw_and_formatted_volumes_without_linux_devices() 
     })
     .to_vec();
     let image = image_fixture(serde_json::json!({ "Cmd": ["nginx"] }));
-    let spec =
-        crate::containerd::build_oci_spec_with_block_probe(&vm, &image, &User::default(), |_| {
-            Ok(true)
-        })
-        .unwrap();
+    let spec = crate::containerd::build_oci_spec_with_block_probe(
+        &vm,
+        &image,
+        &User::default(),
+        Path::new("/test/hosts"),
+        |_| Ok(true),
+    )
+    .unwrap();
     assert_eq!(spec["linux"]["devices"], serde_json::json!([]));
     assert_eq!(spec["linux"]["resources"]["devices"], serde_json::json!([]));
     let mounts = spec["mounts"].as_array().unwrap();
     assert_eq!(
-        &mounts[4..],
+        &mounts[4..mounts.len() - 1],
         &[
             serde_json::json!({
                 "destination": "/dev/vdb", "type": "bind", "source": "/dev/mapper/raw",
@@ -451,11 +468,14 @@ fn oci_storage_mounts_hotplug_raw_and_formatted_volumes_without_linux_devices() 
     );
 
     vm.block_devices[1].read_only = true;
-    let spec =
-        crate::containerd::build_oci_spec_with_block_probe(&vm, &image, &User::default(), |_| {
-            Ok(true)
-        })
-        .unwrap();
+    let spec = crate::containerd::build_oci_spec_with_block_probe(
+        &vm,
+        &image,
+        &User::default(),
+        Path::new("/test/hosts"),
+        |_| Ok(true),
+    )
+    .unwrap();
     assert_eq!(
         spec["mounts"][5]["options"],
         serde_json::json!(["bind", "nosuid", "noexec", "relatime", "ro"])
@@ -466,6 +486,7 @@ fn oci_storage_mounts_hotplug_raw_and_formatted_volumes_without_linux_devices() 
         &vm,
         &image,
         &User::default(),
+        Path::new("/test/hosts"),
         |_| Ok(true)
     )
     .is_err());
@@ -473,6 +494,7 @@ fn oci_storage_mounts_hotplug_raw_and_formatted_volumes_without_linux_devices() 
         &vm,
         &image,
         &User::default(),
+        Path::new("/test/hosts"),
         |_| Ok(false)
     )
     .is_err());
@@ -605,6 +627,42 @@ async fn reconcile_finalizes_persisted_deletion_after_shim_failure() {
         );
         server.abort();
     }
+}
+
+#[tokio::test]
+async fn guest_hosts_are_tenant_scoped_and_reject_injected_names() {
+    let temp = tempfile::tempdir().unwrap();
+    let open_runtime = runtime_fixture(&temp).await;
+    let runtime = open_runtime();
+    for (tenant, name, ip, deleting) in [
+        ("default", "pg-secret-test", "10.100.0.2", false),
+        ("default", "adminer", "10.100.0.3", false),
+        ("other", "pg-secret-test", "10.101.0.2", false),
+        ("default", "deleted", "10.100.0.4", true),
+        ("default", "bad\n10.101.0.2 injected", "10.100.0.5", false),
+    ] {
+        let mut vm = vm_fixture();
+        vm.tenant = tenant.into();
+        vm.workload_name = name.into();
+        vm.deleting = deleting;
+        let addr = format!("{ip}/24").parse::<ipnet::Ipv4Net>().unwrap();
+        vm.network = Some(WorkloadNetwork {
+            vni: if tenant == "default" { 42 } else { 43 },
+            subnet: addr.trunc(),
+            ip: addr.addr(),
+        });
+        runtime.vms.write().await.insert(
+            vm.id.clone(),
+            Arc::new(Workload::new(vm, temp.path()).unwrap()),
+        );
+    }
+    let hosts = runtime.tenant_hosts("default").await;
+    assert!(hosts.contains("127.0.0.1 localhost\n"));
+    assert!(hosts.contains("10.100.0.2 pg-secret-test\n"));
+    assert!(hosts.contains("10.100.0.3 adminer\n"));
+    assert!(!hosts.contains("10.101."));
+    assert!(!hosts.contains("deleted"));
+    assert!(!hosts.contains("bad"));
 }
 
 #[tokio::test]

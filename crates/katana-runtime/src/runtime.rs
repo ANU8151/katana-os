@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io;
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -1163,6 +1163,31 @@ impl RuntimeManager {
         Ok(devices)
     }
 
+    // Include allocated peers even while they are booting so startup order within
+    // a tenant does not depend on which image finishes pulling first.
+    async fn tenant_hosts(&self, tenant: &str) -> String {
+        let workloads: Vec<_> = self.vms.read().await.values().cloned().collect();
+        let mut hosts =
+            String::from("127.0.0.1 localhost\n::1 localhost ip6-localhost ip6-loopback\n");
+        for workload in workloads {
+            let vm = workload.vm.lock().await;
+            if vm.tenant != tenant || vm.deleting {
+                continue;
+            }
+            let Some(network) = vm.network else { continue };
+            let name = &vm.workload_name;
+            // Workload names are path components and may contain hosts-file syntax.
+            if !name.eq_ignore_ascii_case("localhost")
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+            {
+                hosts.push_str(&format!("{} {name}\n", network.ip));
+            }
+        }
+        hosts
+    }
+
     async fn start_containerd_task(
         &self,
         workload: &Workload,
@@ -1182,11 +1207,23 @@ impl RuntimeManager {
             Duration::from_millis(self.config.boot_timeout_ms.max(MIN_TASK_LAUNCH_TIMEOUT_MS));
         tokio::time::timeout(launch_timeout, async {
             let mounts = ctd.prepare_snapshot(id, snapshot_parent).await?;
-            let user = image_config.user(&workload.vm.lock().await.user).to_owned();
+            let (user, tenant) = {
+                let vm = workload.vm.lock().await;
+                (image_config.user(&vm.user).to_owned(), vm.tenant.clone())
+            };
+            let hosts = self.tenant_hosts(&tenant).await;
             let cwd = PathBuf::from(image_config.working_dir()?);
             let snapshot = mounts.clone();
-            let user = tokio::task::spawn_blocking(move || {
-                crate::identity::prepare_process_rootfs(&user, &cwd, &snapshot)
+            let (user, hosts_dir) = tokio::task::spawn_blocking(move || {
+                let user = crate::identity::prepare_process_rootfs(&user, &cwd, &snapshot)?;
+                let dir = tempfile::Builder::new()
+                    .prefix("katana-hosts-")
+                    .permissions(fs::Permissions::from_mode(0o700))
+                    .tempdir()?;
+                let path = dir.path().join("hosts");
+                fs::write(&path, hosts)?;
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o644))?;
+                Result::Ok((user, dir))
             })
             .await
             .map_err(io::Error::other)??;
@@ -1200,7 +1237,12 @@ impl RuntimeManager {
                 } else {
                     Some(crate::secrets::stage(&mut vm, self.secret_store()?).await?)
                 };
-                let oci = crate::containerd::build_oci_spec(&vm, image_config, &user)?;
+                let oci = crate::containerd::build_oci_spec(
+                    &vm,
+                    image_config,
+                    &user,
+                    &hosts_dir.path().join("hosts"),
+                )?;
                 let bytes = serde_json::to_vec(&oci)
                     .map_err(|error| KatanaRuntimeError::Serialization(error.to_string()))?;
                 let volumes = vm
@@ -1237,6 +1279,8 @@ impl RuntimeManager {
             if let Some(staging) = staging {
                 staging.commit();
             }
+            // Both runtimes have established the bind or copied the file into the guest.
+            drop(hosts_dir);
             drop(keepers);
             info!(container_id = id, "containerd task started");
             Ok(Some(StartedTask {

@@ -863,10 +863,11 @@ pub(crate) fn build_oci_spec(
     vm: &MicroVm,
     image_config: &ImageConfig,
     user: &User,
+    hosts: &Path,
 ) -> Result<serde_json::Value> {
     use std::os::unix::fs::FileTypeExt;
 
-    build_oci_spec_with_block_probe(vm, image_config, user, |path| {
+    build_oci_spec_with_block_probe(vm, image_config, user, hosts, |path| {
         std::fs::metadata(path).map(|metadata| metadata.file_type().is_block_device())
     })
 }
@@ -875,6 +876,7 @@ pub(crate) fn build_oci_spec_with_block_probe(
     vm: &MicroVm,
     image_config: &ImageConfig,
     user: &User,
+    hosts: &Path,
     is_block_device: impl Fn(&Path) -> io::Result<bool>,
 ) -> Result<serde_json::Value> {
     let memory_limit = (vm.memory_mb_max as i64) * 1024 * 1024;
@@ -998,6 +1000,19 @@ pub(crate) fn build_oci_spec_with_block_probe(
                 "options": ["bind", "ro", "nosuid", "nodev", "noexec"],
             }));
         }
+    }
+
+    // Explicit user mounts take precedence over the generated hosts file.
+    if !mounts
+        .iter()
+        .any(|mount| mount["destination"] == "/etc/hosts")
+    {
+        mounts.push(serde_json::json!({
+            "destination": "/etc/hosts",
+            "type": "bind",
+            "source": hosts,
+            "options": ["bind", "ro", "nosuid", "nodev", "noexec"],
+        }));
     }
 
     // OCI cgroupsPath is relative to the cgroup v2 mount. This resolves to the
