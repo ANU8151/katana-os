@@ -47,14 +47,19 @@ fn old_records_ignore_the_locally_allocated_cid_and_new_metadata_round_trips() {
     vm.started_at_unix = Some(1_765_000_123);
     vm.uses_kata = Some(true);
 
+    vm.network = Some(
+        WorkloadNetwork::allocate(42, "10.100.0.0/24".parse().unwrap(), &HashSet::new()).unwrap(),
+    );
     let mut reloaded: MicroVm = serde_json::from_value(serde_json::to_value(vm).unwrap()).unwrap();
     assert_eq!(RuntimeManager::summary(&reloaded).vsock_cid, None);
+    assert!(RuntimeManager::summary(&reloaded).ip.is_empty());
     assert_eq!(reloaded.vsock_cid, Some(53));
     reloaded.state = VmState::Running {
         pid: 100,
         started_at: Instant::now(),
     };
     let summary = RuntimeManager::summary(&reloaded);
+    assert_eq!(summary.ip, "10.100.0.2");
     assert_eq!(summary.vsock_cid, Some(53));
     assert_eq!(summary.started_at_unix, Some(1_765_000_123));
 }

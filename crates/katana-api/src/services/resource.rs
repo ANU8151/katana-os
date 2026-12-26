@@ -269,6 +269,7 @@ impl ResourceService for ResourceServiceImpl {
                         phase: w.state,
                         spec_json: serde_json::json!({
                             "tenant": w.tenant,
+                            "ip": w.ip,
                             "vcpus": w.vcpus,
                             "memory_mb": w.memory_mb,
                             "vsock_cid": w.vsock_cid,

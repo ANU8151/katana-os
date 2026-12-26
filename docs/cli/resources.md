@@ -23,7 +23,11 @@ katanactl get [OPTIONS] <RESOURCE_TYPE> [ID]
 katanactl get MachineStatus current
 ```
 
-**Check:** Look for TYPE, ID, NAME, PHASE, NS and GEN. Use JSON to see the spec. Disk inventory has a separate renderer. A name can match more than one workload across tenants.
+```bash
+katanactl get Workload --format yaml
+```
+
+**Check:** Look for TYPE, ID, NAME, PHASE, NS and GEN. For a running workload, match the tenant and name, then read the address in `spec.ip`. JSON and YAML both include the spec. Disk inventory has a separate renderer. A name can match more than one workload across tenants.
 
 ## `katanactl watch`
 

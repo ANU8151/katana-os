@@ -150,6 +150,13 @@ env:
 
 `compose up` waits for PostgreSQL's create request to return before submitting Adminer's create request, even if Adminer appears first in the YAML. By then PostgreSQL has an allocated IP, so Adminer's startup `/etc/hosts` includes it. Compose uses YAML order to break ties between eligible workloads. Launches run in the background and can overlap. Compose does not wait for application readiness, such as PostgreSQL finishing `initdb`.
 
+Check the mapping from Adminer against the IP column in the list.
+
+```bash
+katanactl workload list --tenant default
+katanactl workload exec adminer --tenant default -- cat /etc/hosts
+```
+
 Select **PostgreSQL** in Adminer and connect to `pg-secret-test:5432`. On reapply, an unchanged dependent keeps its startup `/etc/hosts` snapshot. If you add a peer or its address changes, relaunch the client to refresh its hosts file. A user-supplied mount at `/etc/hosts` takes precedence.
 
 #### Capabilities

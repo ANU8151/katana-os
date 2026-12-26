@@ -209,7 +209,7 @@ katanactl workload logs pg-secret-test --tenant demo --tail 100
 
 Enter the replacement privately. Check **LAST ROTATED** and **WORKLOADS**. The controller detects a stale version on periodic reconciliation, removes the stale task and stages the new value on relaunch. Allow for downtime and repeat the readiness and file checks. Every fresh launch unseals again. If startup fails, check the tenant, actual policy, workload allowlist, TPM and file owner in that order.
 
-!!! warning "Existing databases keep their own role passwords"
-    The PostgreSQL image uses the password file during initial database creation. Schedule the role change through an authenticated database session, update the Katana secret and coordinate client rollouts. Test a new authenticated connection. Keep the database volume attached throughout.
+!!! warning "Stateful databases and rotation"
+    After `secret rotate`, Katana restarts attached workloads on reconciliation and refreshes `/run/secrets/<name>` by default. The [PostgreSQL image](https://github.com/docker-library/docs/tree/master/postgres#environment-variables) reads `POSTGRES_PASSWORD_FILE` to initialize the role password during the first `initdb`. With an existing volume, change the role password separately using [`ALTER USER`](https://www.postgresql.org/docs/16/sql-alteruser.html), coordinate client credentials and test a fresh authenticated connection. Katana v1.0.0-rc.2 has no `post-rotate` hook.
 
 See the [complete secret and policy commands](cli/trust.md) for create, list, rotation, deletion and token lookup.

@@ -102,6 +102,7 @@ pub struct WorkloadListEntry {
     pub name: String,
     pub tenant: String,
     pub state: String,
+    pub ip: String,
     pub vcpus: u32,
     pub ram: String,
     pub tier: String,
@@ -113,12 +114,13 @@ pub struct WorkloadListEntry {
 #[derive(Debug, Serialize)]
 pub struct WorkloadList(pub Vec<WorkloadListEntry>);
 
-impl Printable for WorkloadList {
-    fn print_table(&self) {
+impl WorkloadList {
+    fn table(&self) -> comfy_table::Table {
         let mut table = output::styled_table(&[
             "NAME",
             "TENANT",
             "STATE",
+            "IP",
             "vCPUs",
             "RAM",
             "TIER",
@@ -131,6 +133,7 @@ impl Printable for WorkloadList {
                 comfy_table::Cell::new(&w.name),
                 comfy_table::Cell::new(&w.tenant),
                 output::state_cell(&w.state),
+                comfy_table::Cell::new(if w.ip.is_empty() { "-" } else { &w.ip }),
                 comfy_table::Cell::new(w.vcpus),
                 comfy_table::Cell::new(&w.ram),
                 comfy_table::Cell::new(&w.tier),
@@ -139,7 +142,13 @@ impl Printable for WorkloadList {
                 comfy_table::Cell::new(&w.id),
             ]);
         }
-        println!("{table}");
+        table
+    }
+}
+
+impl Printable for WorkloadList {
+    fn print_table(&self) {
+        println!("{}", self.table());
     }
 }
 
@@ -197,6 +206,7 @@ pub async fn handle(cmd: WorkloadCmd, client: &mut KatanaClient, fmt: OutputForm
                         name: w.name,
                         tenant: w.tenant,
                         state: state_str.to_string(),
+                        ip: w.ip,
                         vcpus,
                         ram,
                         tier: tier_str.to_string(),
@@ -566,6 +576,35 @@ fn format_age_seconds(secs: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn workload_ip_is_visible_in_table_json_and_yaml() {
+        let mut list = WorkloadList(vec![WorkloadListEntry {
+            name: "pg-secret-test".into(),
+            tenant: "default".into(),
+            state: "Running".into(),
+            ip: "10.100.0.2".into(),
+            vcpus: 2,
+            ram: "512 MiB".into(),
+            tier: "Guaranteed".into(),
+            vsock_cid: "12".into(),
+            age: "2m".into(),
+            id: "app".into(),
+        }]);
+        let table = list.table().to_string();
+        assert!(
+            table.contains(" IP ") && table.contains("10.100.0.2"),
+            "{table}"
+        );
+        assert_eq!(serde_json::to_value(&list).unwrap()[0]["ip"], "10.100.0.2");
+        let yaml = serde_yaml::to_string(&list).unwrap();
+        let rows: serde_json::Value = serde_yaml::from_str(&yaml).unwrap();
+        assert_eq!(rows[0]["ip"], "10.100.0.2");
+        assert_eq!(rows[0]["vsock_cid"], "12");
+        list.0[0].ip.clear();
+        assert!(list.table().to_string().contains(" - "));
+        assert_eq!(serde_json::to_value(&list).unwrap()[0]["ip"], "");
+    }
 
     const NOW_SINCE_EPOCH: Duration = Duration::from_secs(20_782 * 86_400);
 

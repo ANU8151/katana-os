@@ -319,11 +319,13 @@ katanactl workload list --tenant demo
 A typical successful row has the following shape. IDs, guest CIDs and ages depend on the node.
 
 ```text
-NAME            TENANT  STATE    vCPUs  RAM      TIER        VSOCK CID  AGE  ID
-pg-secret-test  demo    Running  2      512 MiB  Guaranteed  12         2m   <workload-id>
+NAME            TENANT  STATE    IP          vCPUs  RAM      TIER        VSOCK CID  AGE  ID
+pg-secret-test  demo    Running  10.100.0.2  2      512 MiB  Guaranteed  12         2m   <workload-id>
 ```
 
-`STATE` tracks lifecycle. `VSOCK CID` identifies the guest communication endpoint. Use `ID` for an unambiguous RPC. For automation, `katanactl --format json workload list --tenant demo` exposes `id`, `name`, `state` and `vsock_cid` in each row. Check readiness separately through [logs](#katanactl-workload-logs) and [exec](#katanactl-workload-exec).
+`IP` is the running workload's tenant address. An unavailable address appears as `-` in the table and an empty string in structured output. Use `katanactl get Workload --format yaml` to see `spec.ip`.
+
+`STATE` tracks lifecycle. `VSOCK CID` identifies the guest communication endpoint. Use `ID` for an unambiguous RPC. For automation, `katanactl --format json workload list --tenant demo` exposes `id`, `name`, `state`, `ip` and `vsock_cid` in each row. Check readiness separately through [logs](#katanactl-workload-logs) and [exec](#katanactl-workload-exec).
 
 ## `katanactl workload delete`
 

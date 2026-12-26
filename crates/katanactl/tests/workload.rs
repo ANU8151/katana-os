@@ -57,6 +57,11 @@ impl WorkloadService for WorkloadApi {
             workload_id: id.into(),
             name: name.into(),
             tenant: tenant.into(),
+            ip: if id == APP_ID {
+                "10.100.0.2".into()
+            } else {
+                String::new()
+            },
             vsock_cid: (id == APP_ID).then_some(42),
             age_seconds: (id == APP_ID).then_some(17),
             ..Default::default()
@@ -225,6 +230,10 @@ async fn workload_commands_resolve_targets_and_list_ids() {
             .await,
         );
         if format == "table" {
+            assert!(
+                result.contains(" IP ") && result.contains("10.100.0.2"),
+                "{result}"
+            );
             assert!(result.contains(" ID "), "{result}");
             assert!(result.contains(APP_ID), "{result}");
             assert!(result.contains("42") && result.contains("17s"), "{result}");
@@ -237,6 +246,8 @@ async fn workload_commands_resolve_targets_and_list_ids() {
         };
         assert_eq!(entries[0]["name"], "app");
         assert_eq!(entries[0]["id"], APP_ID);
+        assert_eq!(entries[0]["ip"], "10.100.0.2");
+        assert_eq!(entries[1]["ip"], "");
         assert_eq!(entries[0]["vsock_cid"], "42");
         assert_eq!(entries[0]["age"], "17s");
     }

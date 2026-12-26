@@ -72,10 +72,11 @@ fn workload_info_keeps_the_compatibility_timestamp_and_reports_runtime_metadata(
         vsock_cid: Some(42),
         started_at_unix: Some(1000),
         volume_ids: vec![],
-        ip: String::new(),
+        ip: "10.100.0.2".into(),
         ports: vec![],
     };
     let info = super::summary_to_info(summary, 1015);
+    assert_eq!(info.ip, "10.100.0.2");
     assert_eq!(info.vsock_cid, Some(42));
     assert_eq!(info.started_at_unix, Some(1000));
     assert_eq!(info.age_seconds, Some(15));
