@@ -57,7 +57,7 @@ KATA_STATIC_URL    ?= https://github.com/kata-containers/kata-containers/release
 
 # ── Phony targets ────────────────────────────────────────────────────────────
 
-.PHONY: all builder-image kernel kernel-image kernel-clean rootfs image os-assets audit-rootfs talos-gates iso uki disk verity-info katanactl katanactl-dist katanactl-windows clean sign check qemu-uefi qemu-bios fetch-external factory-assets factory-dist factory-dist-raw factory-dist-all factory-registry-login factory-base-image factory-publish-base factory-imager factory-publish-imager factory-publish-release
+.PHONY: all builder-image kernel kernel-image kernel-clean rootfs image os-assets audit-rootfs talos-gates iso uki disk verity-info katanactl katanactl-dist katanactl-windows clean sign check qemu-uefi qemu-bios fetch-external factory-assets factory-dist factory-dist-raw factory-dist-all factory-registry-login factory-base-image factory-publish-base factory-imager factory-publish-imager factory-publish-installer factory-publish-release
 
 all: kernel rootfs iso disk katanactl-dist
 	@echo "==> Katana build complete. Image: $(IMAGE)"
@@ -78,6 +78,7 @@ FACTORY_REGISTRY_NAMESPACE ?= anu8151
 FACTORY_REGISTRY ?= $(FACTORY_REGISTRY_HOST)/$(FACTORY_REGISTRY_NAMESPACE)
 FACTORY_BASE_IMAGE ?= $(FACTORY_REGISTRY)/katana:$(FACTORY_BASE_VERSION)
 FACTORY_IMAGER_IMAGE ?= $(FACTORY_REGISTRY)/katana-imager:$(FACTORY_BASE_VERSION)
+FACTORY_INSTALLER_IMAGE ?= $(FACTORY_REGISTRY)/katana-installer:$(FACTORY_BASE_VERSION)
 
 # ── Check (lint + test) ──────────────────────────────────────────────────────
 
@@ -594,6 +595,25 @@ factory-imager:
 
 factory-publish-imager: factory-registry-login factory-imager
 	docker push $(FACTORY_IMAGER_IMAGE)
+
+factory-publish-installer:
+	@command -v oras >/dev/null || { echo "ERROR: install the oras CLI to publish installer archives" >&2; exit 1; }
+	@set -e; \
+	cd "$(OUTPUT_DIR)" && { test -f katana-qemu.installer.oci.tar || test -f katana-metal.installer.oci.tar; } || \
+		{ echo "ERROR: no installer OCI archives in $(OUTPUT_DIR); run make -C build factory-dist first" >&2; exit 1; }; \
+	user="$$CR_USER"; token="$$CR_PAT"; \
+	if [ -z "$$token" ]; then \
+		test "$(FACTORY_REGISTRY_HOST)" = ghcr.io || { echo "ERROR: set CR_USER and CR_PAT for $(FACTORY_REGISTRY_HOST)" >&2; exit 1; }; \
+		token=$$(gh auth token) || { echo "ERROR: run gh auth login or set CR_PAT" >&2; exit 1; }; \
+		user=$${user:-$$(gh api user --jq .login)}; \
+	fi; \
+	test -n "$$user" || { echo "ERROR: set CR_USER to your registry username" >&2; exit 1; }; \
+	printf '%s' "$$token" | oras login "$(FACTORY_REGISTRY_HOST)" -u "$$user" --password-stdin; \
+	for platform in qemu metal; do \
+		archive="katana-$$platform.installer.oci.tar"; \
+		test -f "$$archive" || continue; \
+		oras push "$(FACTORY_INSTALLER_IMAGE)-$$platform" "$$archive:application/x-tar"; \
+	done
 
 factory-publish-release: factory-registry-login factory-publish-base factory-publish-imager
 	@echo "==> Published Katana factory release: $(FACTORY_BASE_IMAGE) and $(FACTORY_IMAGER_IMAGE)"
