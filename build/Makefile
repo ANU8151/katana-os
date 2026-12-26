@@ -78,7 +78,6 @@ FACTORY_REGISTRY_NAMESPACE ?= anu8151
 FACTORY_REGISTRY ?= $(FACTORY_REGISTRY_HOST)/$(FACTORY_REGISTRY_NAMESPACE)
 FACTORY_BASE_IMAGE ?= $(FACTORY_REGISTRY)/katana:$(FACTORY_BASE_VERSION)
 FACTORY_IMAGER_IMAGE ?= $(FACTORY_REGISTRY)/katana-imager:$(FACTORY_BASE_VERSION)
-FACTORY_INSTALLER_IMAGE ?= $(FACTORY_REGISTRY)/katana-installer:$(FACTORY_BASE_VERSION)
 
 # ── Check (lint + test) ──────────────────────────────────────────────────────
 
@@ -596,6 +595,8 @@ factory-imager:
 factory-publish-imager: factory-registry-login factory-imager
 	docker push $(FACTORY_IMAGER_IMAGE)
 
+# The factory tags each source layout with its schematic ID, independently of the release tag.
+factory-publish-installer: VERSION ?= $(FACTORY_BASE_VERSION)
 factory-publish-installer:
 	@command -v oras >/dev/null || { echo "ERROR: install the oras CLI to publish installer archives" >&2; exit 1; }
 	@set -e; \
@@ -609,10 +610,17 @@ factory-publish-installer:
 	fi; \
 	test -n "$$user" || { echo "ERROR: set CR_USER to your registry username" >&2; exit 1; }; \
 	printf '%s' "$$token" | oras login "$(FACTORY_REGISTRY_HOST)" -u "$$user" --password-stdin; \
-	for platform in qemu metal; do \
+	tmp=$$(mktemp -d); \
+	trap 'rm -rf "$$tmp"' EXIT; \
+	for platform in metal qemu; do \
 		archive="katana-$$platform.installer.oci.tar"; \
 		test -f "$$archive" || continue; \
-		oras push "$(FACTORY_INSTALLER_IMAGE)-$$platform" "$$archive:application/x-tar"; \
+		layout="$$tmp/$$platform"; \
+		mkdir "$$layout"; \
+		tar -xf "$$archive" -C "$$layout"; \
+		tag=$$(oras repo tags --oci-layout "$$layout"); \
+		test -n "$$tag" || { echo "ERROR: no OCI tag found in $$archive" >&2; exit 1; }; \
+		oras cp --from-oci-layout "$$layout:$$tag" "$(FACTORY_REGISTRY)/katana-$$platform-installer:$(VERSION)"; \
 	done
 
 factory-publish-release: factory-registry-login factory-publish-base factory-publish-imager
