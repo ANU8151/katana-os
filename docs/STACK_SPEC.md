@@ -121,6 +121,7 @@ attestationPolicies:
 | --- | --- | --- |
 | `name` | string | Required. The workload name and tenant must each be a single path component. |
 | `tenant` | string or null | Defaults to `tenant.name`. An override must refer to an existing tenant. Compose manages volume creation, policy registration and teardown under the primary tenant, so use that tenant for self-contained Stacks. |
+| `depends_on` | list of strings | Defaults to `[]`. Each name must identify another workload in this Stack and tenant. Compose rejects self-dependencies and cycles. |
 | `image` | string | Required. OCI image reference. Use a fully qualified registry reference and pin the tested digest for production deployments. |
 | `command` | list of strings | `[]` uses the image's `Entrypoint` and `Cmd`. A nonempty list supplies the executable and initial arguments. |
 | `args` | list of strings | `[]`. Nonempty arguments are appended to an explicit `command`, or replace the image Cmd when using the image Entrypoint. |
@@ -136,6 +137,20 @@ attestationPolicies:
 Use quoted `"host:guest"`, `"host:guest/tcp"` or `"host:guest/udp"` port mappings. Both port numbers must be in `1`–`65535` and TCP is the default. A host port and protocol pair can appear only once across workloads on the node. Host TCP ports 50051 and 9090 are reserved for management.
 
 In a gateway rule, `ports` is a filter. In a workload, `ports` creates the publication.
+
+#### Reach another workload by name
+
+Katana mounts a read-only `/etc/hosts` at guest startup. It includes localhost and the assigned addresses of workloads in the same tenant. Use the workload name and guest port for internal connections. For example, when PostgreSQL is named `pg-secret-test`, set these fields on Adminer.
+
+```yaml
+depends_on: [pg-secret-test]
+env:
+  ADMINER_DEFAULT_SERVER: pg-secret-test
+```
+
+`compose up` waits for PostgreSQL's create request to return before submitting Adminer's create request, even if Adminer appears first in the YAML. By then PostgreSQL has an allocated IP, so Adminer's startup `/etc/hosts` includes it. Compose uses YAML order to break ties between eligible workloads. Launches run in the background and can overlap. Compose does not wait for application readiness, such as PostgreSQL finishing `initdb`.
+
+Select **PostgreSQL** in Adminer and connect to `pg-secret-test:5432`. On reapply, an unchanged dependent keeps its startup `/etc/hosts` snapshot. If you add a peer or its address changes, relaunch the client to refresh its hosts file. A user-supplied mount at `/etc/hosts` takes precedence.
 
 #### Capabilities
 

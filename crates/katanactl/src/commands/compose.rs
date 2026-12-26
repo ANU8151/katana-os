@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use clap::Subcommand;
 use katana_common::workload_ports::parse_published_ports;
@@ -116,6 +116,8 @@ pub struct WorkloadSpec {
     pub name: String,
     #[serde(default)]
     pub tenant: Option<String>,
+    #[serde(default)]
+    pub depends_on: Vec<String>,
     pub image: String,
     #[serde(default)]
     pub command: Vec<String>,
@@ -237,8 +239,8 @@ pub struct StorageMountSpec {
 pub async fn handle(cmd: ComposeCmd, client: &mut KatanaClient) -> Result<()> {
     match cmd {
         ComposeCmd::Up { file } => {
-            let stack = read_stack_for_apply(&file)?;
-            reconcile_up(client, &stack).await
+            let (stack, order) = read_stack_for_apply(&file)?;
+            reconcile_up(client, &stack, &order).await
         }
         ComposeCmd::Down { file } => {
             let stack = read_stack(&file)?;
@@ -247,7 +249,7 @@ pub async fn handle(cmd: ComposeCmd, client: &mut KatanaClient) -> Result<()> {
     }
 }
 
-fn read_stack_for_apply(file: &str) -> Result<Stack> {
+fn read_stack_for_apply(file: &str) -> Result<(Stack, Vec<usize>)> {
     let stack = read_stack(file)?;
     for workload in &stack.workloads {
         workload
@@ -293,7 +295,69 @@ fn read_stack_for_apply(file: &str) -> Result<Stack> {
             })?;
         }
     }
-    Ok(stack)
+    let order = workload_order(&stack).map_err(|reason| KatanaError::InvalidFile {
+        path: file.into(),
+        reason,
+    })?;
+    Ok((stack, order))
+}
+
+fn workload_order(stack: &Stack) -> std::result::Result<Vec<usize>, String> {
+    let workloads = &stack.workloads;
+    let tenant = |i: usize| workloads[i].tenant.as_deref().unwrap_or(&stack.tenant.name);
+    let indices: HashMap<_, _> = workloads
+        .iter()
+        .enumerate()
+        .map(|(i, spec)| ((tenant(i), spec.name.as_str()), i))
+        .collect();
+    let mut dependents = vec![Vec::new(); workloads.len()];
+    let mut remaining = Vec::with_capacity(workloads.len());
+    let mut ready = BTreeSet::new();
+    for (i, spec) in workloads.iter().enumerate() {
+        for name in &spec.depends_on {
+            let Some(&peer) = indices.get(&(tenant(i), name.as_str())) else {
+                return Err(format!(
+                    "workload {}/{}: depends_on references unknown workload '{name}' in this tenant and stack",
+                    tenant(i), spec.name
+                ));
+            };
+            if peer == i {
+                return Err(format!(
+                    "workload {}/{} cannot depend on itself",
+                    tenant(i),
+                    spec.name
+                ));
+            }
+            dependents[peer].push(i);
+        }
+        remaining.push(spec.depends_on.len());
+        if spec.depends_on.is_empty() {
+            ready.insert(i);
+        }
+    }
+
+    // Always pick the earliest YAML entry among all currently eligible workloads.
+    let mut order = Vec::with_capacity(workloads.len());
+    while let Some(i) = ready.pop_first() {
+        order.push(i);
+        for &dependent in &dependents[i] {
+            remaining[dependent] -= 1;
+            if remaining[dependent] == 0 {
+                ready.insert(dependent);
+            }
+        }
+    }
+    if order.len() != workloads.len() {
+        let blocked: Vec<_> = (0..workloads.len())
+            .filter(|&i| remaining[i] > 0)
+            .map(|i| format!("{}/{}", tenant(i), workloads[i].name))
+            .collect();
+        return Err(format!(
+            "depends_on cycle blocks workloads: {}",
+            blocked.join(", ")
+        ));
+    }
+    Ok(order)
 }
 
 pub(super) fn read_stack(file: &str) -> Result<Stack> {
@@ -332,12 +396,12 @@ pub(super) fn read_stack(file: &str) -> Result<Stack> {
     Ok(stack)
 }
 
-async fn reconcile_up(client: &mut KatanaClient, stack: &Stack) -> Result<()> {
+async fn reconcile_up(client: &mut KatanaClient, stack: &Stack, order: &[usize]) -> Result<()> {
     ensure_tenant(client, &stack.tenant).await?;
     let volume_ids = ensure_volumes(client, stack).await?;
     ensure_gateway_rules(client, stack).await?;
     ensure_attestation_policies(client, stack).await?;
-    ensure_workloads(client, stack, &volume_ids).await?;
+    ensure_workloads(client, stack, order, &volume_ids).await?;
     Ok(())
 }
 
@@ -602,6 +666,7 @@ async fn apply_attestation_policy(
 async fn ensure_workloads(
     client: &mut KatanaClient,
     stack: &Stack,
+    order: &[usize],
     volume_ids: &HashMap<String, String>,
 ) -> Result<()> {
     let existing = client
@@ -616,7 +681,8 @@ async fn ensure_workloads(
 
     let mut changes = Vec::new();
     let mut replacements = std::collections::HashSet::new();
-    for spec in &stack.workloads {
+    for &index in order {
+        let spec = &stack.workloads[index];
         let tenant = spec.tenant.as_deref().unwrap_or(&stack.tenant.name);
         let desired = spec.to_request(tenant, volume_ids)?;
         let old_id = existing
@@ -676,6 +742,7 @@ async fn ensure_workloads(
                 .map_err(KatanaError::from)?;
         }
     }
+    // Create returns after IP allocation, so each later dependent can see its peers.
     for (desired, old_id) in changes {
         let name = desired.name.clone();
         let (symbol, action) = if old_id.is_some() {
@@ -1064,6 +1131,62 @@ fn default_memory() -> u64 {
 mod tests {
     use super::*;
 
+    fn apply_workloads(workloads: &str) -> Result<(Stack, Vec<usize>)> {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("stack.yaml");
+        std::fs::write(
+            &path,
+            format!("tenant: {{ name: demo }}\nworkloads:\n{workloads}"),
+        )
+        .unwrap();
+        read_stack_for_apply(path.to_str().unwrap())
+    }
+
+    #[test]
+    fn depends_on_orders_peers_first_and_breaks_ties_in_yaml_order() {
+        let (stack, order) = apply_workloads(
+            "- { name: web, image: nginx, depends_on: [api, db] }
+- { name: api, image: app, depends_on: [db] }
+- { name: metrics, image: monitor }
+- { name: db, tenant: demo, image: postgres }
+- { name: worker, image: app, depends_on: [db] }
+- { name: logs, image: logger }",
+        )
+        .unwrap();
+        let names: Vec<_> = order
+            .iter()
+            .map(|&i| stack.workloads[i].name.as_str())
+            .collect();
+        assert_eq!(names, ["metrics", "db", "api", "web", "worker", "logs"]);
+    }
+
+    #[test]
+    fn depends_on_rejects_invalid_references_and_cycles_before_apply() {
+        for (workloads, expected) in [
+            (
+                "- { name: web, image: app, depends_on: [missing] }",
+                "unknown workload 'missing'",
+            ),
+            (
+                "- { name: web, image: app, depends_on: [db] }
+- { name: db, tenant: other, image: postgres }",
+                "unknown workload 'db'",
+            ),
+            (
+                "- { name: web, image: app, depends_on: [web] }",
+                "cannot depend on itself",
+            ),
+            (
+                "- { name: web, image: app, depends_on: [db] }
+- { name: db, image: postgres, depends_on: [web] }",
+                "depends_on cycle",
+            ),
+        ] {
+            let error = apply_workloads(workloads).unwrap_err();
+            assert!(error.to_string().contains(expected), "{error}");
+        }
+    }
+
     #[test]
     fn secret_files_parse_defaults_overrides_and_policy_before_apply() {
         let temp = tempfile::tempdir().unwrap();
@@ -1080,7 +1203,7 @@ workloads:
     - { name: cert, mount_path: /etc/app/cert, mode: "0400", uid: 999, gid: 42 }
 "#;
         std::fs::write(file, stack).unwrap();
-        let parsed = read_stack_for_apply(file).unwrap();
+        let (parsed, _) = read_stack_for_apply(file).unwrap();
         let request = parsed.workloads[0]
             .to_request("demo", &HashMap::new())
             .unwrap();
@@ -1144,12 +1267,12 @@ workloads:
             ("{ memory_mb_min: 0 }", 0),
         ] {
             std::fs::write(&path, format!("{stack}  resources: {resources}\n")).unwrap();
-            let parsed = read_stack_for_apply(file).unwrap();
+            let (parsed, _) = read_stack_for_apply(file).unwrap();
             let memory = parsed.workloads[0].resources.as_ref().unwrap();
             assert_eq!(memory.memory_mb_min, expected);
         }
         std::fs::write(&path, stack).unwrap();
-        let parsed = read_stack_for_apply(file).unwrap();
+        let (parsed, _) = read_stack_for_apply(file).unwrap();
         assert!(parsed.workloads[0].resources.is_none());
     }
 
