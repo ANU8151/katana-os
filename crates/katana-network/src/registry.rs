@@ -95,6 +95,8 @@ pub struct Registry {
     pub link: watch::Sender<LinkStatus>,
     /// DHCP-assigned address and gateway.
     pub address: watch::Sender<AddressStatus>,
+    /// Usable resolvers from the current lease, independent of static addresses.
+    pub dhcp_dns: watch::Sender<Vec<String>>,
     /// External network reachability.
     pub connectivity: watch::Sender<ConnectivityStatus>,
     /// Universal wake-up counter.  Incremented on every meaningful state change
@@ -112,6 +114,7 @@ impl Registry {
         Arc::new(Self {
             link: link_tx,
             address: address_tx,
+            dhcp_dns: watch::channel(Vec::new()).0,
             connectivity: connectivity_tx,
             health_gen: health_gen_tx,
             publish_lock: std::sync::Mutex::new(()),

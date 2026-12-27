@@ -306,7 +306,7 @@ impl MachineService for MachineServiceImpl {
         let _ = std::fs::write(&gen_path, new_gen.to_string());
 
         // Push MachineSpec into the resource store so platform controllers
-        // (hostname, DNS, address, firewall) reconcile live without a reboot.
+        // (address, firewall) reconcile live without a reboot.
         if let Ok(spec_json) = serde_json::to_value(&proposed_config.machine) {
             self.resource_store
                 .put(
@@ -318,9 +318,13 @@ impl MachineService for MachineServiceImpl {
             info!("apply_config: MachineConfig pushed to resource store");
         }
 
-        if let Some(hostname) = &proposed_config.machine.hostname {
-            if let Err(e) = apply_hostname(hostname).await {
-                warn!(error = %e, "failed to apply hostname live");
+        if mode == 1 {
+            if let Err(error) = super::network::reconcile_network(
+                katana_common::network_control::Request::ApplyConfig,
+            )
+            .await
+            {
+                warn!(%error, "katana-network notification failed; periodic reconciliation will retry");
             }
         }
 
@@ -1361,10 +1365,6 @@ fn hostname_or_unknown() -> String {
     std::fs::read_to_string("/proc/sys/kernel/hostname")
         .map(|s| s.trim().to_string())
         .unwrap_or_else(|_| "unknown".into())
-}
-
-async fn apply_hostname(hostname: &str) -> std::io::Result<()> {
-    tokio::fs::write("/proc/sys/kernel/hostname", hostname).await
 }
 
 async fn read_uptime_secs() -> u64 {

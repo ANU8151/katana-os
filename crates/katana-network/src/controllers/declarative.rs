@@ -1,9 +1,12 @@
+mod identity;
+use katana_common::network_control::Request;
 use std::collections::HashSet;
 use std::hash::{Hash, Hasher};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::io::AsyncWriteExt;
 
 use katana_common::machine_config::{InterfaceSpec, LinkMatchSpec, MachineConfig, RoutingRuleSpec};
 use serde::{Deserialize, Serialize};
@@ -39,33 +42,60 @@ struct AppliedInterfaceState {
 
 pub async fn run(registry: Arc<Registry>) {
     let mut link_rx = registry.link.subscribe();
+    let mut leases = registry.dhcp_dns.subscribe();
+    let listener = identity::listen()
+        .map_err(|error| warn!(%error, "network control socket unavailable"))
+        .ok();
     let mut interval = tokio::time::interval(Duration::from_secs(10));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     let mut previous_state = read_previous_state();
 
     loop {
-        tokio::select! {
-            _ = interval.tick() => {
-                reconcile_once(&registry, &mut previous_state).await;
-            }
-            changed = link_rx.changed() => {
-                if changed.is_err() {
-                    warn!("DeclarativeNetworkController: registry link channel closed");
-                    break;
+        let mut client = tokio::select! {
+            _ = interval.tick() => None,
+            _ = link_rx.changed() => None,
+            _ = leases.changed() => None,
+            accepted = async { match &listener {
+                Some(socket) => socket.accept().await,
+                None => std::future::pending().await,
+            }} => match accepted {
+                Ok((stream, _)) => Some(stream),
+                Err(error) => {
+                    warn!(%error, "network control accept failed");
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    continue;
                 }
-                reconcile_once(&registry, &mut previous_state).await;
             }
+        };
+        let request = if let Some(stream) = &mut client {
+            match identity::receive(stream).await {
+                Ok(request) => Some(request),
+                Err(error) => {
+                    warn!(%error, "invalid network control request");
+                    continue;
+                }
+            }
+        } else {
+            None
+        };
+        let success = reconcile_once(&registry, &mut previous_state, request).await;
+        if let Some(mut stream) = client {
+            let _ = stream.write_u8(u8::from(success)).await;
         }
     }
 }
 
-async fn reconcile_once(registry: &Registry, previous_state: &mut Option<DeclarativeNetworkState>) {
+async fn reconcile_once(
+    registry: &Registry,
+    previous_state: &mut Option<DeclarativeNetworkState>,
+    request: Option<Request>,
+) -> bool {
     let loaded = match katana_common::machine_config::load_canonical_machine_config_or_default() {
         Ok(loaded) => loaded,
         Err(error) => {
             warn!(%error, "DeclarativeNetworkController: MachineConfig load failed");
-            return;
+            return false;
         }
     };
 
@@ -79,15 +109,40 @@ async fn reconcile_once(registry: &Registry, previous_state: &mut Option<Declara
         ..Default::default()
     };
 
-    if previous_state
-        .as_ref()
-        .is_some_and(|previous| previous.config_hash != config_hash)
+    let only_dns = matches!(request, Some(Request::SetDns(_)));
+    if !only_dns
+        && previous_state
+            .as_ref()
+            .is_some_and(|previous| previous.config_hash != config_hash)
     {
         revert_removed_static_addresses(previous_state.as_ref(), &loaded.config, &mut state);
     }
 
-    apply_hostname(loaded.config.machine.hostname.as_deref(), &mut state);
-    apply_dns(&loaded.config, &mut state);
+    let success = match identity::apply(
+        Path::new("/run"),
+        Path::new("/proc/sys/kernel/hostname"),
+        &loaded.sha256,
+        &mut state,
+        &registry.dhcp_dns.borrow(),
+        request,
+    ) {
+        Ok(()) => true,
+        Err(error) => {
+            warn!(%error, "failed to reconcile DNS or hostname");
+            state.warnings.push(error.to_string());
+            false
+        }
+    };
+
+    if only_dns {
+        if let Some(previous) = previous_state {
+            previous.dns_servers = state.dns_servers;
+            previous.search_domains = state.search_domains;
+            previous.warnings.extend(state.warnings);
+            write_state(previous);
+        }
+        return success;
+    }
 
     for iface in &loaded.config.machine.network.interfaces {
         reconcile_interface(registry, iface, &loaded.config, &mut state).await;
@@ -98,6 +153,7 @@ async fn reconcile_once(registry: &Registry, previous_state: &mut Option<Declara
 
     write_state(&state);
     *previous_state = Some(state);
+    success
 }
 
 async fn reconcile_interface(
@@ -349,46 +405,6 @@ fn apply_additional_address(iface: &str, address: &str, applied: &mut AppliedInt
                 .push(format!("address {address} is invalid: {error}")),
         },
     }
-}
-
-fn apply_hostname(hostname: Option<&str>, state: &mut DeclarativeNetworkState) {
-    let Some(hostname) = hostname else {
-        return;
-    };
-    if let Err(error) = std::fs::write("/proc/sys/kernel/hostname", hostname) {
-        state
-            .warnings
-            .push(format!("failed to apply hostname {hostname:?}: {error}"));
-    }
-    let _ = std::fs::write("/etc/hostname", format!("{hostname}\n"));
-}
-
-fn apply_dns(config: &MachineConfig, state: &mut DeclarativeNetworkState) {
-    if config.machine.network.nameservers.is_empty()
-        && config.machine.network.search_domains.is_empty()
-    {
-        return;
-    }
-
-    let mut content = String::new();
-    for server in &config.machine.network.nameservers {
-        content.push_str("nameserver ");
-        content.push_str(server);
-        content.push('\n');
-    }
-    if !config.machine.network.search_domains.is_empty() {
-        content.push_str("search ");
-        content.push_str(&config.machine.network.search_domains.join(" "));
-        content.push('\n');
-    }
-
-    let _ = std::fs::create_dir_all("/run");
-    if let Err(error) = std::fs::write("/run/resolv.conf", &content) {
-        state
-            .warnings
-            .push(format!("failed to write /run/resolv.conf: {error}"));
-    }
-    let _ = std::fs::write("/etc/resolv.conf", &content);
 }
 
 fn apply_policy_routing(rules: &[RoutingRuleSpec], state: &mut DeclarativeNetworkState) {

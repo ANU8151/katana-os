@@ -20,14 +20,13 @@ pub mod controllers;
 #[cfg(feature = "controllers")]
 pub use controllers::{
     AddressController, ClusterConfigController, ClusterEndpointController, CpuController,
-    CpuPerfController, DeviceController, DiagnosticsController, DiscoveryController, DnsController,
+    CpuPerfController, DeviceController, DiagnosticsController, DiscoveryController,
     EtcFileController, EventsSinkController, ExtensionStatusController, FirewallController,
-    HostnameController, KernelModuleController, KernelParamController, KmsgLogController,
-    LocalAffiliateController, MachineStatusController, MemberController, MemoryController,
-    MemoryPerfController, MountController, NodeAddressController, NodeIdentityController,
-    PciController, ProbeController, SecureBootController, SecurityStateController,
-    SmbiosController, SystemDiskController, TimeSyncController, UniqueTokenController,
-    VolumeConfigController, WatchdogController,
+    KernelModuleController, KernelParamController, KmsgLogController, LocalAffiliateController,
+    MachineStatusController, MemberController, MemoryController, MemoryPerfController,
+    MountController, NodeAddressController, NodeIdentityController, PciController, ProbeController,
+    SecureBootController, SecurityStateController, SmbiosController, SystemDiskController,
+    TimeSyncController, UniqueTokenController, VolumeConfigController, WatchdogController,
 };
 pub use detect::detect;
 
@@ -173,12 +172,6 @@ pub trait Platform: Send + Sync {
     ) -> Vec<Box<dyn katana_controller::Controller>> {
         vec![
             Box::new(controllers::AddressController::new(std::sync::Arc::clone(
-                &store,
-            ))),
-            Box::new(controllers::DnsController::new(std::sync::Arc::clone(
-                &store,
-            ))),
-            Box::new(controllers::HostnameController::new(std::sync::Arc::clone(
                 &store,
             ))),
             Box::new(controllers::FirewallController::new(store)),

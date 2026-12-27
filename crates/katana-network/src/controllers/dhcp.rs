@@ -12,7 +12,7 @@ use crate::registry::{AddressStatus, ConnectivityStatus, LinkStatus, Registry};
 /// Architecture:
 ///   - Subscribes to `registry.link` via `watch::Receiver::changed()` — zero CPU wait.
 ///   - On `LinkStatus::Up`: calls the native Rust DHCP client (`katana_platform::dhcp`),
-///     applies the lease to the interface, writes `/etc/resolv.conf`, and updates
+///     applies the lease to the interface, publishes lease DNS, and updates
 ///     `registry.address`.
 ///   - On `LinkStatus::Down`: sends DHCPRELEASE, aborts any in-flight renew task,
 ///     and clears `registry.address` (services with `AddressAssigned` network dep
@@ -79,6 +79,7 @@ pub async fn run(registry: Arc<Registry>) {
                             generation,
                             "DhcpController: carrier UP — scheduling fresh DHCP acquisition after hysteresis"
                         );
+                        registry.dhcp_dns.send_replace(Vec::new());
                         registry.address.send_replace(AddressStatus::None);
                         registry.connectivity.send_replace(ConnectivityStatus::Unknown);
                         registry.notify();
@@ -113,6 +114,7 @@ pub async fn run(registry: Arc<Registry>) {
                         if let Some(lease) = active_lease.take() {
                             clear_lease(&lease, true).await;
                         }
+                        registry.dhcp_dns.send_replace(Vec::new());
                         registry.address.send_replace(AddressStatus::None);
                         registry.connectivity.send_replace(ConnectivityStatus::Degraded {
                             reason: format!("link down on {iface}"),
@@ -126,6 +128,7 @@ pub async fn run(registry: Arc<Registry>) {
                         if let Some(lease) = active_lease.take() {
                             clear_lease(&lease, false).await;
                         }
+                        registry.dhcp_dns.send_replace(Vec::new());
                         registry.address.send_replace(AddressStatus::None);
                         registry.connectivity.send_replace(ConnectivityStatus::Unknown);
                         registry.notify();
@@ -156,6 +159,7 @@ pub async fn run(registry: Arc<Registry>) {
                     Err(error) if error.is_cancelled() => {}
                     Err(error) => {
                         warn!(%error, "DhcpController: DHCP acquisition task ended unexpectedly");
+                        registry.dhcp_dns.send_replace(Vec::new());
                         registry.address.send_replace(AddressStatus::None);
                         registry.notify();
                     }
@@ -258,12 +262,15 @@ async fn acquire_loop(
                         error = %error,
                         "DhcpController: DHCP lease received but address apply failed — retrying"
                     );
+                    registry.dhcp_dns.send_replace(Vec::new());
                     registry.address.send_replace(AddressStatus::None);
                     registry.notify();
                     tokio::time::sleep(std::time::Duration::from_secs(5)).await;
                     continue;
                 }
-                write_resolv_conf(&lease.dns_servers, lease.gateway);
+                registry
+                    .dhcp_dns
+                    .send_replace(lease_dns(&lease.dns_servers, lease.gateway));
 
                 let gateway = lease.gateway.map(|g| g.to_string());
                 let ip = format!("{}/{}", lease.ip, lease.prefix_len);
@@ -289,6 +296,7 @@ async fn acquire_loop(
             }
             Err(e) => {
                 warn!(iface = %iface, error = %e, "DhcpController: DHCP acquisition failed");
+                registry.dhcp_dns.send_replace(Vec::new());
                 registry.address.send_replace(AddressStatus::None);
                 registry.notify();
                 tokio::time::sleep(std::time::Duration::from_secs(5)).await;
@@ -342,7 +350,10 @@ async fn apply_lease(lease: &katana_platform::dhcp::DhcpLease) -> std::io::Resul
     }
 }
 
-fn write_resolv_conf(dns_servers: &[std::net::Ipv4Addr], gateway: Option<std::net::Ipv4Addr>) {
+fn lease_dns(
+    dns_servers: &[std::net::Ipv4Addr],
+    gateway: Option<std::net::Ipv4Addr>,
+) -> Vec<String> {
     // Strip loopback — katana-init does not run a local DNS resolver, so
     // 127.x / ::1 in a DHCP Option 6 response would be a router misconfiguration
     // that would break resolution entirely.
@@ -366,34 +377,7 @@ fn write_resolv_conf(dns_servers: &[std::net::Ipv4Addr], gateway: Option<std::ne
         }
     }
 
-    let content: String = effective
-        .iter()
-        .map(|ip| format!("nameserver {ip}\n"))
-        .collect();
-
-    // /run/resolv.conf lives on tmpfs — always writable, every boot.
-    // Write here unconditionally; the dashboard and dns_cache both check this
-    // path.  /etc/resolv.conf on a squashfs rootfs is read-only (no overlay),
-    // so a write attempt there returns EROFS; we try it as a best-effort
-    // convenience but never rely on it succeeding.
-    let _ = std::fs::create_dir_all("/run");
-    match std::fs::write("/run/resolv.conf", &content) {
-        Ok(()) => {
-            if effective.is_empty() {
-                warn!("DhcpController: no DNS servers from DHCP and no gateway — /run/resolv.conf written empty");
-            } else {
-                info!(
-                    servers = ?effective,
-                    "DhcpController: wrote {} nameserver(s) to /run/resolv.conf",
-                    effective.len()
-                );
-            }
-        }
-        Err(e) => warn!(error = %e, "DhcpController: failed to write /run/resolv.conf"),
-    }
-    // Best-effort: also write /etc/resolv.conf so tools that don't know about
-    // /run/resolv.conf find the correct servers.  Silently ignored on EROFS.
-    let _ = std::fs::write("/etc/resolv.conf", &content);
+    effective.iter().map(ToString::to_string).collect()
 }
 
 /// Background task: renews the DHCP lease at 50% of its TTL.
@@ -413,11 +397,14 @@ async fn renew_loop(registry: Arc<Registry>, mut lease: katana_platform::dhcp::D
                 // Re-apply in case gateway or DNS changed.
                 if let Err(error) = apply_lease(&new_lease).await {
                     warn!(%error, "DhcpController: renewed lease apply failed — clearing address");
+                    registry.dhcp_dns.send_replace(Vec::new());
                     registry.address.send_replace(AddressStatus::None);
                     registry.notify();
                     return;
                 }
-                write_resolv_conf(&new_lease.dns_servers, new_lease.gateway);
+                registry
+                    .dhcp_dns
+                    .send_replace(lease_dns(&new_lease.dns_servers, new_lease.gateway));
 
                 if new_lease.ip != lease.ip || new_lease.dns_servers != lease.dns_servers {
                     let gateway = new_lease.gateway.map(|g| g.to_string());
@@ -439,6 +426,7 @@ async fn renew_loop(registry: Arc<Registry>, mut lease: katana_platform::dhcp::D
             }
             Err(e) => {
                 warn!(error = %e, "DhcpController: lease renewal failed — clearing address");
+                registry.dhcp_dns.send_replace(Vec::new());
                 registry.address.send_replace(AddressStatus::None);
                 registry.notify();
                 return;

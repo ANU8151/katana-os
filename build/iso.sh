@@ -383,10 +383,11 @@ done
 # DHCP is handled by katana-network's native Rust client. No shell-based udhcpc
 # script is installed.
 
-# /etc/resolv.conf is a symlink into tmpfs so DhcpController can write it
+# /etc/resolv.conf is a symlink into tmpfs so katana-network can write it
 # from the read-only squashfs rootfs.  /run is a tmpfs mounted by katana-machine
-# during early boot; DhcpController writes /run/resolv.conf on lease acquisition.
+# during early boot; katana-network writes /run/resolv.conf on lease acquisition.
 ln -sf /run/resolv.conf "${ROOTFS_DIR}/etc/resolv.conf"
+ln -sf /run/hostname "${ROOTFS_DIR}/etc/hostname"
 # /etc/machine-id likewise lives on tmpfs; katana-machine generates it from the
 # DMI hardware UUID (or a random UUID) on first boot.
 ln -sf /run/katana/machine-id "${ROOTFS_DIR}/etc/machine-id"

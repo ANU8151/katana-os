@@ -12,11 +12,9 @@
 mod address;
 pub mod block;
 pub mod cluster;
-mod dns;
 pub mod files;
 mod firewall;
 pub mod hardware;
-mod hostname;
 pub mod network;
 pub mod perf;
 pub mod runtime;
@@ -33,11 +31,9 @@ pub use cluster::{
     ConfigController as ClusterConfigController, EndpointController as ClusterEndpointController,
     LocalAffiliateController, MemberController, NodeIdentityController,
 };
-pub use dns::DnsController;
 pub use files::EtcFileController;
 pub use firewall::FirewallController;
 pub use hardware::{CpuController, MemoryController, PciController, SmbiosController};
-pub use hostname::HostnameController;
 pub use network::{NodeAddressController, ProbeController};
 pub use perf::{CpuPerfController, MemoryPerfController};
 pub use runtime::{

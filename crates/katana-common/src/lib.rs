@@ -7,6 +7,7 @@ pub mod disk_layout;
 pub mod error;
 pub mod installer_artifact;
 pub mod machine_config;
+pub mod network_control;
 pub mod service_logs;
 pub mod types;
 pub mod workload_ports;
