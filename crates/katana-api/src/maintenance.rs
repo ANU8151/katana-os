@@ -14,7 +14,6 @@
 //! - `IssueCertificate`   — issue a signed client cert only in maintenance mode
 //!   with the one-time bootstrap token.
 
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -36,6 +35,7 @@ pub struct MaintenanceServiceImpl {
     ca_key_path: PathBuf,
     config_path: PathBuf,
     state_root: PathBuf,
+    run_dir: PathBuf,
     allow_mutations: bool,
     apply_lock: Arc<tokio::sync::Mutex<()>>,
 }
@@ -53,6 +53,7 @@ impl MaintenanceServiceImpl {
             ca_key_path,
             config_path,
             state_root,
+            run_dir: PathBuf::from("/run/katana"),
             allow_mutations,
             apply_lock: Arc::default(),
         }
@@ -145,10 +146,10 @@ impl MaintenanceService for MaintenanceServiceImpl {
         let yaml = std::str::from_utf8(&params.data)
             .map_err(|_| Status::invalid_argument("config data is not valid UTF-8"))?;
         let config: MachineConfig = serde_yaml::from_str(yaml)
-            .map_err(|e| Status::invalid_argument(format!("config parse error: {e}")))?;
+            .map_err(|_| Status::invalid_argument("invalid provisioning YAML or schema"))?;
         config
             .validate()
-            .map_err(|e| Status::invalid_argument(e.to_string()))?;
+            .map_err(|_| Status::invalid_argument("provisioning validation failed"))?;
         let diagnostics = vec![format!(
             "Validated v1alpha1 configuration and install disk {}",
             config.machine.install.disk,
@@ -190,7 +191,7 @@ impl MaintenanceService for MaintenanceServiceImpl {
         }
         let _guard = self.apply_lock.lock().await;
         require_install_idle()?;
-        let in_maint = Self::in_maintenance_mode();
+        let in_maint = self.run_dir.join("maintenance").exists();
         if !in_maint {
             // Log before rejecting so we can see the RPC arrived.
             warn!("ApplyConfig rejected: /run/katana/maintenance does not exist — node is not in maintenance mode");
@@ -211,69 +212,18 @@ impl MaintenanceService for MaintenanceServiceImpl {
             "maintenance: ApplyConfig received"
         );
 
-        let yaml = String::from_utf8(data.clone())
+        // Deserializer diagnostics may echo the offending value. Neither the
+        // request nor arbitrary diagnostics may reach logs or the RPC status.
+        let yaml = std::str::from_utf8(&data)
             .map_err(|_| Status::invalid_argument("config data is not valid UTF-8"))?;
-
-        let cfg = katana_common::machine_config::parse_machine_config(&yaml).map_err(|e| {
-            kmsg_write(&format!("APPLY_CONFIG PARSE FAILED: {e}"));
-            warn!(peer, error = %e, "maintenance: ApplyConfig — YAML parse failed");
-            Status::invalid_argument(format!("config validation failed: {e}"))
-        })?;
-
-        // ── Broadcast raw payload so it's visible regardless of tracing setup ──
-        // Write directly to /dev/kmsg (bypasses tracing subscriber entirely).
-        kmsg_write(&format!("APPLY_CONFIG RAW ({} bytes):\n{yaml}", yaml.len()));
-        // eprintln goes to stderr → serial log even when kmsg layer is broken.
-        eprintln!(
-            "=== APPLY_CONFIG RAW ({} bytes) ===\n{yaml}\n=== END ===",
-            yaml.len()
-        );
-        info!(
-            peer,
-            "maintenance: ApplyConfig RAW yaml logged to kmsg and stderr"
-        );
-
-        // Persist a copy so we can inspect it after the fact even without live logs.
-        let _ = std::fs::write("/run/katana/apply-config-debug.yaml", yaml.as_bytes());
-
-        katana_common::machine_config::validate(&cfg).map_err(|e| {
-            warn!(peer, error = %e, "maintenance: ApplyConfig validation failed");
-            Status::invalid_argument(format!("config validation failed: {e}"))
-        })?;
-
-        // ── Dump everything we parsed — use Debug so None is unambiguous ──────
-        let parsed_install_disk = cfg
-            .machine
-            .install
-            .as_ref()
-            .map(|i| i.disk.as_str())
-            .unwrap_or("(none)");
-        let install_block_in_yaml = yaml.contains("install:");
-        kmsg_write(&format!(
-            "APPLY_CONFIG PARSED: install.disk={parsed_install_disk:?} \
-             install_present_in_yaml={install_block_in_yaml} \
-             has_ca={} hostname={:?}",
-            cfg.machine.security.ca.is_some(),
-            cfg.machine.hostname,
-        ));
-        eprintln!("APPLY_CONFIG PARSED: install.disk={parsed_install_disk:?} install_in_yaml={install_block_in_yaml}");
-
-        if install_block_in_yaml && cfg.machine.install.is_none() {
-            // serde dropped the install block — log loudly.
-            kmsg_write("BUG: 'install:' present in raw YAML but serde parsed install=None — struct mismatch!");
-            warn!(
-                peer,
-                "maintenance: BUG — install block in YAML but parsed as None"
-            );
+        let cfg = katana_common::machine_config::parse_machine_config(yaml)
+            .map_err(|_| Status::invalid_argument("invalid MachineConfig YAML or schema"))?;
+        katana_common::machine_config::validate(&cfg)
+            .map_err(|_| Status::invalid_argument("MachineConfig validation failed"))?;
+        let install_disk = cfg.machine.install.as_ref().map(|i| i.disk.as_str());
+        if install_disk.is_none() && yaml.contains("install:") {
+            return Err(Status::invalid_argument("unrecognized install block"));
         }
-
-        info!(
-            peer,
-            install_disk = parsed_install_disk,
-            has_operator_ca = cfg.machine.security.ca.is_some(),
-            hostname = ?cfg.machine.hostname,
-            "maintenance: ApplyConfig — parsed config fields"
-        );
 
         // Always stage the config to /run/katana/install-config first.
         // /run is mounted as tmpfs early in boot — unconditionally writable on
@@ -283,29 +233,9 @@ impl MaintenanceService for MaintenanceServiceImpl {
         // Also attempt to write to the canonical path (/etc/katana/config.yaml)
         // so that a config-only reboot path works on disk-booted
         // nodes where STATE is bind-mounted over /etc/katana.
-        let _ = std::fs::create_dir_all("/run/katana");
-        tokio::fs::write(katana_common::machine_config::INSTALL_CONFIG_PATH, &data)
-            .await
-            .map_err(|e| {
-                warn!(peer, error = %e, "maintenance: ApplyConfig — FAILED to stage config to /run/katana/install-config");
-                Status::internal(format!("cannot stage config to /run/katana: {e}"))
-            })?;
-        info!(
-            peer,
-            path = katana_common::machine_config::INSTALL_CONFIG_PATH,
-            "maintenance: config staged to tmpfs"
-        );
-
-        let tmp = self.config_path.with_extension("yaml.tmp");
-        let wrote_canonical = async {
-            if let Some(parent) = self.config_path.parent() {
-                tokio::fs::create_dir_all(parent).await?;
-            }
-            tokio::fs::write(&tmp, &data).await?;
-            tokio::fs::rename(&tmp, &self.config_path).await
-        }
-        .await
-        .is_ok();
+        write_private_config(&self.run_dir.join("install-config"), &data)
+            .map_err(|_| Status::internal("cannot stage machine configuration"))?;
+        let wrote_canonical = write_private_config(&self.config_path, &data).is_ok();
 
         if wrote_canonical {
             info!(peer, config = %self.config_path.display(), "maintenance: config also saved to canonical path");
@@ -344,54 +274,21 @@ impl MaintenanceService for MaintenanceServiceImpl {
             }
         }
 
-        // ── Determine what action to take ──────────────────────────────────────
-        // A validated install block is the only trigger for destructive install.
-        let parsed_disk = cfg
-            .machine
-            .install
-            .as_ref()
-            .map(|i| i.disk.clone())
-            .filter(|d| !d.is_empty());
-
-        let install_disk: Option<String> = if let Some(ref d) = parsed_disk {
-            kmsg_write(&format!(
-                "APPLY_CONFIG: install.disk from parsed struct = {d:?}"
-            ));
-            Some(d.clone())
-        } else if install_block_in_yaml {
-            return Err(Status::invalid_argument(
-                "install block was not parsed as a validated signed installer request",
-            ));
-        } else {
-            kmsg_write("APPLY_CONFIG: no install block — config-only apply, will reboot");
-            None
-        };
-
-        if let Some(ref disk) = install_disk {
-            kmsg_write(&format!(
-                "APPLY_CONFIG: queueing typed install disk={disk:?}"
-            ));
-            info!(
-                peer,
-                disk = disk.as_str(),
-                "maintenance: install.disk directive detected — triggering bare-metal installer"
-            );
+        if let Some(disk) = install_disk {
+            info!(peer, "maintenance: queueing validated install");
             // Update boot-phase immediately so the dashboard shows "Installing"
             // while PID1 receives the typed install command.
-            let _ = std::fs::write("/run/katana/boot-phase", "Install");
-            let response = crate::services::machine::init_ctl_send("install", Some(disk)).await?;
+            let _ = std::fs::write(self.run_dir.join("boot-phase"), "Install");
+            let response = crate::services::machine::init_ctl_send_at(
+                &self.run_dir.join("init.sock"),
+                "install",
+                Some(disk),
+            )
+            .await?;
             if !response.contains(r#""ok":true"#) {
-                return Err(Status::internal(format!(
-                    "PID1 rejected typed install command: {response}"
-                )));
+                return Err(Status::internal("PID1 rejected install request"));
             }
-            kmsg_write(&format!(
-                "APPLY_CONFIG: typed install queued for disk={disk:?}"
-            ));
-            info!(
-                peer,
-                disk, "maintenance: typed install command queued in PID1"
-            );
+            info!(peer, "maintenance: typed install command queued in PID1");
         } else {
             // No install.disk — config-only apply; signal katana-init to reboot so
             // the new config (including any operator CA) takes effect.
@@ -400,11 +297,14 @@ impl MaintenanceService for MaintenanceServiceImpl {
                 peer,
                 "maintenance: no install.disk in config — queueing typed PID1 reboot"
             );
-            let response = crate::services::machine::init_ctl_send("reboot", None).await?;
+            let response = crate::services::machine::init_ctl_send_at(
+                &self.run_dir.join("init.sock"),
+                "reboot",
+                None,
+            )
+            .await?;
             if !response.contains(r#""ok":true"#) {
-                return Err(Status::internal(format!(
-                    "PID1 rejected typed reboot command: {response}"
-                )));
+                return Err(Status::internal("PID1 rejected reboot request"));
             }
         }
 
@@ -412,7 +312,7 @@ impl MaintenanceService for MaintenanceServiceImpl {
             peer,
             "maintenance: ApplyConfig complete — returning success"
         );
-        match std::fs::remove_file("/run/katana/bootstrap-token") {
+        match std::fs::remove_file(self.run_dir.join("bootstrap-token")) {
             Ok(()) => info!(peer, "maintenance: bootstrap token revoked"),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 info!(peer, "maintenance: bootstrap token already absent")
@@ -523,15 +423,17 @@ fn write_pending_install(pending: &PendingInstall) -> std::io::Result<()> {
     directory.sync_all()
 }
 
-/// Write a tagged line directly to /dev/kmsg (kernel log ring).
-///
-/// This bypasses the tracing subscriber stack entirely — visible in `dmesg`,
-/// the serial console, and the TUI kmsg reader regardless of tracing config.
-fn kmsg_write(msg: &str) {
-    if let Ok(mut f) = std::fs::OpenOptions::new().write(true).open("/dev/kmsg") {
-        // <6> = KERN_INFO priority
-        for line in msg.lines() {
-            let _ = writeln!(f, "<6>katana-api: {line}");
-        }
-    }
+fn write_private_config(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let parent = path.parent().ok_or(std::io::ErrorKind::InvalidInput)?;
+    std::fs::create_dir_all(parent)?;
+    // NamedTempFile creates the replacement with mode 0600 from the start.
+    let mut file = tempfile::NamedTempFile::new_in(parent)?;
+    file.write_all(data)?;
+    file.as_file().sync_all()?;
+    file.persist(path)?;
+    Ok(())
 }
+
+#[cfg(test)]
+mod tests;
