@@ -19,8 +19,7 @@ serde_json = { workspace = true }
 serde_yaml = { workspace = true }
 chrono = { workspace = true }
 zeroize = { workspace = true }
+tempfile = "3"
 rand = { workspace = true }
 nix = { workspace = true }
 blake3 = { workspace = true }
-
-tempfile = "3"

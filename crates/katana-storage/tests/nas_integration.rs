@@ -128,46 +128,24 @@ fn test_nas_store_multiple_tenants() {
 }
 
 #[test]
-fn test_secret_store_crud() {
+fn disabled_tpm_never_writes_plaintext() {
     let rt = tokio::runtime::Runtime::new().unwrap();
     rt.block_on(async {
         let temp_dir = tempfile::tempdir().unwrap();
         let cfg = test_config(temp_dir.path());
         let store = SecretStore::new(temp_dir.path().to_path_buf());
 
-        // Store credentials (no TPM in test)
         let creds = NasCredentials {
             username: "admin".to_string(),
             password: "s3cr3t!".to_string(),
         };
 
-        store
+        assert!(store
             .store_credentials("smb-backup", "tenant-a", &creds, &cfg)
             .await
-            .unwrap();
-
-        // Verify exists
-        assert!(store.secret_exists("smb-backup", "tenant-a"));
-        assert!(!store.secret_exists("nonexistent", "tenant-a"));
-
-        // Load credentials back
-        let loaded = store
-            .load_credentials("smb-backup", "tenant-a", &cfg)
-            .await
-            .unwrap();
-        assert_eq!(loaded.username, "admin");
-        assert_eq!(loaded.password, "s3cr3t!");
-
-        // List
-        let names = store.list_secrets("tenant-a");
-        assert!(names.contains(&"smb-backup".to_string()));
-
-        // Delete
-        store
-            .delete_secret("smb-backup", "tenant-a", &cfg)
-            .await
-            .unwrap();
+            .is_err());
         assert!(!store.secret_exists("smb-backup", "tenant-a"));
+        assert!(store.list_secrets("tenant-a").is_empty());
     });
 }
 

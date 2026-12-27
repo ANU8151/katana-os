@@ -28,7 +28,7 @@ pub struct StorageConfig {
     /// Directory for virtiofsd sockets.
     pub virtiofsd_socket_dir: PathBuf,
 
-    /// Whether TPM2 key sealing is enabled.
+    /// NAS credentials require a working TPM. Disabling this disables credential access.
     pub tpm_enabled: bool,
 
     /// TPM2 persistent handle base (e.g. 0x81010000).
@@ -48,7 +48,7 @@ impl Default for StorageConfig {
             luks_hash: "sha256".to_string(),
             virtiofsd_path: PathBuf::from("/usr/libexec/virtiofsd"),
             virtiofsd_socket_dir: PathBuf::from("/run/katana/virtiofsd"),
-            tpm_enabled: false,
+            tpm_enabled: true,
             tpm_handle_base: 0x81010000,
             state_file: PathBuf::from("/var/lib/katana/storage-state.json"),
         }
