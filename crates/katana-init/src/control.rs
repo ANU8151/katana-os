@@ -99,7 +99,7 @@ async fn handle_command(
                 "restart" => ServiceControlCommand::Restart(name.to_string()),
                 "stop" => ServiceControlCommand::Stop(name.to_string()),
                 "start" => ServiceControlCommand::Start(name.to_string()),
-                _ => unreachable!(),
+                _ => return r#"{"ok":false,"message":"unknown service command"}"#.into(),
             };
             if service_control_tx.send(command).await.is_err() {
                 return r#"{"ok":false,"message":"service reconciler unavailable"}"#.into();

@@ -56,7 +56,7 @@ jobs:
       - name: Install gate dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends shellcheck mtools dosfstools xorriso
+          sudo apt-get install -y --no-install-recommends ripgrep python3 shellcheck mtools dosfstools xorriso
 
       - name: Run local gates
         run: make -C build talos-gates

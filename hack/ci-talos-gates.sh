@@ -34,6 +34,7 @@ for script in \
     build/render-kata-runtime-config.sh \
     hack/check-artifact-hygiene.sh \
     hack/check-production-panics.sh \
+    hack/test-production-panics.sh \
     hack/check-release-infra-contracts.sh \
     hack/provision-tpm-ak.sh \
     hack/promote-factory-release.sh \
@@ -51,6 +52,7 @@ echo "==> release infra contracts"
 sh hack/check-release-infra-contracts.sh
 
 echo "==> production panic hardening"
+sh hack/test-production-panics.sh
 sh hack/check-production-panics.sh
 
 if [ -z "${ROOTFS_DIR}" ] && [ -d "${BUILD_DIR}/iso-rootfs" ]; then
