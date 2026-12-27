@@ -8,6 +8,7 @@ mod jobs;
 mod models;
 mod oci_store;
 mod policy;
+mod promotion;
 mod registry;
 
 use std::{
@@ -1089,6 +1090,8 @@ async fn promote_release(
     catalog::validate_version(&request.version)
         .map_err(|error| FactoryError::bad_request(error.message))?;
     validate_schematic_id(&request.schematic_id)?;
+    let formats = promotion::formats(&request.formats)?;
+
     let _schematic = lookup_schematic(&state, &request.schematic_id).await?;
     let versions = catalog::versions()
         .await
@@ -1098,20 +1101,6 @@ async fn promote_release(
             "version {} is not in factory catalog",
             request.version
         )));
-    }
-
-    let formats = if request.formats.is_empty() {
-        vec![
-            "iso".to_string(),
-            "uki".to_string(),
-            "raw".to_string(),
-            "installer-oci".to_string(),
-        ]
-    } else {
-        request.formats.clone()
-    };
-    for format in &formats {
-        validate_format(format)?;
     }
 
     let ready = readyz(State(state.clone())).await?.0;
@@ -1173,13 +1162,6 @@ async fn promote_release(
             readyz_sha256: ready_sha256,
         },
         artifacts,
-    };
-    let manifest_payload = serde_json::to_vec(&response).map_err(|error| {
-        FactoryError::internal(format!("serialize promotion manifest: {error}"))
-    })?;
-    let response = PromoteReleaseResponse {
-        manifest_digest: format!("sha256:{}", hex_sha256(&manifest_payload)),
-        ..response
     };
     let response = commit_channel_promotion_if_requested(commit, response).await?;
     Ok(Json(response))
@@ -1823,7 +1805,6 @@ fn release_channels(versions: &[String]) -> Vec<FactoryChannel> {
 struct ChannelStateFile {
     #[serde(default = "channel_state_schema_version")]
     schema_version: String,
-    #[serde(default)]
     channels: Vec<FactoryChannel>,
 }
 
@@ -1859,18 +1840,20 @@ fn configured_channel_state() -> Vec<FactoryChannel> {
     let Some(path) = channel_state_path() else {
         return Vec::new();
     };
-    let Ok(data) = std::fs::read_to_string(path) else {
-        return Vec::new();
-    };
-    serde_json::from_str::<ChannelStateFile>(&data)
-        .map(|state| state.channels)
-        .unwrap_or_default()
+    promotion::read_state(&path).unwrap_or_else(|error| {
+        warn!(%error, "cannot read release channels");
+        Vec::new()
+    })
 }
 
 fn configured_release_channels() -> Vec<FactoryChannel> {
-    let mut channels = configured_channel_state();
+    merge_channel_defaults(configured_channel_state())
+}
+
+fn merge_channel_defaults(channels: Vec<FactoryChannel>) -> Vec<FactoryChannel> {
+    let mut defaults = Vec::new();
     if let Ok(value) = std::env::var("KATANA_FACTORY_CHANNELS") {
-        channels.extend(
+        defaults.extend(
             value
                 .split(',')
                 .filter_map(|entry| {
@@ -1892,7 +1875,7 @@ fn configured_release_channels() -> Vec<FactoryChannel> {
         );
     }
     let mut by_name = BTreeMap::new();
-    for channel in channels.into_iter().filter(|channel| {
+    for channel in defaults.into_iter().chain(channels).filter(|channel| {
         catalog::validate_version(&channel.name).is_ok()
             && catalog::validate_version(&channel.version).is_ok()
     }) {
@@ -1906,6 +1889,7 @@ async fn commit_channel_promotion_if_requested(
     mut response: PromoteReleaseResponse,
 ) -> Result<PromoteReleaseResponse, FactoryError> {
     if !commit {
+        promotion::digest_manifest(&mut response)?;
         return Ok(response);
     }
     if !channel_state_mutation_enabled() {
@@ -1916,96 +1900,20 @@ async fn commit_channel_promotion_if_requested(
     let state_path = channel_state_path().ok_or_else(|| {
         FactoryError::bad_request("channel mutation requires KATANA_FACTORY_CHANNELS_FILE".into())
     })?;
-    write_channel_state_transaction(&state_path, &response).await?;
-    write_channel_promotion_audit(&response).await?;
+    let audit_path = channel_audit_path()
+        .ok_or_else(|| FactoryError::bad_request("missing promotion audit path".into()))?;
     response.committed = true;
     response.promotion_state = "committed";
     response.channel_state_path = Some(state_path.display().to_string());
-    response.audit_path = channel_audit_path().map(|path| path.display().to_string());
-    Ok(response)
-}
-
-async fn write_channel_state_transaction(
-    path: &PathBuf,
-    promotion: &PromoteReleaseResponse,
-) -> Result<(), FactoryError> {
-    if let Some(parent) = path.parent() {
-        tokio::fs::create_dir_all(parent).await.map_err(|error| {
-            FactoryError::internal(format!("create channel state dir: {error}"))
-        })?;
-    }
-    let mut by_name: BTreeMap<String, FactoryChannel> = configured_release_channels()
-        .into_iter()
-        .map(|channel| (channel.name.clone(), channel))
-        .collect();
-    by_name.insert(
-        promotion.channel.clone(),
-        FactoryChannel {
-            name: promotion.channel.clone(),
-            version: promotion.version.clone(),
-        },
-    );
-    let state = ChannelStateFile {
-        schema_version: channel_state_schema_version(),
-        channels: by_name.into_values().collect(),
-    };
-    let data = serde_json::to_vec_pretty(&state)
-        .map_err(|error| FactoryError::internal(format!("serialize channel state: {error}")))?;
-    let tmp = path.with_file_name(format!(
-        ".{}.{}.tmp",
-        path.file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("channels.json"),
-        std::process::id()
-    ));
-    tokio::fs::write(&tmp, data)
-        .await
-        .map_err(|error| FactoryError::internal(format!("write channel state tmp: {error}")))?;
-    tokio::fs::rename(&tmp, path)
-        .await
-        .map_err(|error| FactoryError::internal(format!("commit channel state: {error}")))?;
-    Ok(())
-}
-
-async fn write_channel_promotion_audit(
-    promotion: &PromoteReleaseResponse,
-) -> Result<(), FactoryError> {
-    let Some(path) = channel_audit_path() else {
-        return Ok(());
-    };
-    if let Some(parent) = path.parent() {
-        tokio::fs::create_dir_all(parent).await.map_err(|error| {
-            FactoryError::internal(format!("create channel audit dir: {error}"))
-        })?;
-    }
-    let event = serde_json::json!({
-        "schema_version": "katana.io/factory-channel-promotion-audit/v1alpha1",
-        "committed_at_unix": std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|duration| duration.as_secs())
-            .unwrap_or_default(),
-        "transaction_id": promotion.transaction_id,
-        "channel": promotion.channel,
-        "version": promotion.version,
-        "schematic_id": promotion.schematic_id,
-        "artifact_matrix_digest": promotion.artifact_matrix_digest,
-        "manifest_digest": promotion.manifest_digest,
-        "source_integrity": promotion.source_integrity,
-    });
-    let mut line = serde_json::to_vec(&event)
-        .map_err(|error| FactoryError::internal(format!("serialize channel audit: {error}")))?;
-    line.push(b'\n');
-    use tokio::io::AsyncWriteExt;
-    let mut file = tokio::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-        .await
-        .map_err(|error| FactoryError::internal(format!("open channel audit log: {error}")))?;
-    file.write_all(&line)
-        .await
-        .map_err(|error| FactoryError::internal(format!("write channel audit log: {error}")))?;
-    Ok(())
+    response.audit_path = Some(audit_path.display().to_string());
+    promotion::digest_manifest(&mut response)?;
+    tokio::task::spawn_blocking(move || {
+        promotion::publish(&state_path, &audit_path, &response)
+            .map_err(|e| FactoryError::internal(format!("channel promotion: {e:#}")))?;
+        Ok(response)
+    })
+    .await
+    .map_err(|e| FactoryError::internal(format!("join promotion transaction: {e}")))?
 }
 
 fn hex_sha256(bytes: &[u8]) -> String {
