@@ -47,6 +47,9 @@ for script in \
     sh -n "${script}"
 done
 
+bash -n scripts/enroll-qemu-state.sh
+bash -n scripts/test-qemu-e2e.sh
+
 echo "==> artifact hygiene"
 sh hack/check-artifact-hygiene.sh
 REQUIRE_CLEAN_RELEASE_PROVENANCE=1 sh hack/check-artifact-hygiene.sh

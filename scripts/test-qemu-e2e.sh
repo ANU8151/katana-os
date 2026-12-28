@@ -5,14 +5,18 @@ umask 077
 
 if [[ ${1:-} == --help ]]; then
     cat <<'USAGE'
-Usage: scripts/test-qemu-e2e.sh [--postgres-persistence]
+Usage: scripts/test-qemu-e2e.sh [--state-only | --postgres-persistence]
 Uses build/dist/katana-qemu.iso and build/dist/katanactl.
+Requires TPM_DIR pointing at the vTPM enrolled for this ISO. Before building
+the ISO run scripts/enroll-qemu-state.sh NEW_DIRECTORY APPROVED_PCR7_SHA256.bin
+and export its four output variables in the build and test shell.
 Overrides: OVMF_CODE and OVMF_VARS, QEMU_HTTP_PORT (8080), NGINX_IMAGE (nginx:alpine).
 PostgreSQL mode verifies persistent workload IDs, encrypted data, graceful reboot,
 shutdown, CAD and ACPI power-off. Set KATANA_TEST_LOCK_TO_STATE=true to exercise
 STATE UUID-bound volume encryption (default: false). Set KATANA_TEST_UPGRADE_IMAGE to also test a
 signed, node-reachable installer OCI matching the installed schematic and key.
-Requires x86_64 QEMU with nested KVM, OVMF, and guest access to the image registry.
+--state-only stops after the encrypted install and disk reboot. It requires
+x86_64 KVM and OVMF. Workload tests also require nested KVM and registry access.
 USAGE
     exit 0
 fi
@@ -20,8 +24,13 @@ fi
 step="Check prerequisites"
 fail() { printf '[FAIL] %s — %s\n' "$step" "$*" >&2; exit 1; }
 pass() { printf '[PASS] %s\n' "$step"; }
+state_only=0
+if [[ ${1:-} == --state-only ]]; then
+    state_only=1
+    shift
+fi
 postgres_persistence=0
-if [[ ${1:-} == --postgres-persistence ]]; then
+if [[ ${1:-} == --postgres-persistence && $state_only == 0 ]]; then
     postgres_persistence=1
     shift
 fi
@@ -30,14 +39,19 @@ lock_to_state=${KATANA_TEST_LOCK_TO_STATE:-false}
 [[ $lock_to_state == true || $lock_to_state == false ]] || fail "KATANA_TEST_LOCK_TO_STATE must be true or false"
 
 repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
-iso=$repo/build/dist/katana-qemu.iso
-cli=$repo/build/dist/katanactl
+iso=${KATANA_TEST_ISO:-$repo/build/dist/katana-qemu.iso}
+cli=${KATANA_TEST_CLI:-$repo/build/dist/katanactl}
 [[ -s $iso && -x $cli ]] || fail "Build the factory ISO and CLI with make -C build factory-dist"
 [[ -c /dev/kvm && -r /dev/kvm && -w /dev/kvm ]] || fail "Read/write access to /dev/kvm is required"
-for tool in qemu-system-x86_64 qemu-img python3 jq curl openssl timeout; do
+[[ ${ENABLE_TPM:-1} == 1 ]] || fail "Encrypted STATE testing requires TPM emulation"
+[[ -n ${TPM_DIR:-} && -s $TPM_DIR/tpm2-00.permall ]] ||
+    fail "Missing enrolled TPM_DIR. Run scripts/enroll-qemu-state.sh before building the test ISO."
+for tool in qemu-system-x86_64 qemu-img python3 jq curl openssl timeout swtpm xorriso unsquashfs cmp; do
     command -v "$tool" >/dev/null || fail "Missing $tool"
 done
-if grep -qw vmx /proc/cpuinfo; then
+if ((state_only)); then
+    cpu=host
+elif grep -qw vmx /proc/cpuinfo; then
     cpu=host,+vmx
 elif grep -qw svm /proc/cpuinfo; then
     cpu=host,+svm
@@ -81,6 +95,19 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
+
+step="Check that the ISO carries the selected vTPM enrollment"
+export TPM_DIR
+public=$(realpath "$TPM_DIR/../public")
+xorriso -osirrox on -indev "$iso" -extract /katana/rootfs.squashfs "$run/rootfs.squashfs" >"$run/payload.log" 2>&1 ||
+    fail "Cannot inspect the signed ISO rootfs"
+for input in handle policy.bin ak-registry.json; do
+    [[ -s "$public/$input" ]] || fail "Missing enrollment input: $input"
+    unsquashfs -processors 1 -cat "$run/rootfs.squashfs" "usr/share/katana/fde/$input" |
+        cmp - "$public/$input" || fail "Rebuild the ISO with the matching STATE enrollment ($input)"
+done
+rm -f "$run/rootfs.squashfs"
+pass
 
 step="Prepare a disposable install disk and generate the operator config"
 http_port=${QEMU_HTTP_PORT:-8080}
@@ -129,7 +156,7 @@ boot_vm() {
             -device usb-storage,bus=xhci.0,drive=installer,bootindex=1
         )
     fi
-    TPM_DIR="${TPM_DIR:-$run/vtpm-state}" "$repo/scripts/qemu-with-tpm.sh" qemu-system-x86_64 -machine q35,accel=kvm -cpu "$cpu" -smp 4 -m 4096 \
+    "$repo/scripts/qemu-with-tpm.sh" qemu-system-x86_64 -machine q35,accel=kvm -cpu "$cpu" -smp 4 -m 4096 \
         -display none "${monitor[@]}" -serial "file:$run/$phase.serial.log" -no-reboot \
         -drive "if=pflash,format=raw,readonly=on,file=$ovmf_code" \
         -drive "if=pflash,format=raw,file=$run/OVMF_VARS.fd" \
@@ -188,6 +215,8 @@ disk_ready() {
         grep -Fxq 'Boot phase: Running' "$run/boot-phase.log"
 }
 retry 150 disk_ready
+grep -Fq 'STATE partition mounted on /dev/mapper/katana-state' "$run/disk.serial.log" ||
+    fail "Installed boot did not activate encrypted STATE"
 cat "$run/boot-phase.log"
 k --format json machine version | tee "$run/version.json"
 # Compare the configured hostname through the machine resource graph without retaining the raw config.
@@ -196,6 +225,16 @@ k --format json get MachineConfig current |
     tee "$run/persisted-config.json"
 k --format json machine boot-status | tee "$run/boot-status.json"
 pass
+
+if ((state_only)); then
+    step="Shut down the installed encrypted node"
+    k machine shutdown --force
+    retry 60 bash -c '! kill -0 "$1" 2>/dev/null' _ "$vm_pid"
+    wait "$vm_pid"
+    vm_pid=
+    pass
+    exit 0
+fi
 
 if ((postgres_persistence)); then
     step="Deploy PostgreSQL 16 with an encrypted persistent volume (lock_to_state=$lock_to_state)"

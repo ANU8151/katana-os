@@ -262,13 +262,29 @@ installer path. The installer writes the configuration to `KATANA_STATE` and
 the installed disk boots through the dm-verity-protected rootfs.
 
 ```bash
-# Install from build/dist/katana-qemu.iso, reboot, and test nginx on a nested Kata VM
-./scripts/test-qemu-e2e.sh
+# Enroll a fresh test vTPM before building this VM's image. Use an approved
+# 32-byte binary SHA-256 PCR 7 reference for the same OVMF and boot policy.
+fixture=$(mktemp -d)
+./scripts/enroll-qemu-state.sh "$fixture/node" /path/to/approved-pcr7.bin > "$fixture/env"
+source "$fixture/env"
+make -C build factory-dist
+
+# Install, reboot, verify the encrypted mapper and reconnect over mTLS.
+./scripts/test-qemu-e2e.sh --state-only
+# Omit --state-only to also exercise a nested workload.
 ```
 
 The harness requires matching factory artifacts, nested KVM, OVMF, QEMU and
 guest registry access. It prints the temporary directory holding its logs and
 uses a disposable disk. Run `./scripts/test-qemu-e2e.sh --help` for overrides.
+
+The enrollment helper requires swtpm, tpm2-tools and its swtpm TCTI. It targets a
+new private simulator over a Unix socket. Keep the vTPM state private and use
+the same `TPM_DIR` for the ISO install and subsequent disk boots. The
+test uses xorriso and unsquashfs to compare the three public inputs with the
+ISO before launching QEMU and checks for the encrypted mapper after reboot.
+PCR 7 must match on both boots. A new VM needs its own enrollment. See
+[STATE provisioning](SECURITY.md#state-provisioning-and-recovery).
 
 `make -C build talos-gates` checks formatting, workspace compilation, focused
 contracts, smoke-script syntax and the production rootfs when one is built.
