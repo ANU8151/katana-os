@@ -82,12 +82,12 @@ struct ImageProcessConfig {
 
 impl ImageConfig {
     pub(crate) fn snapshot_parent(&self) -> Result<String> {
-        if self.rootfs.diff_ids.is_empty() {
+        let Some((first, remaining)) = self.rootfs.diff_ids.split_first() else {
             return Err(KatanaRuntimeError::ContainerdApi(
                 "image has no layers".into(),
             ));
-        }
-        Ok(compute_chain_id(&self.rootfs.diff_ids))
+        };
+        Ok(compute_chain_id(first, remaining))
     }
 
     pub(crate) fn user<'a>(&'a self, workload_user: &'a str) -> &'a str {
@@ -846,11 +846,9 @@ fn normalize_socket_path(socket_addr: &str) -> String {
 /// Algorithm from OCI spec:
 /// - Single layer: chainID = diffID
 /// - Multiple layers: chainID(n) = sha256("sha256:<chainID(n-1)> sha256:<diffID(n)>")
-fn compute_chain_id(diff_ids: &[String]) -> String {
-    assert!(!diff_ids.is_empty());
-
-    let mut chain = diff_ids[0].clone();
-    for diff_id in &diff_ids[1..] {
+fn compute_chain_id(first: &str, remaining: &[String]) -> String {
+    let mut chain = first.to_owned();
+    for diff_id in remaining {
         let input = format!("{chain} {diff_id}");
         let hash = Sha256::digest(input.as_bytes());
         chain = format!("sha256:{}", hex::encode(hash));

@@ -2,6 +2,30 @@ use super::*;
 use std::os::unix::process::ExitStatusExt;
 
 #[test]
+fn snapshot_parent_rejects_missing_layers_and_preserves_chain_order() {
+    let mut image = ImageConfig {
+        rootfs: ImageRootfs {
+            diff_ids: Vec::new(),
+        },
+        config: None,
+    };
+    assert!(matches!(
+        image.snapshot_parent(),
+        Err(KatanaRuntimeError::ContainerdApi(message)) if message == "image has no layers"
+    ));
+    image.rootfs.diff_ids.push("sha256:base".into());
+    assert_eq!(image.snapshot_parent().unwrap(), "sha256:base");
+    image.rootfs.diff_ids.push("sha256:top".into());
+    assert_eq!(
+        image.snapshot_parent().unwrap(),
+        format!(
+            "sha256:{}",
+            hex::encode(Sha256::digest(b"sha256:base sha256:top"))
+        )
+    );
+}
+
+#[test]
 fn cleanup_accepts_missing_containerd_resources_only() {
     assert!(ignore_not_found(Status::not_found("no task")).is_ok());
     assert!(ignore_not_found(Status::permission_denied("cannot delete")).is_err());
