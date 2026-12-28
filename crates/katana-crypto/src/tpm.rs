@@ -66,6 +66,11 @@ fn fde_registry() -> PathBuf {
         })
 }
 
+/// Guard legacy object cleanup even when STATE policy validation is incomplete.
+pub fn is_state_handle(handle: u32) -> anyhow::Result<bool> {
+    Ok(fde_handle()? == Some(handle))
+}
+
 fn fde_handle() -> anyhow::Result<Option<u32>> {
     if std::env::var_os("KATANA_TPM_SEAL_HANDLE").is_some() {
         return configured_handle();

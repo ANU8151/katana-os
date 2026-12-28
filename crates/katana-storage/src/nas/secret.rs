@@ -1,9 +1,10 @@
 #![deny(unsafe_code)]
 
-use std::path::PathBuf;
+use std::fs;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
-use zeroize::{Zeroize, ZeroizeOnDrop};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::config::StorageConfig;
 use crate::error::{Result, StorageError};
@@ -13,12 +14,27 @@ use crate::tpm;
 
 /// NAS credentials — password is zeroized on drop.
 #[derive(Clone, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+#[serde(deny_unknown_fields)]
 pub struct NasCredentials {
     pub username: String,
     pub password: String,
 }
 
 // ── SecretStore ──────────────────────────────────────────────────────────────
+
+// The identity is sealed with the credentials, so renaming a valid object
+// cannot authorize it for a different tenant or share. Old objects contained
+// just the credentials and are upgraded on their first successful read.
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+enum Payload {
+    Bound {
+        tenant: String,
+        name: String,
+        credentials: NasCredentials,
+    },
+    Legacy(NasCredentials),
+}
 
 /// Each replacement is one atomic record containing only TPM object blobs
 /// and authenticated ciphertext. No persistent handle allocation for new records.
@@ -32,13 +48,16 @@ trait Backend: Send + Sync {
     fn available(&self) -> bool;
     fn seal(&self, data: &[u8]) -> Result<SealedRecord>;
     fn unseal(&self, record: &SealedRecord) -> Result<Vec<u8>>;
+    fn read_legacy(&self, handle: u32) -> Result<Vec<u8>>;
+    fn evict_legacy(&self, handle: u32) -> Result<()>;
 }
 
 struct Hardware;
 
 impl Backend for Hardware {
     fn available(&self) -> bool {
-        tpm::is_tpm_available()
+        katana_crypto::tpm::SecretSealingBackend::detect()
+            == katana_crypto::tpm::SecretSealingBackend::Hardware
     }
 
     fn seal(&self, data: &[u8]) -> Result<SealedRecord> {
@@ -48,8 +67,8 @@ impl Backend for Hardware {
         katana_crypto::tpm::seal_to_object_files(data, &public, &private)
             .map_err(|e| StorageError::TpmFailed(e.to_string()))?;
         Ok(SealedRecord {
-            public: std::fs::read(public)?,
-            private: std::fs::read(private)?,
+            public: fs::read(public)?,
+            private: fs::read(private)?,
         })
     }
 
@@ -57,10 +76,18 @@ impl Backend for Hardware {
         let dir = tempfile::tempdir()?;
         let public = dir.path().join("key.pub");
         let private = dir.path().join("key.priv");
-        std::fs::write(&public, &record.public)?;
-        std::fs::write(&private, &record.private)?;
+        fs::write(&public, &record.public)?;
+        fs::write(&private, &record.private)?;
         katana_crypto::tpm::unseal_from_object_files(&public, &private, &[0, 1, 7, 11, 14])
             .map_err(|e| StorageError::TpmFailed(e.to_string()))
+    }
+
+    fn read_legacy(&self, handle: u32) -> Result<Vec<u8>> {
+        tpm::unseal_key(handle)
+    }
+
+    fn evict_legacy(&self, handle: u32) -> Result<()> {
+        tpm::evict_handle(handle)
     }
 }
 
@@ -70,11 +97,32 @@ pub struct SecretStore {
     mutation: tokio::sync::Mutex<()>,
 }
 
-fn remove_if_present(path: &std::path::Path) -> Result<()> {
-    match std::fs::remove_file(path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        result => Ok(result?),
+// Only an absent record permits trying an older format. In particular, a
+// dangling symlink is a damaged record, not evidence of a pre-TPM store.
+fn regular_file(path: &Path) -> Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() => Ok(true),
+        Ok(_) => Err(StorageError::StoreIo("invalid NAS credential file".into())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e.into()),
     }
+}
+
+fn decode_legacy(bytes: &[u8]) -> Result<NasCredentials> {
+    serde_json::from_slice(bytes)
+        .map_err(|_| StorageError::Serialization("invalid legacy NAS credentials".into()))
+}
+
+fn remove_if_present(path: &Path) -> Result<bool> {
+    match fs::remove_file(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        result => result.map(|_| true).map_err(Into::into),
+    }
+}
+
+struct LegacyKey {
+    handle: u32,
+    credentials: NasCredentials,
 }
 
 impl SecretStore {
@@ -95,41 +143,128 @@ impl SecretStore {
         Ok(())
     }
 
-    fn persist(&self, dir: &std::path::Path, name: &str, data: &[u8]) -> Result<()> {
+    fn persist(
+        &self,
+        dir: &Path,
+        tenant: &str,
+        name: &str,
+        credentials: &NasCredentials,
+    ) -> Result<()> {
         use std::io::Write;
-        let record = self.backend.seal(data)?;
-        let check = zeroize::Zeroizing::new(self.backend.unseal(&record)?);
-        if check.as_slice() != data {
+        let data = Zeroizing::new(serde_json::to_vec(&Payload::Bound {
+            tenant: tenant.into(),
+            name: name.into(),
+            credentials: credentials.clone(),
+        })?);
+        let record = self.backend.seal(&data)?;
+        let check = Zeroizing::new(self.backend.unseal(&record)?);
+        if check.as_slice() != data.as_slice() {
             return Err(StorageError::TpmFailed(
                 "NAS sealing verification failed".into(),
             ));
         }
-        std::fs::create_dir_all(dir)?;
+        fs::create_dir_all(dir)?;
         let mut file = tempfile::NamedTempFile::new_in(dir)?;
         serde_json::to_writer(&mut file, &record)?;
         file.flush()?;
         file.as_file().sync_all()?;
         file.persist(dir.join(format!("{name}.tpm")))
             .map_err(|e| e.error)?;
-        std::fs::File::open(dir)?.sync_all()?;
-        Self::remove_legacy(dir, name)
+        fs::File::open(dir)?.sync_all()?;
+        Ok(())
     }
 
-    fn remove_legacy(dir: &std::path::Path, name: &str) -> Result<()> {
-        remove_if_present(&dir.join(format!("{name}.sealed")))?;
-        let handle = dir.join(format!("{name}.handle"));
-        if handle.try_exists()? {
-            tpm::evict_handle(Self::read_handle(&handle)?)?;
-            remove_if_present(&handle)?;
+    // The legacy allocator started at tpm_handle_base + 0x1000 independently
+    // for every tenant. Never act on a handle shared by multiple sidecars.
+    fn legacy_key(&self, dir: &Path, name: &str, cfg: &StorageConfig) -> Result<Option<LegacyKey>> {
+        let path = dir.join(format!("{name}.handle"));
+        if !regular_file(&path)? {
+            return Ok(None);
+        }
+        self.require_hardware(cfg)?;
+        let handle = Self::read_handle(&path)?;
+        // Only accept the first NAS-sized window above the volume namespace.
+        const NAS_OFFSETS: std::ops::Range<u32> = 0x1000..0x2000;
+        let in_range = handle
+            .checked_sub(cfg.tpm_handle_base)
+            .is_some_and(|offset| NAS_OFFSETS.contains(&offset));
+        if !in_range || !(0x8100_0000..=0x81ff_ffff).contains(&handle) {
+            return Err(StorageError::TpmFailed(
+                "handle outside legacy NAS range".into(),
+            ));
+        }
+        if katana_crypto::tpm::is_state_handle(handle)
+            .map_err(|_| StorageError::TpmFailed("cannot check STATE handle reservation".into()))?
+            || crate::volume::VolumeStore::load(cfg.state_file.clone())?
+                .volumes
+                .values()
+                .any(|volume| volume.tpm_handle == Some(handle))
+        {
+            return Err(StorageError::TpmFailed("reserved NAS key handle".into()));
+        }
+        self.check_unique_handle(&path, handle)?;
+        // A sidecar alone is not evidence that the object holds NAS credentials.
+        let data = Zeroizing::new(self.backend.read_legacy(handle)?);
+        Ok(Some(LegacyKey {
+            handle,
+            credentials: decode_legacy(&data)?,
+        }))
+    }
+
+    fn check_unique_handle(&self, path: &Path, handle: u32) -> Result<()> {
+        for tenant in fs::read_dir(self.data_dir.join("tenants"))? {
+            let tenant = tenant?;
+            if !tenant.file_type()?.is_dir() {
+                continue;
+            }
+            let secrets = tenant.path().join("secrets");
+            if secrets.is_symlink() {
+                return Err(StorageError::StoreIo(
+                    "invalid NAS credential directory".into(),
+                ));
+            }
+            let entries = match fs::read_dir(secrets) {
+                Ok(entries) => entries,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error.into()),
+            };
+            for entry in entries {
+                let other = entry?.path();
+                if other != path
+                    && other.extension().is_some_and(|ext| ext == "handle")
+                    && regular_file(&other)?
+                    && Self::read_handle(&other)? == handle
+                {
+                    return Err(StorageError::TpmFailed(
+                        "ambiguous legacy NAS handle".into(),
+                    ));
+                }
+            }
         }
         Ok(())
     }
 
-    fn read_handle(path: &std::path::Path) -> Result<u32> {
-        std::fs::read_to_string(path)?
+    fn read_handle(path: &Path) -> Result<u32> {
+        fs::read_to_string(path)?
             .trim()
             .parse()
             .map_err(|_| StorageError::TpmFailed("invalid NAS key handle".into()))
+    }
+
+    fn remove_legacy(&self, dir: &Path, name: &str, legacy: Option<LegacyKey>) -> Result<()> {
+        // Never retire the old key before the verified replacement and its
+        // directory entry are durable. A failed eviction leaves its sidecar
+        // available for the next cleanup attempt.
+        let removed = remove_if_present(&dir.join(format!("{name}.sealed")))?;
+        if !removed && legacy.is_none() {
+            return Ok(());
+        }
+        if let Some(key) = legacy {
+            self.backend.evict_legacy(key.handle)?;
+            remove_if_present(&dir.join(format!("{name}.handle")))?;
+        }
+        fs::File::open(dir)?.sync_all()?;
+        Ok(())
     }
 
     pub async fn store_credentials(
@@ -142,8 +277,9 @@ impl SecretStore {
         let _guard = self.mutation.lock().await;
         self.require_hardware(cfg)?;
         let dir = self.checked_dir(tenant, secret_name)?;
-        let bytes = zeroize::Zeroizing::new(serde_json::to_vec(creds)?);
-        self.persist(&dir, secret_name, &bytes)
+        let legacy = self.legacy_key(&dir, secret_name, cfg)?;
+        self.persist(&dir, tenant, secret_name, creds)?;
+        self.remove_legacy(&dir, secret_name, legacy)
     }
 
     pub async fn load_credentials(
@@ -156,28 +292,50 @@ impl SecretStore {
         self.require_hardware(cfg)?;
         let dir = self.checked_dir(tenant, secret_name)?;
         let record = dir.join(format!("{secret_name}.tpm"));
-        let handle = dir.join(format!("{secret_name}.handle"));
-        if record.try_exists()? {
-            let sealed = serde_json::from_slice(&std::fs::read(record)?)?;
-            let raw = zeroize::Zeroizing::new(self.backend.unseal(&sealed)?);
-            let credentials = serde_json::from_slice(&raw)?;
-            Self::remove_legacy(&dir, secret_name)?;
-            return Ok(credentials);
-        }
-        // Never downgrade a TPM record to a stale plaintext copy. A legacy disk
-        // record may only be returned after verified migration to the TPM.
-        let raw = zeroize::Zeroizing::new(if handle.try_exists()? {
-            tpm::unseal_key(Self::read_handle(&handle)?)?
-        } else {
-            std::fs::read(dir.join(format!("{secret_name}.sealed"))).map_err(|_| {
-                StorageError::SecretNotFound {
-                    secret_id: secret_name.into(),
+        // Authenticate the current record before inspecting any legacy key.
+        let current = if regular_file(&record)? {
+            let sealed = serde_json::from_slice(&fs::read(record)?)
+                .map_err(|_| StorageError::Serialization("invalid sealed NAS record".into()))?;
+            let raw = Zeroizing::new(self.backend.unseal(&sealed)?);
+            let payload = serde_json::from_slice(&raw).map_err(|_| {
+                StorageError::Serialization("invalid sealed NAS credentials".into())
+            })?;
+            match payload {
+                Payload::Bound {
+                    tenant: owner,
+                    name,
+                    credentials,
+                } => {
+                    if owner != tenant || name != secret_name {
+                        return Err(StorageError::TpmFailed(
+                            "NAS credential identity mismatch".into(),
+                        ));
+                    }
+                    Some((credentials, false))
                 }
-            })?
-        });
-        let credentials: NasCredentials = serde_json::from_slice(&raw)?;
-        let canonical = zeroize::Zeroizing::new(serde_json::to_vec(&credentials)?);
-        self.persist(&dir, secret_name, &canonical)?;
+                Payload::Legacy(credentials) => Some((credentials, true)),
+            }
+        } else {
+            None
+        };
+        let legacy = self.legacy_key(&dir, secret_name, cfg)?;
+        let (credentials, migrate) = match (current, &legacy) {
+            (Some(verified), _) => verified,
+            (None, Some(key)) => (key.credentials.clone(), true),
+            (None, None) => {
+                let path = dir.join(format!("{secret_name}.sealed"));
+                if !regular_file(&path)? {
+                    return Err(StorageError::SecretNotFound {
+                        secret_id: secret_name.into(),
+                    });
+                }
+                (decode_legacy(&Zeroizing::new(fs::read(path)?))?, true)
+            }
+        };
+        if migrate {
+            self.persist(&dir, tenant, secret_name, &credentials)?;
+        }
+        self.remove_legacy(&dir, secret_name, legacy)?;
         Ok(credentials)
     }
 
@@ -185,7 +343,7 @@ impl SecretStore {
         self.checked_dir(tenant, secret_name).is_ok_and(|dir| {
             ["tpm", "handle", "sealed"]
                 .iter()
-                .any(|ext| dir.join(format!("{secret_name}.{ext}")).is_file())
+                .any(|ext| regular_file(&dir.join(format!("{secret_name}.{ext}"))).unwrap_or(false))
         })
     }
 
@@ -193,12 +351,18 @@ impl SecretStore {
         &self,
         secret_name: &str,
         tenant: &str,
-        _cfg: &StorageConfig,
+        cfg: &StorageConfig,
     ) -> Result<()> {
         let _guard = self.mutation.lock().await;
         let dir = self.checked_dir(tenant, secret_name)?;
-        Self::remove_legacy(&dir, secret_name)?;
-        remove_if_present(&dir.join(format!("{secret_name}.tpm")))
+        if !dir.try_exists()? {
+            return Ok(());
+        }
+        let legacy = self.legacy_key(&dir, secret_name, cfg)?;
+        self.remove_legacy(&dir, secret_name, legacy)?;
+        remove_if_present(&dir.join(format!("{secret_name}.tpm")))?;
+        fs::File::open(dir)?.sync_all()?;
+        Ok(())
     }
 
     fn checked_dir(&self, tenant: &str, name: &str) -> Result<PathBuf> {
@@ -210,7 +374,15 @@ impl SecretStore {
                 "invalid tenant or NAS secret name".into(),
             ));
         }
-        Ok(self.secrets_dir(tenant))
+        let dir = self.secrets_dir(tenant);
+        for component in dir.ancestors().take(3) {
+            if component.is_symlink() {
+                return Err(StorageError::InvalidVolumeRequest(
+                    "invalid NAS credential directory".into(),
+                ));
+            }
+        }
+        Ok(dir)
     }
 
     /// List secret names for a tenant.
@@ -220,8 +392,11 @@ impl SecretStore {
         };
         let mut names = Vec::new();
 
-        if let Ok(entries) = std::fs::read_dir(&secrets_dir) {
+        if let Ok(entries) = fs::read_dir(&secrets_dir) {
             for entry in entries.flatten() {
+                if !entry.file_type().is_ok_and(|ty| ty.is_file()) {
+                    continue;
+                }
                 let path = entry.path();
                 if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
                     let ext = path.extension().and_then(|e| e.to_str());
