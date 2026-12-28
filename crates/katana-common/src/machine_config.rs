@@ -667,6 +667,20 @@ pub fn parse_machine_config(yaml: &str) -> Result<MachineConfig, ConfigError> {
 pub fn parse_machine_config_with_report(
     yaml: &str,
 ) -> Result<NormalizedMachineConfig, ConfigError> {
+    normalize_machine_config(yaml, false)
+}
+
+/// During first boot, an explicit install request must never fall through to
+/// the config-only reboot path. Check the merged document before Option maps
+/// an explicit null to the same value as an omitted field.
+pub fn parse_maintenance_machine_config(yaml: &str) -> Result<MachineConfig, ConfigError> {
+    Ok(normalize_machine_config(yaml, true)?.config)
+}
+
+fn normalize_machine_config(
+    yaml: &str,
+    maintenance: bool,
+) -> Result<NormalizedMachineConfig, ConfigError> {
     // Split on document boundaries.  We accept both `\n---\n` and `---\n` at
     // the start of a line so that the first document needn't be preceded by `---`.
     let raw_parts: Vec<&str> = yaml.split("\n---").collect();
@@ -707,6 +721,17 @@ pub fn parse_machine_config_with_report(
     {
         return Err(ConfigError::Validation(
             "initial provisioning documents require ApplyConfiguration".into(),
+        ));
+    }
+    if maintenance
+        && (merged.get("install").is_some()
+            || merged
+                .get("machine")
+                .and_then(|machine| machine.get("install"))
+                .is_some_and(serde_yaml::Value::is_null))
+    {
+        return Err(ConfigError::Validation(
+            "expected a machine.install mapping".into(),
         ));
     }
     let migration = migrate_machine_config_value(&mut merged);
@@ -1075,8 +1100,8 @@ pub fn validate(config: &MachineConfig) -> Result<Vec<String>, ConfigError> {
     if let Some(ref version) = config.api_version {
         if !SUPPORTED_API_VERSIONS.contains(&version.as_str()) {
             warnings.push(format!(
-                "unknown apiVersion {:?} — supported: {:?}",
-                version, SUPPORTED_API_VERSIONS
+                "unknown apiVersion — supported: {:?}",
+                SUPPORTED_API_VERSIONS
             ));
         }
     }
@@ -1084,9 +1109,9 @@ pub fn validate(config: &MachineConfig) -> Result<Vec<String>, ConfigError> {
     let spec = &config.machine;
 
     if let Some(install) = &spec.install {
-        if install.disk.trim().is_empty() {
+        if install.disk.trim().is_empty() || install.disk.chars().any(char::is_control) {
             return Err(ConfigError::Validation(
-                "machine.install.disk must not be empty".into(),
+                "machine.install.disk must not be empty or contain control characters".into(),
             ));
         }
         let image = install.image.as_deref().map(str::trim).unwrap_or("");
@@ -1257,7 +1282,7 @@ pub fn validate(config: &MachineConfig) -> Result<Vec<String>, ConfigError> {
     }
 
     // Network interfaces
-    for iface in &spec.network.interfaces {
+    for (index, iface) in spec.network.interfaces.iter().enumerate() {
         if iface.name.trim().is_empty() {
             let has_match = iface.match_.as_ref().is_some_and(|m| {
                 m.name.as_deref().is_some_and(|v| !v.trim().is_empty())
@@ -1287,8 +1312,7 @@ pub fn validate(config: &MachineConfig) -> Result<Vec<String>, ConfigError> {
 
         if iface.dhcp && !iface.addresses.is_empty() {
             warnings.push(format!(
-                "interface {}: both dhcp=true and static addresses set — dhcp takes precedence",
-                iface.name
+                "machine.network.interfaces[{index}]: both dhcp=true and static addresses set — dhcp takes precedence"
             ));
         }
 
@@ -1389,7 +1413,7 @@ pub fn validate(config: &MachineConfig) -> Result<Vec<String>, ConfigError> {
                 .into(),
         );
     }
-    for extension in &spec.extensions.items {
+    for (index, extension) in spec.extensions.items.iter().enumerate() {
         if extension.name.trim().is_empty() {
             return Err(ConfigError::Validation(
                 "machine.extensions.items[].name must not be empty".into(),
@@ -1408,8 +1432,7 @@ pub fn validate(config: &MachineConfig) -> Result<Vec<String>, ConfigError> {
         }
         if extension.digest.is_none() {
             warnings.push(format!(
-                "machine.extensions.items[{}] has no digest pin",
-                extension.name
+                "machine.extensions.items[{index}] has no digest pin"
             ));
         }
     }

@@ -216,36 +216,49 @@ impl MaintenanceService for MaintenanceServiceImpl {
         // request nor arbitrary diagnostics may reach logs or the RPC status.
         let yaml = std::str::from_utf8(&data)
             .map_err(|_| Status::invalid_argument("config data is not valid UTF-8"))?;
-        let cfg = katana_common::machine_config::parse_machine_config(yaml)
+        let cfg = katana_common::machine_config::parse_maintenance_machine_config(yaml)
             .map_err(|_| Status::invalid_argument("invalid MachineConfig YAML or schema"))?;
         katana_common::machine_config::validate(&cfg)
             .map_err(|_| Status::invalid_argument("MachineConfig validation failed"))?;
         let install_disk = cfg.machine.install.as_ref().map(|i| i.disk.as_str());
-        if install_disk.is_none() && yaml.contains("install:") {
-            return Err(Status::invalid_argument("unrecognized install block"));
-        }
-
-        // Always stage the config to /run/katana/install-config first.
-        // /run is mounted as tmpfs early in boot — unconditionally writable on
-        // both live ISO and disk-booted nodes.  The installer reads from this
-        // path and persists the config to the STATE partition.
-        //
-        // Also attempt to write to the canonical path (/etc/katana/config.yaml)
-        // so that a config-only reboot path works on disk-booted
-        // nodes where STATE is bind-mounted over /etc/katana.
-        write_private_config(&self.run_dir.join("install-config"), &data)
+        // PID 1 consumes install-config on a live ISO. A config-only reboot
+        // requires the canonical copy because /run disappears on reboot.
+        let stage_path = self.run_dir.join("install-config");
+        let mut staged = PendingConfig::stage(&stage_path, &data)
             .map_err(|_| Status::internal("cannot stage machine configuration"))?;
-        let wrote_canonical = write_private_config(&self.config_path, &data).is_ok();
+        let mut canonical = match PendingConfig::stage(&self.config_path, &data) {
+            Ok(file) => Some(file),
+            Err(_) if install_disk.is_some() => {
+                info!(
+                    peer,
+                    "maintenance: using staged configuration for live installation"
+                );
+                None
+            }
+            Err(_) => return Err(Status::internal("cannot persist machine configuration")),
+        };
 
-        if wrote_canonical {
-            info!(peer, config = %self.config_path.display(), "maintenance: config also saved to canonical path");
+        let command = if install_disk.is_some() {
+            "install"
         } else {
-            info!(
-                peer,
-                "maintenance: canonical path read-only (live ISO) — install-config at {} is authoritative",
-                katana_common::machine_config::INSTALL_CONFIG_PATH
-            );
+            "reboot"
+        };
+        let response = crate::services::machine::init_ctl_send_at(
+            &self.run_dir.join("init.sock"),
+            command,
+            install_disk,
+        )
+        .await?;
+        let reply: serde_json::Value = serde_json::from_str(&response)
+            .map_err(|_| Status::internal("invalid PID1 response"))?;
+        if reply.get("ok").and_then(serde_json::Value::as_bool) != Some(true) {
+            return Err(Status::internal("PID1 rejected configuration request"));
         }
+        staged.committed = true;
+        if let Some(file) = &mut canonical {
+            file.committed = true;
+        }
+        info!(peer, command, "maintenance: PID1 accepted configuration");
 
         // If config includes an operator CA, remove the self-generated ca.crt so
         // that pki.rs treats the next boot as first-boot and installs the operator CA.
@@ -274,44 +287,6 @@ impl MaintenanceService for MaintenanceServiceImpl {
             }
         }
 
-        if let Some(disk) = install_disk {
-            info!(peer, "maintenance: queueing validated install");
-            // Update boot-phase immediately so the dashboard shows "Installing"
-            // while PID1 receives the typed install command.
-            let _ = std::fs::write(self.run_dir.join("boot-phase"), "Install");
-            let response = crate::services::machine::init_ctl_send_at(
-                &self.run_dir.join("init.sock"),
-                "install",
-                Some(disk),
-            )
-            .await?;
-            if !response.contains(r#""ok":true"#) {
-                return Err(Status::internal("PID1 rejected install request"));
-            }
-            info!(peer, "maintenance: typed install command queued in PID1");
-        } else {
-            // No install.disk — config-only apply; signal katana-init to reboot so
-            // the new config (including any operator CA) takes effect.
-            // Analogous to Talos's apply-config auto-reboot on first boot.
-            info!(
-                peer,
-                "maintenance: no install.disk in config — queueing typed PID1 reboot"
-            );
-            let response = crate::services::machine::init_ctl_send_at(
-                &self.run_dir.join("init.sock"),
-                "reboot",
-                None,
-            )
-            .await?;
-            if !response.contains(r#""ok":true"#) {
-                return Err(Status::internal("PID1 rejected reboot request"));
-            }
-        }
-
-        info!(
-            peer,
-            "maintenance: ApplyConfig complete — returning success"
-        );
         match std::fs::remove_file(self.run_dir.join("bootstrap-token")) {
             Ok(()) => info!(peer, "maintenance: bootstrap token revoked"),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -423,16 +398,43 @@ fn write_pending_install(pending: &PendingInstall) -> std::io::Result<()> {
     directory.sync_all()
 }
 
-fn write_private_config(path: &Path, data: &[u8]) -> std::io::Result<()> {
-    use std::io::Write;
-    let parent = path.parent().ok_or(std::io::ErrorKind::InvalidInput)?;
-    std::fs::create_dir_all(parent)?;
-    // NamedTempFile creates the replacement with mode 0600 from the start.
-    let mut file = tempfile::NamedTempFile::new_in(parent)?;
-    file.write_all(data)?;
-    file.as_file().sync_all()?;
-    file.persist(path)?;
-    Ok(())
+/// PID 1 reads the staged file as soon as it accepts an install. Keep the
+/// previous bytes private until the command has been acknowledged.
+struct PendingConfig<'a> {
+    path: &'a Path,
+    previous: Option<Vec<u8>>,
+    committed: bool,
+}
+
+impl<'a> PendingConfig<'a> {
+    fn stage(path: &'a Path, data: &[u8]) -> std::io::Result<Self> {
+        let previous = match std::fs::read(path) {
+            Ok(bytes) => Some(bytes),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error),
+        };
+        crate::config::write_private_config(path, data)?;
+        Ok(Self {
+            path,
+            previous,
+            committed: false,
+        })
+    }
+}
+
+impl Drop for PendingConfig<'_> {
+    fn drop(&mut self) {
+        if self.committed {
+            return;
+        }
+        let result = match &self.previous {
+            Some(bytes) => crate::config::write_private_config(self.path, bytes),
+            None => std::fs::remove_file(self.path),
+        };
+        if let Err(error) = result {
+            warn!(%error, path = %self.path.display(), "maintenance: cannot restore previous configuration");
+        }
+    }
 }
 
 #[cfg(test)]

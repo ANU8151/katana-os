@@ -15,6 +15,18 @@ pub enum ConfigError {
     Parse(#[from] serde_yaml::Error),
 }
 
+pub(crate) fn write_private_config(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let parent = path.parent().ok_or(std::io::ErrorKind::InvalidInput)?;
+    std::fs::create_dir_all(parent)?;
+    // NamedTempFile creates the replacement with mode 0600 from the start.
+    let mut file = tempfile::NamedTempFile::new_in(parent)?;
+    file.write_all(data)?;
+    file.as_file().sync_all()?;
+    file.persist(path)?;
+    Ok(())
+}
+
 /// API server configuration, loaded from /etc/katana/api.yaml.
 #[derive(Debug, Clone, Deserialize)]
 pub struct ApiConfig {

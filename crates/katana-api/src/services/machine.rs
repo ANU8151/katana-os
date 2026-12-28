@@ -221,10 +221,10 @@ impl MachineService for MachineServiceImpl {
 
         let proposed_config =
             katana_common::machine_config::parse_machine_config(&params.config_yaml)
-                .map_err(|e| Status::invalid_argument(format!("config parse error: {e}")))?;
+                .map_err(|_| Status::invalid_argument("invalid MachineConfig YAML or schema"))?;
 
         let warnings = katana_common::machine_config::validate(&proposed_config)
-            .map_err(|e| Status::invalid_argument(format!("config validation error: {e}")))?;
+            .map_err(|_| Status::invalid_argument("MachineConfig validation failed"))?;
 
         if warnings_as_errors && !warnings.is_empty() {
             return Err(Status::invalid_argument(format!(
@@ -271,10 +271,11 @@ impl MachineService for MachineServiceImpl {
         // STAGED = 2
         if mode == 2 {
             let staged_path = katana_common::machine_config::STAGED_CONFIG_PATH;
-            tokio::fs::create_dir_all("/run/katana").await.ok();
-            tokio::fs::write(staged_path, &params.config_yaml)
-                .await
-                .map_err(|e| Status::internal(format!("failed to write staged config: {e}")))?;
+            crate::config::write_private_config(
+                std::path::Path::new(staged_path),
+                params.config_yaml.as_bytes(),
+            )
+            .map_err(|_| Status::internal("failed to write staged config"))?;
             info!(
                 path = staged_path,
                 "apply_config staged: config queued for next boot"
@@ -296,10 +297,11 @@ impl MachineService for MachineServiceImpl {
 
         // REBOOT (0) or NO_REBOOT (1) — write immediately.
         let config_path = katana_common::machine_config::MACHINE_CONFIG_PATH;
-        tokio::fs::create_dir_all("/etc/katana").await.ok();
-        tokio::fs::write(config_path, &params.config_yaml)
-            .await
-            .map_err(|e| Status::internal(format!("failed to write config: {e}")))?;
+        crate::config::write_private_config(
+            std::path::Path::new(config_path),
+            params.config_yaml.as_bytes(),
+        )
+        .map_err(|_| Status::internal("failed to write config"))?;
         info!(mode, "apply_config: config written");
 
         // Persist new generation counter.
@@ -1432,14 +1434,20 @@ fn now_ns() -> u64 {
 
 /// Format a list of config diffs as a compact human-readable summary string.
 fn format_diff_summary(diffs: &[katana_common::machine_config::ConfigDiff]) -> String {
-    if diffs.is_empty() {
-        return String::new();
+    // Both values and dynamic map keys (labels, sysctls, artifact names)
+    // can contain credentials. Report only the schema section that changed.
+    let mut sections = std::collections::BTreeSet::new();
+    for diff in diffs {
+        let mut parts = diff.path.split('.');
+        if let Some(field) = parts.next() {
+            let section = match (field, parts.next()) {
+                ("machine", Some(name)) => format!("machine.{name}"),
+                _ => field.to_string(),
+            };
+            sections.insert(format!("  {section}"));
+        }
     }
-    diffs
-        .iter()
-        .map(|d| format!("  {} : {} → {}", d.path, d.from, d.to))
-        .collect::<Vec<_>>()
-        .join("\n")
+    sections.into_iter().collect::<Vec<_>>().join("\n")
 }
 
 /// Get (total_bytes, used_bytes, avail_bytes) for a path via statvfs.
@@ -2271,7 +2279,43 @@ fn scan_block_devices() -> Vec<DiskInfo> {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_tpm2_pcrread_sha256;
+    use super::*;
+    use crate::interceptor::CallerIdentity;
+
+    #[tokio::test]
+    async fn apply_config_diagnostics_do_not_echo_yaml_or_diff_values() {
+        let api = MachineServiceImpl::default();
+        let sentinel = "private-sentinel";
+        let apply = |yaml: String, warnings_as_errors| {
+            let mut request = Request::new(ApplyConfigRequest {
+                config_yaml: yaml,
+                mode: ApplyMode::DryRun as i32,
+                warnings_as_errors,
+                ..Default::default()
+            });
+            request.extensions_mut().insert(CallerIdentity {
+                identity: "admin".into(),
+                role: Some(Role::Admin),
+            });
+            api.apply_config(request)
+        };
+        for yaml in [
+            format!("machine: {{install: {{disk: [{sentinel}]}}}}"),
+            format!("machine: {{network: {{interfaces: [{{name: eth0, addresses: [{sentinel}]}}]}}}}"),
+            format!("machine: {{network: {{interfaces: [{{name: {sentinel}, dhcp: true, addresses: [192.0.2.2/24]}}]}}}}"),
+        ] {
+            let status = apply(yaml, true).await.unwrap_err();
+            assert_eq!(status.code(), tonic::Code::InvalidArgument);
+            assert!(!status.message().contains(sentinel));
+        }
+        let yaml = format!("machine:\n  network:\n    interfaces: [{{name: {sentinel}, dhcp: true, addresses: [192.0.2.2/24]}}]\n  labels: {{{sentinel}: value}}\n  security:\n    ca: {{crt: cert, key: {sentinel}}}\n");
+        let response = apply(yaml, false).await.unwrap().into_inner();
+        assert!(response.diff_summary.contains("machine.security"));
+        assert!(response.diff_summary.contains("machine.labels"));
+        assert!(!response.diff_summary.contains(sentinel));
+        assert!(!response.warnings.is_empty());
+        assert!(!response.warnings.join(" ").contains(sentinel));
+    }
 
     #[test]
     fn parses_tpm2_pcrread_sha256_output() {
