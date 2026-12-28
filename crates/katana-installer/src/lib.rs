@@ -1216,6 +1216,7 @@ fn install_efi(
     }: EfiInstallDevices<'_>,
     verity: &installer_artifact::VerityDescriptor,
     extra_kernel_args: &[String],
+    state_args: &str,
     installed_initrd: Option<&str>,
     fresh_layout: bool,
 ) -> anyhow::Result<()> {
@@ -1318,7 +1319,7 @@ fn install_efi(
          katana.verity_root={} katana.verity_salt={} \
          katana.state={state_dev} katana.ephemeral={ephemeral_dev} \
          KATANA_CGROUP_DIR=/sys/fs/cgroup/katana \
-         panic=10 loglevel=7{extra} katana.slot={slot}",
+         panic=10 loglevel=7{extra} {state_args} katana.slot={slot}",
             verity.data_blocks, verity.hash_start, verity.root_hash, verity.salt
         )
     };
@@ -1678,6 +1679,11 @@ pub fn write_verified_slot_payload(
     }
     let manifest = installer_artifact::verify_payload_dir(payload_dir, public_key_hex)
         .with_context(|| format!("verify upgrade payload at {}", payload_dir.display()))?;
+    // Revalidate the enrolled object on upgrade as well. Never carry
+    // operator recovery credentials into a new slot.
+    let access = state::StateAccess::for_install()?;
+    let state_args = state::check_payload(&access, payload_dir, &[])?;
+    drop(access);
     let esp_dev = katana_common::disk_layout::esp_device()
         .context("upgrade requires an EFI or KATANA-EFI system partition")?;
     prepare_install_dir(UKI_STAGING_DIR)?;
@@ -1703,7 +1709,7 @@ pub fn write_verified_slot_payload(
          katana.verity_data_blocks={} katana.verity_hash_start={} katana.verity_root={} \
          katana.verity_salt={} katana.state=/dev/disk/by-partlabel/KATANA_STATE \
          katana.ephemeral=/dev/disk/by-partlabel/KATANA_EPHEMERAL \
-         KATANA_CGROUP_DIR=/sys/fs/cgroup/katana panic=10 loglevel=7 katana.slot={slot}",
+         KATANA_CGROUP_DIR=/sys/fs/cgroup/katana panic=10 loglevel=7 {state_args} katana.slot={slot}",
         manifest.verity_params.data_blocks,
         manifest.verity_params.hash_start,
         manifest.verity_params.root_hash,

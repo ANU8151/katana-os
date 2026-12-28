@@ -47,7 +47,12 @@ headers stop activation. Recovery of an existing LUKS2 volume requires
 `katana.state.recovery=1` and a valid lifecycle policy. Prefer the legacy EFI
 recovery variable. Kernel command-line keys are visible in boot diagnostics.
 Plaintext STATE requires a development ISO plus both `katana.dev=1` and
-`katana.state.encrypt=0`.
+`katana.state.encrypt=0`. The live installer and slot updater carry those
+two flags only between development images marked for plaintext STATE. They
+reject a production/development mode change, missing or mismatched public
+enrollment, and absent target unlock commands before writing the destination.
+A policy change or a plaintext-to-LUKS migration needs a separate recovery
+plan. For isolated tests, see the [enrolled QEMU example](OPERATIONS.md#production-testing-qemu-uefi-talos-style-mtls).
 
 ## Runtime access and PKI
 

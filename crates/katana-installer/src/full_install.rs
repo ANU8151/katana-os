@@ -177,6 +177,7 @@ fn install_verified(
     let fresh_layout = existing.is_none();
     let access =
         state::StateAccess::for_install().context("authorize STATE before disk changes")?;
+    let state_args = state::check_payload(&access, payload_dir, extra_kernel_args)?;
     let mounted_state = !fresh_layout && mounted_at(access.mounted_device(&state), STATE_MOUNT)?;
     if mounted_state && access.mounted_device(&state) != state {
         let mapper = fs::canonicalize(access.mounted_device(&state))?;
@@ -260,6 +261,7 @@ fn install_verified(
         },
         &manifest.verity_params,
         extra_kernel_args,
+        state_args,
         installed_initrd,
         fresh_layout,
     )?;

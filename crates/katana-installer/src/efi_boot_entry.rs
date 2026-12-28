@@ -10,7 +10,20 @@ const EFI_VARS: &str = "/sys/firmware/efi/efivars";
 const GLOBAL_GUID: &str = "8be4df61-93ca-11d2-aa0d-00e098032b8c";
 const ATTRIBUTES: [u8; 4] = 7_u32.to_le_bytes();
 
-pub fn register(esp: &Partition) -> anyhow::Result<()> {
+/// Recovery runs in PID 1 before firmware registration. Mount efivarfs
+/// temporarily for reading without changing the flags of an existing mount.
+pub(super) fn read_recovery_variable(path: &Path) -> anyhow::Result<Vec<u8>> {
+    let mounted = ensure_efivars(
+        MsFlags::MS_RDONLY | MsFlags::MS_NOSUID | MsFlags::MS_NODEV | MsFlags::MS_NOEXEC,
+    )?;
+    let variable = fs::read(path);
+    if mounted {
+        nix::mount::umount(EFI_VARS).context("unmount recovery efivarfs")?;
+    }
+    Ok(variable?)
+}
+
+fn ensure_efivars(flags: MsFlags) -> anyhow::Result<bool> {
     let vars = Path::new(EFI_VARS);
     let metadata = fs::metadata(vars)
         .with_context(|| format!("inspect EFI variable mountpoint {EFI_VARS}"))?;
@@ -23,11 +36,18 @@ pub fn register(esp: &Partition) -> anyhow::Result<()> {
             Some("efivarfs"),
             vars,
             Some("efivarfs"),
-            MsFlags::empty(),
+            flags,
             None::<&str>,
         )
         .with_context(|| format!("mount efivarfs at {EFI_VARS}"))?;
+        return Ok(true);
     }
+    Ok(false)
+}
+
+pub fn register(esp: &Partition) -> anyhow::Result<()> {
+    ensure_efivars(MsFlags::empty())?;
+    let vars = Path::new(EFI_VARS);
     let entry = load_option(esp);
     let order_path = vars.join(format!("BootOrder-{GLOBAL_GUID}"));
     let order = match fs::read(&order_path) {

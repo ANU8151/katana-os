@@ -88,11 +88,18 @@ fn fde_policy_file() -> anyhow::Result<Option<PathBuf>> {
     Ok(path.is_file().then_some(path))
 }
 
-pub fn validate_fde_lifecycle_policy() -> anyhow::Result<()> {
+#[derive(PartialEq, Eq)]
+pub struct StateEnrollment {
+    handle: u32,
+    policy: [u8; 32],
+    ak: String,
+}
+
+pub fn validate_fde_lifecycle_policy() -> anyhow::Result<StateEnrollment> {
     if !is_tpm_available() {
         anyhow::bail!("TPM/FDE lifecycle requires /dev/tpm0 or /dev/tpmrm0");
     }
-    check_state_inputs(
+    read_enrollment(
         fde_handle()?,
         fde_policy_file()?.as_deref(),
         &fde_registry(),
@@ -100,12 +107,28 @@ pub fn validate_fde_lifecycle_policy() -> anyhow::Result<()> {
     )
 }
 
-fn check_state_inputs(
+/// Read only the target's signed early-boot files. The installer's environment
+/// and mounted STATE must never supply missing fields for the next boot.
+pub fn image_state_enrollment(root: &Path) -> anyhow::Result<StateEnrollment> {
+    let dir = root.join(EARLY_FDE.trim_start_matches('/'));
+    let raw = std::fs::read_to_string(dir.join("handle"))?;
+    read_enrollment(
+        Some(u32::from_str_radix(
+            raw.trim().trim_start_matches("0x"),
+            16,
+        )?),
+        Some(&dir.join("policy.bin")),
+        &dir.join("ak-registry.json"),
+        false,
+    )
+}
+
+fn read_enrollment(
     handle: Option<u32>,
     policy: Option<&Path>,
     registry: &Path,
     software: bool,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<StateEnrollment> {
     let handle =
         handle.ok_or_else(|| anyhow::anyhow!("TPM/FDE requires KATANA_TPM_SEAL_HANDLE"))?;
     anyhow::ensure!(
@@ -134,7 +157,16 @@ fn check_state_inputs(
         !software,
         "TPM/FDE lifecycle forbids insecure software seal fallback in production"
     );
-    Ok(())
+    Ok(StateEnrollment {
+        handle,
+        policy: std::fs::read(policy)?
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("invalid STATE policy size"))?,
+        ak: enrollment["ak_public_sha256"]
+            .as_str()
+            .unwrap_or_default()
+            .to_ascii_lowercase(),
+    })
 }
 
 /// A dedicated, pre-enrolled STATE object. Never evict or overwrite a
@@ -142,29 +174,24 @@ fn check_state_inputs(
 pub struct StateHandle(String);
 
 pub fn validated_state_handle() -> anyhow::Result<StateHandle> {
-    validate_fde_lifecycle_policy()?;
-    let handle = format!(
-        "0x{:08x}",
-        fde_handle()?.ok_or_else(|| anyhow::anyhow!("missing STATE handle"))?
-    );
-    let policy =
-        std::fs::read(fde_policy_file()?.ok_or_else(|| anyhow::anyhow!("missing STATE policy"))?)?;
+    let enrollment = validate_fde_lifecycle_policy()?;
+    let handle = format!("0x{:08x}", enrollment.handle);
     let tmp = tempfile::tempdir_in("/run")?;
     let public = tmp.path().join("state.pub");
     tpm_output(
         "tpm2_readpublic",
-        Command::new("tpm2_readpublic")
+        Command::new("/usr/local/bin/tpm2_readpublic")
             .args(["-Q", "-c", &handle, "-f", "tss", "-o"])
             .arg(&public)
             .output()?,
     )?;
-    verify_state_public(&std::fs::read(public)?, &policy)?;
+    verify_state_public(&std::fs::read(public)?, &enrollment.policy)?;
     Ok(StateHandle(handle))
 }
 
 impl StateHandle {
     pub fn unseal(self) -> anyhow::Result<Zeroizing<Vec<u8>>> {
-        let output = Command::new("tpm2_unseal")
+        let output = Command::new("/usr/local/bin/tpm2_unseal")
             .args(["-c", &self.0, "-p", "pcr:sha256:7"])
             .output()?;
         let key = Zeroizing::new(tpm_output("tpm2_unseal", output)?);
@@ -780,20 +807,20 @@ mod secret_tests {
         let handle = Some(0x81010020);
         let file = Some(policy.as_path());
         std::fs::write(&policy, [1; 32])?;
-        assert!(check_state_inputs(handle, file, &registry, false).is_err());
+        assert!(read_enrollment(handle, file, &registry, false).is_err());
         std::fs::write(
             &registry,
             serde_json::to_vec(
                 &serde_json::json!({"ak_public_sha256":format!("sha256:{}", "01".repeat(32))}),
             )?,
         )?;
-        assert!(check_state_inputs(None, file, &registry, false).is_err());
-        assert!(check_state_inputs(Some(1), file, &registry, false).is_err());
-        assert!(check_state_inputs(handle, None, &registry, false).is_err());
-        assert!(check_state_inputs(handle, file, &registry, true).is_err());
-        check_state_inputs(handle, file, &registry, false)?;
+        assert!(read_enrollment(None, file, &registry, false).is_err());
+        assert!(read_enrollment(Some(1), file, &registry, false).is_err());
+        assert!(read_enrollment(handle, None, &registry, false).is_err());
+        assert!(read_enrollment(handle, file, &registry, true).is_err());
+        read_enrollment(handle, file, &registry, false)?;
         std::fs::write(&policy, [])?;
-        assert!(check_state_inputs(handle, file, &registry, false).is_err());
+        assert!(read_enrollment(handle, file, &registry, false).is_err());
         Ok(())
     }
 

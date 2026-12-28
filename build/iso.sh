@@ -666,7 +666,10 @@ if [ -f /usr/share/doc/chrony/copyright ]; then
 fi
 
 # util-linux tools — loop devices (losetup), block device ioctl (blockdev).
-for ubin in losetup blockdev wipefs; do
+[ -x "$ROOTFS_DIR/usr/sbin/cryptsetup" ] || { echo "ERROR: missing STATE cryptsetup" >&2; exit 1; }
+copy_elf /usr/sbin/losetup
+[ -x "$ROOTFS_DIR/usr/sbin/losetup" ] || { echo "ERROR: STATE preflight needs losetup" >&2; exit 1; }
+for ubin in blockdev wipefs; do
     copy_elf "/usr/sbin/${ubin}" 2>/dev/null \
         || copy_elf "/sbin/${ubin}" 2>/dev/null \
         || true
@@ -1224,6 +1227,11 @@ if [ -n "${VERITY_ROOT_HASH}" ]; then
     VERITY_PARAM=" katana.verity_root=${VERITY_ROOT_HASH}"
 fi
 BASE_OPTS="console=tty0 console=ttyS0,115200${VERITY_PARAM} KATANA_CGROUP_DIR=/sys/fs/cgroup/katana panic=10 loglevel=7 mds=full,nosmt nokaslr init=/usr/local/bin/katana-loader"
+# GRUB has a separate debug entry. The UEFI path uses the embedded UKI
+# command line, so development media must select the same STATE mode here.
+if [ "$IK_DEV_ISO" = 1 ]; then
+    BASE_OPTS="$BASE_OPTS katana.dev=1 katana.state.encrypt=0"
+fi
 
 # ── Step E2: Build UKI (Unified Kernel Image) ─────────────────────────────────
 #

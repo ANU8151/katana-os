@@ -8,6 +8,9 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use zeroize::Zeroizing;
 
+mod preflight;
+pub(super) use preflight::check_payload;
+
 const MAPPER: &str = "/dev/mapper/katana-state";
 const EFI_KEY: &str =
     "/sys/firmware/efi/efivars/KatanaStateKey-8be4df61-93ca-11d2-aa0d-00e098032b8c";
@@ -31,7 +34,7 @@ impl StateDevice {
 impl Drop for StateDevice {
     fn drop(&mut self) {
         if self.close
-            && !Command::new("cryptsetup")
+            && !Command::new("/usr/sbin/cryptsetup")
                 .args(["close", "katana-state"])
                 .status()
                 .is_ok_and(|s| s.success())
@@ -49,12 +52,7 @@ impl StateAccess {
 
     fn authorize(existing: bool) -> Result<Self> {
         let cmdline = fs::read_to_string("/proc/cmdline")?;
-        let flag = |arg| cmdline.split_whitespace().any(|token| token == arg);
-        if flag("katana.state.encrypt=0") {
-            ensure!(
-                flag("katana.dev=1") && Path::new("/usr/share/katana/dev-state").is_file(),
-                "unencrypted STATE requires an explicit development image and boot"
-            );
+        if preflight::dev_boot(&cmdline, Path::new("/"))? {
             return Ok(Self { key: None });
         }
         Self::production(
@@ -188,7 +186,7 @@ fn entirely_zero(reader: &mut impl Read) -> std::io::Result<bool> {
 }
 
 fn cryptsetup(args: &[&str], key: &[u8]) -> Result<()> {
-    let mut child = Command::new("cryptsetup")
+    let mut child = Command::new("/usr/sbin/cryptsetup")
         .args(["--key-file", "-"])
         .args(args)
         .stdin(Stdio::piped())
@@ -221,7 +219,12 @@ fn recovery_key(cmdline: &str, efi: &Path) -> Result<Zeroizing<Vec<u8>>> {
         }
         return Ok(key);
     }
-    let variable = Zeroizing::new(fs::read(efi).context("read STATE EFI recovery variable")?);
+    let bytes = if efi == Path::new(EFI_KEY) {
+        super::efi_boot_entry::read_recovery_variable(efi)?
+    } else {
+        fs::read(efi)?
+    };
+    let variable = Zeroizing::new(bytes);
     ensure!(variable.len() == 36, "invalid STATE EFI recovery key");
     Ok(Zeroizing::new(variable[4..].to_vec()))
 }

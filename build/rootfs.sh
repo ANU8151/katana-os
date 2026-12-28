@@ -225,7 +225,7 @@ bundle_host_tool() {
             echo "       Install cryptsetup (for example: apt install cryptsetup-bin, apk add cryptsetup)." >&2
             exit 1
         fi
-        if [ "${KATANA_IMAGE_VARIANT}" = "production" ] && { [ "${name}" = "ip" ] || [ "${name}" = "nft" ] || [ "${name}" = "blkid" ] || [ "${name}" = "mkfs.ext4" ]; }; then
+        if [ "${KATANA_IMAGE_VARIANT}" = "production" ] && { [ "${name}" = "ip" ] || [ "${name}" = "nft" ] || [ "${name}" = "blkid" ] || [ "${name}" = "mkfs.ext4" ] || [ "${name}" = "losetup" ]; }; then
             echo "ERROR: ${name} is required to build a production rootfs with workload networking and storage." >&2
             exit 1
         fi
