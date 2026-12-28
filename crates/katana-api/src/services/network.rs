@@ -27,26 +27,29 @@ impl NetworkService for NetworkServiceImpl {
         &self,
         req: Request<SetDnsRequest>,
     ) -> Result<Response<SetDnsResponse>, Status> {
-        let r = req.into_inner();
-        if r.nameservers.is_empty() {
-            return Err(Status::invalid_argument(
-                "at least one nameserver is required",
-            ));
-        }
+        use crate::interceptor::CallerIdentity;
+        use crate::rbac::{require_role, Role};
         use katana_common::network_control::{Dns, Request as Control};
+        let role = req
+            .extensions()
+            .get::<CallerIdentity>()
+            .and_then(|id| id.role);
+        require_role(role, Role::Admin)?;
+        let r = req.into_inner();
         let dns = Dns {
-            nameservers: r.nameservers.clone(),
-            search_domains: r.search_domains.clone(),
+            nameservers: r.nameservers,
+            search_domains: r.search_domains,
         };
         dns.validate().map_err(Status::invalid_argument)?;
         reconcile_network(Control::SetDns(dns))
             .await
-            .map_err(|e| Status::unavailable(format!("katana-network: {e}")))?;
-        info!(
-            nameservers = ?r.nameservers,
-            search_domains = ?r.search_domains,
-            "DNS configuration updated"
-        );
+            .map_err(|error| match error.kind() {
+                std::io::ErrorKind::InvalidInput => {
+                    Status::invalid_argument("DNS request too large")
+                }
+                _ => Status::unavailable(format!("katana-network: {error}")),
+            })?;
+        info!("DNS configuration updated");
         Ok(Response::new(SetDnsResponse {}))
     }
 
@@ -187,7 +190,10 @@ pub(super) async fn reconcile_network(
     use tokio::io::AsyncWriteExt;
     let body = serde_json::to_vec(&request)?;
     if body.len() > katana_common::network_control::MAX_REQUEST {
-        return Err(std::io::Error::other("DNS request too large"));
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "DNS request too large",
+        ));
     }
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
         let mut socket = UnixStream::connect(katana_common::network_control::SOCKET).await?;
@@ -586,4 +592,32 @@ async fn read_sysfs(iface: &str, attr: &str) -> String {
         .await
         .map(|s| s.trim().to_string())
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::interceptor::CallerIdentity;
+    use crate::rbac::Role;
+
+    #[tokio::test]
+    async fn set_dns_rejects_non_admin_and_invalid_requests_before_contacting_network() {
+        for (role, expected) in [
+            (None, tonic::Code::Unauthenticated),
+            (Some(Role::Reader), tonic::Code::PermissionDenied),
+            (Some(Role::Operator), tonic::Code::PermissionDenied),
+            (Some(Role::Admin), tonic::Code::InvalidArgument),
+        ] {
+            let mut request = Request::new(SetDnsRequest {
+                nameservers: vec!["192.0.2.1".into()],
+                search_domains: vec!["example.org\noptions rotate".into()],
+            });
+            request.extensions_mut().insert(CallerIdentity {
+                identity: "test".into(),
+                role,
+            });
+            let status = NetworkServiceImpl.set_dns(request).await.unwrap_err();
+            assert_eq!(status.code(), expected);
+        }
+    }
 }

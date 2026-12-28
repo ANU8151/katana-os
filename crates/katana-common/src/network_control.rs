@@ -26,15 +26,25 @@ impl Dns {
         {
             return Err("expected one or more nameserver IP addresses");
         }
-        if self.search_domains.iter().any(|d| {
-            d.is_empty()
-                || d.len() > 254
-                || !d
-                    .bytes()
-                    .all(|c| c.is_ascii_alphanumeric() || b".-_".contains(&c))
-        }) {
-            return Err("invalid DNS search domain");
-        }
-        Ok(())
+        validate_search_domains(&self.search_domains)
     }
+}
+
+/// Domains are emitted verbatim on one resolv.conf search line, including
+/// when MachineConfig supplies only a search list and DHCP supplies the IPs.
+pub fn validate_search_domains(domains: &[String]) -> Result<(), &'static str> {
+    if domains.iter().any(|d| {
+        d.is_empty()
+            || d.len() > 254
+            || d.strip_suffix('.')
+                .unwrap_or(d)
+                .split('.')
+                .any(|label| label.is_empty() || label.len() > 63)
+            || !d
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b".-_".contains(&c))
+    }) {
+        return Err("invalid DNS search domain");
+    }
+    Ok(())
 }

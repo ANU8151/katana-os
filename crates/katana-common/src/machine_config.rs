@@ -1379,6 +1379,9 @@ pub fn validate(config: &MachineConfig) -> Result<Vec<String>, ConfigError> {
         })?;
     }
 
+    crate::network_control::validate_search_domains(&spec.network.search_domains)
+        .map_err(|message| ConfigError::Validation(message.into()))?;
+
     // Log level
     if !matches!(
         spec.logging.level.as_str(),
@@ -1794,6 +1797,17 @@ machine:
             .applied_steps
             .iter()
             .any(|step| step == "v1alpha1.normalize-type-meta"));
+    }
+
+    #[test]
+    fn search_only_configuration_allows_dhcp_but_rejects_resolver_directives() {
+        let mut cfg = MachineConfig::default();
+        cfg.machine.network.search_domains = vec!["cluster.local.".into()];
+        assert!(validate(&cfg).is_ok());
+        for domain in ["example.org\nnameserver 192.0.2.2", "two words", "a..b"] {
+            cfg.machine.network.search_domains = vec![domain.into()];
+            assert!(validate(&cfg).is_err());
+        }
     }
 
     #[test]

@@ -1,14 +1,8 @@
-/// Minimal DNS caching forwarder.
-///
-/// Binds to `127.0.0.1:53` and `[::1]:53`, forwards queries to upstream
-/// nameservers from MachineConfig, caches responses with a 300s default TTL.
-/// Writes `nameserver 127.0.0.1` to `/etc/resolv.conf` once started.
-///
-/// Cache: LRU with 1024 entry capacity, keyed by (name, qtype).
-///
-/// Reload: upstream list is re-read from MachineConfig every 30 seconds.
+//! Loopback DNS forwarder. katana-network owns resolver priority and publishes
+//! the selected upstreams atomically in /run/resolv.conf. Discard cached answers
+//! when that list changes, including the first query following an idle period.
 use std::collections::HashMap;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::time::{Duration, Instant};
 
 use tokio::net::UdpSocket;
@@ -19,7 +13,6 @@ const DEFAULT_TTL: Duration = Duration::from_secs(300);
 
 /// DNS cache: maps (question_bytes, qtype) → (response_bytes, insert_time).
 type DnsCache = HashMap<(Vec<u8>, u16), (Vec<u8>, Instant)>;
-const UPSTREAM_RELOAD_INTERVAL: Duration = Duration::from_secs(30);
 const DNS_BUF_SIZE: usize = 512;
 
 /// Spawn the DNS caching forwarder.
@@ -42,18 +35,24 @@ async fn run() -> Result<(), String> {
     info!("DNS cache started on 127.0.0.1:53 and [::1]:53");
 
     let mut cache: DnsCache = HashMap::new();
-    let mut upstreams = load_upstreams();
-    let mut last_upstream_reload = Instant::now();
+    let mut upstreams = Vec::new();
 
     let mut buf4 = vec![0u8; DNS_BUF_SIZE];
     let mut buf6 = vec![0u8; DNS_BUF_SIZE];
 
     loop {
-        // Reload upstreams periodically.
-        if last_upstream_reload.elapsed() >= UPSTREAM_RELOAD_INTERVAL {
-            upstreams = load_upstreams();
-            last_upstream_reload = Instant::now();
-        }
+        let (socket, query, source) = tokio::select! {
+            res = sock4.recv_from(&mut buf4) => {
+                let (n, src) = res.map_err(|e| format!("recv: {e}"))?;
+                (&sock4, &buf4[..n], src)
+            }
+            res = sock6.recv_from(&mut buf6) => {
+                let (n, src) = res.map_err(|e| format!("recv: {e}"))?;
+                (&sock6, &buf6[..n], src)
+            }
+        };
+        let resolver = std::fs::read_to_string("/run/resolv.conf").unwrap_or_default();
+        refresh_upstreams(&resolver, &mut upstreams, &mut cache);
 
         // Expire old cache entries.
         cache.retain(|_, (_, expires)| expires.elapsed() < DEFAULT_TTL);
@@ -67,23 +66,8 @@ async fn run() -> Result<(), String> {
             }
         }
 
-        tokio::select! {
-            res = sock4.recv_from(&mut buf4) => {
-                let (n, src) = res.map_err(|e| format!("recv: {e}"))?;
-                let query = buf4[..n].to_vec();
-                let response = handle_query(&query, &mut cache, &upstreams).await;
-                if let Some(resp) = response {
-                    let _ = sock4.send_to(&resp, src).await;
-                }
-            }
-            res = sock6.recv_from(&mut buf6) => {
-                let (n, src) = res.map_err(|e| format!("recv: {e}"))?;
-                let query = buf6[..n].to_vec();
-                let response = handle_query(&query, &mut cache, &upstreams).await;
-                if let Some(resp) = response {
-                    let _ = sock6.send_to(&resp, src).await;
-                }
-            }
+        if let Some(response) = handle_query(query, &mut cache, &upstreams).await {
+            let _ = socket.send_to(&response, source).await;
         }
     }
 }
@@ -129,12 +113,18 @@ async fn handle_query(
 
 /// Forward a DNS query to an upstream server and return the response.
 async fn forward_query(query: &[u8], upstream: SocketAddr) -> Option<Vec<u8>> {
-    let sock = UdpSocket::bind("0.0.0.0:0").await.ok()?;
-    sock.send_to(query, upstream).await.ok()?;
+    let bind = if upstream.is_ipv6() {
+        "[::]:0"
+    } else {
+        "0.0.0.0:0"
+    };
+    let sock = UdpSocket::bind(bind).await.ok()?;
+    sock.connect(upstream).await.ok()?;
+    sock.send(query).await.ok()?;
     let mut buf = vec![0u8; 4096];
     let timeout = Duration::from_secs(2);
-    match tokio::time::timeout(timeout, sock.recv_from(&mut buf)).await {
-        Ok(Ok((n, _))) => Some(buf[..n].to_vec()),
+    match tokio::time::timeout(timeout, sock.recv(&mut buf)).await {
+        Ok(Ok(n)) => Some(buf[..n].to_vec()),
         _ => None,
     }
 }
@@ -162,47 +152,44 @@ fn parse_qtype(packet: &[u8]) -> Option<u16> {
     Some(u16::from_be_bytes([packet[pos], packet[pos + 1]]))
 }
 
-/// Load upstream nameservers in priority order:
-///   1. Operator-configured servers from MachineConfig (persisted to STATE partition).
-///   2. DHCP-provided servers from `/etc/resolv.conf` (written by DhcpController).
-///      Loopback addresses (127.x, ::1) are filtered out — they point back to this
-///      very dns_cache and would create a forwarding loop.
-///
-/// Returns an empty list if neither source has servers yet.  The caller retries
-/// every `UPSTREAM_RELOAD_INTERVAL` seconds so DNS becomes available as soon as
-/// the DHCP lease is acquired without any hardcoded fallback addresses.
-fn load_upstreams() -> Vec<SocketAddr> {
-    // 1. Operator nameservers take priority over DHCP.
-    let config = katana_common::machine_config::load_canonical_machine_config_or_default().ok();
-    if let Some(config) = config {
-        if !config.config.machine.network.nameservers.is_empty() {
-            return config
-                .config
-                .machine
-                .network
-                .nameservers
-                .iter()
-                .filter_map(|ns| format!("{ns}:53").parse().ok())
-                .collect();
-        }
-    }
-
-    // 2. DHCP-provided DNS from /etc/resolv.conf (written by DhcpController on every
-    //    lease acquisition/renewal).  Loopback addresses are filtered to avoid loops.
-    let resolv = std::fs::read_to_string("/etc/resolv.conf")
-        .or_else(|_| std::fs::read_to_string("/run/resolv.conf"))
-        .unwrap_or_default();
-    let dhcp: Vec<SocketAddr> = resolv
+fn refresh_upstreams(resolver: &str, upstreams: &mut Vec<SocketAddr>, cache: &mut DnsCache) {
+    let servers: Vec<_> = resolver
         .lines()
-        .filter_map(|l| l.strip_prefix("nameserver "))
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && !s.starts_with("127.") && *s != "::1")
-        .filter_map(|s| format!("{s}:53").parse().ok())
+        .filter_map(|line| line.strip_prefix("nameserver "))
+        .filter_map(|server| server.trim().parse::<IpAddr>().ok())
+        .map(|ip| ip.to_canonical())
+        .filter(|ip| !ip.is_loopback() && !ip.is_unspecified())
+        .map(|ip| SocketAddr::new(ip, 53))
         .collect();
-    if !dhcp.is_empty() {
-        return dhcp;
+    if servers != *upstreams {
+        *upstreams = servers;
+        cache.clear();
     }
+}
 
-    warn!("dns_cache: no upstream nameservers yet — DHCP pending or no config applied");
-    vec![]
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn effective_upstreams_handle_ipv6_and_invalidate_cached_answers_on_change() {
+        let mut cache = DnsCache::new();
+        let mut upstreams = Vec::new();
+        let servers = "nameserver 2001:db8::1\nnameserver 192.0.2.1\nsearch lan\n";
+        refresh_upstreams(servers, &mut upstreams, &mut cache);
+        assert_eq!(upstreams[0].to_string(), "[2001:db8::1]:53");
+        assert_eq!(upstreams[1].to_string(), "192.0.2.1:53");
+        cache.insert((vec![0], 1), (vec![42], Instant::now()));
+        refresh_upstreams(servers, &mut upstreams, &mut cache);
+        assert_eq!(cache.len(), 1);
+        refresh_upstreams("nameserver 192.0.2.2\n", &mut upstreams, &mut cache);
+        assert!(cache.is_empty());
+        assert_eq!(upstreams[0].to_string(), "192.0.2.2:53");
+        refresh_upstreams(
+            "nameserver 127.0.0.1\nnameserver ::1\nnameserver ::ffff:127.0.0.1\n",
+            &mut upstreams,
+            &mut cache,
+        );
+        assert!(upstreams.is_empty());
+    }
 }

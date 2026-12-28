@@ -67,7 +67,7 @@ katanactl network flight-recorder
 
 ## `katanactl network set-dns`
 
-Set DNS nameservers.
+Set a temporary DNS override with the `os:admin` role. The override survives DHCP renewals and restarts of `katana-network`. Reapplying MachineConfig or rebooting clears it. For persistent DNS, configure `machine.network.nameservers` and `machine.network.search_domains`. The node uses DHCP nameservers when the configured list is empty.
 
 ```text
 katanactl network set-dns [OPTIONS] <SERVERS>...

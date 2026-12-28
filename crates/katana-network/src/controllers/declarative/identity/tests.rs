@@ -81,3 +81,128 @@ fn invalid_override_cannot_inject_resolver_directives() {
         .is_err());
     }
 }
+
+#[test]
+fn removing_a_hostname_restores_boot_identity_and_dns_only_never_writes_hostname(
+) -> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let run = temp.path();
+    fs::create_dir(run.join("katana"))?;
+    let kernel = run.join("kernel");
+    fs::write(&kernel, "boot-node\n")?;
+    let mut state = DeclarativeNetworkState {
+        hostname: Some("managed".into()),
+        ..Default::default()
+    };
+    apply(run, &kernel, "a", &mut state, &[], None)?;
+    assert_eq!(fs::read_to_string(&kernel)?, "managed");
+    let mut restarted = DeclarativeNetworkState::default();
+    apply(
+        run,
+        &kernel,
+        "b",
+        &mut restarted,
+        &[],
+        Some(Request::ApplyConfig),
+    )?;
+    assert_eq!(fs::read_to_string(&kernel)?, "boot-node");
+    assert_eq!(fs::read_to_string(run.join("hostname"))?, "boot-node\n");
+    assert_eq!(restarted.hostname.as_deref(), Some("boot-node"));
+
+    let dns = Dns {
+        nameservers: vec!["192.0.2.42".into()],
+        ..Default::default()
+    };
+    apply(
+        run,
+        &run.join("unavailable-kernel"),
+        "b",
+        &mut state,
+        &[],
+        Some(Request::SetDns(dns)),
+    )?;
+    assert_eq!(fs::read_to_string(&kernel)?, "boot-node");
+    Ok(())
+}
+
+#[test]
+fn failed_resolver_publication_preserves_existing_override_and_corruption_recovers(
+) -> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let run = temp.path();
+    fs::create_dir(run.join("katana"))?;
+    let kernel = run.join("kernel");
+    fs::write(&kernel, "test")?;
+    let resolver = run.join("resolv.conf");
+    let saved = run.join("katana/dns-override.json");
+    let set = |ip: &str| {
+        Some(Request::SetDns(Dns {
+            nameservers: vec![ip.into()],
+            ..Default::default()
+        }))
+    };
+    let reconcile = |request| {
+        apply(
+            run,
+            &kernel,
+            "same",
+            &mut DeclarativeNetworkState::default(),
+            &["192.0.2.3".into()],
+            request,
+        )
+    };
+    reconcile(set("192.0.2.1"))?;
+    let original = fs::read(&saved)?;
+    fs::remove_file(&resolver)?;
+    fs::create_dir(&resolver)?;
+    assert!(reconcile(set("192.0.2.2")).is_err());
+    assert_eq!(fs::read(&saved)?, original);
+    fs::remove_dir(&resolver)?;
+    reconcile(None)?;
+    assert_eq!(fs::read_to_string(&resolver)?, "nameserver 192.0.2.1\n");
+    for data in [
+        r#"{"truncated": "#,
+        r#"["same",{"nameservers":["192.0.2.2"],"search_domains":["lan\noptions debug"]}]"#,
+    ] {
+        fs::write(&saved, data)?;
+        reconcile(None)?;
+        assert_eq!(fs::read_to_string(&resolver)?, "nameserver 192.0.2.3\n");
+        assert!(!saved.exists());
+    }
+    Ok(())
+}
+
+#[test]
+fn same_content_replacement_invalidates_override_even_without_a_socket() -> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let run = temp.path();
+    fs::create_dir(run.join("katana"))?;
+    let kernel = run.join("kernel");
+    fs::write(&kernel, "test")?;
+    let config = run.join("machine.yaml");
+    fs::write(&config, "machine: {}\n")?;
+    let digest = "same-machine-config";
+    let reconcile = |request| {
+        apply(
+            run,
+            &kernel,
+            &revision(&config, digest),
+            &mut DeclarativeNetworkState::default(),
+            &["192.0.2.3".into()],
+            request,
+        )
+    };
+    let resolver = run.join("resolv.conf");
+    reconcile(Some(Request::SetDns(Dns {
+        nameservers: vec!["192.0.2.1".into()],
+        ..Default::default()
+    })))?;
+    reconcile(None)?;
+    assert_eq!(fs::read_to_string(&resolver)?, "nameserver 192.0.2.1\n");
+    let replacement = run.join("replacement");
+    fs::copy(&config, &replacement)?;
+    fs::rename(replacement, &config)?;
+    reconcile(None)?;
+    assert_eq!(fs::read_to_string(&resolver)?, "nameserver 192.0.2.3\n");
+    Ok(())
+}

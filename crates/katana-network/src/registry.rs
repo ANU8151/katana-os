@@ -33,9 +33,6 @@ pub enum AddressStatus {
         iface: String,
         ip: String,
         gateway: Option<String>,
-        /// DNS servers from DHCP Option 6 — used by ConnectivityController for
-        /// probing so it never depends on hardcoded external addresses.
-        dns_servers: Vec<String>,
     },
 }
 
@@ -96,7 +93,9 @@ pub struct Registry {
     /// DHCP-assigned address and gateway.
     pub address: watch::Sender<AddressStatus>,
     /// Usable resolvers from the current lease, independent of static addresses.
-    pub dhcp_dns: watch::Sender<Vec<String>>,
+    pub dhcp_dns: watch::Sender<Option<(String, Vec<String>)>>,
+    /// Servers actually published in resolv.conf, including boot overrides.
+    pub effective_dns: watch::Sender<Vec<String>>,
     /// External network reachability.
     pub connectivity: watch::Sender<ConnectivityStatus>,
     /// Universal wake-up counter.  Incremented on every meaningful state change
@@ -114,10 +113,23 @@ impl Registry {
         Arc::new(Self {
             link: link_tx,
             address: address_tx,
-            dhcp_dns: watch::channel(Vec::new()).0,
+            dhcp_dns: watch::channel(None).0,
+            effective_dns: watch::channel(Vec::new()).0,
             connectivity: connectivity_tx,
             health_gen: health_gen_tx,
             publish_lock: std::sync::Mutex::new(()),
+        })
+    }
+
+    /// Publish the actual resolver list only when it changes. The DHCP
+    /// controller can update the lease independently of the effective servers.
+    pub fn publish_dns(&self, servers: &[String]) -> bool {
+        self.effective_dns.send_if_modified(|current| {
+            if current == servers {
+                return false;
+            }
+            *current = servers.to_vec();
+            true
         })
     }
 
@@ -156,16 +168,11 @@ impl Registry {
         }
 
         match &*self.address.borrow() {
-            AddressStatus::Assigned {
-                iface,
-                ip,
-                gateway,
-                dns_servers,
-            } => {
+            AddressStatus::Assigned { iface, ip, gateway } => {
                 let content = format!(
                     "iface={iface}\nip={ip}\ngateway={}\ndns={}\n",
                     gateway.clone().unwrap_or_default(),
-                    dns_servers.join(",")
+                    self.effective_dns.borrow().join(",")
                 );
                 write_marker(&run_dir.join(ADDRESS_MARKER), &content);
             }
@@ -187,7 +194,7 @@ impl Registry {
     }
 
     fn write_network_state(&self, run_dir: &Path) {
-        let empty_dns = Vec::new();
+        let dns = self.effective_dns.borrow();
         let link_guard = self.link.borrow();
         let (link_status, link_iface) = match &*link_guard {
             LinkStatus::Unknown => ("unknown", None),
@@ -196,24 +203,19 @@ impl Registry {
         };
         let address_guard = self.address.borrow();
         let address = match &*address_guard {
-            AddressStatus::Assigned {
-                iface,
-                ip,
-                gateway,
-                dns_servers,
-            } => AddressState {
+            AddressStatus::Assigned { iface, ip, gateway } => AddressState {
                 assigned: true,
                 iface: Some(iface.as_str()),
                 ip: Some(ip.as_str()),
                 gateway: gateway.as_deref(),
-                dns_servers,
+                dns_servers: &dns,
             },
             AddressStatus::None => AddressState {
                 assigned: false,
                 iface: None,
                 ip: None,
                 gateway: None,
-                dns_servers: &empty_dns,
+                dns_servers: &dns,
             },
         };
         let connectivity_guard = self.connectivity.borrow();

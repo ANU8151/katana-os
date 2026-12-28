@@ -25,7 +25,7 @@ const DNS_ROOT_NS_QUERY: &[u8] = &[
 ///
 /// Architecture:
 ///   - Subscribes to `registry.address` via `watch::Receiver::changed()`.
-///   - When `AddressStatus::Assigned`: probes the DHCP-provided DNS servers on port 53
+///   - When `AddressStatus::Assigned`: probes the effective DNS servers on port 53
 ///     (guaranteed to be open), then falls back to the default gateway on common ports.
 ///   - Never probes hardcoded external addresses (8.8.8.8, 1.1.1.1 etc.) — those are
 ///     blocked on networks with local-only DNS policies.
@@ -36,6 +36,7 @@ const DNS_ROOT_NS_QUERY: &[u8] = &[
 /// Called by `main.rs` as a detached tokio task; runs for the lifetime of the process.
 pub async fn run(registry: Arc<Registry>) {
     let mut addr_rx = registry.address.subscribe();
+    let mut dns_rx = registry.effective_dns.subscribe();
     let mut check_interval = tokio::time::interval(CHECK_INTERVAL);
     let mut consecutive_failures: u32 = 0;
 
@@ -57,22 +58,21 @@ pub async fn run(registry: Arc<Registry>) {
                 }
                 // If address just appeared, fall through to probe immediately.
             }
+            changed = dns_rx.changed() => {
+                if changed.is_err() { break; }
+                consecutive_failures = 0;
+            }
             _ = check_interval.tick() => {}
         }
 
         // Only probe when an address is assigned.
         let address = addr_rx.borrow_and_update().clone();
-        let (gateway, dns_servers) = match &address {
-            AddressStatus::Assigned {
-                gateway,
-                dns_servers,
-                ..
-            } => (gateway.clone(), dns_servers.clone()),
-            _ => continue,
+        let AddressStatus::Assigned { gateway, .. } = &address else {
+            continue;
         };
-
-        let (is_reachable, probe_target) = probe_connectivity(&dns_servers, &gateway).await;
-        if *addr_rx.borrow() != address {
+        let dns_servers = dns_rx.borrow_and_update().clone();
+        let (is_reachable, probe_target) = probe_connectivity(&dns_servers, gateway).await;
+        if *addr_rx.borrow() != address || *dns_rx.borrow() != dns_servers {
             // The pending address change will trigger another probe.
             continue;
         }
@@ -114,10 +114,10 @@ pub async fn run(registry: Arc<Registry>) {
     }
 }
 
-/// Probe reachability using DHCP-provided targets only — no hardcoded external addresses.
+/// Probe reachability using reconciled network targets only — no hardcoded external addresses.
 ///
 /// Strategy (in order):
-///   1. UDP-connect to each DHCP DNS server on port 53. UDP avoids opening a TCP
+///   1. UDP-connect to each effective DNS server on port 53. UDP avoids opening a TCP
 ///      socket for the periodic health check, so the kernel does not accumulate
 ///      TIME_WAIT entries after every probe.
 ///   2. UDP-connect to the default gateway on port 53 — covers routers that
@@ -126,7 +126,7 @@ pub async fn run(registry: Arc<Registry>) {
 /// Returns `(reachable, description)` where `description` names the target that
 /// succeeded (or lists all targets tried on failure).
 async fn probe_connectivity(dns_servers: &[String], gateway: &Option<String>) -> (bool, String) {
-    // 1. Probe each DHCP DNS server on port 53.
+    // 1. Probe each effective DNS server on port 53.
     for server in dns_servers {
         let Some(target) = parse_probe_target(server, 53) else {
             continue;
@@ -154,7 +154,7 @@ async fn probe_connectivity(dns_servers: &[String], gateway: &Option<String>) ->
         .collect();
 
     let desc = if tried.is_empty() {
-        "no targets (DHCP provided no DNS/gateway)".to_string()
+        "no targets (no DNS/gateway configured)".to_string()
     } else {
         tried.join(", ")
     };

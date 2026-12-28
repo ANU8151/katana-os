@@ -52,6 +52,7 @@ pub async fn run(registry: Arc<Registry>) {
                 match status {
                     LinkStatus::Up { iface } => {
                         if !interface_allows_dhcp(&iface) {
+                            registry.dhcp_dns.send_replace(None);
                             info!(
                                 iface = %iface,
                                 "DhcpController: declarative static network config owns interface — skipping DHCP"
@@ -79,7 +80,7 @@ pub async fn run(registry: Arc<Registry>) {
                             generation,
                             "DhcpController: carrier UP — scheduling fresh DHCP acquisition after hysteresis"
                         );
-                        registry.dhcp_dns.send_replace(Vec::new());
+                        registry.dhcp_dns.send_replace(None);
                         registry.address.send_replace(AddressStatus::None);
                         registry.connectivity.send_replace(ConnectivityStatus::Unknown);
                         registry.notify();
@@ -114,7 +115,7 @@ pub async fn run(registry: Arc<Registry>) {
                         if let Some(lease) = active_lease.take() {
                             clear_lease(&lease, true).await;
                         }
-                        registry.dhcp_dns.send_replace(Vec::new());
+                        registry.dhcp_dns.send_replace(None);
                         registry.address.send_replace(AddressStatus::None);
                         registry.connectivity.send_replace(ConnectivityStatus::Degraded {
                             reason: format!("link down on {iface}"),
@@ -128,7 +129,7 @@ pub async fn run(registry: Arc<Registry>) {
                         if let Some(lease) = active_lease.take() {
                             clear_lease(&lease, false).await;
                         }
-                        registry.dhcp_dns.send_replace(Vec::new());
+                        registry.dhcp_dns.send_replace(None);
                         registry.address.send_replace(AddressStatus::None);
                         registry.connectivity.send_replace(ConnectivityStatus::Unknown);
                         registry.notify();
@@ -159,23 +160,31 @@ pub async fn run(registry: Arc<Registry>) {
                     Err(error) if error.is_cancelled() => {}
                     Err(error) => {
                         warn!(%error, "DhcpController: DHCP acquisition task ended unexpectedly");
-                        registry.dhcp_dns.send_replace(Vec::new());
+                        registry.dhcp_dns.send_replace(None);
                         registry.address.send_replace(AddressStatus::None);
                         registry.notify();
                     }
                 }
             }
             _ = rescue_tick.tick() => {
-                if acquire_handle.is_some() {
-                    continue;
-                }
                 let LinkStatus::Up { iface } = registry.link.borrow().clone() else {
                     continue;
                 };
-                if !matches!(&*registry.address.borrow(), AddressStatus::None) {
+                if active_lease.is_none() && acquire_handle.is_none() && renew_handle.is_none()
+                    && !matches!(&*registry.address.borrow(), AddressStatus::None) {
                     continue;
                 }
+                // NO_REBOOT can change ownership without a carrier event.
                 if !interface_allows_dhcp(&iface) {
+                    if acquire_handle.is_some() || renew_handle.is_some() || active_lease.is_some() {
+                        abort_task(&mut acquire_handle, "DHCP acquisition");
+                        abort_task(&mut renew_handle, "DHCP renewal");
+                        active_lease = None;
+                        registry.dhcp_dns.send_replace(None);
+                    }
+                    continue;
+                }
+                if acquire_handle.is_some() || !matches!(&*registry.address.borrow(), AddressStatus::None) {
                     continue;
                 }
 
@@ -219,17 +228,25 @@ fn link_is_still_up(registry: &Registry, expected_iface: &str) -> bool {
     )
 }
 
+pub(super) fn allows_dhcp(
+    config: &katana_common::machine_config::MachineConfig,
+    iface: &str,
+) -> bool {
+    config
+        .machine
+        .network
+        .interfaces
+        .iter()
+        .find(|spec| {
+            spec.name == iface
+                || super::declarative::resolve_interface(spec).as_deref() == Some(iface)
+        })
+        .is_none_or(|spec| spec.dhcp || spec.addresses.is_empty())
+}
+
 fn interface_allows_dhcp(iface: &str) -> bool {
     match katana_common::machine_config::load_canonical_machine_config_or_default() {
-        Ok(loaded) => loaded
-            .config
-            .machine
-            .network
-            .interfaces
-            .iter()
-            .find(|configured| configured.name == iface)
-            .map(|configured| configured.dhcp || configured.addresses.is_empty())
-            .unwrap_or(true),
+        Ok(loaded) => allows_dhcp(&loaded.config, iface),
         Err(error) => {
             warn!(%error, "DhcpController: failed to read MachineConfig — allowing DHCP");
             true
@@ -262,25 +279,24 @@ async fn acquire_loop(
                         error = %error,
                         "DhcpController: DHCP lease received but address apply failed — retrying"
                     );
-                    registry.dhcp_dns.send_replace(Vec::new());
+                    registry.dhcp_dns.send_replace(None);
                     registry.address.send_replace(AddressStatus::None);
                     registry.notify();
                     tokio::time::sleep(std::time::Duration::from_secs(5)).await;
                     continue;
                 }
-                registry
-                    .dhcp_dns
-                    .send_replace(lease_dns(&lease.dns_servers, lease.gateway));
+                registry.dhcp_dns.send_replace(Some((
+                    lease.interface.clone(),
+                    lease_dns(&lease.dns_servers, lease.gateway),
+                )));
 
                 let gateway = lease.gateway.map(|g| g.to_string());
                 let ip = format!("{}/{}", lease.ip, lease.prefix_len);
-                let dns_servers: Vec<String> =
-                    lease.dns_servers.iter().map(|a| a.to_string()).collect();
                 info!(
                     iface = %iface,
                     ip = %ip,
                     gateway = ?gateway,
-                    dns = ?dns_servers,
+                    dns = ?lease.dns_servers,
                     lease_secs = lease.lease_secs,
                     "DhcpController: DHCP lease acquired"
                 );
@@ -289,14 +305,13 @@ async fn acquire_loop(
                     iface: iface.clone(),
                     ip,
                     gateway,
-                    dns_servers,
                 });
                 registry.notify();
                 return Some(lease);
             }
             Err(e) => {
                 warn!(iface = %iface, error = %e, "DhcpController: DHCP acquisition failed");
-                registry.dhcp_dns.send_replace(Vec::new());
+                registry.dhcp_dns.send_replace(None);
                 registry.address.send_replace(AddressStatus::None);
                 registry.notify();
                 tokio::time::sleep(std::time::Duration::from_secs(5)).await;
@@ -354,20 +369,18 @@ fn lease_dns(
     dns_servers: &[std::net::Ipv4Addr],
     gateway: Option<std::net::Ipv4Addr>,
 ) -> Vec<String> {
-    // Strip loopback — katana-init does not run a local DNS resolver, so
-    // 127.x / ::1 in a DHCP Option 6 response would be a router misconfiguration
-    // that would break resolution entirely.
+    // Never forward DHCP DNS back to the local cache.
     let mut effective: Vec<std::net::Ipv4Addr> = dns_servers
         .iter()
         .copied()
-        .filter(|ip| !ip.is_loopback())
+        .filter(|ip| !ip.is_loopback() && !ip.is_unspecified())
         .collect();
 
     // If Option 6 supplied no usable servers, fall back to the gateway.
     // Consumer and enterprise routers almost universally act as DNS forwarders.
     if effective.is_empty() {
         if let Some(gw) = gateway {
-            if !gw.is_loopback() {
+            if !gw.is_loopback() && !gw.is_unspecified() {
                 info!(
                     gateway = %gw,
                     "DhcpController: DHCP Option 6 absent — falling back to gateway as DNS"
@@ -397,27 +410,25 @@ async fn renew_loop(registry: Arc<Registry>, mut lease: katana_platform::dhcp::D
                 // Re-apply in case gateway or DNS changed.
                 if let Err(error) = apply_lease(&new_lease).await {
                     warn!(%error, "DhcpController: renewed lease apply failed — clearing address");
-                    registry.dhcp_dns.send_replace(Vec::new());
+                    registry.dhcp_dns.send_replace(None);
                     registry.address.send_replace(AddressStatus::None);
                     registry.notify();
                     return;
                 }
-                registry
-                    .dhcp_dns
-                    .send_replace(lease_dns(&new_lease.dns_servers, new_lease.gateway));
+                registry.dhcp_dns.send_replace(Some((
+                    new_lease.interface.clone(),
+                    lease_dns(&new_lease.dns_servers, new_lease.gateway),
+                )));
 
-                if new_lease.ip != lease.ip || new_lease.dns_servers != lease.dns_servers {
+                if new_lease.ip != lease.ip
+                    || new_lease.gateway != lease.gateway
+                    || new_lease.prefix_len != lease.prefix_len
+                {
                     let gateway = new_lease.gateway.map(|g| g.to_string());
-                    let dns_servers: Vec<String> = new_lease
-                        .dns_servers
-                        .iter()
-                        .map(|a| a.to_string())
-                        .collect();
                     registry.address.send_replace(AddressStatus::Assigned {
                         iface: new_lease.interface.clone(),
                         ip,
                         gateway,
-                        dns_servers,
                     });
                     registry.notify();
                 }
@@ -426,7 +437,7 @@ async fn renew_loop(registry: Arc<Registry>, mut lease: katana_platform::dhcp::D
             }
             Err(e) => {
                 warn!(error = %e, "DhcpController: lease renewal failed — clearing address");
-                registry.dhcp_dns.send_replace(Vec::new());
+                registry.dhcp_dns.send_replace(None);
                 registry.address.send_replace(AddressStatus::None);
                 registry.notify();
                 return;

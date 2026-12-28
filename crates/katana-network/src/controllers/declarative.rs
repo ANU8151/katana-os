@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 
 use crate::controllers::netdev::{self, Ipv4Cidr, Ipv6Cidr};
-use crate::registry::{AddressStatus, Registry};
+use crate::registry::{AddressStatus, LinkStatus, Registry};
 
 const DECLARATIVE_STATE: &str = "/run/katana/declarative-network-state.json";
 
@@ -43,7 +43,7 @@ struct AppliedInterfaceState {
 pub async fn run(registry: Arc<Registry>) {
     let mut link_rx = registry.link.subscribe();
     let mut leases = registry.dhcp_dns.subscribe();
-    let listener = identity::listen()
+    let mut listener = identity::listen()
         .map_err(|error| warn!(%error, "network control socket unavailable"))
         .ok();
     let mut interval = tokio::time::interval(Duration::from_secs(10));
@@ -68,6 +68,10 @@ pub async fn run(registry: Arc<Registry>) {
                 }
             }
         };
+        // A transient bind failure during boot must not disable SetDns forever.
+        if listener.is_none() {
+            listener = identity::listen().ok();
+        }
         let request = if let Some(stream) = &mut client {
             match identity::receive(stream).await {
                 Ok(request) => Some(request),
@@ -115,20 +119,40 @@ async fn reconcile_once(
             .as_ref()
             .is_some_and(|previous| previous.config_hash != config_hash)
     {
-        revert_removed_static_addresses(previous_state.as_ref(), &loaded.config, &mut state);
+        revert_removed_static_addresses(
+            registry,
+            previous_state.as_ref(),
+            &loaded.config,
+            &mut state,
+        );
     }
 
+    let lease = usable_lease(
+        &loaded.config,
+        &registry.link.borrow(),
+        registry.dhcp_dns.borrow().as_ref(),
+    );
     let success = match identity::apply(
         Path::new("/run"),
         Path::new("/proc/sys/kernel/hostname"),
-        &loaded.sha256,
+        &identity::revision(&loaded.path, &loaded.sha256),
         &mut state,
-        &registry.dhcp_dns.borrow(),
+        &lease,
         request,
     ) {
-        Ok(()) => true,
+        Ok(()) => {
+            if registry.publish_dns(&state.dns_servers) {
+                registry.notify();
+            }
+            // Hostname and resolver state can converge independently.
+            state.warnings.is_empty()
+        }
         Err(error) => {
-            warn!(%error, "failed to reconcile DNS or hostname");
+            warn!(%error, "failed to reconcile DNS");
+            if only_dns {
+                return false;
+            }
+            state.dns_servers = registry.effective_dns.borrow().clone();
             state.warnings.push(error.to_string());
             false
         }
@@ -138,14 +162,15 @@ async fn reconcile_once(
         if let Some(previous) = previous_state {
             previous.dns_servers = state.dns_servers;
             previous.search_domains = state.search_domains;
-            previous.warnings.extend(state.warnings);
             write_state(previous);
+        } else {
+            write_state(&state);
         }
         return success;
     }
 
     for iface in &loaded.config.machine.network.interfaces {
-        reconcile_interface(registry, iface, &loaded.config, &mut state).await;
+        reconcile_interface(registry, iface, &mut state).await;
     }
     revert_removed_vips(previous_state.as_ref(), &state);
 
@@ -156,10 +181,26 @@ async fn reconcile_once(
     success
 }
 
+// Reconciliation can run before DHCP handles a link transition or cancels a
+// renewal after a live switch to static addresses. Ignore the old lease now.
+fn usable_lease(
+    config: &MachineConfig,
+    link: &LinkStatus,
+    lease: Option<&(String, Vec<String>)>,
+) -> Vec<String> {
+    match (link, lease) {
+        (LinkStatus::Up { iface }, Some((owner, servers)))
+            if iface == owner && super::dhcp::allows_dhcp(config, iface) =>
+        {
+            servers.clone()
+        }
+        _ => Vec::new(),
+    }
+}
+
 async fn reconcile_interface(
     registry: &Registry,
     iface: &InterfaceSpec,
-    config: &MachineConfig,
     state: &mut DeclarativeNetworkState,
 ) {
     let resolved = resolve_interface(iface).or_else(|| {
@@ -370,13 +411,11 @@ async fn reconcile_interface(
         }
     }
 
-    let dns_servers = config.machine.network.nameservers.clone();
     let gateway = default_gateway.map(|gateway| gateway.to_string());
     registry.address.send_replace(AddressStatus::Assigned {
         iface: real_iface,
         ip: primary.clone(),
         gateway,
-        dns_servers,
     });
     registry.notify();
 
@@ -495,6 +534,7 @@ fn apply_bond(master: &str, mode: Option<&str>, members: &[String]) -> std::io::
 }
 
 fn revert_removed_static_addresses(
+    registry: &Registry,
     previous: Option<&DeclarativeNetworkState>,
     config: &MachineConfig,
     state: &mut DeclarativeNetworkState,
@@ -518,9 +558,22 @@ fn revert_removed_static_addresses(
         }
         if let Some(real_iface) = &previous_iface.resolved_name {
             match netdev::clear_static_ipv4(real_iface) {
-                Ok(()) => state
-                    .warnings
-                    .push(format!("cleared removed static address from {real_iface}")),
+                Ok(()) => {
+                    // The DHCP rescue loop must see an unassigned interface when
+                    // an ApplyConfig removes a static address without a link flap.
+                    if registry.address.send_if_modified(|current| {
+                        if matches!(current, AddressStatus::Assigned { iface, ip, .. }
+                            if iface == real_iface && previous_iface.addresses.contains(ip))
+                        {
+                            *current = AddressStatus::None;
+                            return true;
+                        }
+                        false
+                    }) {
+                        registry.notify();
+                    }
+                    info!(iface = %real_iface, "cleared removed static address");
+                }
                 Err(error) => state.warnings.push(format!(
                     "failed to clear removed static address from {real_iface}: {error}"
                 )),
@@ -529,7 +582,7 @@ fn revert_removed_static_addresses(
     }
 }
 
-fn resolve_interface(iface: &InterfaceSpec) -> Option<String> {
+pub(super) fn resolve_interface(iface: &InterfaceSpec) -> Option<String> {
     let Some(link_match) = iface.match_.as_ref() else {
         return link_exists(&iface.name).then(|| iface.name.clone());
     };
@@ -634,4 +687,38 @@ fn config_hash(config: &MachineConfig) -> String {
 #[allow(dead_code)]
 fn _is_ipv4_address(value: &str) -> bool {
     value.parse::<IpAddr>().is_ok_and(|ip| ip.is_ipv4())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lease_dns_requires_the_live_dhcp_interface() {
+        let mut config = MachineConfig::default();
+        let up = LinkStatus::Up {
+            iface: "eth0".into(),
+        };
+        let lease = ("eth0".to_string(), vec!["192.0.2.1".into()]);
+        assert_eq!(usable_lease(&config, &up, Some(&lease)), lease.1);
+        assert!(usable_lease(&config, &LinkStatus::Unknown, Some(&lease)).is_empty());
+        let other = LinkStatus::Up {
+            iface: "eth1".into(),
+        };
+        assert!(usable_lease(&config, &other, Some(&lease)).is_empty());
+        config.machine.network.interfaces.push(InterfaceSpec {
+            name: "eth0".into(),
+            addresses: vec!["192.0.2.4/24".into()],
+            dhcp: false,
+            match_: None,
+            routes: vec![],
+            mtu: None,
+            bond: None,
+            vlans: vec![],
+            vip: None,
+        });
+        assert!(usable_lease(&config, &up, Some(&lease)).is_empty());
+        config.machine.network.interfaces[0].dhcp = true;
+        assert_eq!(usable_lease(&config, &up, Some(&lease)), lease.1);
+    }
 }

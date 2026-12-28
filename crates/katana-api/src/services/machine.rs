@@ -223,7 +223,7 @@ impl MachineService for MachineServiceImpl {
             katana_common::machine_config::parse_machine_config(&params.config_yaml)
                 .map_err(|_| Status::invalid_argument("invalid MachineConfig YAML or schema"))?;
 
-        let warnings = katana_common::machine_config::validate(&proposed_config)
+        let mut warnings = katana_common::machine_config::validate(&proposed_config)
             .map_err(|_| Status::invalid_argument("MachineConfig validation failed"))?;
 
         if warnings_as_errors && !warnings.is_empty() {
@@ -327,6 +327,10 @@ impl MachineService for MachineServiceImpl {
             .await
             {
                 warn!(%error, "katana-network notification failed; periodic reconciliation will retry");
+                warnings.push(
+                    "Live network update unconfirmed. Check network status after reconciliation."
+                        .into(),
+                );
             }
         }
 
