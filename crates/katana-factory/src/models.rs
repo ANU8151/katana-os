@@ -190,7 +190,7 @@ pub struct PromotionArtifact {
     pub verified: bool,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct PromotionSourceIntegrity {
     pub catalog_sha256: String,
     pub readyz_sha256: String,

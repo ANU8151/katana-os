@@ -44,14 +44,14 @@ fn only_the_complete_verified_matrix_can_publish() {
     assert!(formats(&all[..1]).is_err());
     let mut release = request("stable");
     release.artifacts.push(release.artifacts[0].clone());
-    assert!(publish(&path, &audit, &release).is_err());
+    assert!(publish(&path, &audit, &mut release).is_err());
     release.artifacts.pop();
     release.artifacts[1].format = "iso".into();
-    assert!(publish(&path, &audit, &release).is_err());
+    assert!(publish(&path, &audit, &mut release).is_err());
     for idx in 0..4 {
         let mut incomplete = request("stable");
         incomplete.artifacts[idx].verified = false;
-        assert!(publish(&path, &audit, &incomplete).is_err());
+        assert!(publish(&path, &audit, &mut incomplete).is_err());
     }
     assert!(!path.exists() && !audit.exists());
 }
@@ -61,26 +61,26 @@ fn damaged_state_or_unavailable_audit_preserves_old_channels() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("channels.json");
     let audit = dir.path().join("audit.log");
-    let release = request("stable");
+    let mut release = request("stable");
     for input in ["{", "{}", r#"{"channels":[{"name":"","version":""}]}"#] {
         fs::write(&path, input).unwrap();
-        assert!(publish(&path, &audit, &release).is_err());
+        assert!(publish(&path, &audit, &mut release).is_err());
         assert_eq!(fs::read_to_string(&path).unwrap(), input);
         assert!(!audit.exists());
     }
     fs::remove_file(&path).unwrap();
     fs::create_dir(&path).unwrap();
-    assert!(publish(&path, &audit, &release).is_err());
+    assert!(publish(&path, &audit, &mut release).is_err());
     assert!(!audit.exists());
     fs::remove_dir(&path).unwrap();
     let old = r#"{"channels":[]}"#;
     fs::write(&path, old).unwrap();
     fs::create_dir(&audit).unwrap();
-    assert!(publish(&path, &audit, &release).is_err());
+    assert!(publish(&path, &audit, &mut release).is_err());
     assert_eq!(fs::read_to_string(&path).unwrap(), old);
     fs::remove_dir(&audit).unwrap();
-    publish(&path, &audit, &release).unwrap();
-    publish(&path, &audit, &release).unwrap();
+    publish(&path, &audit, &mut release).unwrap();
+    publish(&path, &audit, &mut release).unwrap();
     assert_eq!(fs::read_to_string(audit).unwrap().lines().count(), 1);
 }
 
@@ -94,9 +94,9 @@ fn concurrent_commits_preserve_both_channels_and_log_each_once() {
         for channel in ["stable", "edge"] {
             let (path, audit, barrier) = (&path, &audit, &barrier);
             scope.spawn(move || {
-                let request = request(channel);
+                let mut request = request(channel);
                 barrier.wait();
-                publish(path, audit, &request).unwrap();
+                publish(path, audit, &mut request).unwrap();
             });
         }
     });
@@ -118,7 +118,7 @@ fn torn_audit_and_interrupted_state_rename_recover_exactly_once() {
         let path = dir.path().join("channels.json");
         let audit = dir.path().join("audit.log");
         let journal = dir.path().join(".channels.json.pending");
-        let release = request("stable");
+        let mut release = request("stable");
         let pending = Pending {
             audit: audit.clone(),
             offset: 0,
@@ -135,7 +135,12 @@ fn torn_audit_and_interrupted_state_rename_recover_exactly_once() {
         let mut bytes = serde_json::to_vec(&pending.event).unwrap();
         bytes.push(b'\n');
         fs::write(&audit, &bytes[..written.min(bytes.len())]).unwrap();
-        publish(&path, &audit, &release).unwrap();
+        let original_digest = release.manifest_digest.clone();
+        release.source_integrity.catalog_sha256 = "updated".into();
+        digest_manifest(&mut release).unwrap();
+        publish(&path, &audit, &mut release).unwrap();
+        assert_eq!(release.manifest_digest, original_digest);
+        assert_eq!(release.source_integrity.catalog_sha256, "catalog");
         assert_eq!(fs::read(audit).unwrap(), bytes);
         assert_eq!(read_state(&path).unwrap()[0].version, release.version);
         assert!(!journal.exists());
@@ -148,7 +153,7 @@ fn append_error_after_prepare_keeps_old_state_then_recovers() {
     let path = dir.path().join("channels.json");
     let audit = dir.path().join("audit.log");
     let journal = dir.path().join(".channels.json.pending");
-    let promotion = request("stable");
+    let mut promotion = request("stable");
     let pending = Pending {
         audit: audit.clone(),
         offset: 0,
@@ -170,8 +175,155 @@ fn append_error_after_prepare_keeps_old_state_then_recovers() {
     assert_eq!(fs::read(&path).unwrap(), old);
     assert_eq!(fs::metadata(&audit).unwrap().len(), 0);
     assert!(journal.exists());
-    publish(&path, &audit, &promotion).unwrap();
-    publish(&path, &audit, &promotion).unwrap();
+    publish(&path, &audit, &mut promotion).unwrap();
+    publish(&path, &audit, &mut promotion).unwrap();
     assert_eq!(fs::read_to_string(audit).unwrap().lines().count(), 1);
     assert_eq!(read_state(&path).unwrap()[0].version, promotion.version);
+}
+
+#[tokio::test]
+async fn signed_matrix_and_retries_through_promotion_handler() {
+    // Isolate the factory's environment-backed configuration from parallel tests.
+    const CHILD: &str = "KATANA_PROMOTION_TEST_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = "11".repeat(32);
+        let public = katana_common::installer_artifact::public_key_hex(&key).unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "promotion::tests::signed_matrix_and_retries_through_promotion_handler",
+            ])
+            .env_clear()
+            .env(CHILD, "1")
+            .env("KATANA_FACTORY_WORKSPACE_ROOT", dir.path())
+            .env("KATANA_FACTORY_OBJECT_STORE_DIR", dir.path().join("store"))
+            .env(
+                "KATANA_FACTORY_CHANNELS_FILE",
+                dir.path().join("channels.json"),
+            )
+            .env("KATANA_FACTORY_ENABLE_CHANNEL_MUTATION", "1")
+            .env("KATANA_FACTORY_VERSIONS", "v1.0.0,v2.0.0")
+            .env("KATANA_FACTORY_SIGNING_KEY_HEX", key)
+            .env("KATANA_FACTORY_TRUSTED_PUBLIC_KEY_HEX", public)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+
+    let schematic: Schematic = serde_json::from_str(r#"{"customization":{}}"#).unwrap();
+    let id = schematic_id(&schematic).unwrap();
+    let state = AppState {
+        schematics: Arc::new(RwLock::new(HashMap::from([(
+            id.clone(),
+            schematic.clone(),
+        )]))),
+        build_locks: Arc::new(Mutex::new(HashMap::new())),
+        artifact_store: ArtifactStore::from_env(),
+        jobs: JobStore::new(),
+        policy: SecurityPolicy::from_env().unwrap(),
+    };
+    let version = "v1.0.0";
+    let channels = channel_state_path().unwrap();
+    let audit = channel_audit_path().unwrap();
+    let promote = |channel: &str| {
+        promote_release(
+            State(state.clone()),
+            Json(PromoteReleaseRequest {
+                channel: channel.to_string(),
+                version: version.into(),
+                schematic_id: id.clone(),
+                formats: vec![],
+                commit: true,
+            }),
+        )
+    };
+    let iso = artifact_path(&id, version, "iso");
+    fs::create_dir_all(iso.parent().unwrap()).unwrap();
+    for format in REQUIRED {
+        let path = artifact_path(&id, version, format);
+        fs::write(&path, format).unwrap();
+        builder::write_factory_attestation(
+            &id,
+            version,
+            &schematic.architecture,
+            &schematic.platform,
+            format,
+            &path,
+        )
+        .await
+        .unwrap();
+    }
+    let (_, alias_digest) = build_artifact_cached(&state, &id, version, "raw-disk")
+        .await
+        .unwrap();
+    assert_eq!(alias_digest, format!("sha256:{}", hex_sha256(b"raw")));
+    // Every file and signature is valid, but one signed slot is wrong.
+    let other = "b".repeat(64);
+    let arch = schematic.architecture.as_str();
+    let platform = schematic.platform.as_str();
+    for (signed_id, release, architecture, target, format) in [
+        (id.as_str(), version, arch, platform, "uki"),
+        (&other, version, arch, platform, "iso"),
+        (&id, "v2.0.0", arch, platform, "iso"),
+        (&id, version, "arm64", platform, "iso"),
+        (&id, version, arch, "qemu", "iso"),
+    ] {
+        builder::write_factory_attestation(signed_id, release, architecture, target, format, &iso)
+            .await
+            .unwrap();
+        let error = promote("preview").await.unwrap_err();
+        assert!(
+            error.message.contains("attestation does not match"),
+            "{}",
+            error.message
+        );
+        assert!(!channels.exists() && !audit.exists());
+    }
+    builder::write_factory_attestation(&id, version, arch, platform, "iso", &iso)
+        .await
+        .unwrap();
+
+    let stores = [schematic_dir(), workspace_root().join("store")];
+    for root in &stores {
+        fs::create_dir_all(root).unwrap();
+        fs::write(root.join(".readyz"), b"unrelated").unwrap();
+    }
+    let (first, second, readiness) = tokio::join!(
+        promote("preview"),
+        promote("edge"),
+        readyz(State(state.clone()))
+    );
+    let _ = readiness.unwrap();
+    let first = first.unwrap().0;
+    let second = second.unwrap().0;
+    for root in stores {
+        assert_eq!(fs::read(root.join(".readyz")).unwrap(), b"unrelated");
+        assert_eq!(fs::read_dir(root).unwrap().count(), 1);
+    }
+    let current = json_sha256(&catalog(State(state.clone())).await.unwrap().0).unwrap();
+    assert_ne!(first.source_integrity.catalog_sha256, current);
+    let retry = promote("preview").await.unwrap().0;
+    assert_eq!(
+        serde_json::to_value(&retry).unwrap(),
+        serde_json::to_value(&first).unwrap()
+    );
+    let log = fs::read_to_string(&audit).unwrap();
+    assert_eq!(log.lines().count(), 2);
+    let entries = read_state(&channels).unwrap();
+    for response in [&first, &second] {
+        assert!(entries
+            .iter()
+            .any(|c| c.name == response.channel && c.version == version));
+        assert_eq!(log.matches(&response.transaction_id).count(), 1);
+        assert_eq!(log.matches(&response.manifest_digest).count(), 1);
+    }
+
+    let damaged = log.replace(&first.manifest_digest, "invalid");
+    fs::write(&audit, &damaged).unwrap();
+    let before = fs::read(&channels).unwrap();
+    assert!(promote("preview").await.is_err());
+    assert_eq!(fs::read(&channels).unwrap(), before);
+    assert_eq!(fs::read_to_string(audit).unwrap(), damaged);
 }

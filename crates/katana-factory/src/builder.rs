@@ -247,21 +247,48 @@ async fn compress_tar_gz(source: &Path, destination: &Path) -> Result<(), BuildE
     .map_err(|e| BuildError::new(format!("join gzip archive task: {e}")))?
 }
 
+const ATTESTATION_SCHEMA: &str = "katana.io/factory-attestation/v1alpha1";
+
 #[derive(Deserialize, Serialize)]
-struct FactoryAttestation<'a> {
+pub(crate) struct FactoryAttestation {
     schema_version: String,
-    schematic_id: &'a str,
+    schematic_id: String,
     #[serde(default)]
-    version: &'a str,
+    version: String,
     #[serde(default)]
-    architecture: &'a str,
+    architecture: String,
     #[serde(default)]
-    platform: &'a str,
-    format: &'a str,
+    platform: String,
+    format: String,
     artifact: katana_common::installer_artifact::PayloadDigest,
 }
 
-pub async fn verify_factory_artifact(artifact_path: &Path) -> Result<(), BuildError> {
+impl FactoryAttestation {
+    pub fn digest_for(
+        &self,
+        id: &str,
+        schematic: &Schematic,
+        format: &str,
+    ) -> Result<String, BuildError> {
+        if self.schema_version != ATTESTATION_SCHEMA
+            || self.schematic_id != id
+            || self.version != schematic.base_version
+            || self.architecture != schematic.architecture
+            || self.platform != schematic.platform
+            || self.format != format
+        {
+            return Err(BuildError::new(format!(
+                "signed factory attestation does not match requested {id} {} {} {} {format}",
+                schematic.base_version, schematic.architecture, schematic.platform
+            )));
+        }
+        Ok(format!("sha256:{}", self.artifact.sha256))
+    }
+}
+
+pub async fn verify_factory_artifact(
+    artifact_path: &Path,
+) -> Result<FactoryAttestation, BuildError> {
     info!(
         artifact = %artifact_path.display(),
         "verifying signed factory artifact"
@@ -269,7 +296,7 @@ pub async fn verify_factory_artifact(artifact_path: &Path) -> Result<(), BuildEr
     let bytes = tokio::fs::read(format!("{}.attestation.json", artifact_path.display()))
         .await
         .map_err(|e| BuildError::new(format!("read factory attestation: {e}")))?;
-    let attestation: FactoryAttestation<'_> = serde_json::from_slice(&bytes)
+    let attestation: FactoryAttestation = serde_json::from_slice(&bytes)
         .map_err(|e| BuildError::new(format!("parse factory attestation: {e}")))?;
     let signature =
         tokio::fs::read_to_string(format!("{}.attestation.ed25519", artifact_path.display()))
@@ -302,7 +329,7 @@ pub async fn verify_factory_artifact(artifact_path: &Path) -> Result<(), BuildEr
         sha256 = %actual.sha256,
         "verified signed factory artifact"
     );
-    Ok(())
+    Ok(attestation)
 }
 
 async fn digest_factory_artifact(
@@ -322,7 +349,7 @@ async fn digest_factory_artifact(
     .map_err(|e| BuildError::new(format!("join factory artifact digest task: {e}")))?
 }
 
-async fn write_factory_attestation(
+pub(crate) async fn write_factory_attestation(
     id: &str,
     version: &str,
     architecture: &str,
@@ -334,12 +361,12 @@ async fn write_factory_attestation(
         BuildError::new("KATANA_FACTORY_SIGNING_KEY_HEX is required to sign factory output")
     })?;
     let attestation = FactoryAttestation {
-        schema_version: "katana.io/factory-attestation/v1alpha1".into(),
-        schematic_id: id,
-        version,
-        architecture,
-        platform,
-        format,
+        schema_version: ATTESTATION_SCHEMA.into(),
+        schematic_id: id.into(),
+        version: version.into(),
+        architecture: architecture.into(),
+        platform: platform.into(),
+        format: format.into(),
         artifact: digest_factory_artifact(artifact_path, "digest factory output").await?,
     };
     let bytes = serde_json::to_vec(&attestation)

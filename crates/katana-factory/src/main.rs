@@ -437,6 +437,7 @@ async fn build_local_dist(arguments: &[String]) -> anyhow::Result<()> {
         let source = std::path::Path::new(&image.artifact_path);
         builder::verify_factory_artifact(source)
             .await
+            .and_then(|attestation| attestation.digest_for(&id, &schematic, format))
             .map_err(|e| anyhow::anyhow!("refuse unverified factory output: {}", e.message))?;
         let extension = match format.as_str() {
             "iso" => "iso",
@@ -817,17 +818,11 @@ async fn readyz(State(state): State<AppState>) -> Result<Json<serde_json::Value>
         )));
     }
 
-    let directory = schematic_dir();
-    tokio::fs::create_dir_all(&directory)
+    artifact_store::probe_directory(&schematic_dir())
         .await
-        .map_err(|e| FactoryError::unavailable(format!("schematic store is not writable: {e}")))?;
-    let probe = directory.join(".readyz");
-    tokio::fs::write(&probe, b"ready")
-        .await
-        .map_err(|e| FactoryError::unavailable(format!("schematic store is not writable: {e}")))?;
-    tokio::fs::remove_file(&probe)
-        .await
-        .map_err(|e| FactoryError::unavailable(format!("remove readiness probe file: {e}")))?;
+        .map_err(|e| {
+            FactoryError::unavailable(format!("schematic store is not writable: {}", e.message))
+        })?;
     if !state.policy.https_policy_satisfied() {
         return Err(FactoryError::unavailable(
             "HTTPS is required but trusted ingress forwarding is not configured".into(),
@@ -1080,12 +1075,17 @@ async fn get_artifact_metadata(
             .filter(|path| path.exists())
     };
     let cached = cache_path.is_some();
-    let verified = match cache_path {
-        Some(path) => builder::verify_factory_artifact(&path).await.is_ok(),
-        None => false,
-    };
     let mut versioned_schematic = schematic.clone();
     versioned_schematic.base_version = version.clone();
+    let verified = match cache_path {
+        Some(path) => builder::verify_factory_artifact(&path)
+            .await
+            .and_then(|attestation| {
+                attestation.digest_for(&id, &versioned_schematic, cache_format(&format))
+            })
+            .is_ok(),
+        None => false,
+    };
     let contract = schematic_contract(&id, &versioned_schematic);
     let installer_image = installer_image_ref(&id, &version, &schematic.platform);
     let download_url = format!("/api/v1/image/{id}/{version}/{format}");
@@ -1135,17 +1135,13 @@ async fn promote_release(
 
     let mut artifacts = Vec::new();
     for format in formats {
-        let response =
+        let (_, digest) =
             build_artifact_cached(&state, &request.schematic_id, &request.version, &format)
                 .await
                 .map_err(|error| FactoryError::internal(error.message))?;
-        let path = FsPath::new(&response.artifact_path);
-        builder::verify_factory_artifact(path)
-            .await
-            .map_err(|error| FactoryError::internal(error.message))?;
         artifacts.push(PromotionArtifact {
             format: format.clone(),
-            digest: file_sha256(path).await?,
+            digest,
             download_url: format!(
                 "/api/v1/image/{}/{}/{}",
                 request.schematic_id, request.version, format
@@ -1397,7 +1393,7 @@ async fn build_image_response(
     );
 
     let response = match build_artifact_cached(state, id, &version, format).await {
-        Ok(response) => response,
+        Ok((response, _)) => response,
         Err(e) => {
             error!(
                 schematic_id = %id,
@@ -1417,26 +1413,31 @@ async fn build_artifact_cached(
     id: &str,
     version: &str,
     format: &str,
-) -> Result<BuildImageResponse, models::BuildError> {
+) -> Result<(BuildImageResponse, String), models::BuildError> {
+    let format = cache_format(format);
     // Builder staging filenames are shared per schematic, so serialize releases
     // while keeping the verified cache version-specific.
     let lock = build_lock(state, &format!("{id}:{format}")).await;
     let _guard = lock.lock().await;
     let artifact = artifact_path(id, version, format);
-    if artifact.exists() && builder::verify_factory_artifact(&artifact).await.is_ok() {
-        info!(schematic_id = %id, image_format = %format, "using verified local artifact cache");
-        return Ok(cached_build_response(id, format, &artifact));
-    }
-    if state.artifact_store.restore(&artifact).await? {
-        builder::verify_factory_artifact(&artifact).await?;
-        return Ok(cached_build_response(id, format, &artifact));
-    }
-
-    let schematic = lookup_schematic(state, id)
+    let mut effective = lookup_schematic(state, id)
         .await
         .map_err(|e| models::BuildError::new(e.message))?;
-    let mut effective = schematic.clone();
     effective.base_version = version.to_string();
+    if artifact.exists() {
+        if let Ok(attestation) = builder::verify_factory_artifact(&artifact).await {
+            let digest = attestation.digest_for(id, &effective, format)?;
+            info!(schematic_id = %id, image_format = %format, "using verified local artifact cache");
+            return Ok((cached_build_response(id, format, &artifact), digest));
+        }
+    }
+    if state.artifact_store.restore(&artifact).await? {
+        let digest = builder::verify_factory_artifact(&artifact)
+            .await?
+            .digest_for(id, &effective, format)?;
+        return Ok((cached_build_response(id, format, &artifact), digest));
+    }
+
     let mut response = imager::build_image(id, version, format, &effective).await?;
     info!(
         schematic_id = %id,
@@ -1446,6 +1447,9 @@ async fn build_artifact_cached(
         "versioning generated factory artifact"
     );
     move_artifact_bundle(std::path::Path::new(&response.artifact_path), &artifact).await?;
+    let digest = builder::verify_factory_artifact(&artifact)
+        .await?
+        .digest_for(id, &effective, format)?;
     response.artifact_path = artifact.display().to_string();
     info!(
         schematic_id = %id,
@@ -1463,7 +1467,7 @@ async fn build_artifact_cached(
         artifact = %response.artifact_path,
         "factory artifact ready for download"
     );
-    Ok(response)
+    Ok((response, digest))
 }
 
 async fn move_artifact_bundle(
@@ -1636,7 +1640,7 @@ async fn registry_response(
             .map_err(|error| FactoryError::bad_request(error.message))?;
         reference.to_string()
     };
-    let installer = build_artifact_cached(&state, id, &version, "installer-oci")
+    let (installer, _) = build_artifact_cached(&state, id, &version, "installer-oci")
         .await
         .map_err(|e| FactoryError::internal(format!("cache installer OCI: {}", e.message)))?;
     let layout =
@@ -1933,7 +1937,7 @@ async fn commit_channel_promotion_if_requested(
     response.audit_path = Some(audit_path.display().to_string());
     promotion::digest_manifest(&mut response)?;
     tokio::task::spawn_blocking(move || {
-        promotion::publish(&state_path, &audit_path, &response)
+        promotion::publish(&state_path, &audit_path, &mut response)
             .map_err(|e| FactoryError::internal(format!("channel promotion: {e:#}")))?;
         Ok(response)
     })
@@ -1954,13 +1958,6 @@ fn hex_sha256(bytes: &[u8]) -> String {
 fn json_sha256<T: serde::Serialize>(value: &T) -> Result<String, FactoryError> {
     let bytes = serde_json::to_vec(value)
         .map_err(|error| FactoryError::internal(format!("serialize JSON digest input: {error}")))?;
-    Ok(format!("sha256:{}", hex_sha256(&bytes)))
-}
-
-async fn file_sha256(path: &FsPath) -> Result<String, FactoryError> {
-    let bytes = tokio::fs::read(path)
-        .await
-        .map_err(|error| FactoryError::internal(format!("read artifact for digest: {error}")))?;
     Ok(format!("sha256:{}", hex_sha256(&bytes)))
 }
 
@@ -2152,16 +2149,26 @@ fn schematic_dir() -> std::path::PathBuf {
     workspace_root().join("build/_factory/schematics")
 }
 
+// Aliases share one file, build lock and signed format in the versioned cache.
+fn cache_format(format: &str) -> &str {
+    match format {
+        "raw-disk" => "raw",
+        "installer" => "installer-oci",
+        "initrd" => "initramfs",
+        other => other,
+    }
+}
+
 fn artifact_path(id: &str, version: &str, format: &str) -> std::path::PathBuf {
     let version = version.replace(['/', ':'], "_");
-    let filename = match format {
+    let filename = match cache_format(format) {
         "iso" => format!("katana-custom-{id}-{version}.iso"),
         "uki" => format!("katana-custom-{id}-{version}.efi"),
         "pxe" => format!("katana-custom-{id}-{version}-pxe.tar"),
-        "raw" | "raw-disk" => format!("katana-custom-{id}-{version}.img"),
-        "installer" | "installer-oci" => format!("katana-installer-{id}-{version}.tar"),
+        "raw" => format!("katana-custom-{id}-{version}.img"),
+        "installer-oci" => format!("katana-installer-{id}-{version}.tar"),
         "kernel" => format!("katana-custom-{id}-{version}-vmlinuz"),
-        "initramfs" | "initrd" => format!("katana-custom-{id}-{version}.initrd"),
+        "initramfs" => format!("katana-custom-{id}-{version}.initrd"),
         "initramfs-xz" => format!("katana-custom-{id}-{version}.initrd.xz"),
         "raw-xz" => format!("katana-custom-{id}-{version}.raw.xz"),
         "raw-tar-gz" => format!("katana-custom-{id}-{version}.raw.tar.gz"),

@@ -21,6 +21,23 @@ struct S3Store {
     endpoint: Option<String>,
 }
 
+// Readiness checks run concurrently with each other and with release preflight.
+pub(crate) async fn probe_directory(root: &Path) -> Result<(), BuildError> {
+    let root = root.to_owned();
+    tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+        use std::io::Write;
+        std::fs::create_dir_all(&root)?;
+        let mut probe = tempfile::Builder::new()
+            .prefix(".readyz-")
+            .tempfile_in(root)?;
+        probe.write_all(b"ready")?;
+        probe.close()
+    })
+    .await
+    .map_err(|e| BuildError::new(format!("join readiness probe: {e}")))?
+    .map_err(|e| BuildError::new(format!("probe directory: {e}")))
+}
+
 impl ArtifactStore {
     pub fn from_env() -> Self {
         let s3 = std::env::var("KATANA_FACTORY_S3_BUCKET")
@@ -97,16 +114,7 @@ impl ArtifactStore {
             }
             return Ok(());
         };
-        tokio::fs::create_dir_all(root)
-            .await
-            .map_err(|e| BuildError::new(format!("create shared artifact store: {e}")))?;
-        let probe = root.join(".readyz");
-        tokio::fs::write(&probe, b"ready")
-            .await
-            .map_err(|e| BuildError::new(format!("write shared artifact store probe: {e}")))?;
-        tokio::fs::remove_file(&probe)
-            .await
-            .map_err(|e| BuildError::new(format!("remove shared artifact store probe: {e}")))?;
+        probe_directory(root).await?;
         if let Some(s3) = &self.s3 {
             s3.ensure_ready().await?;
         }

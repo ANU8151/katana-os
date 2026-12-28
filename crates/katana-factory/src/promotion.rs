@@ -124,7 +124,7 @@ fn finish(
 pub(super) fn publish(
     path: &FsPath,
     audit: &FsPath,
-    promotion: &PromoteReleaseResponse,
+    promotion: &mut PromoteReleaseResponse,
 ) -> anyhow::Result<()> {
     ensure!(path != audit, "channel and audit files must differ");
     let formats: Vec<_> = promotion
@@ -195,7 +195,23 @@ pub(super) fn publish(
                 previous = Some(event);
             }
         }
-        if previous.is_some_and(|event| event["transaction_id"] == promotion.transaction_id) {
+        if let Some(event) =
+            previous.filter(|event| event["transaction_id"] == promotion.transaction_id)
+        {
+            // Publication itself changes the catalog. Reconstruct the committed
+            // manifest with its original inputs, even after journal recovery.
+            ensure!(
+                event["version"] == promotion.version
+                    && event["schematic_id"] == promotion.schematic_id
+                    && event["artifact_matrix_digest"] == promotion.artifact_matrix_digest,
+                "promotion does not match audited transaction"
+            );
+            promotion.source_integrity = serde_json::from_value(event["source_integrity"].clone())?;
+            digest_manifest(promotion).map_err(|error| anyhow::anyhow!(error.message))?;
+            ensure!(
+                event["manifest_digest"] == promotion.manifest_digest,
+                "cannot reproduce audited promotion manifest"
+            );
             return Ok(());
         }
     }
