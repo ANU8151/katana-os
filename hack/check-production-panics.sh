@@ -1,28 +1,25 @@
 #!/bin/sh
 set -eu
 
-ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
-cd "${ROOT}"
+root="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
+cd "${1:-$root}"
 
-paths="
-crates/katana-loader/src
-crates/katana-init/src
-crates/katana-api/src
-crates/katana-network/src
-crates/katana-trustd/src
-crates/katana-runtime/src
-"
-
-# rg returns 1 for no matches. A missing scanner or a read error must fail CI.
-if matches="$(rg --no-heading --color never -nH '\b(unwrap|expect)\s*\(|\b(panic|unreachable|todo|unimplemented)\s*!' ${paths} \
-    --glob '*.rs' --glob '!**/tests/**' --glob '!**/tests.rs' --glob '!**/*_tests.rs')"; then
-    printf '%s\n' "$matches" | python3 hack/filter-production-panics.py
+# Check every target's source, even when a local ignore file hides it.
+# Keep discovery separate so a failed rg cannot turn into an empty pass.
+files="$(mktemp)"
+trap 'rm -f "$files"' EXIT
+if rg --files -0 --no-ignore --hidden -g '*.rs' \
+    crates/katana-loader/src \
+    crates/katana-init/src \
+    crates/katana-api/src \
+    crates/katana-network/src \
+    crates/katana-trustd/src \
+    crates/katana-runtime/src > "$files"; then
+    cargo run --quiet --locked --manifest-path "$root/crates/katana-panic-check/Cargo.toml" < "$files"
 else
     status=$?
-    if [ "$status" -ne 1 ]; then
-        echo "production panic scanner failed (rg exit $status)" >&2
-        exit "$status"
-    fi
+    echo "production panic scanner failed (rg exit $status)" >&2
+    exit "$status"
 fi
 
 echo "production panic hardening check passed"

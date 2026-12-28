@@ -23,6 +23,7 @@ members = [
     "crates/katana-trustd",
     "crates/katana-factory",
     "crates/katanactl",
+    "crates/katana-panic-check",
 ]
 
 [workspace.package]
