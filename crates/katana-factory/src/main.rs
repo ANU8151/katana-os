@@ -329,13 +329,38 @@ async fn set_staged_asset_permissions(path: &FsPath) -> anyhow::Result<()> {
 
 async fn stage_offline_installer(
     build_dir: &FsPath,
-    schematic_id: &str,
+    source_id: &str,
     version: &str,
     architecture: &str,
     platform: &str,
     extensions: Vec<katana_common::installer_artifact::ExtensionArtifact>,
     signing_key: &str,
 ) -> anyhow::Result<()> {
+    // Standalone ISO builds have no persisted factory schematic. Sign the
+    // canonical base ID so the installed MachineConfig loads on disk boot.
+    let local_id;
+    let schematic_id = if source_id == "local-base" {
+        anyhow::ensure!(
+            extensions.is_empty(),
+            "local-base must not contain extensions"
+        );
+        local_id = schematic_id(&Schematic {
+            base_version: String::new(),
+            architecture: architecture.into(),
+            platform: platform.into(),
+            boot_model: BootModel::UkiV1,
+            customization: Customization {
+                system_extensions: Vec::new(),
+                kernel_args: Vec::new(),
+            },
+            machine_config: None,
+            oci_src: None,
+        })
+        .map_err(|error| anyhow::anyhow!(error.message))?;
+        local_id.as_str()
+    } else {
+        source_id
+    };
     let manifest = katana_common::installer_artifact::InstallerManifest::from_payload_dir(
         build_dir,
         schematic_id.to_string(),
@@ -2369,6 +2394,30 @@ mod tests {
                 .unwrap();
         assert_eq!(manifest.schematic_id, "schematic");
         assert_eq!(manifest.version, "v1.0.0");
+
+        // Exercise the exact build/iso.sh input. PID 1 validates this field
+        // again when loading the installed MachineConfig for PKI.
+        stage_offline_installer(
+            dir.path(),
+            "local-base",
+            "v1.0.0",
+            "amd64",
+            "metal",
+            Vec::new(),
+            &signing_key,
+        )
+        .await
+        .unwrap();
+        let local =
+            katana_common::installer_artifact::verify_payload_dir(dir.path(), public_key.trim())
+                .unwrap();
+        let expected: Schematic = serde_json::from_str(r#"{"customization":{}}"#).unwrap();
+        assert_eq!(local.schematic_id, schematic_id(&expected).unwrap());
+        assert!(is_sha256_hex(&local.schematic_id));
+        assert_eq!(
+            local.provenance.unwrap().schematic_sha256,
+            local.schematic_id
+        );
     }
 
     fn schematic() -> Schematic {
