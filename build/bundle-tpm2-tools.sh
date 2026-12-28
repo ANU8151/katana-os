@@ -6,7 +6,21 @@ target_root="${1:?Usage: bundle-tpm2-tools.sh <rootfs> <image_variant> <external
 variant="${2:?Missing image variant}"
 external_cache="${3:?Missing external artifact cache}"
 set -- tpm2_createprimary tpm2_create tpm2_load tpm2_unseal tpm2_evictcontrol \
-    tpm2_pcrread tpm2_quote tpm2_checkquote
+    tpm2_pcrread tpm2_quote tpm2_checkquote tpm2_readpublic
+
+# Only public provisioning inputs belong in a verified rootfs. Never
+# package the unsealed STATE key, an AK context or TPM owner credentials.
+fde_dir="$target_root/usr/share/katana/fde"
+rm -f "$fde_dir/handle" "$fde_dir/policy.bin" "$fde_dir/ak-registry.json"
+if [ -n "${KATANA_TPM_SEAL_HANDLE:-}${KATANA_TPM_SEAL_POLICY_FILE:-}${KATANA_TPM_AK_REGISTRY:-}" ]; then
+    : "${KATANA_TPM_SEAL_HANDLE:?missing STATE handle}"
+    : "${KATANA_TPM_SEAL_POLICY_FILE:?missing STATE PCR policy}"
+    : "${KATANA_TPM_AK_REGISTRY:?missing STATE AK registry}"
+    mkdir -p "$fde_dir"
+    printf '%s\n' "$KATANA_TPM_SEAL_HANDLE" > "$fde_dir/handle"
+    install -m 0644 "$KATANA_TPM_SEAL_POLICY_FILE" "$fde_dir/policy.bin"
+    install -m 0644 "$KATANA_TPM_AK_REGISTRY" "$fde_dir/ak-registry.json"
+fi
 
 find_cached_driver() {
     [ -d "$1" ] || return 0

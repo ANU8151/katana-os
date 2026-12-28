@@ -23,9 +23,8 @@ pub struct SealedKey {
 /// bundles, and release checks can share one stable policy surface without
 /// exposing sealed key bytes.
 pub fn fde_lifecycle_policy() -> serde_json::Value {
-    let ak_registry = std::env::var("KATANA_TPM_AK_REGISTRY")
-        .unwrap_or_else(|_| "/var/lib/katana/tpm/ak-registry.json".into());
-    let seal_policy = std::env::var("KATANA_TPM_SEAL_POLICY_FILE").ok();
+    let ak_registry = fde_registry();
+    let seal_policy = fde_policy_file().ok().flatten();
     let pcr_bound = seal_policy.is_some();
     let rotation_generation = std::env::var("KATANA_TPM_KEY_ROTATION_GENERATION")
         .ok()
@@ -36,7 +35,7 @@ pub fn fde_lifecycle_policy() -> serde_json::Value {
         "backend": "tpm2",
         "ak_registry": ak_registry,
         "seal_policy_file": seal_policy,
-        "seal_handle": configured_handle().ok().flatten().map(|handle| format!("0x{handle:08x}")),
+        "seal_handle": fde_handle().ok().flatten().map(|handle| format!("0x{handle:08x}")),
         "pcr_bound": pcr_bound,
         "rotation": {
             "generation": rotation_generation,
@@ -49,28 +48,158 @@ pub fn fde_lifecycle_policy() -> serde_json::Value {
     })
 }
 
+// STATE must be unlocked before /var/lib/katana is accessible. The verified
+// rootfs can carry the public enrollment records. Workload object files use
+// their own policy and never inherit the STATE handle.
+const EARLY_FDE: &str = "/usr/share/katana/fde";
+
+fn fde_registry() -> PathBuf {
+    std::env::var_os("KATANA_TPM_AK_REGISTRY")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            let early = Path::new(EARLY_FDE).join("ak-registry.json");
+            if early.exists() {
+                early
+            } else {
+                "/var/lib/katana/tpm/ak-registry.json".into()
+            }
+        })
+}
+
+fn fde_handle() -> anyhow::Result<Option<u32>> {
+    if std::env::var_os("KATANA_TPM_SEAL_HANDLE").is_some() {
+        return configured_handle();
+    }
+    match std::fs::read_to_string(Path::new(EARLY_FDE).join("handle")) {
+        Ok(s) => Ok(Some(u32::from_str_radix(
+            s.trim().trim_start_matches("0x"),
+            16,
+        )?)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn fde_policy_file() -> anyhow::Result<Option<PathBuf>> {
+    if std::env::var_os("KATANA_TPM_SEAL_POLICY_FILE").is_some() {
+        return configured_policy_file();
+    }
+    let path = Path::new(EARLY_FDE).join("policy.bin");
+    Ok(path.is_file().then_some(path))
+}
+
 pub fn validate_fde_lifecycle_policy() -> anyhow::Result<()> {
     if !is_tpm_available() {
         anyhow::bail!("TPM/FDE lifecycle requires /dev/tpm0 or /dev/tpmrm0");
     }
-    let Some(_handle) = configured_handle()? else {
-        anyhow::bail!("TPM/FDE lifecycle requires KATANA_TPM_SEAL_HANDLE");
-    };
-    let Some(policy_file) = configured_policy_file()? else {
-        anyhow::bail!("TPM/FDE lifecycle requires KATANA_TPM_SEAL_POLICY_FILE for PCR binding");
-    };
-    let ak_registry = std::env::var("KATANA_TPM_AK_REGISTRY")
-        .unwrap_or_else(|_| "/var/lib/katana/tpm/ak-registry.json".into());
-    if !Path::new(&ak_registry).is_file() {
-        anyhow::bail!("TPM/FDE lifecycle requires AK registry: {ak_registry}");
+    check_state_inputs(
+        fde_handle()?,
+        fde_policy_file()?.as_deref(),
+        &fde_registry(),
+        std::env::var("KATANA_TPM_INSECURE_SOFTWARE_SEAL").as_deref() == Ok("1"),
+    )
+}
+
+fn check_state_inputs(
+    handle: Option<u32>,
+    policy: Option<&Path>,
+    registry: &Path,
+    software: bool,
+) -> anyhow::Result<()> {
+    let handle =
+        handle.ok_or_else(|| anyhow::anyhow!("TPM/FDE requires KATANA_TPM_SEAL_HANDLE"))?;
+    anyhow::ensure!(
+        (0x81000000..=0x81ffffff).contains(&handle),
+        "STATE requires a persistent TPM2 handle"
+    );
+    let policy = policy.ok_or_else(|| {
+        anyhow::anyhow!("TPM/FDE requires KATANA_TPM_SEAL_POLICY_FILE for PCR binding")
+    })?;
+    anyhow::ensure!(
+        policy.is_file() && std::fs::metadata(policy)?.len() == 32,
+        "expected a binary SHA-256 PCR policy"
+    );
+    let enrollment: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(registry)
+            .map_err(|e| anyhow::anyhow!("read AK registry {}: {e}", registry.display()))?,
+    )?;
+    anyhow::ensure!(
+        enrollment["ak_public_sha256"]
+            .as_str()
+            .and_then(|v| v.strip_prefix("sha256:"))
+            .is_some_and(|v| v.len() == 64 && v.bytes().all(|c| c.is_ascii_hexdigit())),
+        "invalid TPM AK enrollment registry"
+    );
+    anyhow::ensure!(
+        !software,
+        "TPM/FDE lifecycle forbids insecure software seal fallback in production"
+    );
+    Ok(())
+}
+
+/// A dedicated, pre-enrolled STATE object. Never evict or overwrite a
+/// persistent handle on first boot, on a probe error, or on failed unseal.
+pub struct StateHandle(String);
+
+pub fn validated_state_handle() -> anyhow::Result<StateHandle> {
+    validate_fde_lifecycle_policy()?;
+    let handle = format!(
+        "0x{:08x}",
+        fde_handle()?.ok_or_else(|| anyhow::anyhow!("missing STATE handle"))?
+    );
+    let policy =
+        std::fs::read(fde_policy_file()?.ok_or_else(|| anyhow::anyhow!("missing STATE policy"))?)?;
+    let tmp = tempfile::tempdir_in("/run")?;
+    let public = tmp.path().join("state.pub");
+    tpm_output(
+        "tpm2_readpublic",
+        Command::new("tpm2_readpublic")
+            .args(["-Q", "-c", &handle, "-f", "tss", "-o"])
+            .arg(&public)
+            .output()?,
+    )?;
+    verify_state_public(&std::fs::read(public)?, &policy)?;
+    Ok(StateHandle(handle))
+}
+
+impl StateHandle {
+    pub fn unseal(self) -> anyhow::Result<Zeroizing<Vec<u8>>> {
+        let output = Command::new("tpm2_unseal")
+            .args(["-c", &self.0, "-p", "pcr:sha256:7"])
+            .output()?;
+        let key = Zeroizing::new(tpm_output("tpm2_unseal", output)?);
+        anyhow::ensure!(key.len() == 32, "STATE handle must contain a 32-byte key");
+        Ok(key)
     }
-    if std::env::var("KATANA_TPM_INSECURE_SOFTWARE_SEAL").as_deref() == Ok("1") {
-        anyhow::bail!("TPM/FDE lifecycle forbids insecure software seal fallback in production");
+}
+
+// tpm2_readpublic -f tss emits a big-endian TPM2B_PUBLIC. Require a
+// policy-only SHA-256 keyed-hash object, with no user password bypass.
+fn verify_state_public(public: &[u8], policy: &[u8]) -> anyhow::Result<()> {
+    use std::io::Read;
+    let mut data = public;
+    fn read<const N: usize>(data: &mut &[u8]) -> std::io::Result<[u8; N]> {
+        let mut bytes = [0; N];
+        data.read_exact(&mut bytes)?;
+        Ok(bytes)
     }
-    info!(
-        policy_file = %policy_file.display(),
-        ak_registry,
-        "TPM/FDE lifecycle policy validated"
+    let size = read::<2>(&mut data)?;
+    anyhow::ensure!(
+        usize::from(u16::from_be_bytes(size)) == data.len(),
+        "invalid STATE public size"
+    );
+    let kind = u16::from_be_bytes(read(&mut data)?);
+    let hash = u16::from_be_bytes(read(&mut data)?);
+    let attrs = u32::from_be_bytes(read(&mut data)?);
+    let len = u16::from_be_bytes(read(&mut data)?);
+    anyhow::ensure!(
+        kind == 0x0008
+            && hash == 0x000b
+            && attrs & 0x52 == 0x12
+            && len == 32
+            && policy.len() == 32
+            && data.starts_with(policy),
+        "STATE handle is not bound to the configured PCR policy"
     );
     Ok(())
 }
@@ -642,6 +771,43 @@ fn path_str(path: &Path) -> anyhow::Result<&str> {
 #[cfg(test)]
 mod secret_tests {
     use super::*;
+
+    #[test]
+    fn state_requires_persistent_handle_policy_registry_and_hardware_mode() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let policy = dir.path().join("policy.bin");
+        let registry = dir.path().join("registry.json");
+        let handle = Some(0x81010020);
+        let file = Some(policy.as_path());
+        std::fs::write(&policy, [1; 32])?;
+        assert!(check_state_inputs(handle, file, &registry, false).is_err());
+        std::fs::write(
+            &registry,
+            serde_json::to_vec(
+                &serde_json::json!({"ak_public_sha256":format!("sha256:{}", "01".repeat(32))}),
+            )?,
+        )?;
+        assert!(check_state_inputs(None, file, &registry, false).is_err());
+        assert!(check_state_inputs(Some(1), file, &registry, false).is_err());
+        assert!(check_state_inputs(handle, None, &registry, false).is_err());
+        assert!(check_state_inputs(handle, file, &registry, true).is_err());
+        check_state_inputs(handle, file, &registry, false)?;
+        std::fs::write(&policy, [])?;
+        assert!(check_state_inputs(handle, file, &registry, false).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn state_rejects_wrong_public_policy_or_password_bypass() {
+        let mut record = vec![0, 78, 0, 8, 0, 11, 0, 0, 0, 0x12, 0, 32];
+        record.extend_from_slice(&[5; 32]);
+        record.extend_from_slice(&[0; 36]);
+        assert!(verify_state_public(&record, &[5; 32]).is_ok());
+        assert!(verify_state_public(&record, &[6; 32]).is_err());
+        assert!(verify_state_public(&record[..9], &[5; 32]).is_err());
+        record[9] |= 0x40;
+        assert!(verify_state_public(&record, &[5; 32]).is_err());
+    }
 
     #[test]
     fn secret_backend_prefers_resource_manager_and_requires_explicit_fallback() {

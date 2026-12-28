@@ -45,7 +45,10 @@ grep -q "KATANA_RESOURCE_EVENT_STORE_DIR" "${resource_api}" || {
     exit 1
 }
 
-grep -q "validate_fde_lifecycle_policy" "${tpm}" || {
+grep -q "tpm::validated_state_handle" crates/katana-installer/src/state.rs &&
+    grep -q "StateAccess::mount_existing_or_blank" crates/katana-init/src/mounts.rs &&
+    grep -q "StateAccess::for_install" crates/katana-installer/src/full_install.rs &&
+    grep -q "validate_fde_lifecycle_policy()?" "${tpm}" || {
     echo "TPM/FDE lifecycle validation policy is required" >&2
     exit 1
 }

@@ -2,7 +2,7 @@
 //! triggered by `POST /config` with an `install.disk` field.
 //!
 //! ## Modes
-//! - **STATE-only** (legacy): formats a single disk as ext4 KATANA_STATE.
+//! - **STATE-only** (legacy): initializes a blank STATE device.
 //!   Used when the node boots from ISO and the user only wants persistent
 //!   storage without installing the OS to disk.
 //!
@@ -24,6 +24,7 @@ use anyhow::{ensure, Context};
 
 mod efi_boot_entry;
 mod full_install;
+pub mod state;
 
 pub use full_install::{run_declarative_install, run_full_install};
 
@@ -581,60 +582,15 @@ fn read_sysfs_u64(path: &Path) -> anyhow::Result<u64> {
 
 // ── STATE-only (legacy) installer ─────────────────────────────────────────────
 
-/// Format `device` as ext4 with label KATANA_STATE. Returns true on success.
-///
-/// Always runs `wipefs -a` first to destroy any pre-existing filesystem
-/// signatures (GPT primary+backup, MBR, ext4/xfs/btrfs supers).  Without
-/// the wipe, mkfs.ext4 may refuse to overwrite an existing fs of a
-/// different type even with `-F`, and a leftover GPT backup at the last
-/// sector confuses kernel partition probes on the next boot.
+/// The legacy STATE installer only claims a proven blank device.
 fn format_state_disk(device: &str) -> bool {
-    // ── Wipe pre-existing signatures (best-effort) ────────────────────────────
-    match Command::new("wipefs")
-        .args(["-a", "--force", device])
-        .output()
-    {
-        Ok(o) if o.status.success() => {
-            info!(device = %device, "STATE format: wipefs cleared signatures");
-        }
-        Ok(o) => warn!(
-            device = %device,
-            stderr = %String::from_utf8_lossy(&o.stderr).trim(),
-            "STATE format: wipefs returned non-zero (continuing)"
-        ),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            warn!(device = %device, "STATE format: wipefs not in PATH — skipping pre-wipe");
-        }
-        Err(e) => warn!(device = %device, error = %e, "STATE format: wipefs error (continuing)"),
-    }
-
-    // ── Format ────────────────────────────────────────────────────────────────
-    for cmd in &["mkfs.ext4", "mke2fs"] {
-        match Command::new(cmd)
-            .args(["-L", "KATANA_STATE", "-F", device])
-            .output()
-        {
-            Ok(out) if out.status.success() => {
-                info!(device = %device, formatter = %cmd, "STATE disk formatted");
-                return true;
-            }
-            Ok(out) => {
-                warn!(
-                    device = %device,
-                    "format failed: {}",
-                    String::from_utf8_lossy(&out.stderr).trim()
-                );
-                return false;
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(e) => {
-                warn!(device = %device, error = %e, "format command error");
-                return false;
-            }
+    match state::StateAccess::mount_existing_or_blank(device) {
+        Ok(_) => true,
+        Err(error) => {
+            warn!(%error, "STATE setup failed");
+            false
         }
     }
-    warn!("no ext4 formatter found (mkfs.ext4, mke2fs)");
-    false
 }
 
 // ── Full disk installer ───────────────────────────────────────────────────────
@@ -649,7 +605,7 @@ fn format_state_disk(device: &str) -> bool {
 /// | 4 | KATANA-ROOT-B   | payload-sized | raw squashfs slot B      |
 /// | 5 | KATANA-VERITY-B | payload-sized | raw dm-verity tree B     |
 /// | 6 | KATANA-META     | fixed         | A/B metadata             |
-/// | 7 | KATANA_STATE    | fixed         | ext4 identity/config/PKI|
+/// | 7 | KATANA_STATE    | fixed         | LUKS2 + ext4 identity/config/PKI|
 /// | 8 | KATANA_EPHEMERAL| rest | ext4 operational data      |
 ///
 /// Sizes come from the same payload-derived contract used for raw images.
@@ -935,7 +891,10 @@ fn wait_for_partition_device(
 /// directly to the block device by `install_squashfs()`.  The disk-boot loader
 /// mounts it directly as squashfs via `katana.squashfs=`
 /// in the kernel cmdline, so no filesystem layer is needed.
-fn format_partitions(disk: &str) -> anyhow::Result<()> {
+fn format_partitions(
+    disk: &str,
+    access: &state::StateAccess,
+) -> anyhow::Result<state::StateDevice> {
     let esp = partition_dev(disk, 1);
     let root = partition_dev(disk, 2);
     let meta = partition_dev(disk, 6);
@@ -969,22 +928,7 @@ fn format_partitions(disk: &str) -> anyhow::Result<()> {
     )?;
     info!(disk, esp, "installer: EFI partition formatted OK (FAT32)");
 
-    // STATE → ext4
-    info!(disk, state, "installer: formatting STATE partition (ext4)");
-    run_mkfs_with_retry(
-        "mkfs.ext4",
-        &["-L", "KATANA_STATE", "-F", &state],
-        None,
-        disk,
-        &state,
-    )?;
-    info!(
-        disk,
-        state, "installer: STATE partition formatted OK (ext4)"
-    );
-    install_debug_log(format!(
-        "{disk}: installer: STATE partition format returned success state={state}"
-    ));
+    let state_device = access.open(&state, true)?;
     info!(
         disk,
         ephemeral, "installer: formatting EPHEMERAL partition (ext4)"
@@ -1020,7 +964,7 @@ fn format_partitions(disk: &str) -> anyhow::Result<()> {
         meta, "installer: META partition initialized with boot metadata"
     );
 
-    Ok(())
+    Ok(state_device)
 }
 
 /// Run a mkfs command with one retry on EBUSY-style failure.
@@ -1879,7 +1823,7 @@ pub fn run_autoselect() -> Option<String> {
 /// Run the interactive STATE disk installer.
 ///
 /// Enumerates storage block devices, prompts the user to select one,
-/// formats it as ext4 with label `KATANA_STATE`, and returns its path.
+/// initializes a blank STATE device, and returns its path.
 /// Returns `None` if the user skips installation.
 pub fn run() -> Option<String> {
     let disks: Vec<DiskInfo> = enumerate_storage_devices()

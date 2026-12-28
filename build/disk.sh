@@ -8,7 +8,7 @@
 #   Part 4 (ROOT-B, raw squashfs)  — upgrade target rootfs
 #   Part 5 (VERITY-B, raw)         — upgrade target verity tree
 #   Part 6 (META, 1 MiB, raw)      — active_slot metadata
-#   Part 7 (STATE, 256 MiB ext4)   — identity, config and PKI
+#   Part 7 (STATE, 256 MiB LUKS2 on first boot)   — identity, config and PKI
 #   Part 8 (EPHEMERAL, remaining)  — operational writable data
 #
 # Usage:
@@ -127,7 +127,6 @@ VERITY_A_DEV="${LOOP}p3"
 SLOT_B_DEV="${LOOP}p4"
 VERITY_B_DEV="${LOOP}p5"
 META_DEV="${LOOP}p6"
-STATE_DEV="${LOOP}p7"
 EPHEMERAL_DEV="${LOOP}p8"
 
 # ── Format partitions ─────────────────────────────────────────────────────────
@@ -136,9 +135,8 @@ EPHEMERAL_DEV="${LOOP}p8"
 mkfs.fat -F32 -n "EFI" "${EFI_DEV}" >/dev/null
 echo "  formatted: EFI partition (FAT32)"
 
-# STATE — ext4
-mkfs.ext4 -L "KATANA_STATE" -F -q "${STATE_DEV}"
-echo "  formatted: STATE partition (ext4, label KATANA_STATE)"
+# Keep STATE zero-filled for TPM-bound LUKS2 initialization on the target.
+
 mkfs.ext4 -L "KATANA_EPHEMERAL" -F -q "${EPHEMERAL_DEV}"
 echo "  formatted: EPHEMERAL partition (ext4, label KATANA_EPHEMERAL)"
 
@@ -333,7 +331,7 @@ echo "    Size   : ${DISK_SIZE}"
 echo "    SHA256 : ${DISK_SHA256}"
 echo "    Slot-A : squashfs rootfs (active)"
 echo "    Slot-B : (empty, reserved for upgrades)"
-echo "    STATE  : ext4, label KATANA_STATE"
+echo "    STATE  : LUKS2 initialized on first boot"
 echo ""
 echo "==> Test with QEMU:"
 echo "    qemu-system-x86_64 -m 2G -smp 2 -enable-kvm -cpu host \\"

@@ -743,6 +743,18 @@ fn detect_state_device() -> std::io::Result<Option<String>> {
             continue;
         }
 
+        // Whole-disk LUKS2 STATE has no GPT and no visible ext4 label.
+        if fs::File::open(dev)
+            .and_then(|mut file| {
+                let mut header = [0; 72];
+                file.read_exact(&mut header)?;
+                Ok(&header[..8] == b"LUKS\xba\xbe\x00\x02"
+                    && header[24..].starts_with(b"KATANA_STATE\0"))
+            })
+            .unwrap_or(false)
+        {
+            return Ok(Some(dev.clone()));
+        }
         // 3a. ext4 label scan (works on whole disks and pre-formatted partitions).
         if read_ext4_label(dev).as_deref() == Some("KATANA_STATE") {
             info!(target: "mounts", device = %dev, "STATE device found by ext4 label");
@@ -907,19 +919,6 @@ fn detect_ephemeral_device() -> std::io::Result<Option<String>> {
     Ok(None)
 }
 
-/// Return true if `device` contains an ext4 superblock.
-///
-/// Checks the magic bytes at offset 1080 (superblock base 1024 + magic offset 56).
-fn is_ext4(device: &str) -> Option<bool> {
-    match try_is_ext4(device) {
-        Ok(is_ext4) => Some(is_ext4),
-        Err(e) => {
-            warn!(target: "mounts", device = %device, error = %e, "failed to probe ext4 magic");
-            None
-        }
-    }
-}
-
 fn try_is_ext4(device: &str) -> std::io::Result<bool> {
     let mut f = fs::File::open(device)?;
     f.seek(SeekFrom::Start(1080))?;
@@ -927,149 +926,6 @@ fn try_is_ext4(device: &str) -> std::io::Result<bool> {
     f.read_exact(&mut magic)?;
     // ext4 magic: 0xEF53 little-endian → bytes [0x53, 0xEF]
     Ok(magic == [0x53, 0xEF])
-}
-
-// ── LUKS2 encryption helpers ──────────────────────────────────────────────────
-
-/// Check if `device` has a LUKS2 header (by running `cryptsetup isLuks`).
-pub fn is_luks2(device: &str) -> bool {
-    match std::process::Command::new("cryptsetup")
-        .args(["isLuks", "--verbose", device])
-        .status()
-    {
-        Ok(s) => s.success(),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            warn!(target: "mounts", "cryptsetup not found — cannot check LUKS2 header");
-            false
-        }
-        Err(e) => {
-            warn!(target: "mounts", device = %device, error = %e, "cryptsetup isLuks error");
-            false
-        }
-    }
-}
-
-/// Format `device` as LUKS2 + ext4.
-///
-/// `key_file` must be a path to a file containing the raw encryption key.
-/// Returns `true` on success.
-pub fn format_luks2_state(device: &str, key_file: &str) -> bool {
-    // luksFormat
-    let fmt = std::process::Command::new("cryptsetup")
-        .args([
-            "luksFormat",
-            "--type",
-            "luks2",
-            "--batch-mode",
-            "--key-file",
-            key_file,
-            device,
-        ])
-        .output();
-    match fmt {
-        Ok(out) if out.status.success() => {
-            info!(target: "mounts", device = %device, "LUKS2 header created");
-        }
-        Ok(out) => {
-            warn!(
-                target: "mounts",
-                device = %device,
-                "cryptsetup luksFormat failed: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            );
-            return false;
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            warn!(target: "mounts", "cryptsetup not found — cannot create LUKS2 volume");
-            return false;
-        }
-        Err(e) => {
-            warn!(target: "mounts", error = %e, "luksFormat command error");
-            return false;
-        }
-    }
-
-    // luksOpen → /dev/mapper/katana-state
-    let open = std::process::Command::new("cryptsetup")
-        .args(["luksOpen", "--key-file", key_file, device, "katana-state"])
-        .status();
-    match open {
-        Ok(s) if s.success() => info!(target: "mounts", "LUKS2 device opened as katana-state"),
-        Ok(s) => {
-            warn!(target: "mounts", code = %s, "cryptsetup luksOpen failed after format");
-            return false;
-        }
-        Err(e) => {
-            warn!(target: "mounts", error = %e, "luksOpen command error");
-            return false;
-        }
-    }
-
-    // mkfs.ext4 on the mapper device.
-    let formatted = format_ext4("/dev/mapper/katana-state");
-    if !formatted {
-        warn!(target: "mounts", "ext4 format on LUKS2 mapper failed");
-        let _ = std::process::Command::new("cryptsetup")
-            .args(["luksClose", "katana-state"])
-            .status();
-        return false;
-    }
-
-    // Close — caller will re-open before mounting.
-    let _ = std::process::Command::new("cryptsetup")
-        .args(["luksClose", "katana-state"])
-        .status();
-
-    true
-}
-
-/// Open an existing LUKS2 device and map to `/dev/mapper/katana-state`.
-///
-/// Returns the mapper device path (`/dev/mapper/katana-state`) on success.
-pub fn open_luks_state(device: &str, key_file: &str) -> Option<String> {
-    let mapper = "/dev/mapper/katana-state";
-
-    // Already open?
-    if Path::new(mapper).exists() {
-        info!(target: "mounts", mapper = %mapper, "LUKS2 device already open");
-        return Some(mapper.to_string());
-    }
-
-    let status = std::process::Command::new("cryptsetup")
-        .args(["luksOpen", "--key-file", key_file, device, "katana-state"])
-        .status();
-
-    match status {
-        Ok(s) if s.success() => {
-            info!(target: "mounts", device = %device, mapper = %mapper, "LUKS2 device opened");
-            Some(mapper.to_string())
-        }
-        Ok(s) => {
-            warn!(target: "mounts", device = %device, code = %s, "cryptsetup luksOpen failed");
-            None
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            warn!(target: "mounts", "cryptsetup not found — cannot open LUKS2 device");
-            None
-        }
-        Err(e) => {
-            warn!(target: "mounts", error = %e, "luksOpen command error");
-            None
-        }
-    }
-}
-
-/// Format `device` as ext4 with label KATANA_STATE.
-///
-/// Tries `mkfs.ext4` then `mke2fs`. Returns true on success.
-fn format_ext4(device: &str) -> bool {
-    match format_named_ext4(device, "KATANA_STATE") {
-        Ok(()) => true,
-        Err(error) => {
-            warn!(target: "mounts", "{error:#}");
-            false
-        }
-    }
 }
 
 fn format_named_ext4(device: &str, label: &str) -> anyhow::Result<()> {
@@ -1101,12 +957,7 @@ fn format_named_ext4(device: &str, label: &str) -> anyhow::Result<()> {
 
 /// Mount the STATE partition at `/var/lib/katana`.
 ///
-/// If encryption is enabled (`katana.state.encrypt=0` absent from cmdline),
-/// attempts to open the LUKS2 container (or create one on blank devices).
-/// Falls back to plain ext4 if the device is already formatted without LUKS.
-///
-/// Returns `true` if the partition was successfully mounted, `false` if no
-/// device was found or mounting failed (boot continues in ephemeral mode).
+/// Production requires TPM-authorized STATE access before activation.
 pub fn mount_state() -> bool {
     mount_state_catching(None)
 }
@@ -1131,7 +982,7 @@ fn mount_state_catching(device: Option<String>) -> bool {
             tracing::error!(
                 target: "mounts",
                 panic = %msg,
-                "STATE mount path panicked — continuing in ephemeral mode"
+                "STATE mount path panicked; activation aborted"
             );
             false
         }
@@ -1163,8 +1014,8 @@ fn mount_state_inner(resolved_device: Option<String>) -> bool {
     };
 
     if is_mounted(STATE_MOUNT) {
-        info!(target: "mounts", mount = STATE_MOUNT, "STATE already mounted, skipping");
-        return true;
+        tracing::error!("refusing to trust a pre-mounted STATE without activation");
+        return false;
     }
 
     if let Err(e) = require_mount_dir(STATE_MOUNT) {
@@ -1173,87 +1024,14 @@ fn mount_state_inner(resolved_device: Option<String>) -> bool {
     }
 
     // ── LUKS2 encryption path ─────────────────────────────────────────────────
-    let mount_device: String = if crate::key_manager::is_encryption_enabled() {
-        let key = match crate::key_manager::load_or_generate_key() {
-            Ok(k) => k,
-            Err(e) => {
-                tracing::error!(error = %e, "/dev/urandom unavailable — cannot generate STATE encryption key; aborting mount");
-                return false;
-            }
-        };
-        crate::key_manager::write_key_to_tmpfs(&key);
-        let key_file = "/run/katana/state.key";
-
-        if is_luks2(&raw_device) {
-            // Existing LUKS2 volume — just open it.
-            match open_luks_state(&raw_device, key_file) {
-                Some(mapper) => mapper,
-                None => {
-                    warn!(
-                        target: "mounts",
-                        device = %raw_device,
-                        "failed to open LUKS2 device — \
-                         check that the correct key is supplied via katana.state.key="
-                    );
-                    return false;
-                }
-            }
-        } else {
-            match is_ext4(&raw_device) {
-                Some(false) => {
-                    // Blank device — format as LUKS2 + ext4.
-                    warn!(
-                        target: "mounts",
-                        device = %raw_device,
-                        "blank device: creating LUKS2 encrypted STATE partition"
-                    );
-                    if !format_luks2_state(&raw_device, key_file) {
-                        warn!(target: "mounts", "LUKS2 format failed — continuing in ephemeral mode");
-                        return false;
-                    }
-                    match open_luks_state(&raw_device, key_file) {
-                        Some(mapper) => mapper,
-                        None => {
-                            warn!(target: "mounts", "failed to open LUKS2 device after format");
-                            return false;
-                        }
-                    }
-                }
-                Some(true) => {
-                    // Device already has a plain ext4 filesystem — migration path.
-                    // Mount as-is and warn the operator.
-                    warn!(
-                        target: "mounts",
-                        device = %raw_device,
-                        "STATE device has unencrypted ext4 — mounting as plain ext4 \
-                         (migration: backup, wipe, and let Katana re-format as LUKS2)"
-                    );
-                    raw_device.clone()
-                }
-                None => {
-                    warn!(target: "mounts", device = %raw_device, "STATE filesystem probe failed — continuing in ephemeral mode");
-                    return false;
-                }
-            }
-        }
-    } else {
-        // Encryption disabled via cmdline.
-        info!(target: "mounts", "STATE encryption disabled (katana.state.encrypt=0)");
-
-        // Format plain ext4 if blank.
-        let Some(device_is_ext4) = is_ext4(&raw_device) else {
-            warn!(target: "mounts", device = %raw_device, "STATE filesystem probe failed — continuing in ephemeral mode");
+    let state = match katana_installer::state::StateAccess::mount_existing_or_blank(&raw_device) {
+        Ok(state) => state,
+        Err(error) => {
+            tracing::error!(target: "mounts", device = %raw_device, "STATE activation rejected: {error:#}");
             return false;
-        };
-        if !device_is_ext4 {
-            warn!(target: "mounts", device = %raw_device, "STATE device is not ext4, attempting format");
-            if !format_ext4(&raw_device) {
-                warn!(target: "mounts", "STATE partition unusable — continuing in ephemeral mode");
-                return false;
-            }
         }
-        raw_device.clone()
     };
+    let mount_device = &state.path;
 
     match mount(
         Some(mount_device.as_str()),
@@ -1272,11 +1050,12 @@ fn mount_state_inner(resolved_device: Option<String>) -> bool {
             );
         }
         Err(e) => {
-            warn!(target: "mounts", device = %mount_device, error = %e, "STATE mount failed — continuing in ephemeral mode");
+            warn!(target: "mounts", device = %mount_device, error = %e, "STATE mount failed; activation aborted");
             return false;
         }
     }
 
+    state.keep_mounted();
     // Ensure required subdirectories exist on the STATE partition.
     for subdir in STATE_SUBDIRS {
         let path = format!("{STATE_MOUNT}/{subdir}");
@@ -1576,7 +1355,14 @@ pub fn teardown_state() {
         return;
     }
     match nix::mount::umount(STATE_MOUNT) {
-        Ok(()) => info!(target: "mounts", mount = STATE_MOUNT, "STATE partition unmounted"),
+        Ok(()) => {
+            info!(target: "mounts", mount = STATE_MOUNT, "STATE partition unmounted");
+            if Path::new("/dev/mapper/katana-state").exists() {
+                let _ = std::process::Command::new("cryptsetup")
+                    .args(["close", "katana-state"])
+                    .status();
+            }
+        }
         Err(e) => warn!(target: "mounts", mount = STATE_MOUNT, error = %e, "STATE unmount failed"),
     }
 }

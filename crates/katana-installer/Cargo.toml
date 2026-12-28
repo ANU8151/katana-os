@@ -6,6 +6,8 @@ license.workspace = true
 authors.workspace = true
 
 [dependencies]
+katana-crypto = { workspace = true }
+zeroize = { workspace = true }
 katana-common = { workspace = true }
 anyhow = { workspace = true }
 serde_yaml = { workspace = true }

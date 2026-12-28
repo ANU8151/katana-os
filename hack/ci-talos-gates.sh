@@ -21,6 +21,9 @@ cargo test -p katana-api
 cargo test -p katana-factory
 cargo test -p katana-loader
 cargo test -p katana-init
+cargo test -p katana-installer
+cargo test -p katana-storage
+cargo test -p katana-network
 cargo test -p katana-runtime
 cargo test -p katanactl
 

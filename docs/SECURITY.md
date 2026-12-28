@@ -24,6 +24,31 @@ On bare metal, Katana can use a hardware TPM 2.0. On supported virtualized nodes
 
 To require cosign verification on a node, set `machine.install.image_cosign_public_key` in MachineConfig to a PEM public key. The Katana installer manifest signature remains required.
 
+### STATE provisioning and recovery
+
+Before installing or booting persistent production STATE, enroll a dedicated
+persistent TPM2 handle on the target with a random 32-byte STATE key. Use a
+policy-only SHA-256 keyed-hash object bound to PCR 7 with fixedTPM and
+fixedParent set and userWithAuth clear. Retain the operator recovery material
+offline. The installer and the installed image need the same enrollment.
+
+Supply three public inputs to both rootfs builds through
+`KATANA_TPM_SEAL_HANDLE` (hexadecimal persistent handle),
+`KATANA_TPM_SEAL_POLICY_FILE` (binary 32-byte policy digest), and
+`KATANA_TPM_AK_REGISTRY` (the public JSON from `hack/provision-tpm-ak.sh`).
+The builder embeds them under `/usr/share/katana/fde/` for pre-mount access.
+Keep the STATE handle separate from workload and NAS objects.
+
+On first boot only a completely zero-filled STATE device is eligible for
+automatic LUKS2 initialization. Explicit fresh installs use the same policy
+before repartitioning. Existing plaintext ext4 needs an offline backup and
+migration before upgrading. Missing enrollment, failed unseal, and damaged
+headers stop activation. Recovery of an existing LUKS2 volume requires
+`katana.state.recovery=1` and a valid lifecycle policy. Prefer the legacy EFI
+recovery variable. Kernel command-line keys are visible in boot diagnostics.
+Plaintext STATE requires a development ISO plus both `katana.dev=1` and
+`katana.state.encrypt=0`.
+
 ## Runtime access and PKI
 
 The installed API requires mTLS and checks client identity using DNS or URI

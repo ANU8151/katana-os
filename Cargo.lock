@@ -2146,6 +2146,7 @@ dependencies = [
  "anyhow",
  "gpt",
  "katana-common",
+ "katana-crypto",
  "libc",
  "nix",
  "oci-distribution",
@@ -2154,6 +2155,7 @@ dependencies = [
  "tokio",
  "tracing",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]

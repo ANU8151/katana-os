@@ -15,7 +15,6 @@ mod dns_cache;
 mod event_log;
 mod health;
 mod initrd;
-mod key_manager;
 mod kmsg;
 mod log_rotate;
 mod mounts;
@@ -559,6 +558,9 @@ async fn run() -> anyhow::Result<()> {
         .as_deref()
         .is_some_and(mounts::mount_state_device);
     if !state_mounted {
+        if state_partition.is_some() {
+            anyhow::bail!("existing STATE could not be activated; refusing automatic installation or ephemeral fallback");
+        }
         if let Some(root) = boot_root {
             anyhow::bail!("disk boot from {root} requires KATANA_STATE mounted at /var/lib/katana");
         }
@@ -597,8 +599,7 @@ async fn run() -> anyhow::Result<()> {
             std::env::set_var("KATANA_STATE_DEVICE_BOOTSTRAP", &dev);
             state_mounted = mounts::mount_state();
             if !state_mounted {
-                warn!(device = %dev, "STATE mount failed after formatting — running ephemeral");
-                mounts::setup_ephemeral_dirs();
+                anyhow::bail!("cannot mount newly installed STATE on {dev}");
             } else {
                 info!(device = %dev, "STATE disk installed and mounted");
             }

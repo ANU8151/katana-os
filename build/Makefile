@@ -283,9 +283,9 @@ $(OUTPUT_DIR):
 
 # ── STATE disk (persistent data partition for QEMU testing) ──────────────────
 #
-# Creates a 512 MiB raw ext4 image labeled KATANA_STATE.
+# Creates a blank STATE image for target-side initialization.
 # Pass to QEMU with: -drive file=dist/state.img,if=virtio,format=raw
-# katana-machine detects it as /dev/vdb and mounts it at /var/lib/katana.
+# Select the device explicitly with katana.state=/dev/vdb.
 
 STATE_DISK ?= $(OUTPUT_DIR)/state.img
 STATE_SIZE_MB ?= 512
@@ -298,7 +298,6 @@ state-disk:
 	else \
 		echo "==> Creating STATE disk: $(STATE_DISK) ($(STATE_SIZE_MB) MiB)"; \
 		dd if=/dev/zero of="$(STATE_DISK)" bs=1M count=$(STATE_SIZE_MB) status=progress; \
-		mkfs.ext4 -L KATANA_STATE -F "$(STATE_DISK)"; \
 		echo "==> STATE disk ready: $(STATE_DISK)"; \
 	fi
 

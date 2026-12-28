@@ -311,6 +311,14 @@ for ext_bin in containerd ctr virtiofsd; do
 done
 
 sh "${SCRIPT_DIR}/bundle-tpm2-tools.sh" "${ROOTFS_DIR}" "${KATANA_IMAGE_VARIANT}" "${BUILD_DIR}/external"
+if [ "$IK_DEV_ISO" = 1 ]; then
+    mkdir -p "$ROOTFS_DIR/usr/share/katana"
+    touch "$ROOTFS_DIR/usr/share/katana/dev-state"
+    OS_VARIANT=debug
+else
+    rm -f "$ROOTFS_DIR/usr/share/katana/dev-state"
+    OS_VARIANT="$KATANA_IMAGE_VARIANT"
+fi
 
 # Copy shared-library dependencies of containerd into the rootfs (glibc builds only).
 # Static builds (containerd-static-*) have no deps — skip to avoid pipefail on ldd exit 1.
@@ -405,7 +413,7 @@ ID=katana
 VERSION_ID="${VERSION}"
 PRETTY_NAME="Katana OS ${VERSION} (${GIT_SHA})"
 BUILD_ID="${GIT_SHA}"
-VARIANT_ID=production
+VARIANT_ID=$OS_VARIANT
 HOME_URL="https://github.com/katana/katana"
 OSEOF
 echo "  /etc/os-release: Katana OS ${VERSION} (${GIT_SHA})"
@@ -622,7 +630,8 @@ if [ -n "${CRYPTSETUP_BIN}" ]; then
         fi
     done
 else
-    echo "  WARN: cryptsetup not found — encrypted volumes unavailable" >&2
+    echo "  ERROR: cryptsetup is required for encrypted STATE" >&2
+    exit 1
 fi
 
 # dmsetup — device-mapper control (dm-crypt, dm-snapshot).
@@ -1584,9 +1593,9 @@ if [ "${ESP_BUILT}" = true ]; then
     echo "    sdboot ESP    : ${ESP_IMG} ($(du -sh "${ESP_IMG}" | awk '{print $1}'))"
 fi
 echo ""
-echo "==> Test with QEMU (BIOS, DEV MODE = entry 3):"
-echo "    dd if=/dev/zero of=${OUTPUT_DIR}/state.img bs=1M count=512 status=none && \\"
-echo "        mkfs.ext4 -L KATANA_STATE -F ${OUTPUT_DIR}/state.img -q"
+echo "==> Test with QEMU (development ISO or TPM-enrolled node):"
+echo "    dd if=/dev/zero of=${OUTPUT_DIR}/state.img bs=1M count=512 status=none"
+echo "        Select the zero-filled disk with katana.state=/dev/vdb for TPM-backed initialization."
 echo ""
 echo "    qemu-system-x86_64 -m 2G -smp 2 -enable-kvm -cpu host \\"
 echo "      -cdrom ${ISO_OUT} \\"

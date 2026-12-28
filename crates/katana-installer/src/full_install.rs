@@ -175,7 +175,23 @@ fn install_verified(
         read_katana_gpt(disk, layout, block_size)?
     };
     let fresh_layout = existing.is_none();
-    let mounted_state = !fresh_layout && mounted_at(&state, STATE_MOUNT)?;
+    let access =
+        state::StateAccess::for_install().context("authorize STATE before disk changes")?;
+    let mounted_state = !fresh_layout && mounted_at(access.mounted_device(&state), STATE_MOUNT)?;
+    if mounted_state && access.mounted_device(&state) != state {
+        let mapper = fs::canonicalize(access.mounted_device(&state))?;
+        let name = mapper
+            .file_name()
+            .context("STATE mapper lacks a device name")?;
+        let slaves = Path::new("/sys/class/block").join(name).join("slaves");
+        let raw = fs::canonicalize(&state)?;
+        ensure!(
+            slaves
+                .join(raw.file_name().context("STATE lacks a device name")?)
+                .is_dir(),
+            "active STATE mapping belongs to a different target"
+        );
+    }
     verify_verity(
         &payload_file(payload_dir, installer_artifact::ROOTFS_FILE),
         &payload_file(payload_dir, installer_artifact::VERITY_FILE),
@@ -193,7 +209,7 @@ fn install_verified(
     validate_target()
         .with_context(|| format!("revalidate install target {disk} before writing"))?;
 
-    if fresh_layout {
+    let state_device = if fresh_layout {
         require_idle(disk)?;
         require_formatter("/usr/sbin/mkfs.ext4")?;
         if !Path::new("/usr/sbin/mkfs.fat")
@@ -208,7 +224,7 @@ fn install_verified(
             clear_signatures(disk, &sys)?;
         }
         partition_disk(disk, layout, sectors, block_size)?;
-        format_partitions(disk)?;
+        Some(format_partitions(disk, &access)?)
     } else {
         for target in [&esp, &root, &hash, &meta] {
             require_idle(target)?;
@@ -219,11 +235,16 @@ fn install_verified(
         // Refuse to reformat any filesystem on a retained layout. Check
         // both filesystems used by the install before overwriting slot A.
         MountGuard::mount(&esp, MNT_EFI, "vfat")?.sync_and_release()?;
-        if !mounted_state {
-            MountGuard::mount(&state, MNT_STATE_CFG, "ext4")?.sync_and_release()?;
-        }
+        let retained = if mounted_state {
+            None
+        } else {
+            let opened = access.open(&state, false)?;
+            MountGuard::mount(&opened.path, MNT_STATE_CFG, "ext4")?.sync_and_release()?;
+            Some(opened)
+        };
         info!("installer: retaining existing Katana GPT and state on {disk}");
-    }
+        retained
+    };
 
     install_squashfs(payload_dir, &root, &hash, layout.root_bytes())?;
     verify_verity(&root, &hash, &manifest.verity_params)?;
@@ -254,7 +275,9 @@ fn install_verified(
     write_boot_meta(&meta, &record)
         .with_context(|| format!("persist install metadata on {meta}"))?;
     save_config_to_state(
-        &state,
+        state_device
+            .as_ref()
+            .map_or(state.as_str(), |d| d.path.as_str()),
         mounted_state,
         config_yaml,
         provisioning_yaml,
