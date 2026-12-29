@@ -8,6 +8,7 @@ Protocol definitions are in `proto/*.proto`; update generated consumers by rebui
 
 ## Build, Test, and Development Commands
 
+- `sh build/setup-ebpf.sh`: run before workspace, network, or API checks on fresh Linux x86_64 or arm64 hosts. It prepares nightly Rust with `rust-src` and builds both eBPF objects with a checksum-verified standalone linker.
 - `cargo check --workspace`: fast compile validation for all crates.
 - `cargo build --workspace`: build development binaries.
 - `cargo test --workspace`: run unit and integration tests.

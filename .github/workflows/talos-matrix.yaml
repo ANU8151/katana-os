@@ -58,6 +58,9 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends ripgrep python3 shellcheck mtools dosfstools xorriso
 
+      - name: Prebuild eBPF programs
+        run: sh build/setup-ebpf.sh
+
       - name: Run local gates
         run: make -C build talos-gates
 
@@ -136,6 +139,9 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             build-essential musl-tools mtools dosfstools xorriso squashfs-tools cryptsetup-bin tpm2-tools chrony
+
+      - name: Prebuild eBPF programs
+        run: sh build/setup-ebpf.sh
 
       - name: Build factory distribution
         run: sudo make -C build factory-dist
@@ -251,6 +257,9 @@ jobs:
           cargo test -p katana-common installer_manifest_matches_machineconfig_factory_contract
           cargo test -p katana-common installer_manifest_rejects_machineconfig_factory_mismatch
           cargo test -p katana-common installer_manifest_rejects_provenance_schematic_mismatch
+
+      - name: Prebuild eBPF programs
+        run: sh build/setup-ebpf.sh
 
       - name: Static/hotplug network controller compile gate
         run: |

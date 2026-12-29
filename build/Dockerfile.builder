@@ -9,9 +9,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     python3 squashfs-tools tpm2-tools unzip util-linux zstd \
     && rm -rf /var/lib/apt/lists/*
 
-RUN rustup target add x86_64-unknown-linux-musl \
-    && rustup toolchain install nightly --profile minimal --component rust-src \
-    && cargo install bpf-linker --locked
+RUN rustup target add x86_64-unknown-linux-musl
 
 WORKDIR /build/katana
 
@@ -30,11 +28,7 @@ COPY LICENSE THIRD_PARTY_LICENSES.md ./
 COPY licenses/ licenses/
 
 # Prebuild eBPF with nightly before building the stable Rust workspace.
-RUN export LD_LIBRARY_PATH="$(rustc +nightly --print sysroot)/lib" \
-    && for crate in katana-network katana-gateway; do \
-        (cd "crates/${crate}/ebpf" && cargo +nightly build --locked \
-            --target bpfel-unknown-none -Z build-std=core --release) || exit 1; \
-    done
+RUN sh build/setup-ebpf.sh
 
 RUN make -C build rootfs katanactl CARGO=cargo
 

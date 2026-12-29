@@ -156,8 +156,8 @@ signing, publication and installer registries.
 
 ### Prerequisites
 
-- Stable Rust with `x86_64-unknown-linux-musl` for image builds, and nightly
-  Rust with `rust-src` and `bpf-linker` for eBPF builds
+- Rustup and stable Rust with `x86_64-unknown-linux-musl` for image builds
+- `curl`, `sha256sum`, GNU tar and `zstd` for the Linux eBPF setup below
 - Python 3.9 or newer to package dependency licenses and notices
 - `protoc` at `/usr/bin/protoc`
 - `xorriso`, `mtools`, `squashfs-tools`, `veritysetup`, `zstd` for verified image builds
@@ -167,7 +167,16 @@ signing, publication and installer registries.
 
 ### Build Commands
 
+On Linux x86_64 and arm64, run the setup once per checkout and after changing
+eBPF sources. It installs nightly with `rust-src` and verifies the SHA-256 of
+the standalone `bpf-linker` 0.13.0 release before building both objects.
+The linker lives in a temporary directory, so the host can keep LLVM 18.
+For offline builds, prepare the objects before disconnecting. Other hosts
+need a local `bpf-linker` compatible with their nightly compiler.
+
 ```bash
+sh build/setup-ebpf.sh
+
 # Check the workspace
 cargo check --workspace
 

@@ -38,6 +38,9 @@ jobs:
       - name: Cache Cargo
         uses: Swatinem/rust-cache@v2
 
+      - name: Prebuild eBPF programs
+        run: sh build/setup-ebpf.sh
+
       - name: Check workspace
         run: cargo check --workspace
 
@@ -240,6 +243,9 @@ jobs:
             echo "Refusing to build with checked-in TLS private key material." >&2
             exit 1
           fi
+
+      - name: Prebuild eBPF programs
+        run: sh build/setup-ebpf.sh
 
       - name: Build KatanaOS image
         env:
