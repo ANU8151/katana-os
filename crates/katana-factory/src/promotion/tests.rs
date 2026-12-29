@@ -181,8 +181,7 @@ fn append_error_after_prepare_keeps_old_state_then_recovers() {
     assert_eq!(read_state(&path).unwrap()[0].version, promotion.version);
 }
 
-#[tokio::test]
-async fn signed_matrix_and_retries_through_promotion_handler() {
+fn isolated_factory() -> Option<(AppState, String, Schematic)> {
     // Isolate the factory's environment-backed configuration from parallel tests.
     const CHILD: &str = "KATANA_PROMOTION_TEST_CHILD";
     if std::env::var_os(CHILD).is_none() {
@@ -190,10 +189,8 @@ async fn signed_matrix_and_retries_through_promotion_handler() {
         let key = "11".repeat(32);
         let public = katana_common::installer_artifact::public_key_hex(&key).unwrap();
         let status = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "promotion::tests::signed_matrix_and_retries_through_promotion_handler",
-            ])
+            .arg("--exact")
+            .arg(std::thread::current().name().unwrap())
             .env_clear()
             .env(CHILD, "1")
             .env("KATANA_FACTORY_WORKSPACE_ROOT", dir.path())
@@ -209,7 +206,7 @@ async fn signed_matrix_and_retries_through_promotion_handler() {
             .status()
             .unwrap();
         assert!(status.success());
-        return;
+        return None;
     }
 
     let schematic: Schematic = serde_json::from_str(r#"{"customization":{}}"#).unwrap();
@@ -223,6 +220,64 @@ async fn signed_matrix_and_retries_through_promotion_handler() {
         artifact_store: ArtifactStore::from_env(),
         jobs: JobStore::new(),
         policy: SecurityPolicy::from_env().unwrap(),
+    };
+    Some((state, id, schematic))
+}
+
+#[tokio::test]
+async fn catalog_and_aliases_report_unreadable_or_invalid_channel_state() {
+    let Some((state, id, schematic)) = isolated_factory() else {
+        return;
+    };
+    let path = channel_state_path().unwrap();
+    let latest = format!("{}-installer/{id}/manifests/latest", schematic.platform);
+    let assert_stable = |Json(catalog): Json<FactoryCatalog>, expected: &str| {
+        let stable = catalog
+            .channels
+            .iter()
+            .find(|c| c.name == "stable")
+            .unwrap();
+        assert_eq!(stable.version, expected);
+    };
+    // Bootstrap without a state file, then prefer the explicitly published version.
+    assert_stable(catalog(State(state.clone())).await.unwrap(), "v2.0.0");
+    let valid = r#"{"channels":[{"name":"stable","version":"v1.0.0"}]}"#;
+    fs::write(&path, valid).unwrap();
+    assert_stable(catalog(State(state.clone())).await.unwrap(), "v1.0.0");
+    assert_eq!(latest_stable_version(&schematic).await.unwrap(), "v1.0.0");
+
+    for contents in [
+        Some("{"),
+        Some(r#"{"schema_version":"unknown","channels":[]}"#),
+        None,
+    ] {
+        if let Some(data) = contents {
+            fs::write(&path, data).unwrap();
+        } else {
+            fs::remove_file(&path).unwrap();
+            fs::create_dir(&path).unwrap();
+        }
+        for error in [
+            catalog(State(state.clone())).await.unwrap_err(),
+            resolve_version_reference("stable").await.unwrap_err(),
+            registry_response(state.clone(), &latest, false)
+                .await
+                .unwrap_err(),
+        ] {
+            assert_eq!(error.status, StatusCode::SERVICE_UNAVAILABLE);
+            assert!(error.message.contains("release channel state"));
+        }
+        if let Some(data) = contents {
+            assert_eq!(fs::read_to_string(&path).unwrap(), data);
+        }
+        assert!(!channel_audit_path().unwrap().exists());
+    }
+}
+
+#[tokio::test]
+async fn signed_matrix_and_retries_through_promotion_handler() {
+    let Some((state, id, schematic)) = isolated_factory() else {
+        return;
     };
     let version = "v1.0.0";
     let channels = channel_state_path().unwrap();

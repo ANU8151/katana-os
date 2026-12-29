@@ -880,7 +880,7 @@ async fn catalog(State(state): State<AppState>) -> Result<Json<FactoryCatalog>, 
         ],
         architectures: vec!["amd64", "arm64"],
         platforms: assets::PLATFORMS.to_vec(),
-        channels: release_channels(&versions),
+        channels: release_channels(&versions)?,
         supply_chain: FactorySupplyChain {
             artifact_cache_backends: state.artifact_store.backends(),
             cdn_configured: state.artifact_store.cdn_configured(),
@@ -1630,9 +1630,7 @@ async fn registry_response(
     }
     let reference = components.get(3).copied().unwrap_or_default();
     let version = if reference == "latest" {
-        latest_stable_version()
-            .await
-            .unwrap_or_else(|_| default_version(&schematic).to_string())
+        latest_stable_version(&schematic).await?
     } else if reference.starts_with("sha256:") || reference == id {
         required_default_version(&schematic)?
     } else {
@@ -1776,7 +1774,7 @@ async fn resolve_version_reference(reference: &str) -> Result<VersionReference, 
     let versions = catalog::versions()
         .await
         .map_err(|error| FactoryError::unavailable(error.message))?;
-    if let Some(channel) = release_channels(&versions).into_iter().find(|channel| {
+    if let Some(channel) = release_channels(&versions)?.into_iter().find(|channel| {
         channel.name == reference || (reference == "latest" && channel.name == "stable")
     }) {
         return Ok(VersionReference {
@@ -1790,25 +1788,21 @@ async fn resolve_version_reference(reference: &str) -> Result<VersionReference, 
     })
 }
 
-async fn latest_stable_version() -> Result<String, FactoryError> {
-    let versions = catalog::versions()
-        .await
-        .map_err(|error| FactoryError::unavailable(error.message))?;
-    if let Some(channel) = release_channels(&versions)
+async fn latest_stable_version(schematic: &Schematic) -> Result<String, FactoryError> {
+    // OCI discovery can work offline, but a broken channel file must block alias resolution.
+    let versions = catalog::versions().await.unwrap_or_else(|error| {
+        warn!(%error.message, "cannot discover registry versions for OCI latest");
+        Vec::new()
+    });
+    Ok(release_channels(&versions)?
         .into_iter()
         .find(|channel| channel.name == "stable")
-    {
-        return Ok(channel.version);
-    }
-    versions
-        .into_iter()
-        .rev()
-        .find(|version| !version.contains('-'))
-        .ok_or_else(|| FactoryError::not_found("no stable factory version is available".into()))
+        .map(|channel| channel.version)
+        .unwrap_or_else(|| default_version(schematic).to_owned()))
 }
 
-fn release_channels(versions: &[String]) -> Vec<FactoryChannel> {
-    let mut channels = configured_release_channels();
+fn release_channels(versions: &[String]) -> Result<Vec<FactoryChannel>, FactoryError> {
+    let mut channels = merge_channel_defaults(configured_channel_state()?);
     if !channels.iter().any(|channel| channel.name == "stable") {
         if let Some(version) = versions.iter().rev().find(|version| !version.contains('-')) {
             channels.push(FactoryChannel {
@@ -1827,7 +1821,7 @@ fn release_channels(versions: &[String]) -> Vec<FactoryChannel> {
     }
     channels.sort_unstable_by(|left, right| left.name.cmp(&right.name));
     channels.dedup_by(|left, right| left.name == right.name);
-    channels
+    Ok(channels)
 }
 
 #[derive(Debug, Default, Deserialize, serde::Serialize)]
@@ -1865,18 +1859,14 @@ fn channel_state_mutation_enabled() -> bool {
     std::env::var("KATANA_FACTORY_ENABLE_CHANNEL_MUTATION").as_deref() == Ok("1")
 }
 
-fn configured_channel_state() -> Vec<FactoryChannel> {
+fn configured_channel_state() -> Result<Vec<FactoryChannel>, FactoryError> {
     let Some(path) = channel_state_path() else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
-    promotion::read_state(&path).unwrap_or_else(|error| {
+    promotion::read_state(&path).map_err(|error| {
         warn!(%error, "cannot read release channels");
-        Vec::new()
+        FactoryError::unavailable("release channel state is unavailable".into())
     })
-}
-
-fn configured_release_channels() -> Vec<FactoryChannel> {
-    merge_channel_defaults(configured_channel_state())
 }
 
 fn merge_channel_defaults(channels: Vec<FactoryChannel>) -> Vec<FactoryChannel> {
