@@ -35,20 +35,18 @@ fn run() -> Result<(), String> {
         return Ok(());
     }
 
-    let manifest_path = ebpf_dir.join("Cargo.toml");
-    let manifest_path = manifest_path.to_str().ok_or_else(|| {
-        format!(
-            "eBPF Cargo.toml path is not UTF-8: {}",
-            manifest_path.display()
-        )
-    })?;
     let llvm_lib = home_dir().join(".rustup/toolchains/nightly-x86_64-unknown-linux-gnu/lib");
     let status = Command::new("cargo")
+        .current_dir(&ebpf_dir)
+        // Let nightly select its own compiler instead of inheriting the host build's toolchain.
+        .env_remove("CARGO_ENCODED_RUSTFLAGS")
+        .env_remove("RUSTC")
+        .env_remove("RUSTDOC")
         .args([
             "+nightly",
             "build",
-            "--manifest-path",
-            manifest_path,
+            "--target-dir",
+            "target",
             "--target",
             "bpfel-unknown-none",
             "-Z",
