@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio_stream::Stream;
+use tokio_stream::{wrappers::IntervalStream, Stream, StreamExt};
 use tonic::{Request, Response, Status};
 use tracing::{info, warn};
 
@@ -574,10 +574,9 @@ impl MachineService for MachineServiceImpl {
 
         let stream = async_stream::stream! {
             let mut previous: Option<CpuSnapshot> = None;
-            let mut interval = tokio::time::interval(Duration::from_millis(interval_ms as u64));
-            loop {
-                interval.tick().await;
-
+            let interval = tokio::time::interval(Duration::from_millis(u64::from(interval_ms)));
+            let mut ticks = IntervalStream::new(interval);
+            while ticks.next().await.is_some() {
                 let uptime = read_uptime_secs().await;
                 let (total_gib, used_gib) = read_memory_gib().await;
                 let now = std::time::SystemTime::now()
